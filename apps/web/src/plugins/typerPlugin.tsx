@@ -1,0 +1,238 @@
+import { exportToTyperScript } from "@havoc/shared"
+import {
+  Accordion,
+  AccordionHeader,
+  AccordionItem,
+  AccordionPanel,
+  AccordionTrigger,
+} from "@ui-sdk/react/accordion"
+import { Button } from "@ui-sdk/react/button"
+import { Field, FieldLabel } from "@ui-sdk/react/field"
+import { FileInput, FileInputTrigger } from "@ui-sdk/react/file-input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@ui-sdk/react/select"
+import { ChevronDownIcon, DownloadIcon, SparklesIcon, UploadIcon } from "lucide-react"
+import * as React from "react"
+import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
+
+function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
+  const profileItems = React.useMemo(
+    () => ctx.profiles.map((p) => ({ value: p.id, label: p.name })),
+    [ctx.profiles]
+  )
+
+  const activeProfile = ctx.activeProfile
+
+  const groupedFolders = React.useMemo(() => {
+    if (!activeProfile) return []
+    const byFolder = new Map<string, typeof activeProfile.styles>()
+    for (const f of activeProfile.folders) {
+      byFolder.set(f.id, [])
+    }
+    const uncategorized: typeof activeProfile.styles = []
+    for (const s of activeProfile.styles) {
+      if (s.folder && byFolder.has(s.folder)) {
+        byFolder.get(s.folder)!.push(s)
+      } else {
+        uncategorized.push(s)
+      }
+    }
+    const groups = activeProfile.folders.map((f) => ({
+      id: f.id,
+      name: f.name,
+      styles: byFolder.get(f.id) ?? [],
+    }))
+    if (uncategorized.length > 0) {
+      groups.push({ id: "uncategorized", name: "Other Styles", styles: uncategorized })
+    }
+    return groups
+  }, [activeProfile])
+
+  const handleImportFiles = async (files: File[]) => {
+    const file = files[0]
+    if (!file) return
+    try {
+      const text = await file.text()
+      const parsed = JSON.parse(text)
+      await ctx.onImportProfile(file.name.replace(/\.json$/i, ""), parsed)
+      ctx.notify("Imported TypeR profile", file.name)
+    } catch (err) {
+      ctx.notify(
+        "TypeR import failed",
+        err instanceof Error ? err.message : String(err)
+      )
+    }
+  }
+
+  const handleExportTyper = () => {
+    const output = exportToTyperScript(ctx.markdown)
+    const blob = new Blob([output], { type: "text/plain;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `${(ctx.docPath || "script").replace(/\.md$/i, "").replace(/\//g, "_")}_typer.txt`
+    a.click()
+    URL.revokeObjectURL(url)
+    ctx.notify("Exported TypeR script", "Ready to paste into Photoshop TypeR")
+  }
+
+  return (
+    <div className="flex flex-col gap-4 p-3">
+      <div className="flex flex-col gap-2">
+        <Field>
+          <FieldLabel>TypeR Profile</FieldLabel>
+          <Select
+            items={profileItems}
+            value={activeProfile?.id ?? null}
+            onValueChange={(val) => {
+              if (typeof val === "string") {
+                void ctx.onSelectProfile(val)
+              }
+            }}
+          >
+            <SelectTrigger aria-label="TypeR Profile">
+              <SelectValue placeholder="Choose profile" />
+            </SelectTrigger>
+            <SelectContent>
+              {profileItems.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <FileInput
+            accept={[".json"]}
+            onValueChange={(files) => void handleImportFiles(files)}
+          >
+            <FileInputTrigger>
+              <UploadIcon className="mr-1.5 size-3.5" aria-hidden="true" />
+              Import TypeR JSON
+            </FileInputTrigger>
+          </FileInput>
+
+          <Button onClick={handleExportTyper}>
+            <DownloadIcon className="mr-1.5 size-3.5" aria-hidden="true" />
+            Export TypeR .txt
+          </Button>
+        </div>
+      </div>
+
+      {activeProfile ? (
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ui-muted-foreground)]">
+            <span>
+              {activeProfile.styles.length} styles · v{activeProfile.version}
+            </span>
+            {ctx.activeBlockId ? (
+              <span className="font-mono text-[var(--ui-foreground)]">
+                Target: {ctx.activeBlockId}
+              </span>
+            ) : (
+              <span>Select a block to apply</span>
+            )}
+          </div>
+
+          <Accordion
+            multiple
+            aria-label="TypeR Style Folders"
+            defaultValue={groupedFolders.slice(0, 2).map((g) => g.id)}
+            className="flex flex-col gap-1"
+          >
+            {groupedFolders.map((group) => (
+              <AccordionItem
+                key={group.id}
+                value={group.id}
+                className="rounded-md border border-[var(--ui-border)] bg-[var(--ui-background)]"
+              >
+                <AccordionHeader>
+                  <AccordionTrigger className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs font-semibold">
+                    <span>
+                      {group.name} ({group.styles.length})
+                    </span>
+                    <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+                  </AccordionTrigger>
+                </AccordionHeader>
+                <AccordionPanel className="flex flex-col gap-1.5 border-t border-[var(--ui-border)] p-2">
+                  {group.styles.map((style) => {
+                    const primaryPrefix = style.prefixes[0] ?? ""
+                    return (
+                      <div
+                        key={style.id}
+                        className="flex items-center justify-between gap-2 rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] px-2 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {primaryPrefix ? (
+                              <span
+                                className="rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold text-neutral-950"
+                                style={{ backgroundColor: style.prefixColor }}
+                              >
+                                {primaryPrefix}
+                              </span>
+                            ) : null}
+                            <span className="truncate text-xs font-medium">
+                              {style.name}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate text-[11px] text-[var(--ui-muted-foreground)]">
+                            {style.fontName} · {style.fontSize}px · {style.alignment}
+                          </div>
+                        </div>
+                        {primaryPrefix ? (
+                          <Button
+                            aria-label={`Apply ${primaryPrefix} from ${style.name}`}
+                            onClick={() =>
+                              ctx.onApplyPrefixToActiveBlock(primaryPrefix)
+                            }
+                          >
+                            <SparklesIcon className="size-3.5" aria-hidden="true" />
+                          </Button>
+                        ) : null}
+                      </div>
+                    )
+                  })}
+                </AccordionPanel>
+              </AccordionItem>
+            ))}
+          </Accordion>
+        </div>
+      ) : (
+        <p className="text-xs text-[var(--ui-muted-foreground)]">
+          No TypeR profile loaded yet. Import a TypeR_Export_*.json file to preview styles and prefixes.
+        </p>
+      )}
+    </div>
+  )
+}
+
+export const typerPlugin: HavocWebPlugin = {
+  manifest: {
+    id: "typer-studio",
+    name: "TypeR Studio",
+    version: "3.0.1",
+    description:
+      "Integrates TypeR style libraries, prefix autocomplete/badges, live typography preview, and TypeR .txt export.",
+    builtIn: true,
+  },
+  defaultEnabled: true,
+  inspectorTitle: "TypeR",
+  renderInspector: (ctx) => <TyperStudioInspector ctx={ctx} />,
+  exporters: [
+    {
+      id: "typer-txt",
+      label: "TypeR Script (.txt)",
+      extension: "txt",
+      mimeType: "text/plain",
+      exportDocument: (markdown) => exportToTyperScript(markdown),
+    },
+  ],
+}

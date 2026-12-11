@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-types/
+vault/.havoc/
+*.tsbuildinfo
+.env
+.env.*
+.backup/
+.stitch.json
+.spec/typer/

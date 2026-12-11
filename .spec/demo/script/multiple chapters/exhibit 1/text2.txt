@@ -1,0 +1,205 @@
+==01
+"Kei sẽ không bị hạ gục bởi những đòn cù léc đâu!!"
+
+==02
+[i]Mille-nium
+[n]Tấn công!! Cù léc cù léc cù léc cù léc!!
+[new3]Nyaaahahahahaha!?
+
+==03
+[n]Waa, Kei-chan có sao không đó?
+[n]Aa...
+[n]Tự dưng hai người lại làm cái gì thế vậy!?
+[n]Xin lỗi mà... Nhưng...
+[n]Tại Arisu nói rằng Kei-chan có khả năng chống chịu cao nhất trước các đòn cù léc...
+[/]Mình...
+[n]Mấy đòn cù léc không có tác dụng với mình đâu nên đừng có thử ha.
+[n]Ra là vậy! Kei-chan ngầu quá đi à!!
+[/]Có nói cái đó thật...
+
+==04
+[/]Nhưng tại vì độ nhạy cảm của cơ thể này cao bất thường nên mình nói vậy để không ai thử chứ bị cù léc nguy hiểm thấy mẹ...
+[n]Kì lạ thật đó...
+[n]Chẳng lẽ Arisu lại nói dối?
+[new3]Arisu không hề nói dối!!
+[n]Vậy Kei-chan thật sự không thấy gì khi bị cù léc sao?
+[n]Không có gì hết!! Hoàn toàn không một cảm giác!!
+[n]Thế thì tốt quá!
+[n]Nhờ Kei đi với mình chút nhé!
+
+==05
+[n]Hả...
+[n]Đây là cái thứ gì vậy!!
+[n]Máy giặt học sinh Shawashawa Washu-kun số 3!!
+
+==06
+[n]Chiếc máy này được chế tạo vì có một số lượng học sinh tại Millenium rơi vào tình trạng lười tắm... 
+[n]Song không phải là ai cũng sẵn sàng để thử nó...
+[n]Trong số đó thì phần nhiều phải bỏ dở giữa chừng vì bị nhột đến mức thở gấp.
+[n]Thật may mắn khi chúng ta có Kei-chan ở đây!!
+[n]Nên là chuẩn bị nha~
+[n]Đợi đã!
+[new3]Éc!!
+[n]Chất tẩy rửa sẽ được phun vào đầu tiên, cẩn thận đừng để nó dính vào mắt nhé.
+[new3]Tại sao nó cứ nhớt nhớt thế!?
+
+==07
+[new3]Mà!
+[new3]Đợi đã!
+[new3]Tại sao!
+[new3]Nó toàn xịt vào mấy chỗ kì lạ thế!?
+[new3]Những vị trí dễ bẩn thì cần được chú ý đặc biệt chứ, phải không?
+
+==08
+[/]Tia nước mỏng nhưng áp lực mạnh như thế này nhột quá...
+[/]Mình vẫn chịu được...
+[n]Từng đó chất tẩy rửa là được rồi...
+[/]Thực ra nó là chất bôi trơn cơ.
+[n]Tiếp theo là những con lăn gai này để loại bỏ bụi bẩn cứng đầu...
+[new2]Oắc đờ phắc, đợi chút đã...
+
+==09
+[new3]Đợi đããããã ahahahahahaha!!
+[new3]Dừng nó lại đi mà!! Nhột quá!!
+[new3]Dừng lạạạại đihihihihihi!!
+[n]Hể? Kei-chan thấy nhột sao?
+[n]Vậy là Arisu nói dối thật à?
+[old1]Kh...!!
+
+==10
+[new3]Không phải vậyyyy!!
+[old1]Hahaha nhột quá đ-
+[new3]Không!! Không thấy gì hết!!
+[new3]Dù có hahahaha-
+[new3]Dù cô có lăn cái thứ đó vào sườn của ta tới đâu đi nữa...
+[new3]Hay lààà ahahahaha-
+[new3]Hay là vào eo đi chăng nữa...
+[new3]Ta cũng không hề ehehehehehehe-
+
+==11
+[new3]Guhahahahahahahaha
+[new3]Không hề cảm thấy gì hehehehehehehe
+[n]Vậy thì tốt quá! 
+[n]Chúng ta tiếp tục nào!
+[new3]Hả-hahahahahá!?
+[new3]Ahahahaha dừng lại đãhahahaha!!
+
+==12
+[new3]Fuwahahahahahahaha!
+[new3]Chờ đãaaahahahaha!! 
+[old1]Nhột qu-!?
+[new3]Cái thứ gì đây!?
+[new3]Aaaaaaaa!?
+
+==13
+[/]Lúc nãy... là gì vậy...?
+[n]Hửm? Kei-chan vừa mới ra sao?
+[old1]Ra... là sao...?
+
+==14
+[n]Arisu nói rằng Kei-chan sẽ không ra mà~
+[n]Vậy mà Kei-chan lại ra mất rồi, kì lạ thật đó~
+[old1]Đừng nói nhảm nữa, ta không ra và cũng chẳng cảm thấy gì hết...
+[old1]Cái gì nữa đây!?
+[old1]Bộ đồ bơi đang tan chảy!!
+
+==15
+[n]Tiện thì bộ đồ bơi mà Kei-chan mặc là hàng thử nghiệm của Đội phát triển Nguyên vật liệu, với chất vải có thể tan trong nước...
+[n]Tại sao lại không thông báo trước về thứ này chứ!? Đừng có quay hình!!
+[n]Thời gian hòa tan có hơi chậm so với dự kiến... Đã được ghi chép để cải thiện...
+[n]Đợi đã nào!!
+[n]Cho ta ra khỏi đây xem nào!!
+[n]Hủy bỏ vào lúc này sao?
+[n]Bây giờ mới là lúc mà thử nghiệm thật sự bắt đầu mà.
+[n]Kei-chan thân mến~
+[n]Thật mừng khi Kei-chan không bị ảnh hưởng bởi việc cù léc và cũng không dễ gì mà lên đỉnh được ha.
+[n]Phải cảm ơn Arisu cho chúng ta biết đó~
+[n]Arisu sẽ không bao giờ nói dối phải không~
+
+==16
+[new3]Nhihihihigigigiguhguhguhguhguh
+[new3]Guhuhuhukukukukukuku
+
+==17
+[n]Kei-chan thấy nhột rồi sao?
+[new3]Không phải mààààààhahahahaha
+[new3]Uehehehehehehehe
+[new3]Không thấy gì cảảảaaaahahahaha
+
+==18
+[new3]Aghh
+[new3]Ahahahaha!? Gahhhhh!?
+[new3]Thứ này lạ quááá
+[new3]Dừng nó lại điiiii
+
+==19
+[n]Kei-chan hình như lên đỉnh mất rồi phải không?
+[n]Nếu vậy thì có hơi quá cho Kei-chan rồi, để chị dừng máy.
+[new3]Đang ra, đang raaa~ Dừng nó lại điiiii
+[n]Thật sự là như vậy sao? Arisu sẽ không nói dối đâu đúng không?
+[new3]Ta vẫn chưa raaa đâuuu
+
+==20
+[new3]Guhuhuhuhuhuhihihihihihahahahahaha
+[/]Lòng tin của Arisu, mình phải bảo vệ nó bằng được, nhưng mà nhưng mà-
+[/]Không thở nổi nữa, không chịu được nữa rồi-
+[new3]Aaaaaaahahahahaha, ehehehehehehe, ta sẽ không ra, không ra đâu
+[/]Nó đang tới, đang tới đang tới, cái cảm giác kì lạ đó-
+[/]Mỗi lần nó tới thì thứ này lại trở nên mạnh bạo hơn, nếu nó không dùng lại thì mình sẽ-
+[new3]Gahahahahahaha, hihihihihihihihi
+[/]Sẽ vỡ vụn mất thôi, không được không được không được không được, cứu với, ai đó cứu với~
+
+==21
+[n]Kei-chan cứ như vậy thì có tắm rửa kĩ càng tới đâu chỗ dưới đó cũng vẫn sẽ bẩn thôi~ Thay đổi kế hoạch nha.
+[n]Nếu như làm sạch từ bên trong bằng thứ này thì sẽ có kết quả tốt hơn đó~
+[old1]Từ bên... trong?
+[n]Tèn ten! Cọ rửa niệu đạo~
+[old1]Hả? Hả hả cái gì cơ!? Đang đùa thôi phải không, không được không được không được...
+[new3]Dừng thứ này lại ngay!!
+
+==22
+[new3]Ah...!?
+[new3]Đợi đã... Dừng tay... Cái thứ này lạ quá...
+
+==23
+[new3]Không được!! Aghhhh~ Lấy nó ra đi!!
+[new3]Aaaa, ta đang- Không, ta không ra đâuuu~
+[new3]Ah-ah-ah-ah~ Nói rồi đó... Ta không raaaa~
+[new3]Không được... Mình không thể quay đầu được nữa... Aaaaa~
+[n]Ừm hưm, một người mạnh mẽ như Kei-chan đây sẽ ổn thôi mà.
+[n]Bắt đầu di chuyển nhé.
+[new3]Không, đừng, mau dừng nó lại-
+[new3]Ta sắp-
+
+==24
+[new3]Raaaaaaaaa rồiiii~
+[new3]Guohhhhhhhhh
+
+==25
+[old1]Arisu không nói dối!
+[/]Mình không chịu được nữa không thể tiếp tục được nữa mình sẽ vỡ mất mình sẽ ngất mất thôi cứu với ai đó cứu với không thể chịu được thêm nữa không đời nào mình có thể chịu thêm được nữa!!
+[old1]Tiếp!!
+[old1]Có ngon thì cứ tiếp đi!!
+[/]Xin đừng xin đừng xin đừng mình sẽ thật sự vỡ vụn ở đây mất dừng nó lại dừng lại dừng lại dừng lại thầy ơi cứu em, thầy ơi thầy ơi thầy cứu emmmm!!
+[n]Đã rõ~
+[n]Hãy làm sạch mọi thứ thôi nào~
+
+==26
+[new3]Guwahahahahahahahahaha Không được không chịu được nữa~ Đang ra~
+[new3]Aaaaaaahahahahaha Ta đang ra~ Không được- hehehehehehehe
+[new3]Thứ này đang quay vòng ở bên trong khi ta vẫn đang ra~ Nghahahaha!
+[new3]Uwohhhh, woaaaahahahahahaha!
+
+==27
+[n]Kei-chan là mẫu thử tốt nhất đến hiện giờ nên là giữ như vậy thêm một tiếng nữa nhé
+[new3]Cái gì!?
+[new3]Aaaaaaahahahahaha
+[n]Tiếp theo là ai đây ta?
+[new3]Gaaaaahahahahahahihihihihi
+[new3]Dừngggg nóóóóó lạiiiii điiiii
+[n]Để xem nào...
+[new3]Uwohhhohohohohoho
+[n]Trước đó đã có Momoi và Midori...
+[n]Vậy còn Yuzu!
+[n]Được! Yuzu có vẻ là mục tiêu khá dễ dàng, bắt đầu lên kế hoạch thôi!
+
