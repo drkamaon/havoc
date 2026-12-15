@@ -187,6 +187,39 @@ export function parseTyperExport(
   }
 }
 
+export function createPrefixMatcher(profile: TyperProfile | null | undefined): (
+  line: string,
+  folderId?: string | null
+) => PrefixMatchResult | null {
+  const entries = new Map<string, Array<{ style: TyperStyleSummary; prefix: string }>>()
+  for (const style of profile?.styles ?? []) {
+    for (const prefix of style.prefixes) {
+      if (!prefix) continue
+      const key = prefix[0]
+      const bucket = entries.get(key) ?? []
+      bucket.push({ style, prefix })
+      entries.set(key, bucket)
+    }
+  }
+  for (const bucket of entries.values()) bucket.sort((a, b) => b.prefix.length - a.prefix.length)
+  const ignored = profile?.ignoreLinePrefixes ?? []
+
+  return (line, folderId) => {
+    if (!profile || !line) return null
+    const trimmed = line.trimStart()
+    if (!trimmed || ignored.some((prefix) => prefix && trimmed.startsWith(prefix))) return null
+    for (const entry of entries.get(trimmed[0]) ?? []) {
+      if ((!folderId || entry.style.folder === folderId) && trimmed.startsWith(entry.prefix)) {
+        return {
+          ...entry,
+          body: trimmed.slice(entry.prefix.length).replace(/^\s+/, ""),
+        }
+      }
+    }
+    return null
+  }
+}
+
 export function matchLinePrefix(
   line: string,
   profile: TyperProfile | null | undefined,
@@ -234,9 +267,9 @@ export function applyStylePrefix(
   return `${newPrefix}${needsSpace && cleanBody ? " " : ""}${cleanBody}`
 }
 
-export function exportToTyperScript(docOrMarkdown: ComicScriptDocument | string): string {
+export function exportToTyperScript(input: ComicScriptDocument | string): string {
   const doc =
-    typeof docOrMarkdown === "string" ? parseComicScript(docOrMarkdown) : docOrMarkdown
+    typeof input === "string" ? parseComicScript(input) : input
 
   const chunks: string[] = []
   const emitBlockLines = (tl: string, skip: boolean) => {

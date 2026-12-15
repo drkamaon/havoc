@@ -1,7 +1,9 @@
 import {
   exportToTyperScript,
   extractDatasetPairs,
-  validateComicScript,
+  type ComicScriptDocument,
+  type ValidationIssue,
+  type DatasetExtractionResult,
 } from "@havoc/shared"
 import { Button } from "@ui-sdk/react/button"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
@@ -22,6 +24,9 @@ export function BottomPanel({
   onClose,
   docPath,
   markdown,
+  parsedDoc,
+  issues,
+  isOpen = true,
   peers,
   syncStatus,
   onNotify,
@@ -31,24 +36,24 @@ export function BottomPanel({
   onClose: () => void
   docPath: string | null
   markdown: string
+  parsedDoc: ComicScriptDocument
+  issues: ValidationIssue[]
+  isOpen?: boolean
   peers: CollabPeer[]
   syncStatus: SyncStatus
   onNotify: (title: string, description?: string) => void
 }) {
-  const issues = React.useMemo(
-    () => (docPath ? validateComicScript(markdown, docPath) : []),
-    [markdown, docPath]
-  )
-  const dataset = React.useMemo(
-    () =>
-      docPath
-        ? extractDatasetPairs(markdown, docPath)
-        : { eligible: false, pairs: [], skippedCount: 0, issues: [] },
-    [markdown, docPath]
+  const dataset = React.useMemo<DatasetExtractionResult>(
+    () => isOpen && activeTab === "dataset" && docPath
+      ? extractDatasetPairs(parsedDoc, docPath)
+      : { eligible: false, pairs: [], skippedCount: 0, issues: [] },
+    [activeTab, docPath, isOpen, parsedDoc]
   )
   const typerOutput = React.useMemo(
-    () => (docPath ? exportToTyperScript(markdown) : ""),
-    [markdown, docPath]
+    () => isOpen && activeTab === "typer" && docPath
+      ? exportToTyperScript(parsedDoc)
+      : "",
+    [activeTab, docPath, isOpen, parsedDoc]
   )
 
   const downloadJsonl = () => {

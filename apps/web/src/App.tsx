@@ -1,10 +1,10 @@
 import {
+  extractComicScriptOutline,
   applyStylePrefix,
   exportToTyperScript,
   extractDatasetPairs,
   isComicScript,
   parseComicScript,
-  parseFrontmatter,
   serializeComicScript,
   validateComicScript,
 } from "@havoc/shared"
@@ -107,47 +107,6 @@ function findMatchingDoc(nodes: VaultTreeNode[], target: string): string | null 
     if (n.children) stack.push(...n.children)
   }
   return null
-}
-
-function extractOutline(markdown: string): OutlineSymbol[] {
-  const fm = parseFrontmatter(markdown)
-  const lines = fm.body.split("\n")
-  const symbols: OutlineSymbol[] = []
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    const lineNum = fm.bodyStartLine + i
-    const h1 = /^#\s+(.+)$/.exec(line)
-    if (h1) {
-      symbols.push({
-        id: `h1-${lineNum}`,
-        label: h1[1].trim(),
-        level: 1,
-        line: lineNum,
-      })
-      continue
-    }
-    const h2 = /^##\s+(.+)$/.exec(line)
-    if (h2) {
-      symbols.push({
-        id: `h2-${lineNum}`,
-        label: h2[1].trim(),
-        level: 2,
-        line: lineNum,
-      })
-      continue
-    }
-    const h3 = /^###\s+([A-Za-z0-9_-]+)(.*)$/.exec(line)
-    if (h3) {
-      symbols.push({
-        id: `h3-${lineNum}`,
-        label: `${h3[1]} ${h3[2].trim()}`.trim(),
-        level: 3,
-        line: lineNum,
-        blockId: h3[1],
-      })
-    }
-  }
-  return symbols
 }
 
 function readStoredTheme(): WorkbenchTheme {
@@ -329,6 +288,7 @@ function HavocWorkbench({
       const currentPath = activePathRef.current
       if (!currentPath) return
       setDirtyPaths((prev) => {
+        if (prev.has(currentPath)) return prev
         const next = new Set(prev)
         next.add(currentPath)
         return next
@@ -769,22 +729,25 @@ function HavocWorkbench({
     }
   }
 
+  const deferredMarkdown = React.useDeferredValue(markdown)
+  const parsedDoc = React.useMemo(() => parseComicScript(deferredMarkdown), [deferredMarkdown])
   const outline = React.useMemo(
-    () => (activePath ? extractOutline(markdown) : []),
-    [activePath, markdown]
+    () => activePath && primarySidebarOpen && activeView === "explorer"
+      ? extractComicScriptOutline(parsedDoc)
+      : [],
+    [activePath, activeView, parsedDoc, primarySidebarOpen]
   )
 
   const issues = React.useMemo(
-    () =>
-      activePath && isComicScript(markdown)
-        ? validateComicScript(markdown, activePath)
-        : [],
-    [activePath, markdown]
+    () => activePath && isComicScript(parsedDoc)
+      ? validateComicScript(parsedDoc, activePath)
+      : [],
+    [activePath, parsedDoc]
   )
 
   const inspectorContext: PluginInspectorContext = {
     docPath: activePath,
-    markdown,
+    markdown: deferredMarkdown,
     onChangeMarkdown: handleMarkdownChange,
     activeBlockId,
     activeProfile,
@@ -1006,7 +969,10 @@ function HavocWorkbench({
                         onTabChange={setBottomTab}
                         onClose={() => setBottomPanelOpen(false)}
                         docPath={activePath}
-                        markdown={markdown}
+                        markdown={deferredMarkdown}
+                        parsedDoc={parsedDoc}
+                        issues={issues}
+                        isOpen={bottomPanelOpen}
                         peers={collab.peers}
                         syncStatus={collab.status}
                         onNotify={notify}

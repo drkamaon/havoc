@@ -33,6 +33,10 @@ export interface ComicScriptDocument {
   preamble: string
   pages: ScriptPage[]
   orphanBlocks: ScriptBlock[]
+  /** Source metadata retained so parsed-document helpers match string helpers. */
+  bodyLines?: string[]
+  bodyStartLine?: number
+  frontmatterError?: string
 }
 
 export interface ValidationIssue {
@@ -152,8 +156,21 @@ export function parseFrontmatter(markdown: string): ParsedFrontmatter {
   }
 }
 
-export function isComicScript(markdown: string): boolean {
-  const fm = parseFrontmatter(markdown)
+export function isComicScript(input: string | ComicScriptDocument): boolean {
+  if (typeof input !== "string") {
+    if (
+      input.hasFrontmatter &&
+      ("chapter" in input.frontmatter ||
+        ("src" in input.frontmatter && "tgt" in input.frontmatter))
+    ) {
+      return true
+    }
+    return (
+      input.orphanBlocks.length > 0 ||
+      input.pages.some((p) => p.blocks.length > 0)
+    )
+  }
+  const fm = parseFrontmatter(input)
   if (
     fm.hasFrontmatter &&
     ("chapter" in fm.frontmatter ||
@@ -308,6 +325,9 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
     preamble: trimBlankEdges(preambleLines).join("\n"),
     pages,
     orphanBlocks,
+    bodyLines: lines,
+    bodyStartLine: fm.bodyStartLine,
+    frontmatterError: fm.error,
   }
 }
 
@@ -377,11 +397,22 @@ export function serializeComicScript(doc: ComicScriptDocument): string {
 }
 
 export function validateComicScript(
-  markdown: string,
+  input: string | ComicScriptDocument,
   filePath?: string
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = []
-  const fm = parseFrontmatter(markdown)
+  const fm =
+    typeof input === "string"
+      ? parseFrontmatter(input)
+      : input.bodyLines !== undefined
+        ? {
+            hasFrontmatter: input.hasFrontmatter,
+            frontmatter: input.frontmatter,
+            error: input.frontmatterError,
+            body: "",
+            bodyStartLine: input.bodyStartLine ?? 1,
+          }
+        : parseFrontmatter(serializeComicScript(input))
 
   if (!fm.hasFrontmatter) {
     issues.push({
@@ -429,7 +460,7 @@ export function validateComicScript(
     }
   }
 
-  const lines = fm.body.split("\n")
+  const lines = typeof input === "string" ? fm.body.split("\n") : input.bodyLines ?? fm.body.split("\n")
   const seenIds = new Map<string, number>()
 
   for (let i = 0; i < lines.length; i++) {
@@ -466,6 +497,43 @@ export function validateComicScript(
   return issues
 }
 
+export interface ScriptOutlineSymbol {
+  id: string
+  label: string
+  level: 1 | 2 | 3
+  line: number
+  blockId?: string
+}
+
+export function extractComicScriptOutline(
+  input: string | ComicScriptDocument
+): ScriptOutlineSymbol[] {
+  const doc = typeof input === "string" ? parseComicScript(input) : input
+  const symbols: ScriptOutlineSymbol[] = []
+  let lines = doc.bodyLines
+  let bodyStartLine = doc.bodyStartLine ?? 1
+  if (lines === undefined) {
+    const fm = parseFrontmatter(serializeComicScript(doc))
+    lines = fm.body.split("\n")
+    bodyStartLine = fm.bodyStartLine
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const lineNum = bodyStartLine + i
+    const h1 = /^#\s+(.+)$/.exec(line)
+    if (h1) symbols.push({ id: `h1-${lineNum}`, label: h1[1].trim(), level: 1, line: lineNum })
+    else {
+      const h2 = /^##\s+(.+)$/.exec(line)
+      if (h2) symbols.push({ id: `h2-${lineNum}`, label: h2[1].trim(), level: 2, line: lineNum })
+      else {
+        const h3 = /^###\s+([A-Za-z0-9_-]+)(.*)$/.exec(line)
+        if (h3) symbols.push({ id: `h3-${lineNum}`, label: `${h3[1]} ${h3[2].trim()}`.trim(), level: 3, line: lineNum, blockId: h3[1] })
+      }
+    }
+  }
+  return symbols
+}
+
 export function sanitizeText(text: string, mode: "src" | "tl"): string {
   let result = normalizeNewlines(text)
   result = result.replace(/%%[\s\S]*?%%/g, "")
@@ -479,11 +547,11 @@ export function sanitizeText(text: string, mode: "src" | "tl"): string {
 }
 
 export function extractDatasetPairs(
-  markdown: string,
+  input: string | ComicScriptDocument,
   filePath?: string
 ): DatasetExtractionResult {
-  const issues = validateComicScript(markdown, filePath)
-  const doc = parseComicScript(markdown)
+  const doc = typeof input === "string" ? parseComicScript(input) : input
+  const issues = validateComicScript(doc, filePath)
   const status = doc.frontmatter.status
 
   if (status !== "done") {

@@ -1,3 +1,4 @@
+import { simpleDiffString } from "lib0/diff"
 import * as React from "react"
 import { WebsocketProvider } from "y-websocket"
 import * as Y from "yjs"
@@ -160,10 +161,12 @@ export function useCollabSession(options: {
       const active = sessionRef.current
       if (!active) return
       const yText = active.yDoc.getText("markdown")
-      if (yText.toString() === nextMarkdown) return
+      const current = yText.toString()
+      if (current === nextMarkdown) return
+      const { index, remove, insert } = simpleDiffString(current, nextMarkdown)
       active.yDoc.transact(() => {
-        yText.delete(0, yText.length)
-        yText.insert(0, nextMarkdown)
+        if (remove) yText.delete(index, remove)
+        if (insert) yText.insert(index, insert)
       }, origin)
     },
     []

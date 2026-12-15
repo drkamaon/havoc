@@ -1,9 +1,10 @@
 import {
   applyStylePrefix,
-  matchLinePrefix,
+  createPrefixMatcher,
   parseComicScript,
   serializeComicScript,
   type ComicScriptDocument,
+  type PrefixMatchResult,
   type ScriptBlock,
   type ScriptPage,
   type TyperProfile,
@@ -48,6 +49,380 @@ const REGION_TYPE_ITEMS = [
   { value: "free", label: "free" },
 ]
 
+type RegionType = "bubble" | "free"
+
+type ScriptBlockField = "src" | "tl"
+
+const DRAFT_FLUSH_MS = 135
+
+const draftKey = (blockId: string, field: ScriptBlockField) =>
+  `${blockId}\u0000${field}`
+
+function applyPendingDrafts(
+  doc: ComicScriptDocument,
+  drafts: Map<string, string>
+): ComicScriptDocument {
+  if (drafts.size === 0) return doc
+  let changed = false
+  const patchBlock = (block: ScriptBlock): ScriptBlock => {
+    const nextSrc = drafts.get(draftKey(block.id, "src"))
+    const nextTl = drafts.get(draftKey(block.id, "tl"))
+    if (nextSrc === undefined && nextTl === undefined) return block
+    changed = true
+    return {
+      ...block,
+      src: nextSrc === undefined ? block.src : nextSrc,
+      tl: nextTl === undefined ? block.tl : nextTl,
+    }
+  }
+  const pages = doc.pages.map((page) => {
+    const blocks = page.blocks.map(patchBlock)
+    return blocks.some((block, idx) => block !== page.blocks[idx])
+      ? { ...page, blocks }
+      : page
+  })
+  const orphanBlocks = doc.orphanBlocks.map(patchBlock)
+  if (!changed) return doc
+  return { ...doc, pages, orphanBlocks }
+}
+
+function transformBlock(
+  doc: ComicScriptDocument,
+  blockId: string,
+  updater: (block: ScriptBlock) => ScriptBlock | null
+): ComicScriptDocument {
+  let changed = false
+  const mapBlocks = (blocks: ScriptBlock[]): ScriptBlock[] => {
+    const next: ScriptBlock[] = []
+    for (const block of blocks) {
+      if (block.id !== blockId) {
+        next.push(block)
+        continue
+      }
+      const updated = updater(block)
+      changed = true
+      if (updated) next.push(updated)
+    }
+    return next
+  }
+  const pages = doc.pages.map((page) => {
+    const blocks = mapBlocks(page.blocks)
+    return blocks === page.blocks ? page : { ...page, blocks }
+  })
+  const orphanBlocks = mapBlocks(doc.orphanBlocks)
+  if (!changed) return doc
+  return { ...doc, pages, orphanBlocks }
+}
+
+function addBlockToPage(
+  doc: ComicScriptDocument,
+  pageIdx: number
+): { doc: ComicScriptDocument; blockId: string | null } {
+  const page = doc.pages[pageIdx]
+  if (!page) return { doc, blockId: null }
+  const pNum = String(page.pageNumber ?? pageIdx + 1).padStart(2, "0")
+  let seq = page.blocks.length + 1
+  const used = new Set(page.blocks.map((b) => b.id))
+  while (used.has(`p${pNum}_${String(seq).padStart(3, "0")}`)) seq++
+  const newId = `p${pNum}_${String(seq).padStart(3, "0")}`
+  const pages = doc.pages.map((p, idx) =>
+    idx === pageIdx
+      ? {
+          ...p,
+          blocks: [
+            ...p.blocks,
+            {
+              id: newId,
+              type: "bubble" as const,
+              skip: false,
+              src: "",
+              tl: "",
+              line: 1,
+            },
+          ],
+        }
+      : p
+  )
+  return { doc: { ...doc, pages }, blockId: newId }
+}
+
+function addPageToDoc(doc: ComicScriptDocument): ComicScriptDocument {
+  const nextNum =
+    doc.pages.reduce((max, p) => Math.max(max, p.pageNumber ?? 0), 0) + 1
+  const pLabel = String(nextNum).padStart(2, "0")
+  return {
+    ...doc,
+    hasFrontmatter: true,
+    frontmatter: {
+      chapter: doc.frontmatter.chapter || "ch01",
+      src: doc.frontmatter.src || "ja",
+      tgt: doc.frontmatter.tgt || "vi",
+      status: doc.frontmatter.status || "draft",
+      ...doc.frontmatter,
+    },
+    pages: [
+      ...doc.pages,
+      {
+        heading: `Page ${pLabel}`,
+        pageNumber: nextNum,
+        blocks: [
+          {
+            id: `p${pLabel}_001`,
+            type: "bubble",
+            skip: false,
+            src: "",
+            tl: "",
+            line: 1,
+          },
+        ],
+        line: 1,
+      },
+    ],
+  }
+}
+
+/**
+ * Keeps a textarea's text local while typing so keystrokes only re-render the
+ * owning card. Incoming prop updates sync back unless they are older than a
+ * local edit that has not been echoed yet. `revision` forces a resync after a
+ * structural change (skip toggle, prefix apply, external document swap).
+ */
+function useLocalDraft(
+  value: string,
+  revision: number,
+  onDraft: (text: string) => void
+): [string, (next: string) => void] {
+  const [draft, setDraft] = React.useState(value)
+  const draftRef = React.useRef(value)
+  const pendingLocalRef = React.useRef(false)
+  const revisionRef = React.useRef(revision)
+
+  React.useEffect(() => {
+    const force = revisionRef.current !== revision
+    revisionRef.current = revision
+    if (value === draftRef.current) {
+      pendingLocalRef.current = false
+      return
+    }
+    if (pendingLocalRef.current && !force) return
+    pendingLocalRef.current = false
+    draftRef.current = value
+    setDraft(value)
+  }, [revision, value])
+
+  const change = React.useCallback(
+    (next: string) => {
+      if (next === draftRef.current) return
+      draftRef.current = next
+      pendingLocalRef.current = true
+      setDraft(next)
+      onDraft(next)
+    },
+    [onDraft]
+  )
+
+  return [draft, change]
+}
+
+const ScriptBlockCard = React.memo(function ScriptBlockCard({
+  blockId,
+  blockType,
+  skip,
+  src,
+  tl,
+  isActive,
+  revision,
+  prefixItems,
+  matchPrefix,
+  onFocusBlock,
+  onDraftChange,
+  onFlushDrafts,
+  onTypeChange,
+  onToggleSkip,
+  onDeleteBlock,
+  onAddNote,
+  onApplyPrefix,
+}: {
+  blockId: string
+  blockType: RegionType
+  skip: boolean
+  src: string
+  tl: string
+  isActive: boolean
+  revision: number
+  prefixItems: Array<{ value: string; label: string }>
+  matchPrefix: (line: string, folderId?: string | null) => PrefixMatchResult | null
+  onFocusBlock: (blockId: string) => void
+  onDraftChange: (blockId: string, field: ScriptBlockField, text: string) => void
+  onFlushDrafts: () => void
+  onTypeChange: (blockId: string, type: RegionType) => void
+  onToggleSkip: (blockId: string, checked: boolean) => void
+  onDeleteBlock: (blockId: string) => void
+  onAddNote: (blockId: string) => void
+  onApplyPrefix: (blockId: string, prefix: string) => void
+}) {
+  const handleSrcDraft = React.useCallback(
+    (text: string) => onDraftChange(blockId, "src", text),
+    [blockId, onDraftChange]
+  )
+  const handleTlDraft = React.useCallback(
+    (text: string) => onDraftChange(blockId, "tl", text),
+    [blockId, onDraftChange]
+  )
+  const [draftSrc, changeSrc] = useLocalDraft(src, revision, handleSrcDraft)
+  const [draftTl, changeTl] = useLocalDraft(tl, revision, handleTlDraft)
+
+  const matched = React.useMemo(() => {
+    const firstLine = draftTl.split("\n")[0] ?? ""
+    return matchPrefix(firstLine)
+  }, [draftTl, matchPrefix])
+
+  return (
+    <div
+      onFocus={() => onFocusBlock(blockId)}
+      onBlur={onFlushDrafts}
+      className={`rounded-md border p-3 transition-colors ${
+        isActive
+          ? "border-[var(--ui-ring-border)] bg-[var(--ui-background)]"
+          : "border-[var(--ui-border)] bg-[var(--ui-background)]"
+      } ${skip ? "opacity-75" : ""}`}
+    >
+      <div className="mb-2.5 flex flex-wrap items-center gap-2">
+        <span className="rounded bg-[var(--ui-muted)] px-2 py-0.5 font-mono text-xs font-semibold">
+          {blockId}
+        </span>
+
+        <Select
+          items={REGION_TYPE_ITEMS}
+          value={blockType}
+          onValueChange={(val) => {
+            if (val === "bubble" || val === "free") {
+              onTypeChange(blockId, val)
+            }
+          }}
+        >
+          <SelectTrigger aria-label={`Region type ${blockId}`} className="w-24">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {REGION_TYPE_ITEMS.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
+        <label className="inline-flex items-center gap-1.5 text-xs">
+          <Switch
+            aria-label={`Skip ${blockId}`}
+            checked={skip}
+            onCheckedChange={(checked) => onToggleSkip(blockId, checked)}
+          >
+            <SwitchThumb />
+          </Switch>
+          <span>#skip</span>
+        </label>
+
+        {matched ? (
+          <span
+            className="inline-flex max-w-44 items-center gap-1.5 rounded px-2 py-0.5 text-xs font-medium text-neutral-950"
+            style={{
+              backgroundColor: matched.style.prefixColor,
+            }}
+            title={`${matched.prefix} ${matched.style.fontName} (${matched.style.fontSize}px)`}
+          >
+            <span className="shrink-0 font-mono font-bold">{matched.prefix}</span>
+            <span className="truncate">
+              {matched.style.fontName} ({matched.style.fontSize}px)
+            </span>
+          </span>
+        ) : null}
+
+        <div className="ms-auto flex shrink-0 items-center gap-1.5">
+          {prefixItems.length > 0 ? (
+            <Select
+              items={prefixItems}
+              value={matched?.prefix ?? null}
+              onValueChange={(val) => {
+                if (typeof val !== "string") return
+                onApplyPrefix(blockId, val)
+              }}
+            >
+              <SelectTrigger
+                aria-label={`TypeR prefix ${blockId}`}
+                className="w-36"
+              >
+                <SelectValue placeholder="TypeR style…" />
+              </SelectTrigger>
+              <SelectContent>
+                {prefixItems.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : null}
+
+          <Button
+            aria-label={`Add note to ${blockId}`}
+            onClick={() => onAddNote(blockId)}
+          >
+            <MessageSquarePlusIcon className="size-3.5" aria-hidden="true" />
+          </Button>
+
+          <Button
+            aria-label={`Delete block ${blockId}`}
+            onClick={() => onDeleteBlock(blockId)}
+          >
+            <Trash2Icon className="size-3.5" aria-hidden="true" />
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <Field>
+          <FieldLabel className="font-mono text-xs text-[var(--ui-muted-foreground)]">
+            SRC for {blockId}
+          </FieldLabel>
+          <Textarea
+            autoResize
+            value={draftSrc}
+            onValueChange={changeSrc}
+            placeholder="> Source OCR text"
+            className="font-mono text-sm"
+          />
+        </Field>
+
+        <Field>
+          <FieldLabel className="font-mono text-xs text-[var(--ui-muted-foreground)]">
+            TL for {blockId}
+          </FieldLabel>
+          <Textarea
+            autoResize
+            value={draftTl}
+            onValueChange={changeTl}
+            placeholder="[n]Translated dialogue"
+            className="text-sm"
+            style={
+              matched
+                ? {
+                    fontWeight: matched.style.syntheticBold ? 700 : undefined,
+                    fontStyle: matched.style.syntheticItalic
+                      ? "italic"
+                      : undefined,
+                    textAlign: matched.style.alignment,
+                  }
+                : undefined
+            }
+          />
+        </Field>
+      </div>
+    </div>
+  )
+})
+
 export function SplitScriptEditor({
   markdown,
   onChange,
@@ -69,6 +444,7 @@ export function SplitScriptEditor({
   const [selectedPageIdx, setSelectedPageIdx] = React.useState(0)
   const [zoom, setZoom] = React.useState(100)
   const [imgFailed, setImgFailed] = React.useState(false)
+  const [revision, setRevision] = React.useState(0)
 
   const clampedPageIdx = Math.min(
     selectedPageIdx,
@@ -76,119 +452,219 @@ export function SplitScriptEditor({
   )
   const activePage: ScriptPage | undefined = doc.pages[clampedPageIdx]
 
+  const docRef = React.useRef(doc)
+  const onChangeRef = React.useRef(onChange)
+  const activeProfileRef = React.useRef(activeProfile)
+  const onFocusBlockRef = React.useRef(onFocusBlock)
+  const pendingDraftsRef = React.useRef(new Map<string, string>())
+  const flushTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastEmittedRef = React.useRef<string | null>(null)
+
+  docRef.current = doc
+  onChangeRef.current = onChange
+  activeProfileRef.current = activeProfile
+  onFocusBlockRef.current = onFocusBlock
+
   React.useEffect(() => {
     setImgFailed(false)
   }, [activePage?.imageEmbed])
 
-  const commitDoc = (nextDoc: ComicScriptDocument) => {
-    onChange(serializeComicScript(nextDoc))
-  }
+  const commitDoc = React.useCallback(
+    (transform?: (base: ComicScriptDocument) => ComicScriptDocument) => {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+      }
+      const pending = pendingDraftsRef.current
+      pendingDraftsRef.current = new Map()
+      const base = applyPendingDrafts(docRef.current, pending)
+      const next = transform ? transform(base) : base
+      docRef.current = next
+      const serialized = serializeComicScript(next)
+      lastEmittedRef.current = serialized
+      if (transform) setRevision((value) => value + 1)
+      onChangeRef.current(serialized)
+      return next
+    },
+    []
+  )
 
-  const updateFrontmatter = (key: string, value: string) => {
-    commitDoc({
-      ...doc,
-      hasFrontmatter: true,
-      frontmatter: {
-        ...doc.frontmatter,
-        [key]: value,
-      },
-    })
-  }
-
-  const updatePage = (pageIdx: number, updater: (page: ScriptPage) => ScriptPage) => {
-    const pages = doc.pages.map((p, idx) => (idx === pageIdx ? updater(p) : p))
-    commitDoc({ ...doc, pages })
-  }
-
-  const updateBlock = (
-    pageIdx: number,
-    blockId: string,
-    updater: (block: ScriptBlock) => ScriptBlock
-  ) => {
-    updatePage(pageIdx, (page) => ({
-      ...page,
-      blocks: page.blocks.map((b) => (b.id === blockId ? updater(b) : b)),
-    }))
-  }
-
-  const deleteBlock = (pageIdx: number, blockId: string) => {
-    updatePage(pageIdx, (page) => ({
-      ...page,
-      blocks: page.blocks.filter((b) => b.id !== blockId),
-    }))
-  }
-
-  const addBlock = (pageIdx: number) => {
-    const page = doc.pages[pageIdx]
-    if (!page) return
-    const pNum = String(page.pageNumber ?? pageIdx + 1).padStart(2, "0")
-    let seq = page.blocks.length + 1
-    const used = new Set(page.blocks.map((b) => b.id))
-    while (used.has(`p${pNum}_${String(seq).padStart(3, "0")}`)) seq++
-    const newId = `p${pNum}_${String(seq).padStart(3, "0")}`
-    updatePage(pageIdx, (p) => ({
-      ...p,
-      blocks: [
-        ...p.blocks,
-        {
-          id: newId,
-          type: "bubble",
-          skip: false,
-          src: "",
-          tl: "",
-          line: 1,
-        },
-      ],
-    }))
-    onFocusBlock(newId)
-  }
-
-  const addPage = () => {
-    const nextNum =
-      doc.pages.reduce((max, p) => Math.max(max, p.pageNumber ?? 0), 0) + 1
-    const pLabel = String(nextNum).padStart(2, "0")
-    const nextDoc: ComicScriptDocument = {
-      ...doc,
-      hasFrontmatter: true,
-      frontmatter: {
-        chapter: doc.frontmatter.chapter || "ch01",
-        src: doc.frontmatter.src || "ja",
-        tgt: doc.frontmatter.tgt || "vi",
-        status: doc.frontmatter.status || "draft",
-        ...doc.frontmatter,
-      },
-      pages: [
-        ...doc.pages,
-        {
-          heading: `Page ${pLabel}`,
-          pageNumber: nextNum,
-          blocks: [
-            {
-              id: `p${pLabel}_001`,
-              type: "bubble",
-              skip: false,
-              src: "",
-              tl: "",
-              line: 1,
-            },
-          ],
-          line: 1,
-        },
-      ],
+  const flushPendingDrafts = React.useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
     }
-    commitDoc(nextDoc)
-    setSelectedPageIdx(nextDoc.pages.length - 1)
-  }
+    if (pendingDraftsRef.current.size === 0) return
+    commitDoc()
+  }, [commitDoc])
 
-  const handleAttachPageImage = async (files: File[]) => {
-    const file = files[0]
-    if (!file || !activePage) return
-    const uploaded = await onUploadAsset(file)
-    updatePage(clampedPageIdx, (p) => ({
-      ...p,
-      imageEmbed: uploaded.name,
-    }))
-  }
+  const queueDraft = React.useCallback(
+    (blockId: string, field: ScriptBlockField, text: string) => {
+      pendingDraftsRef.current.set(draftKey(blockId, field), text)
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current)
+      }
+      flushTimerRef.current = setTimeout(() => {
+        flushTimerRef.current = null
+        flushPendingDrafts()
+      }, DRAFT_FLUSH_MS)
+    },
+    [flushPendingDrafts]
+  )
+
+  React.useEffect(
+    () => () => {
+      flushPendingDrafts()
+    },
+    [flushPendingDrafts]
+  )
+
+  // Reconcile genuinely external document updates (collab, restore) without
+  // clobbering text the user is still typing: rebase pending drafts onto the
+  // freshly parsed document and emit once, so unrelated remote edits survive.
+  // A different chapter means a different file: drop drafts that belong to the
+  // previous document instead of writing them into the new one.
+  const docChapterRef = React.useRef(doc.frontmatter.chapter ?? "")
+  React.useEffect(() => {
+    if (markdown === lastEmittedRef.current) return
+    lastEmittedRef.current = markdown
+    const nextChapter = doc.frontmatter.chapter ?? ""
+    const sameDocument = nextChapter === docChapterRef.current
+    docChapterRef.current = nextChapter
+    if (!sameDocument) {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+      }
+      pendingDraftsRef.current = new Map()
+      return
+    }
+    if (pendingDraftsRef.current.size === 0) return
+    commitDoc()
+  }, [commitDoc, doc.frontmatter.chapter, markdown])
+
+  const handleFocusBlock = React.useCallback((blockId: string) => {
+    onFocusBlockRef.current(blockId)
+  }, [])
+
+  const handleDraftChange = React.useCallback(
+    (blockId: string, field: ScriptBlockField, text: string) => {
+      queueDraft(blockId, field, text)
+    },
+    [queueDraft]
+  )
+
+  const handleTypeChange = React.useCallback(
+    (blockId: string, type: RegionType) => {
+      commitDoc((base) => transformBlock(base, blockId, (b) => ({ ...b, type })))
+    },
+    [commitDoc]
+  )
+
+  const handleToggleSkip = React.useCallback(
+    (blockId: string, checked: boolean) => {
+      commitDoc((base) =>
+        transformBlock(base, blockId, (b) => ({ ...b, skip: checked }))
+      )
+    },
+    [commitDoc]
+  )
+
+  const handleDeleteBlock = React.useCallback(
+    (blockId: string) => {
+      commitDoc((base) => transformBlock(base, blockId, () => null))
+    },
+    [commitDoc]
+  )
+
+  const handleAddNote = React.useCallback(
+    (blockId: string) => {
+      commitDoc((base) =>
+        transformBlock(base, blockId, (b) => ({
+          ...b,
+          tl: b.tl ? `${b.tl}\n%% TN:  %%` : "%% TN:  %%",
+        }))
+      )
+    },
+    [commitDoc]
+  )
+
+  const handleApplyPrefix = React.useCallback(
+    (blockId: string, prefix: string) => {
+      commitDoc((base) =>
+        transformBlock(base, blockId, (b) => {
+          const lines = b.tl.split("\n")
+          lines[0] = applyStylePrefix(
+            lines[0] ?? "",
+            prefix,
+            activeProfileRef.current
+          )
+          return { ...b, tl: lines.join("\n") }
+        })
+      )
+    },
+    [commitDoc]
+  )
+
+  const handleAddBlock = React.useCallback(
+    (pageIdx: number) => {
+      let createdId: string | null = null
+      commitDoc((base) => {
+        const result = addBlockToPage(base, pageIdx)
+        createdId = result.blockId
+        return result.doc
+      })
+      if (createdId) onFocusBlockRef.current(createdId)
+    },
+    [commitDoc]
+  )
+
+  const handleAddPage = React.useCallback(() => {
+    let nextPageCount = 0
+    const next = commitDoc((base) => {
+      const nextDoc = addPageToDoc(base)
+      nextPageCount = nextDoc.pages.length
+      return nextDoc
+    })
+    setSelectedPageIdx(Math.max(0, (nextPageCount || next.pages.length) - 1))
+  }, [commitDoc])
+
+  const handleSelectPage = React.useCallback(
+    (pageIdx: number) => {
+      flushPendingDrafts()
+      setSelectedPageIdx(Math.max(0, pageIdx))
+    },
+    [flushPendingDrafts]
+  )
+
+  const updateFrontmatter = React.useCallback(
+    (key: string, value: string) => {
+      commitDoc((base) => ({
+        ...base,
+        hasFrontmatter: true,
+        frontmatter: {
+          ...base.frontmatter,
+          [key]: value,
+        },
+      }))
+    },
+    [commitDoc]
+  )
+
+  const handleAttachPageImage = React.useCallback(
+    async (files: File[], pageIdx: number) => {
+      const file = files[0]
+      if (!file) return
+      const uploaded = await onUploadAsset(file)
+      commitDoc((base) => ({
+        ...base,
+        pages: base.pages.map((page, idx) =>
+          idx === pageIdx ? { ...page, imageEmbed: uploaded.name } : page
+        ),
+      }))
+    },
+    [commitDoc, onUploadAsset]
+  )
 
   const prefixItems = React.useMemo(() => {
     if (!activeProfile) return []
@@ -204,6 +680,11 @@ export function SplitScriptEditor({
     return items
   }, [activeProfile])
 
+  const matchPrefix = React.useMemo(
+    () => createPrefixMatcher(activeProfile),
+    [activeProfile]
+  )
+
   const pageItems = React.useMemo(
     () =>
       doc.pages.map((p, idx) => ({
@@ -211,6 +692,46 @@ export function SplitScriptEditor({
         label: p.heading,
       })),
     [doc.pages]
+  )
+
+  // Follow externally-driven block focus (Outline / Problems clicks) to the page
+  // that owns the block, but never fight manual page navigation.
+  const syncedBlockIdRef = React.useRef<string | null>(null)
+  React.useEffect(() => {
+    if (!activeBlockId) return
+    if (syncedBlockIdRef.current === activeBlockId) return
+    const targetPageIdx = doc.pages.findIndex((page) =>
+      page.blocks.some((block) => block.id === activeBlockId)
+    )
+    if (targetPageIdx === -1) return
+    syncedBlockIdRef.current = activeBlockId
+    if (targetPageIdx !== clampedPageIdx) {
+      flushPendingDrafts()
+      setSelectedPageIdx(targetPageIdx)
+    }
+  }, [activeBlockId, clampedPageIdx, doc, flushPendingDrafts])
+
+  const renderBlockCard = (block: ScriptBlock) => (
+    <ScriptBlockCard
+      key={block.id}
+      blockId={block.id}
+      blockType={block.type ?? "bubble"}
+      skip={block.skip}
+      src={block.src}
+      tl={block.tl}
+      isActive={activeBlockId === block.id}
+      revision={revision}
+      prefixItems={prefixItems}
+      matchPrefix={matchPrefix}
+      onFocusBlock={handleFocusBlock}
+      onDraftChange={handleDraftChange}
+      onFlushDrafts={flushPendingDrafts}
+      onTypeChange={handleTypeChange}
+      onToggleSkip={handleToggleSkip}
+      onDeleteBlock={handleDeleteBlock}
+      onAddNote={handleAddNote}
+      onApplyPrefix={handleApplyPrefix}
+    />
   )
 
   return (
@@ -221,7 +742,7 @@ export function SplitScriptEditor({
             <Button
               aria-label="Previous Page"
               disabled={clampedPageIdx <= 0}
-              onClick={() => setSelectedPageIdx((i) => Math.max(0, i - 1))}
+              onClick={() => handleSelectPage(clampedPageIdx - 1)}
             >
               <ChevronLeftIcon className="size-4" aria-hidden="true" />
             </Button>
@@ -231,7 +752,7 @@ export function SplitScriptEditor({
               value={doc.pages.length > 0 ? String(clampedPageIdx) : null}
               onValueChange={(val) => {
                 if (typeof val === "string") {
-                  setSelectedPageIdx(Number.parseInt(val, 10))
+                  handleSelectPage(Number.parseInt(val, 10))
                 }
               }}
             >
@@ -250,11 +771,7 @@ export function SplitScriptEditor({
             <Button
               aria-label="Next Page"
               disabled={clampedPageIdx >= doc.pages.length - 1}
-              onClick={() =>
-                setSelectedPageIdx((i) =>
-                  Math.min(doc.pages.length - 1, i + 1)
-                )
-              }
+              onClick={() => handleSelectPage(clampedPageIdx + 1)}
             >
               <ChevronRightIcon className="size-4" aria-hidden="true" />
             </Button>
@@ -283,7 +800,9 @@ export function SplitScriptEditor({
             {activePage ? (
               <FileInput
                 accept={["image/*"]}
-                onValueChange={(files) => void handleAttachPageImage(files)}
+                onValueChange={(files) =>
+                  void handleAttachPageImage(files, clampedPageIdx)
+                }
               >
                 <FileInputTrigger>
                   <ImageIcon className="mr-1.5 size-3.5" aria-hidden="true" />
@@ -374,7 +893,7 @@ export function SplitScriptEditor({
           </Field>
 
           <div className="ms-auto">
-            <Button onClick={addPage}>
+            <Button onClick={handleAddPage}>
               <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
               Add Page
             </Button>
@@ -388,234 +907,54 @@ export function SplitScriptEditor({
             </div>
           ) : null}
 
-          {doc.pages.map((page, pageIdx) => (
+          {doc.orphanBlocks.length > 0 ? (
+            <section className="rounded border border-[var(--ui-border)] bg-[var(--vsc-sidebar-bg)]">
+              <div className="border-b border-[var(--ui-border)] bg-[var(--vsc-tab-strip-bg)] px-3 py-1.5">
+                <h3 className="text-sm font-semibold">
+                  Orphan blocks
+                  <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
+                    {doc.orphanBlocks.length} outside any page
+                  </span>
+                </h3>
+              </div>
+              <div className="space-y-3 p-3">
+                {doc.orphanBlocks.map((block) => renderBlockCard(block))}
+              </div>
+            </section>
+          ) : null}
+
+          {activePage ? (
             <section
-              key={`${page.heading}-${pageIdx}`}
-              className={`rounded border ${
-                pageIdx === clampedPageIdx
-                  ? "border-[var(--ui-ring-border)]"
-                  : "border-[var(--ui-border)]"
-              } bg-[var(--vsc-sidebar-bg)]`}
+              key={activePage.heading}
+              className="rounded border border-[var(--ui-ring-border)] bg-[var(--vsc-sidebar-bg)]"
             >
               <div className="flex items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--vsc-tab-strip-bg)] px-3 py-1.5">
-                <button
-                  type="button"
-                  onClick={() => setSelectedPageIdx(pageIdx)}
-                  className="text-left text-sm font-semibold hover:underline"
-                >
-                  {page.heading}
-                  {page.imageEmbed ? (
+                <h3 className="text-sm font-semibold">
+                  {activePage.heading}
+                  {activePage.imageEmbed ? (
                     <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
-                      ![[{page.imageEmbed}]]
+                      ![[{activePage.imageEmbed}]]
                     </span>
                   ) : null}
-                </button>
-                <Button onClick={() => addBlock(pageIdx)}>
-                  <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
-                  Add Block to {page.heading}
-                </Button>
+                </h3>
+                <div className="flex items-center gap-1.5">
+                  <Button onClick={() => handleAddBlock(clampedPageIdx)}>
+                    <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
+                    Add Block
+                  </Button>
+                </div>
               </div>
 
               <div className="space-y-3 p-3">
-                {page.blocks.map((block) => {
-                  const firstLine = block.tl.split("\n")[0] ?? ""
-                  const matched = matchLinePrefix(firstLine, activeProfile)
-                  const isFocused = activeBlockId === block.id
-
-                  return (
-                    <div
-                      key={block.id}
-                      onFocus={() => onFocusBlock(block.id)}
-                      className={`rounded-md border p-3 transition-colors ${
-                        isFocused
-                          ? "border-[var(--ui-ring-border)] bg-[var(--ui-background)]"
-                          : "border-[var(--ui-border)] bg-[var(--ui-background)]"
-                      } ${block.skip ? "opacity-75" : ""}`}
-                    >
-                      <div className="mb-2.5 flex flex-wrap items-center gap-2">
-                        <span className="rounded bg-[var(--ui-muted)] px-2 py-0.5 font-mono text-xs font-semibold">
-                          {block.id}
-                        </span>
-
-                        <Select
-                          items={REGION_TYPE_ITEMS}
-                          value={block.type ?? "bubble"}
-                          onValueChange={(val) => {
-                            if (val === "bubble" || val === "free") {
-                              updateBlock(pageIdx, block.id, (b) => ({
-                                ...b,
-                                type: val,
-                              }))
-                            }
-                          }}
-                        >
-                          <SelectTrigger
-                            aria-label={`Region type ${block.id}`}
-                            className="w-24"
-                          >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {REGION_TYPE_ITEMS.map((item) => (
-                              <SelectItem key={item.value} value={item.value}>
-                                {item.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-
-                        <label className="inline-flex items-center gap-1.5 text-xs">
-                          <Switch
-                            aria-label={`Skip ${block.id}`}
-                            checked={block.skip}
-                            onCheckedChange={(checked) =>
-                              updateBlock(pageIdx, block.id, (b) => ({
-                                ...b,
-                                skip: checked,
-                              }))
-                            }
-                          >
-                            <SwitchThumb />
-                          </Switch>
-                          <span>#skip</span>
-                        </label>
-
-                        {matched ? (
-                          <span
-                            className="inline-flex max-w-44 items-center gap-1.5 rounded px-2 py-0.5 text-xs font-medium text-neutral-950"
-                            style={{
-                              backgroundColor: matched.style.prefixColor,
-                            }}
-                            title={`${matched.prefix} ${matched.style.fontName} (${matched.style.fontSize}px)`}
-                          >
-                            <span className="shrink-0 font-mono font-bold">
-                              {matched.prefix}
-                            </span>
-                            <span className="truncate">
-                              {matched.style.fontName} ({matched.style.fontSize}px)
-                            </span>
-                          </span>
-                        ) : null}
-
-                        <div className="ms-auto flex shrink-0 items-center gap-1.5">
-                          {prefixItems.length > 0 ? (
-                            <Select
-                              items={prefixItems}
-                              value={matched?.prefix ?? null}
-                              onValueChange={(val) => {
-                                if (typeof val !== "string") return
-                                updateBlock(pageIdx, block.id, (b) => {
-                                  const lines = b.tl.split("\n")
-                                  lines[0] = applyStylePrefix(
-                                    lines[0] ?? "",
-                                    val,
-                                    activeProfile
-                                  )
-                                  return { ...b, tl: lines.join("\n") }
-                                })
-                              }}
-                            >
-                              <SelectTrigger
-                                aria-label={`TypeR prefix ${block.id}`}
-                                className="w-36"
-                              >
-                                <SelectValue placeholder="TypeR style…" />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {prefixItems.map((item) => (
-                                  <SelectItem key={item.value} value={item.value}>
-                                    {item.label}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          ) : null}
-
-                          <Button
-                            aria-label={`Add note to ${block.id}`}
-                            onClick={() =>
-                              updateBlock(pageIdx, block.id, (b) => ({
-                                ...b,
-                                tl: b.tl
-                                  ? `${b.tl}\n%% TN:  %%`
-                                  : "%% TN:  %%",
-                              }))
-                            }
-                          >
-                            <MessageSquarePlusIcon
-                              className="size-3.5"
-                              aria-hidden="true"
-                            />
-                          </Button>
-
-                          <Button
-                            aria-label={`Delete block ${block.id}`}
-                            onClick={() => deleteBlock(pageIdx, block.id)}
-                          >
-                            <Trash2Icon
-                              className="size-3.5"
-                              aria-hidden="true"
-                            />
-                          </Button>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                        <Field>
-                          <FieldLabel className="font-mono text-xs text-[var(--ui-muted-foreground)]">
-                            SRC for {block.id}
-                          </FieldLabel>
-                          <Textarea
-                            autoResize
-                            value={block.src}
-                            onValueChange={(val) =>
-                              updateBlock(pageIdx, block.id, (b) => ({
-                                ...b,
-                                src: val,
-                              }))
-                            }
-                            placeholder="> Source OCR text"
-                            className="font-mono text-sm"
-                          />
-                        </Field>
-
-                        <Field>
-                          <FieldLabel className="font-mono text-xs text-[var(--ui-muted-foreground)]">
-                            TL for {block.id}
-                          </FieldLabel>
-                          <Textarea
-                            autoResize
-                            value={block.tl}
-                            onValueChange={(val) =>
-                              updateBlock(pageIdx, block.id, (b) => ({
-                                ...b,
-                                tl: val,
-                              }))
-                            }
-                            placeholder="[n]Translated dialogue"
-                            className="text-sm"
-                            style={
-                              matched
-                                ? {
-                                    fontWeight: matched.style.syntheticBold
-                                      ? 700
-                                      : undefined,
-                                    fontStyle: matched.style.syntheticItalic
-                                      ? "italic"
-                                      : undefined,
-                                    textAlign: matched.style.alignment,
-                                  }
-                                : undefined
-                            }
-                          />
-                        </Field>
-                      </div>
-                    </div>
-                  )
-                })}
+                {activePage.blocks.length === 0 ? (
+                  <p className="rounded border border-dashed border-[var(--ui-border)] p-3 text-center text-xs text-[var(--ui-muted-foreground)]">
+                    No blocks on {activePage.heading} yet. Use Add Block above.
+                  </p>
+                ) : null}
+                {activePage.blocks.map((block) => renderBlockCard(block))}
               </div>
             </section>
-          ))}
+          ) : null}
         </div>
       </ResizablePanel>
     </Resizable>

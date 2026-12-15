@@ -3,6 +3,9 @@
 @import "tailwindcss";
 @import "@ui-sdk/core/web.css" layer(components);
 
+@source not "./__tests__";
+@custom-variant dark (&:where(:root:is(:not([data-theme]), [data-theme="espresso"], [data-theme="dark"]), :root:is(:not([data-theme]), [data-theme="espresso"], [data-theme="dark"]) *));
+
 :root,
 :root[data-theme="espresso"] {
   color-scheme: dark;
@@ -38,7 +41,7 @@
   --vsc-selection-bg: #4e4333;
   --vsc-search-bg: #342c21;
   --vsc-watermark: #241e17;
-  --vsc-gutter-fg: #9c917e;
+  --vsc-gutter-fg: #a79b86;
 }
 
 :root[data-theme="dark"] {
@@ -46,10 +49,10 @@
   --ui-background: #1f1f1f;
   --ui-foreground: #d4d4d4;
   --ui-muted: #181818;
-  --ui-muted-foreground: #9d9d9d;
+  --ui-muted-foreground: #a5a5a5;
   --ui-border: #2e2e2e;
   --ui-input: #6b6b6b;
-  --ui-primary: #0078d4;
+  --ui-primary: #006abe;
   --ui-primary-foreground: #ffffff;
   --ui-destructive: #f48771;
   --ui-ring: #3794ff;
@@ -65,13 +68,13 @@
   --vsc-panel-bg: #181818;
   --vsc-statusbar-bg: #181818;
   --vsc-statusbar-fg: #cccccc;
-  --vsc-remote-bg: #0078d4;
-  --vsc-remote-fg: #ffffff;
+  --vsc-remote-bg: var(--ui-primary);
+  --vsc-remote-fg: var(--ui-primary-foreground);
   --vsc-hover-bg: #2a2d2e;
   --vsc-selection-bg: #04395e;
   --vsc-search-bg: #2b2b2b;
   --vsc-watermark: #151515;
-  --vsc-gutter-fg: #858585;
+  --vsc-gutter-fg: #909090;
 }
 
 :root[data-theme="light"] {
@@ -104,7 +107,7 @@
   --vsc-selection-bg: #dce9fa;
   --vsc-search-bg: #eceef0;
   --vsc-watermark: #e8ebef;
-  --vsc-gutter-fg: #6e7681;
+  --vsc-gutter-fg: #656e79;
 }
 
 html,
@@ -116,6 +119,33 @@ body,
   color: var(--ui-foreground);
   font-family: var(--ui-font-sans);
   font-size: 13px;
+}
+
+/* Preserve semantic background tints while deepening text on light surfaces. */
+:root[data-theme="light"] :is(.text-emerald-300, .text-emerald-400, .text-emerald-700) {
+  color: #045b40;
+}
+
+:root[data-theme="light"] .text-red-300 {
+  color: #9f252c;
+}
+
+:root[data-theme="light"] .text-blue-700 {
+  color: #17438f;
+}
+
+/* Dark Modern uses a deeper accent for fills and a brighter blue for text. */
+:root[data-theme="dark"] .text-\[var\(--ui-primary\)\] {
+  color: var(--ui-ring);
+}
+
+:is(.text-amber-800, .text-blue-700) > .opacity-65 {
+  opacity: 1;
+}
+
+/* Keep skipped controls readable; the checked #skip switch marks the state. */
+[aria-label="Script Split View"] .opacity-75:has([role="switch"][aria-label^="Skip "]) {
+  opacity: 1;
 }
 
 /* VS Code compact scrollbars */

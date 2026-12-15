@@ -25,6 +25,7 @@
     "@ui-sdk/react": "0.1.0-beta.25",
     "@vscode/codicons": "^0.0.46-24",
     "lexical": "^0.44.0",
+    "lib0": "^0.2.120",
     "lucide-react": "^1.0.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
