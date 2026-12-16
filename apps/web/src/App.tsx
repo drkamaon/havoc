@@ -1,13 +1,22 @@
 import {
-  extractComicScriptOutline,
   applyStylePrefix,
   exportToTyperScript,
+  extractComicScriptOutline,
   extractDatasetPairs,
   isComicScript,
   parseComicScript,
   serializeComicScript,
   validateComicScript,
+  type ScriptBlock,
 } from "@havoc/shared"
+import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+} from "@ui-sdk/react/alert-dialog"
 import { Button } from "@ui-sdk/react/button"
 import {
   Dialog,
@@ -24,8 +33,14 @@ import {
   ResizableHandle,
   ResizablePanel,
 } from "@ui-sdk/react/resizable"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@ui-sdk/react/select"
 import { useShortcut } from "@ui-sdk/react/shortcuts"
-import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import {
   Toast,
   ToastDescription,
@@ -33,24 +48,29 @@ import {
   ToastTitle,
   createToaster,
 } from "@ui-sdk/react/toast"
-import { XIcon } from "lucide-react"
 import * as React from "react"
-import { ActivityBar } from "./components/ActivityBar"
-import { BottomPanel } from "./components/BottomPanel"
+import { PanelRail } from "./components/ActivityBar"
 import { CommandPalette } from "./components/CommandPalette"
 import { EditorArea } from "./components/EditorArea"
-import { PrimarySideBar } from "./components/PrimarySideBar"
+import { EditorToolbar } from "./components/EditorToolbar"
+import { PanelFrame } from "./components/PanelFrame"
+import { PanelBody } from "./components/PrimarySideBar"
 import { SettingsDialog } from "./components/SettingsDialog"
-import { StatusBar } from "./components/StatusBar"
 import { TitleBar } from "./components/TitleBar"
 import type {
-  ActivityView,
-  BottomPanelTab,
   EditorMode,
   NotificationEntry,
   OutlineSymbol,
+  PanelId,
+  PanelLayoutState,
   WorkbenchTheme,
 } from "./components/types"
+import {
+  EMPTY_RICH_FORMAT,
+  type InlineFormat,
+  type RichEditorHandle,
+  type RichFormatState,
+} from "./editor/LexicalObsidianEditor"
 import {
   createHttpApiClient,
   type ApiClient,
@@ -59,6 +79,15 @@ import {
   type VaultTreeNode,
 } from "./lib/api"
 import { useCollabSession } from "./lib/collab"
+import {
+  closePanelSide,
+  focusPanel,
+  movePanel,
+  readPanelLayout,
+  setPanelPinned,
+  togglePanel,
+  writePanelLayout,
+} from "./lib/panelLayout"
 import { legacyImporterPlugin } from "./plugins/legacyImporterPlugin"
 import { obsidianPlugin } from "./plugins/obsidianPlugin"
 import {
@@ -75,6 +104,11 @@ const BUILTIN_PLUGINS: HavocWebPlugin[] = [
   typerPlugin,
   validatorPlugin,
   legacyImporterPlugin,
+]
+
+const TEMPLATE_ITEMS = [
+  { value: "script", label: "Comic Script (.md)" },
+  { value: "note", label: "Obsidian Note (.md)" },
 ]
 
 function findFirstDocPath(nodes: VaultTreeNode[]): string | null {
@@ -111,12 +145,30 @@ function findMatchingDoc(nodes: VaultTreeNode[], target: string): string | null 
 
 function readStoredTheme(): WorkbenchTheme {
   try {
-    const val = window.localStorage.getItem("havoc:theme")
-    if (val === "espresso" || val === "dark" || val === "light") return val
+    const raw = window.localStorage.getItem("havoc:theme")
+    if (raw === "cutting-mat" || raw === "dark" || raw === "light") return raw
+    // One-release migration: legacy markers resolve to the default mat.
+    if (raw === "espresso") {
+      window.localStorage.setItem("havoc:theme", "cutting-mat")
+      return "cutting-mat"
+    }
   } catch {
-    // Ignore storage unavailability in tests/sandbox.
+    // Storage is optional; fall through to the default theme.
   }
-  return "espresso"
+  return "cutting-mat"
+}
+
+function useIsWide(minWidth = 900): boolean {
+  const [wide, setWide] = React.useState(() =>
+    typeof window === "undefined" ? true : window.innerWidth >= minWidth
+  )
+  React.useEffect(() => {
+    const update = () => setWide(window.innerWidth >= minWidth)
+    update()
+    window.addEventListener("resize", update)
+    return () => window.removeEventListener("resize", update)
+  }, [minWidth])
+  return wide
 }
 
 function HavocWorkbench({
@@ -130,17 +182,12 @@ function HavocWorkbench({
   const [toaster] = React.useState(() => createToaster())
   const [theme, setTheme] = React.useState<WorkbenchTheme>(readStoredTheme)
   const [wordWrap, setWordWrap] = React.useState(true)
-
-  const [primarySidebarOpen, setPrimarySidebarOpen] = React.useState(false)
-  const [activeView, setActiveView] = React.useState<ActivityView>("explorer")
-  const [secondarySidebarOpen, setSecondarySidebarOpen] = React.useState(false)
-  const [secondaryTab, setSecondaryTab] = React.useState("typer-studio")
-  const [bottomPanelOpen, setBottomPanelOpen] = React.useState(false)
-  const [bottomTab, setBottomTab] = React.useState<BottomPanelTab>("problems")
+  const [panelLayout, setPanelLayout] =
+    React.useState<PanelLayoutState>(readPanelLayout)
 
   const [tree, setTree] = React.useState<VaultTreeNode[]>([])
-  const [openTabs, setOpenTabs] = React.useState<string[]>([])
-  const [activePath, setActivePath] = React.useState<string | null>(null)
+  const [openDocPaths, setOpenDocPaths] = React.useState<string[]>([])
+  const [activeDocPath, setActiveDocPath] = React.useState<string | null>(null)
   const [markdown, setMarkdown] = React.useState("")
   const [mode, setMode] = React.useState<EditorMode>("split")
   const [dirtyPaths, setDirtyPaths] = React.useState<Set<string>>(() => new Set())
@@ -150,6 +197,11 @@ function HavocWorkbench({
   const [cursorLine, setCursorLine] = React.useState(1)
   const [cursorCol, setCursorCol] = React.useState(1)
   const [userName, setUserName] = React.useState("Translator")
+  const [splitPageIndex, setSplitPageIndex] = React.useState(0)
+  const [splitZoom, setSplitZoom] = React.useState(100)
+  const [richFormat, setRichFormat] =
+    React.useState<RichFormatState>(EMPTY_RICH_FORMAT)
+  const richHandleRef = React.useRef<RichEditorHandle | null>(null)
 
   const [historyBack, setHistoryBack] = React.useState<string[]>([])
   const [historyForward, setHistoryForward] = React.useState<string[]>([])
@@ -159,21 +211,34 @@ function HavocWorkbench({
   const [snapshotOpen, setSnapshotOpen] = React.useState(false)
   const [snapshotMsg, setSnapshotMsg] = React.useState("")
   const [newDocOpen, setNewDocOpen] = React.useState(false)
-  const [newDocTemplate, setNewDocTemplate] = React.useState<"script" | "note">("script")
+  const [newDocPath, setNewDocPath] = React.useState("chapters/ch02.md")
+  const [newDocTemplate, setNewDocTemplate] = React.useState<"script" | "note">(
+    "script"
+  )
+  const [deleteTarget, setDeleteTarget] = React.useState<string | null>(null)
   const [notifications, setNotifications] = React.useState<NotificationEntry[]>([])
 
-  const saveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
-  const activePathRef = React.useRef<string | null>(activePath)
-  activePathRef.current = activePath
+  const isWide = useIsWide()
+  const saveTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
+  )
+  const activePathRef = React.useRef<string | null>(activeDocPath)
+  activePathRef.current = activeDocPath
+  const latestMarkdownRef = React.useRef(markdown)
+  latestMarkdownRef.current = markdown
 
   React.useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme)
     try {
       window.localStorage.setItem("havoc:theme", theme)
     } catch {
-      // Ignore storage failures.
+      // Storage failures must never block theming.
     }
   }, [theme])
+
+  React.useEffect(() => {
+    writePanelLayout(panelLayout)
+  }, [panelLayout])
 
   const notify = React.useCallback(
     (title: string, description?: string) => {
@@ -192,9 +257,11 @@ function HavocWorkbench({
   )
 
   React.useEffect(() => {
+    const timers = saveTimersRef.current
     return () => {
       toaster.dismiss()
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+      for (const timer of timers.values()) clearTimeout(timer)
+      timers.clear()
     }
   }, [toaster])
 
@@ -216,7 +283,10 @@ function HavocWorkbench({
   )
 
   const openDocument = React.useCallback(
-    async (docPath: string, opts?: { recordHistory?: boolean; modeOverride?: EditorMode }) => {
+    async (
+      docPath: string,
+      opts?: { recordHistory?: boolean; modeOverride?: EditorMode }
+    ) => {
       try {
         const doc = await api.getDocument(docPath)
         const prevPath = activePathRef.current
@@ -224,12 +294,15 @@ function HavocWorkbench({
           setHistoryBack((prev) => [...prev.slice(-24), prevPath])
           setHistoryForward([])
         }
-        setActivePath(doc.path)
-        setOpenTabs((prev) => (prev.includes(doc.path) ? prev : [...prev, doc.path]))
+        setActiveDocPath(doc.path)
+        setOpenDocPaths((prev) =>
+          prev.includes(doc.path) ? prev : [...prev, doc.path]
+        )
         setMarkdown(doc.content)
         setActiveBlockId(null)
         setCursorLine(1)
         setCursorCol(1)
+        setSplitPageIndex(0)
         setMode(opts?.modeOverride ?? (isComicScript(doc.content) ? "split" : "rich"))
         void loadRevisions(doc.path)
       } catch (err) {
@@ -254,7 +327,7 @@ function HavocWorkbench({
 
   const collab = useCollabSession({
     enabled: collabEnabled,
-    docPath: activePath,
+    docPath: activeDocPath,
     userName,
     onRemoteMarkdown: React.useCallback((nextMd: string, docPath: string) => {
       if (docPath !== activePathRef.current) return
@@ -264,20 +337,32 @@ function HavocWorkbench({
 
   const schedulePersist = React.useCallback(
     (docPath: string, nextContent: string) => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = setTimeout(() => {
-        saveTimerRef.current = null
-        api
-          .saveDocument(docPath, { content: nextContent, author: userName })
-          .then(() => {
-            setDirtyPaths((prev) => {
-              const next = new Set(prev)
-              next.delete(docPath)
-              return next
+      const timers = saveTimersRef.current
+      const pending = timers.get(docPath)
+      if (pending) clearTimeout(pending)
+      timers.set(
+        docPath,
+        setTimeout(() => {
+          timers.delete(docPath)
+          api
+            .saveDocument(docPath, { content: nextContent, author: userName })
+            .then(() => {
+              // Only clear the flag if no newer local edit landed meanwhile.
+              if (
+                docPath === activePathRef.current &&
+                latestMarkdownRef.current !== nextContent
+              ) {
+                return
+              }
+              setDirtyPaths((prev) => {
+                const next = new Set(prev)
+                next.delete(docPath)
+                return next
+              })
             })
-          })
-          .catch(() => {})
-      }, 400)
+            .catch(() => {})
+        }, 400)
+      )
     },
     [api, userName]
   )
@@ -322,30 +407,23 @@ function HavocWorkbench({
     [api, notify, openDocument, userName]
   )
 
-  const handleNewUntitledTab = React.useCallback(async () => {
-    const existing = new Set<string>(openTabs)
-    let index = 1
-    while (existing.has(`notes/untitled-${index}.md`)) index++
-    await handleCreateDoc(`notes/untitled-${index}.md`, "note")
-  }, [handleCreateDoc, openTabs])
-
-  const handleCloseTab = React.useCallback(
-    (tabPath: string) => {
-      const idx = openTabs.indexOf(tabPath)
-      const nextTabs = openTabs.filter((t) => t !== tabPath)
-      setOpenTabs(nextTabs)
-      if (activePath === tabPath) {
-        const fallback = nextTabs[idx] ?? nextTabs[idx - 1] ?? null
+  const handleCloseDoc = React.useCallback(
+    (docPath: string) => {
+      const idx = openDocPaths.indexOf(docPath)
+      const nextDocs = openDocPaths.filter((item) => item !== docPath)
+      setOpenDocPaths(nextDocs)
+      if (activeDocPath === docPath) {
+        const fallback = nextDocs[idx] ?? nextDocs[idx - 1] ?? null
         if (fallback) {
           void openDocument(fallback, { recordHistory: false })
         } else {
-          setActivePath(null)
+          setActiveDocPath(null)
           setMarkdown("")
           setRevisions([])
         }
       }
     },
-    [activePath, openDocument, openTabs]
+    [activeDocPath, openDocument, openDocPaths]
   )
 
   const handleDeleteDoc = React.useCallback(
@@ -353,79 +431,81 @@ function HavocWorkbench({
       await api.deleteDocument(docPath)
       const nextTree = await api.getVaultTree()
       setTree(nextTree)
-      const nextTabs = openTabs.filter((t) => t !== docPath)
-      setOpenTabs(nextTabs)
-      if (activePath === docPath) {
-        const next = nextTabs[0] ?? findFirstDocPath(nextTree)
+      const nextDocs = openDocPaths.filter((item) => item !== docPath)
+      setOpenDocPaths(nextDocs)
+      if (activeDocPath === docPath) {
+        const next = nextDocs[0] ?? findFirstDocPath(nextTree)
         if (next) {
           await openDocument(next, { recordHistory: false })
         } else {
-          setActivePath(null)
+          setActiveDocPath(null)
           setMarkdown("")
           setRevisions([])
         }
       }
       notify("Deleted document", docPath)
     },
-    [activePath, api, notify, openDocument, openTabs]
+    [activeDocPath, api, notify, openDocument, openDocPaths]
   )
 
   const handleCommitSnapshot = React.useCallback(
     async (message: string) => {
-      if (!activePath) return
-      await api.saveDocument(activePath, {
+      if (!activeDocPath) return
+      await api.saveDocument(activeDocPath, {
         content: markdown,
         author: userName,
         snapshotMessage: message,
       })
       setDirtyPaths((prev) => {
         const next = new Set(prev)
-        next.delete(activePath)
+        next.delete(activeDocPath)
         return next
       })
-      await loadRevisions(activePath)
+      await loadRevisions(activeDocPath)
       notify("Saved snapshot", message)
     },
-    [activePath, api, loadRevisions, markdown, notify, userName]
+    [activeDocPath, api, loadRevisions, markdown, notify, userName]
   )
 
   const handleRestoreRevision = React.useCallback(
     async (revisionId: number) => {
-      if (!activePath) return
-      const restored = await api.restoreRevision(revisionId, activePath, userName)
+      if (!activeDocPath) return
+      const restored = await api.restoreRevision(revisionId, activeDocPath, userName)
       setMarkdown(restored.content)
       collab.setRemoteMarkdown(restored.content, "server-sync")
-      await loadRevisions(activePath)
+      await loadRevisions(activeDocPath)
       notify("Restored revision", `#${revisionId}`)
     },
-    [activePath, api, collab, loadRevisions, notify, userName]
+    [activeDocPath, api, collab, loadRevisions, notify, userName]
   )
 
   const handleGoBack = React.useCallback(() => {
     const prev = historyBack[historyBack.length - 1]
     if (!prev) return
     setHistoryBack((list) => list.slice(0, -1))
-    if (activePath) {
-      setHistoryForward((list) => [activePath, ...list])
-    }
+    if (activeDocPath) setHistoryForward((list) => [activeDocPath, ...list])
     void openDocument(prev, { recordHistory: false })
-  }, [activePath, historyBack, openDocument])
+  }, [activeDocPath, historyBack, openDocument])
 
   const handleGoForward = React.useCallback(() => {
     const next = historyForward[0]
     if (!next) return
     setHistoryForward((list) => list.slice(1))
-    if (activePath) {
-      setHistoryBack((list) => [...list, activePath])
-    }
+    if (activeDocPath) setHistoryBack((list) => [...list, activeDocPath])
     void openDocument(next, { recordHistory: false })
-  }, [activePath, historyForward, openDocument])
+  }, [activeDocPath, historyForward, openDocument])
 
-  useShortcut("mod+alt+n", () => {
-    setNewDocTemplate("script")
-    setPrimarySidebarOpen(true)
+  const requestNewDoc = React.useCallback((template: "script" | "note") => {
+    setNewDocTemplate(template)
+    setNewDocPath(template === "script" ? "chapters/ch02.md" : "notes/untitled.md")
     setNewDocOpen(true)
-  }, { description: "New Comic Script" })
+  }, [])
+
+  useShortcut(
+    "mod+alt+n",
+    () => requestNewDoc("script"),
+    { description: "New Comic Script" }
+  )
   useShortcut("mod+p", () => setCommandOpen(true), {
     allowInInput: true,
     description: "Quick Open / Command Palette",
@@ -434,15 +514,17 @@ function HavocWorkbench({
     allowInInput: true,
     description: "Show All Commands",
   })
-  useShortcut("mod+b", () => setPrimarySidebarOpen((v) => !v), {
-    allowInInput: true,
-    description: "Toggle Primary Side Bar",
-  })
-  useShortcut("mod+j", () => setBottomPanelOpen((v) => !v), {
-    allowInInput: true,
-    description: "Toggle Bottom Panel",
-  })
-  useShortcut("mod+s", () => activePath && setSnapshotOpen(true), {
+  useShortcut(
+    "mod+b",
+    () => setPanelLayout((prev) => togglePanel(prev, "explorer")),
+    { allowInInput: true, description: "Toggle Explorer Panel" }
+  )
+  useShortcut(
+    "mod+j",
+    () => setPanelLayout((prev) => togglePanel(prev, "validator")),
+    { allowInInput: true, description: "Toggle Proof Validator Panel" }
+  )
+  useShortcut("mod+s", () => activeDocPath && setSnapshotOpen(true), {
     allowInInput: true,
     description: "Save Revision Snapshot",
   })
@@ -456,36 +538,110 @@ function HavocWorkbench({
     [profiles]
   )
 
-  const applyPrefixToActiveBlock = React.useCallback(
-    (prefix: string) => {
+  const deferredMarkdown = React.useDeferredValue(markdown)
+  const parsedDoc = React.useMemo(
+    () => parseComicScript(deferredMarkdown),
+    [deferredMarkdown]
+  )
+
+  const scriptStatus = String(parsedDoc.frontmatter.status ?? "draft")
+
+  const handleSetStatus = React.useCallback(
+    (status: string) => {
+      const doc = parseComicScript(markdown)
+      handleMarkdownChange(
+        serializeComicScript({
+          ...doc,
+          frontmatter: { ...doc.frontmatter, status },
+        })
+      )
+    },
+    [handleMarkdownChange, markdown]
+  )
+
+  const issues = React.useMemo(
+    () =>
+      activeDocPath && isComicScript(parsedDoc)
+        ? validateComicScript(parsedDoc, activeDocPath)
+        : [],
+    [activeDocPath, parsedDoc]
+  )
+
+  const outlineActive =
+    panelLayout.left.activeId === "outline" ||
+    panelLayout.right.activeId === "outline"
+  const outline = React.useMemo(
+    () =>
+      activeDocPath && outlineActive ? extractComicScriptOutline(parsedDoc) : [],
+    [activeDocPath, outlineActive, parsedDoc]
+  )
+
+  const activeBlock = React.useMemo<ScriptBlock | null>(() => {
+    if (!activeBlockId) return null
+    for (const page of parsedDoc.pages) {
+      for (const block of page.blocks) {
+        if (block.id === activeBlockId) return block
+      }
+    }
+    return parsedDoc.orphanBlocks.find((b) => b.id === activeBlockId) ?? null
+  }, [activeBlockId, parsedDoc])
+
+  const updateActiveBlock = React.useCallback(
+    (updater: (block: ScriptBlock) => ScriptBlock) => {
       if (!activeBlockId) {
-        notify("Select a script block first", "Focus any block in Split Script view")
+        notify("Select a script block first", "Focus any block in Split mode")
         return
       }
       const doc = parseComicScript(markdown)
       let changed = false
-      const updateBlocks = (blocks: typeof doc.orphanBlocks) =>
-        blocks.map((b) => {
-          if (b.id !== activeBlockId) return b
+      const mapBlocks = (blocks: ScriptBlock[]) =>
+        blocks.map((block) => {
+          if (block.id !== activeBlockId) return block
           changed = true
-          const lines = b.tl.split("\n")
-          lines[0] = applyStylePrefix(lines[0] ?? "", prefix, activeProfile)
-          return { ...b, tl: lines.join("\n") }
+          return updater(block)
         })
-
       const nextDoc = {
         ...doc,
-        orphanBlocks: updateBlocks(doc.orphanBlocks),
-        pages: doc.pages.map((p) => ({
-          ...p,
-          blocks: updateBlocks(p.blocks),
-        })),
+        orphanBlocks: mapBlocks(doc.orphanBlocks),
+        pages: doc.pages.map((page) => ({ ...page, blocks: mapBlocks(page.blocks) })),
       }
-      if (changed) {
-        handleMarkdownChange(serializeComicScript(nextDoc))
-      }
+      if (changed) handleMarkdownChange(serializeComicScript(nextDoc))
     },
-    [activeBlockId, activeProfile, handleMarkdownChange, markdown, notify]
+    [activeBlockId, handleMarkdownChange, markdown, notify]
+  )
+
+  const applyPrefixToActiveBlock = React.useCallback(
+    (prefix: string) => {
+      updateActiveBlock((block) => {
+        const lines = block.tl.split("\n")
+        lines[0] = applyStylePrefix(lines[0] ?? "", prefix, activeProfile)
+        return { ...block, tl: lines.join("\n") }
+      })
+    },
+    [activeProfile, updateActiveBlock]
+  )
+
+  const prefixItems = React.useMemo(() => {
+    if (!activeProfile) return []
+    const items: Array<{ value: string; label: string }> = []
+    const seen = new Set<string>()
+    for (const style of activeProfile.styles) {
+      for (const prefix of style.prefixes) {
+        if (!prefix || seen.has(prefix)) continue
+        seen.add(prefix)
+        items.push({ value: prefix, label: `${prefix} — ${style.name}` })
+      }
+    }
+    return items
+  }, [activeProfile])
+
+  const splitPages = React.useMemo(
+    () =>
+      parsedDoc.pages.map((page, idx) => ({
+        value: String(idx),
+        label: page.heading,
+      })),
+    [parsedDoc.pages]
   )
 
   const exporters = React.useMemo(
@@ -498,130 +654,192 @@ function HavocWorkbench({
 
   const handleExport = React.useCallback(
     (action: string) => {
-      if (action === "new-script") {
-        setNewDocTemplate("script")
-        setPrimarySidebarOpen(true)
-        setNewDocOpen(true)
-        return
-      }
-      if (!activePath) return
+      if (!activeDocPath) return
       if (action === "obsidian-md" || action === "export-md") {
         const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" })
         const url = URL.createObjectURL(blob)
         const a = document.createElement("a")
         a.href = url
-        a.download = activePath.split("/").pop() || "document.md"
+        a.download = activeDocPath.split("/").pop() || "document.md"
         a.click()
         URL.revokeObjectURL(url)
         return
       }
       if (action === "export-typer" || action === "typer-txt") {
-        const out = exportToTyperScript(markdown)
-        const blob = new Blob([out], { type: "text/plain;charset=utf-8" })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement("a")
-        a.href = url
-        a.download = `${activePath.replace(/\.md$/i, "").replace(/\//g, "_")}_typer.txt`
-        a.click()
-        URL.revokeObjectURL(url)
+        // Lazy invariant: TypeR derivation belongs to the mounted typer panel.
+        setPanelLayout((prev) => focusPanel(prev, "typer"))
         return
       }
       if (action === "export-jsonl") {
-        const dataset = extractDatasetPairs(markdown, activePath)
-        if (!dataset.eligible) {
-          notify("Dataset export blocked", "Set frontmatter status to 'done' first.")
-          return
-        }
-        const out = dataset.pairs.map((p) => JSON.stringify(p)).join("\n")
-        const blob = new Blob([`${out}\n`], {
-          type: "application/x-ndjson;charset=utf-8",
-        })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement("a")
-        a.href = url
-        a.download = `${activePath.replace(/\.md$/i, "").replace(/\//g, "_")}.jsonl`
-        a.click()
-        URL.revokeObjectURL(url)
+        setPanelLayout((prev) => focusPanel(prev, "dataset"))
         return
       }
       const exporter = exporters.find((e) => e.id === action)
       if (!exporter) return
-      const output = exporter.exportDocument(markdown, { docPath: activePath })
+      const output = exporter.exportDocument(markdown, { docPath: activeDocPath })
       const blob = new Blob([output], { type: `${exporter.mimeType};charset=utf-8` })
       const url = URL.createObjectURL(blob)
       const a = document.createElement("a")
       a.href = url
-      a.download = `${activePath.replace(/\.md$/i, "").replace(/\//g, "_")}.${exporter.extension}`
+      a.download = `${activeDocPath.replace(/\.md$/i, "").replace(/\//g, "_")}.${exporter.extension}`
       a.click()
       URL.revokeObjectURL(url)
     },
-    [activePath, exporters, markdown, notify]
+    [activeDocPath, exporters, markdown, notify]
   )
+
+  const runEditorCommand = React.useCallback(
+    (command: "undo" | "redo") => {
+      if (mode === "rich" && richHandleRef.current) {
+        if (command === "undo") richHandleRef.current.undo()
+        else richHandleRef.current.redo()
+        return
+      }
+      if (typeof document.execCommand === "function") {
+        try {
+          document.execCommand(command)
+        } catch {
+          // Browsers may refuse without a focused editable; nothing to do.
+        }
+      }
+    },
+    [mode]
+  )
+
+  const handleCopy = React.useCallback(async () => {
+    const el = document.activeElement
+    let text = ""
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+      text = el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)
+    }
+    if (!text) text = window.getSelection()?.toString() ?? ""
+    if (!text) {
+      notify("Nothing selected", "Select text in the editor to copy")
+      return
+    }
+    try {
+      await navigator.clipboard?.writeText(text)
+      notify("Copied selection", `${text.length} characters`)
+    } catch {
+      notify("Clipboard unavailable", "Use your browser copy shortcut")
+    }
+  }, [notify])
+
+  const handlePaste = React.useCallback(async () => {
+    let text = ""
+    try {
+      text = (await navigator.clipboard?.readText()) ?? ""
+    } catch {
+      text = ""
+    }
+    if (!text) {
+      notify("Clipboard unavailable", "Use your browser paste shortcut")
+      return
+    }
+    if (mode === "rich" && richHandleRef.current) {
+      richHandleRef.current.insertText(text)
+      return
+    }
+    const el = document.activeElement
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+      const start = el.selectionStart ?? el.value.length
+      const end = el.selectionEnd ?? start
+      el.setRangeText(text, start, end, "end")
+      el.dispatchEvent(new Event("input", { bubbles: true }))
+      return
+    }
+    notify("No paste target", "Focus the editor, then paste again")
+  }, [mode, notify])
 
   const handleAction = React.useCallback(
     (action: string) => {
+      if (action.startsWith("panel:")) {
+        const id = action.slice("panel:".length) as PanelId
+        setPanelLayout((prev) => togglePanel(prev, id))
+        return
+      }
+      if (action.startsWith("theme:")) {
+        const next = action.slice("theme:".length)
+        if (next === "cutting-mat" || next === "dark" || next === "light") {
+          setTheme(next)
+        }
+        return
+      }
+      if (action.startsWith("mode:")) {
+        const next = action.slice("mode:".length)
+        if (next === "split" || next === "rich" || next === "markdown") {
+          setMode(next)
+        }
+        return
+      }
+      if (action.startsWith("export-")) {
+        handleExport(action)
+        return
+      }
       switch (action) {
         case "new-script":
-          setNewDocTemplate("script")
-          setPrimarySidebarOpen(true)
-          setNewDocOpen(true)
+          requestNewDoc("script")
           break
         case "new-note":
-          setNewDocTemplate("note")
-          setPrimarySidebarOpen(true)
-          setNewDocOpen(true)
-          break
-        case "new-untitled":
-          void handleNewUntitledTab()
+          requestNewDoc("note")
           break
         case "save-snapshot":
-          if (activePath) setSnapshotOpen(true)
+          if (activeDocPath) setSnapshotOpen(true)
+          break
+        case "delete-active-doc":
+          if (activeDocPath) setDeleteTarget(activeDocPath)
           break
         case "import-legacy":
-          setPrimarySidebarOpen(true)
-          setActiveView("validator")
-          break
-        case "export-md":
-        case "export-typer":
-        case "export-jsonl":
-          handleExport(action)
-          break
-        case "close-tab":
-          if (activePath) handleCloseTab(activePath)
+          setPanelLayout((prev) => focusPanel(prev, "validator"))
           break
         case "search-vault":
-          setPrimarySidebarOpen(true)
-          setActiveView("search")
+          setPanelLayout((prev) => focusPanel(prev, "search"))
           break
         case "insert-tn":
-          if (activePath) {
+          if (activeDocPath) {
             handleMarkdownChange(`${markdown.trimEnd()}\n%% TN:  %%\n`)
           }
           break
         case "add-block":
-          if (activePath && isComicScript(markdown)) {
+          if (activeDocPath && isComicScript(markdown)) {
             const doc = parseComicScript(markdown)
-            if (doc.pages.length > 0) {
-              const p = doc.pages[0]
-              const nextSeq = String(p.blocks.length + 1).padStart(3, "0")
-              const pNum = String(p.pageNumber ?? 1).padStart(2, "0")
-              p.blocks.push({
-                id: `p${pNum}_${nextSeq}`,
-                type: "bubble",
-                skip: false,
-                src: "",
-                tl: "",
+            const pageIdx = Math.min(
+              splitPageIndex,
+              Math.max(0, doc.pages.length - 1)
+            )
+            let page = doc.pages[pageIdx]
+            if (!page) {
+              page = {
+                heading: "Page 01",
+                pageNumber: 1,
+                blocks: [],
                 line: 1,
-              })
-              handleMarkdownChange(serializeComicScript(doc))
+              }
+              doc.pages.push(page)
             }
+            const pNum = String(page.pageNumber ?? pageIdx + 1).padStart(2, "0")
+            let seq = page.blocks.length + 1
+            const used = new Set(page.blocks.map((b) => b.id))
+            while (used.has(`p${pNum}_${String(seq).padStart(3, "0")}`)) seq++
+            const newId = `p${pNum}_${String(seq).padStart(3, "0")}`
+            page.blocks.push({
+              id: newId,
+              type: "bubble",
+              skip: false,
+              src: "",
+              tl: "",
+              line: 1,
+            })
+            handleMarkdownChange(serializeComicScript(doc))
+            setActiveBlockId(newId)
+            setSplitPageIndex(doc.pages.indexOf(page))
           }
           break
         case "add-page":
-          if (activePath) {
+          if (activeDocPath) {
             const doc = parseComicScript(markdown)
             const nextNum =
-              doc.pages.reduce((m, p) => Math.max(m, p.pageNumber ?? 0), 0) + 1
+              doc.pages.reduce((max, p) => Math.max(max, p.pageNumber ?? 0), 0) + 1
             const pLabel = String(nextNum).padStart(2, "0")
             doc.pages.push({
               heading: `Page ${pLabel}`,
@@ -630,62 +848,76 @@ function HavocWorkbench({
               line: 1,
             })
             handleMarkdownChange(serializeComicScript(doc))
+            setSplitPageIndex(doc.pages.length - 1)
           }
           break
-        case "mode-split":
-          setMode("split")
+        case "toggle-skip":
+          updateActiveBlock((block) => ({ ...block, skip: !block.skip }))
           break
-        case "mode-rich":
-          setMode("rich")
+        case "run-validate":
+          setPanelLayout((prev) => focusPanel(prev, "validator"))
           break
-        case "mode-markdown":
-          setMode("markdown")
+        case "panels-reset":
+          setPanelLayout((prev) => ({
+            ...prev,
+            left: { activeId: null, pinned: false },
+            right: { activeId: null, pinned: false },
+            order: {
+              left: ["explorer", "search", "scm", "extensions"],
+              right: ["validator", "typer", "outline", "collab", "dataset"],
+            },
+          }))
           break
         case "command-palette":
         case "quick-open":
+        case "open-file":
           setCommandOpen(true)
           break
-        case "view-explorer":
-          setPrimarySidebarOpen(true)
-          setActiveView("explorer")
+        case "close-tab":
+          if (activeDocPath) handleCloseDoc(activeDocPath)
           break
-        case "view-search":
-          setPrimarySidebarOpen(true)
-          setActiveView("search")
+        case "prev-tab":
+          if (activeDocPath && openDocPaths.length > 1) {
+            const idx = openDocPaths.indexOf(activeDocPath)
+            const next = openDocPaths[(idx - 1 + openDocPaths.length) % openDocPaths.length]
+            if (next) void openDocument(next, { recordHistory: false })
+          }
           break
-        case "view-scm":
-          setPrimarySidebarOpen(true)
-          setActiveView("scm")
+        case "next-tab":
+          if (activeDocPath && openDocPaths.length > 1) {
+            const idx = openDocPaths.indexOf(activeDocPath)
+            const next = openDocPaths[(idx + 1) % openDocPaths.length]
+            if (next) void openDocument(next, { recordHistory: false })
+          }
           break
-        case "view-typer":
-          setPrimarySidebarOpen(true)
-          setActiveView("typer")
+        case "zoom-in":
+          setSplitZoom((z) => Math.min(220, z + 15))
           break
-        case "view-extensions":
-          setPrimarySidebarOpen(true)
-          setActiveView("extensions")
+        case "zoom-out":
+          setSplitZoom((z) => Math.max(40, z - 15))
           break
-        case "view-validator":
-          setPrimarySidebarOpen(true)
-          setActiveView("validator")
+        case "zoom-reset":
+          setSplitZoom(100)
           break
-        case "toggle-primary-sidebar":
-          setPrimarySidebarOpen((v) => !v)
+        case "prev-page":
+          setSplitPageIndex((idx) => Math.max(0, idx - 1))
           break
-        case "toggle-bottom-panel":
-          setBottomPanelOpen((v) => !v)
+        case "next-page":
+          setSplitPageIndex((idx) =>
+            Math.min(Math.max(0, parsedDoc.pages.length - 1), idx + 1)
+          )
           break
-        case "toggle-secondary-sidebar":
-          setSecondarySidebarOpen((v) => !v)
+        case "undo":
+          runEditorCommand("undo")
           break
-        case "theme-espresso":
-          setTheme("espresso")
+        case "redo":
+          runEditorCommand("redo")
           break
-        case "theme-dark":
-          setTheme("dark")
+        case "copy":
+          void handleCopy()
           break
-        case "theme-light":
-          setTheme("light")
+        case "paste":
+          void handlePaste()
           break
         case "go-back":
           handleGoBack()
@@ -693,14 +925,11 @@ function HavocWorkbench({
         case "go-forward":
           handleGoForward()
           break
-        case "run-validate":
-          setBottomPanelOpen(true)
-          setBottomTab("problems")
-          break
-        case "open-welcome":
-          setOpenTabs([])
-          setActivePath(null)
-          setMarkdown("")
+        case "open-workspace":
+          notify(
+            "Workspace root",
+            "Havoc uses the server vault; open a file from the Explorer."
+          )
           break
         case "open-settings":
           setSettingsOpen(true)
@@ -708,45 +937,27 @@ function HavocWorkbench({
       }
     },
     [
-      activePath,
-      handleCloseTab,
+      activeDocPath,
+      handleCloseDoc,
+      handleCopy,
       handleExport,
       handleGoBack,
       handleGoForward,
       handleMarkdownChange,
-      handleNewUntitledTab,
+      handlePaste,
       markdown,
-      openTabs.length,
+      notify,
+      openDocPaths,
+      openDocument,
+      requestNewDoc,
+      runEditorCommand,
+      splitPageIndex,
+      updateActiveBlock,
     ]
   )
 
-  const handleSelectActivity = (view: ActivityView) => {
-    if (primarySidebarOpen && activeView === view) {
-      setPrimarySidebarOpen(false)
-    } else {
-      setActiveView(view)
-      setPrimarySidebarOpen(true)
-    }
-  }
-
-  const deferredMarkdown = React.useDeferredValue(markdown)
-  const parsedDoc = React.useMemo(() => parseComicScript(deferredMarkdown), [deferredMarkdown])
-  const outline = React.useMemo(
-    () => activePath && primarySidebarOpen && activeView === "explorer"
-      ? extractComicScriptOutline(parsedDoc)
-      : [],
-    [activePath, activeView, parsedDoc, primarySidebarOpen]
-  )
-
-  const issues = React.useMemo(
-    () => activePath && isComicScript(parsedDoc)
-      ? validateComicScript(parsedDoc, activePath)
-      : [],
-    [activePath, parsedDoc]
-  )
-
   const inspectorContext: PluginInspectorContext = {
-    docPath: activePath,
+    docPath: activeDocPath,
     markdown: deferredMarkdown,
     onChangeMarkdown: handleMarkdownChange,
     activeBlockId,
@@ -776,33 +987,6 @@ function HavocWorkbench({
     notify,
   }
 
-  // Avoid mounting duplicate plugin inspectors across Primary and Secondary sidebars.
-  const secondaryPlugins = React.useMemo(
-    () =>
-      plugins.filter((p) => {
-        if (!enabledIds.has(p.manifest.id) || !p.renderInspector) return false
-        if (primarySidebarOpen && activeView === "typer" && p.manifest.id === "typer-studio") {
-          return false
-        }
-        if (
-          primarySidebarOpen &&
-          activeView === "validator" &&
-          (p.manifest.id === "script-validator" || p.manifest.id === "legacy-importer")
-        ) {
-          return false
-        }
-        return true
-      }),
-    [activeView, enabledIds, plugins, primarySidebarOpen]
-  )
-
-  const currentSecondaryTab = React.useMemo(() => {
-    if (secondaryPlugins.some((p) => p.manifest.id === secondaryTab)) {
-      return secondaryTab
-    }
-    return secondaryPlugins[0]?.manifest.id ?? null
-  }, [secondaryPlugins, secondaryTab])
-
   const pluginToolbarActions = React.useMemo(
     () =>
       plugins
@@ -811,270 +995,261 @@ function HavocWorkbench({
     [plugins, enabledIds]
   )
 
-  const showSecondary = secondarySidebarOpen && secondaryPlugins.length > 0
+  const leftActive = panelLayout.left.activeId
+  const rightActive = panelLayout.right.activeId
+  const leftDocked = leftActive !== null && panelLayout.left.pinned && isWide
+  const rightDocked = rightActive !== null && panelLayout.right.pinned && isWide
+
+  const renderPanel = (id: PanelId, side: "left" | "right") => {
+    const pinned = side === "left" ? panelLayout.left.pinned : panelLayout.right.pinned
+    const docked = pinned && isWide
+    return (
+      <PanelFrame
+        panelId={id}
+        side={side}
+        pinned={pinned}
+        floating={!docked}
+        onClose={() => setPanelLayout((prev) => closePanelSide(prev, side))}
+        onTogglePin={(next) =>
+          setPanelLayout((prev) => setPanelPinned(prev, side, next))
+        }
+        onMove={() =>
+          setPanelLayout((prev) =>
+            movePanel(prev, id, side === "left" ? "right" : "left")
+          )
+        }
+      >
+        <PanelBody
+          panelId={id}
+          tree={tree}
+          openDocPaths={openDocPaths}
+          dirtyPaths={dirtyPaths}
+          activeDocPath={activeDocPath}
+          editorMode={mode}
+          markdown={markdown}
+          parsedDoc={parsedDoc}
+          issues={issues}
+          outline={outline}
+          revisions={revisions}
+          api={api}
+          inspectorContext={inspectorContext}
+          peers={collab.peers}
+          syncStatus={collab.status}
+          activeBlockId={activeBlockId}
+          scriptStatus={scriptStatus}
+          onSetStatus={handleSetStatus}
+          onSelectDoc={(path, line) => {
+            if (line) setCursorLine(line)
+            if (path) void openDocument(path)
+          }}
+          onCloseDoc={handleCloseDoc}
+          onRequestDelete={setDeleteTarget}
+          onOpenNewDoc={requestNewDoc}
+          onCommitSnapshot={handleCommitSnapshot}
+          onRestoreRevision={handleRestoreRevision}
+          onJumpToOutline={(symbol: OutlineSymbol) => {
+            setCursorLine(symbol.line)
+            if (symbol.blockId) {
+              setActiveBlockId(symbol.blockId)
+              setMode("split")
+            } else {
+              setMode("markdown")
+            }
+          }}
+          onNotify={notify}
+        />
+      </PanelFrame>
+    )
+  }
+
+  const leftPanel = leftActive ? renderPanel(leftActive, "left") : null
+  const rightPanel = rightActive ? renderPanel(rightActive, "right") : null
 
   return (
-    <div className="vsc-workbench flex h-dvh w-screen flex-col overflow-hidden bg-[var(--vsc-editor-bg)] text-[var(--ui-foreground)]">
+    <div className="havoc-shell flex h-dvh w-full flex-col overflow-hidden bg-[var(--havoc-pasteboard-bg)] text-[var(--ui-foreground)]">
       <TitleBar
         theme={theme}
-        primarySidebarOpen={primarySidebarOpen}
-        bottomPanelOpen={bottomPanelOpen}
-        secondarySidebarOpen={showSecondary}
-        onOpenCommandPalette={() => setCommandOpen(true)}
-        onTogglePrimarySidebar={() => setPrimarySidebarOpen((v) => !v)}
-        onToggleBottomPanel={() => setBottomPanelOpen((v) => !v)}
-        onToggleSecondarySidebar={() => setSecondarySidebarOpen((v) => !v)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        activeDocPath={activeDocPath}
+        mode={mode}
+        cursorLine={cursorLine}
+        cursorCol={cursorCol}
+        pageIndex={splitPageIndex}
+        pageCount={parsedDoc.pages.length}
+        activeBlockId={activeBlockId}
+        issueCount={issues.length}
+        syncStatus={collab.status}
+        peers={collab.peers}
+        notifications={notifications}
+        canGoBack={historyBack.length > 0}
+        canGoForward={historyForward.length > 0}
+        panelLayout={panelLayout}
         onMenuAction={handleAction}
+        onGoBack={handleGoBack}
+        onGoForward={handleGoForward}
+        onOpenQuickOpen={() => setCommandOpen(true)}
+        onClearNotifications={() => setNotifications([])}
+      />
+
+      <EditorToolbar
+        mode={mode}
+        onModeChange={setMode}
+        hasDoc={activeDocPath !== null}
+        wordWrap={wordWrap}
+        onToggleWordWrap={setWordWrap}
+        onAction={handleAction}
+        splitPages={splitPages}
+        splitPageIndex={splitPageIndex}
+        onSplitPageIndexChange={setSplitPageIndex}
+        splitZoom={splitZoom}
+        onSplitZoomChange={setSplitZoom}
+        hasActiveBlock={activeBlock !== null}
+        activeBlockType={activeBlock?.type ?? "bubble"}
+        activeBlockSkip={activeBlock?.skip ?? false}
+        prefixItems={prefixItems}
+        onSetBlockType={(type) =>
+          updateActiveBlock((block) => ({ ...block, type }))
+        }
+        onToggleBlockSkip={(skip) =>
+          updateActiveBlock((block) => ({ ...block, skip }))
+        }
+        onApplyPrefix={applyPrefixToActiveBlock}
+        richFormat={richFormat}
+        onRichFormat={(format: InlineFormat) =>
+          richHandleRef.current?.applyFormat(format)
+        }
+        onRichBlockType={(type) => richHandleRef.current?.setBlockType(type)}
+        onRichInsert={(kind) => richHandleRef.current?.insert(kind)}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <ActivityBar
-          activeView={activeView}
-          sidebarOpen={primarySidebarOpen}
+        <PanelRail
+          side="left"
+          order={panelLayout.order.left}
+          activeId={leftActive}
           issueCount={issues.length}
           revisionCount={revisions.length}
           userName={userName}
           peers={collab.peers}
           syncStatus={collab.status}
-          onSelectActivity={handleSelectActivity}
+          onTogglePanel={(id) => setPanelLayout((prev) => togglePanel(prev, id))}
           onChangeUserName={setUserName}
           onOpenSettings={() => setSettingsOpen(true)}
         />
 
-        <div className="min-w-0 flex-1">
-          <Resizable aria-label="Workbench Layout" className="h-full w-full">
-            {primarySidebarOpen ? (
+        <div className="relative min-w-0 flex-1">
+          <Resizable
+            aria-label="Workbench Layout"
+            className="havoc-workbench h-full w-full"
+          >
+            {leftDocked && leftPanel ? (
               <>
-                <ResizablePanel defaultSize={20} minSize={14} maxSize={36} className="min-h-0 min-w-[180px]!">
-                  <PrimarySideBar
-                    activeView={activeView}
-                    tree={tree}
-                    openTabs={openTabs}
-                    dirtyPaths={dirtyPaths}
-                    activePath={activePath}
-                    markdown={markdown}
-                    outline={outline}
-                    revisions={revisions}
-                    api={api}
-                    inspectorContext={inspectorContext}
-                    newDocDialogOpen={newDocOpen}
-                    newDocDefaultTemplate={newDocTemplate}
-                    onNewDocDialogOpenChange={setNewDocOpen}
-                    onSelectDoc={(path, line) => {
-                      if (line) setCursorLine(line)
-                      void openDocument(path)
-                    }}
-                    onCloseTab={handleCloseTab}
-                    onCreateDoc={handleCreateDoc}
-                    onDeleteDoc={handleDeleteDoc}
-                    onCommitSnapshot={handleCommitSnapshot}
-                    onRestoreRevision={handleRestoreRevision}
-                    onJumpToOutline={(sym) => {
-                      setCursorLine(sym.line)
-                      if (sym.blockId) {
-                        setActiveBlockId(sym.blockId)
-                        setMode("split")
-                      } else {
-                        setMode("markdown")
-                      }
-                    }}
-                  />
+                <ResizablePanel
+                  key="dock-left"
+                  defaultSize={22}
+                  minSize={16}
+                  maxSize={38}
+                  className="min-h-0"
+                >
+                  {leftPanel}
                 </ResizablePanel>
-                <ResizableHandle aria-label="Resize Primary Side Bar" />
+                <ResizableHandle key="dock-left-handle" aria-label="Resize Left Panel" />
               </>
             ) : null}
 
             <ResizablePanel
-              defaultSize={
-                100 -
-                (primarySidebarOpen ? 20 : 0) -
-                (showSecondary ? 22 : 0)
-              }
-              minSize={35}
-              className="flex min-h-0 flex-col"
+              key="center"
+              minSize={36}
+              className="relative flex min-h-0 flex-col"
             >
-              <Resizable
-                aria-label="Editor and Panel Layout"
-                orientation="vertical"
-                className="h-full w-full"
-              >
-                <ResizablePanel
-                  defaultSize={bottomPanelOpen ? 70 : 100}
-                  minSize={35}
-                  className="min-h-0"
-                >
-                  <EditorArea
-                    openTabs={openTabs}
-                    dirtyPaths={dirtyPaths}
-                    activePath={activePath}
-                    markdown={markdown}
-                    mode={mode}
-                    wordWrap={wordWrap}
-                    activeProfile={
-                      isEnabled("typer-studio") ? activeProfile : null
-                    }
-                    activeBlockId={activeBlockId}
-                    enableObsidian={isEnabled("obsidian-markdown")}
-                    extraActions={pluginToolbarActions}
-                    exporters={exporters}
-                    onSelectTab={(path) => void openDocument(path)}
-                    onCloseTab={handleCloseTab}
-                    onNewUntitledTab={() => void handleNewUntitledTab()}
-                    onModeChange={setMode}
-                    onChangeMarkdown={handleMarkdownChange}
-                    onCursorChange={(ln, col) => {
-                      setCursorLine(ln)
-                      setCursorCol(col)
-                    }}
-                    onOpenWikilink={(target) => {
-                      const match = findMatchingDoc(tree, target)
-                      if (match) {
-                        void openDocument(match)
-                      } else {
-                        notify("Target not found in vault", `[[${target}]]`)
-                      }
-                    }}
-                    resolveAssetUrl={(ref) => api.assetUrl(ref)}
-                    onUploadAsset={async (file) => {
-                      const uploaded = await api.uploadAsset(file)
-                      const nextTree = await api.getVaultTree()
-                      setTree(nextTree)
-                      notify("Uploaded asset", uploaded.path)
-                      return uploaded
-                    }}
-                    onFocusBlock={(blockId) => {
-                      setActiveBlockId(blockId)
-                      collab.setActiveBlockAwareness(blockId)
-                    }}
-                    onSaveSnapshot={() => setSnapshotOpen(true)}
-                    onExportAction={handleExport}
-                    onOpenNewScriptDialog={() => {
-                      setNewDocTemplate("script")
-                      setPrimarySidebarOpen(true)
-                      setNewDocOpen(true)
-                    }}
-                    onOpenCommandPalette={() => setCommandOpen(true)}
-                    onOpenQuickOpen={() => setCommandOpen(true)}
-                    onOpenSettings={() => setSettingsOpen(true)}
-                  />
-                </ResizablePanel>
-
-                {bottomPanelOpen ? (
-                  <>
-                    <ResizableHandle aria-label="Resize Bottom Panel" />
-                    <ResizablePanel defaultSize={30} minSize={15} maxSize={60} className="min-h-0">
-                      <BottomPanel
-                        activeTab={bottomTab}
-                        onTabChange={setBottomTab}
-                        onClose={() => setBottomPanelOpen(false)}
-                        docPath={activePath}
-                        markdown={deferredMarkdown}
-                        parsedDoc={parsedDoc}
-                        issues={issues}
-                        isOpen={bottomPanelOpen}
-                        peers={collab.peers}
-                        syncStatus={collab.status}
-                        onNotify={notify}
-                      />
-                    </ResizablePanel>
-                  </>
-                ) : null}
-              </Resizable>
+              {leftDocked ? null : leftPanel}
+              {rightDocked ? null : rightPanel}
+              <EditorArea
+                openDocPaths={openDocPaths}
+                dirtyPaths={dirtyPaths}
+                activeDocPath={activeDocPath}
+                markdown={markdown}
+                mode={mode}
+                wordWrap={wordWrap}
+                activeProfile={isEnabled("typer-studio") ? activeProfile : null}
+                activeBlockId={activeBlockId}
+                enableObsidian={isEnabled("obsidian-markdown")}
+                extraActions={pluginToolbarActions}
+                splitPageIndex={splitPageIndex}
+                splitZoom={splitZoom}
+                onSplitPageIndexChange={setSplitPageIndex}
+                onSplitZoomChange={setSplitZoom}
+                richHandleRef={richHandleRef}
+                onRichFormatState={setRichFormat}
+                onSelectDoc={(path) => void openDocument(path)}
+                onCloseDoc={handleCloseDoc}
+                onChangeMarkdown={handleMarkdownChange}
+                onCursorChange={(line, col) => {
+                  setCursorLine(line)
+                  setCursorCol(col)
+                }}
+                onOpenWikilink={(target) => {
+                  const match = findMatchingDoc(tree, target)
+                  if (match) void openDocument(match)
+                  else notify("Target not found in vault", `[[${target}]]`)
+                }}
+                resolveAssetUrl={(ref) => api.assetUrl(ref)}
+                onUploadAsset={async (file) => {
+                  const uploaded = await api.uploadAsset(file)
+                  const nextTree = await api.getVaultTree()
+                  setTree(nextTree)
+                  notify("Uploaded asset", uploaded.path)
+                  return uploaded
+                }}
+                onFocusBlock={(blockId) => {
+                  setActiveBlockId(blockId)
+                  collab.setActiveBlockAwareness(blockId)
+                }}
+                onNewScript={() => requestNewDoc("script")}
+                onOpenCommandPalette={() => setCommandOpen(true)}
+                onOpenQuickOpen={() => setCommandOpen(true)}
+                onOpenSettings={() => setSettingsOpen(true)}
+              />
             </ResizablePanel>
 
-            {showSecondary ? (
+            {rightDocked && rightPanel ? (
               <>
-                <ResizableHandle aria-label="Resize Secondary Side Bar" />
+                <ResizableHandle key="dock-right-handle" aria-label="Resize Right Panel" />
                 <ResizablePanel
+                  key="dock-right"
                   defaultSize={22}
                   minSize={16}
                   maxSize={38}
-                  className="flex min-h-0 min-w-[206px]! flex-col border-l border-[var(--ui-border)] bg-[var(--vsc-sidebar-bg)]"
+                  className="min-h-0"
                 >
-                  <Tabs
-                    value={currentSecondaryTab}
-                    onValueChange={(val) => {
-                      if (typeof val === "string") setSecondaryTab(val)
-                    }}
-                    className="flex h-full min-h-0 flex-col"
-                  >
-                    <div className="vsc-mode-tabs flex h-8 shrink-0 items-center justify-between gap-1 border-b border-[var(--ui-border)] px-2">
-                      <TabsList aria-label="Secondary Side Bar Tabs" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-                        {secondaryPlugins.map((p) => (
-                          <TabsTab key={p.manifest.id} value={p.manifest.id}>
-                            {p.inspectorTitle || p.manifest.name}
-                          </TabsTab>
-                        ))}
-                      </TabsList>
-                      <Button
-                        aria-label="Close Secondary Side Bar"
-                        className="vsc-icon-btn shrink-0"
-                        onClick={() => setSecondarySidebarOpen(false)}
-                      >
-                        <XIcon className="size-3.5" aria-hidden="true" />
-                      </Button>
-                    </div>
-                    {secondaryPlugins.map((p) => (
-                      <TabsPanel
-                        key={p.manifest.id}
-                        value={p.manifest.id}
-                        className="min-h-0 flex-1 overflow-y-auto"
-                      >
-                        {p.renderInspector?.(inspectorContext)}
-                      </TabsPanel>
-                    ))}
-                  </Tabs>
+                  {rightPanel}
                 </ResizablePanel>
               </>
             ) : null}
           </Resizable>
         </div>
-      </div>
 
-      <StatusBar
-        canGoBack={historyBack.length > 0}
-        canGoForward={historyForward.length > 0}
-        onGoBack={handleGoBack}
-        onGoForward={handleGoForward}
-        docPath={activePath}
-        mode={mode}
-        isScript={isComicScript(markdown)}
-        cursorLine={cursorLine}
-        cursorCol={cursorCol}
-        activeBlockId={activeBlockId}
-        issueCount={issues.length}
-        syncStatus={collab.status}
-        peers={collab.peers}
-        activeProfileName={activeProfile?.name ?? null}
-        notifications={notifications}
-        onToggleProblems={() => {
-          setBottomTab("problems")
-          setBottomPanelOpen((v) => (bottomTab === "problems" ? !v : true))
-        }}
-        onOpenCollab={() => {
-          setBottomTab("collab")
-          setBottomPanelOpen(true)
-        }}
-        onOpenQuickOpen={() => setCommandOpen(true)}
-        onCycleMode={() =>
-          setMode((m) =>
-            m === "split" ? "rich" : m === "rich" ? "markdown" : "split"
-          )
-        }
-        onOpenTyper={() => {
-          setPrimarySidebarOpen(true)
-          setActiveView("typer")
-        }}
-        onClearNotifications={() => setNotifications([])}
-      />
+        <PanelRail
+          side="right"
+          order={panelLayout.order.right}
+          activeId={rightActive}
+          issueCount={issues.length}
+          revisionCount={revisions.length}
+          userName={userName}
+          peers={collab.peers}
+          syncStatus={collab.status}
+          onTogglePanel={(id) => setPanelLayout((prev) => togglePanel(prev, id))}
+          onChangeUserName={setUserName}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+      </div>
 
       <Dialog open={snapshotOpen} onOpenChange={setSnapshotOpen}>
         <DialogBackdrop />
         <DialogContent>
           <DialogTitle>Save Revision Snapshot</DialogTitle>
           <DialogDescription>
-            Records an immutable checkpoint of {activePath ?? "active file"} in version history.
+            Records an immutable checkpoint of {activeDocPath ?? "active file"} in
+            version history.
           </DialogDescription>
           <div className="mt-3">
             <Field>
@@ -1102,6 +1277,93 @@ function HavocWorkbench({
           </div>
         </DialogContent>
       </Dialog>
+
+      <Dialog open={newDocOpen} onOpenChange={setNewDocOpen}>
+        <DialogBackdrop />
+        <DialogContent>
+          <DialogTitle>Create New Document</DialogTitle>
+          <DialogDescription>
+            Choose a vault path and template for the new Markdown file.
+          </DialogDescription>
+          <div className="mt-3 flex flex-col gap-3">
+            <Field>
+              <FieldLabel>Document Path</FieldLabel>
+              <Input
+                value={newDocPath}
+                onValueChange={setNewDocPath}
+                placeholder="chapters/ch02.md"
+              />
+            </Field>
+            <Field>
+              <FieldLabel>Document Template</FieldLabel>
+              <Select
+                items={TEMPLATE_ITEMS}
+                value={newDocTemplate}
+                onValueChange={(value) => {
+                  if (value === "script" || value === "note") {
+                    setNewDocTemplate(value)
+                  }
+                }}
+              >
+                <SelectTrigger aria-label="Document Template">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {TEMPLATE_ITEMS.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+          <div className="mt-4 flex justify-end gap-2">
+            <DialogClose>Cancel</DialogClose>
+            <Button
+              data-variant="solid"
+              onClick={async () => {
+                if (!newDocPath.trim()) return
+                await handleCreateDoc(newDocPath.trim(), newDocTemplate)
+                setNewDocOpen(false)
+              }}
+            >
+              Create File
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null)
+        }}
+      >
+        <AlertDialogBackdrop />
+        <AlertDialogContent>
+          <AlertDialogTitle>Delete this document?</AlertDialogTitle>
+          <AlertDialogDescription>
+            This permanently deletes <strong>{deleteTarget}</strong> and its
+            revision history from the server.
+          </AlertDialogDescription>
+          <div className="mt-4 flex justify-end gap-2">
+            <AlertDialogClose>Cancel</AlertDialogClose>
+            <AlertDialogClose
+              value="confirm"
+              data-variant="solid"
+              data-agent-confirm={`Permanently deletes ${deleteTarget} and its revision history`}
+              onClick={() => {
+                const target = deleteTarget
+                setDeleteTarget(null)
+                if (target) void handleDeleteDoc(target)
+              }}
+            >
+              Confirm Delete
+            </AlertDialogClose>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <CommandPalette
         open={commandOpen}
@@ -1141,9 +1403,7 @@ export function App({
   apiClient?: ApiClient
   collabEnabled?: boolean
 }) {
-  const [api] = React.useState<ApiClient>(
-    () => apiClient ?? createHttpApiClient()
-  )
+  const [api] = React.useState<ApiClient>(() => apiClient ?? createHttpApiClient())
 
   return (
     <PluginProvider initialPlugins={BUILTIN_PLUGINS} api={api}>

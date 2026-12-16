@@ -1,4 +1,4 @@
-import { CodeNode, CodeHighlightNode } from "@lexical/code"
+import { $createCodeNode, CodeNode, CodeHighlightNode } from "@lexical/code"
 import { AutoLinkNode, LinkNode } from "@lexical/link"
 import {
   INSERT_ORDERED_LIST_COMMAND,
@@ -30,13 +30,6 @@ import {
 } from "@lexical/rich-text"
 import { $setBlocksType } from "@lexical/selection"
 import { normalizeNewlines, parseFrontmatter } from "@havoc/shared"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@ui-sdk/react/select"
 import { Toggle } from "@ui-sdk/react/toggle"
 import {
   Toolbar,
@@ -48,8 +41,11 @@ import {
   $getSelection,
   $isRangeSelection,
   FORMAT_TEXT_COMMAND,
+  REDO_COMMAND,
+  UNDO_COMMAND,
   type EditorState,
   type LexicalEditor,
+  type RangeSelection,
 } from "lexical"
 import {
   BoldIcon,
@@ -76,7 +72,7 @@ import {
 } from "./nodes/ObsidianWikilinkNode"
 import { getObsidianTransformers } from "./transformers/obsidianTransformers"
 
-type BlockType =
+export type BlockType =
   | "paragraph"
   | "h1"
   | "h2"
@@ -86,7 +82,35 @@ type BlockType =
   | "bullet"
   | "number"
 
-const BLOCK_TYPE_ITEMS: Array<{ value: BlockType; label: string }> = [
+export type InlineFormat = "bold" | "italic" | "strikethrough" | "code"
+
+export interface RichFormatState {
+  bold: boolean
+  italic: boolean
+  strikethrough: boolean
+  code: boolean
+  blockType: BlockType
+}
+
+export const EMPTY_RICH_FORMAT: RichFormatState = {
+  bold: false,
+  italic: false,
+  strikethrough: false,
+  code: false,
+  blockType: "paragraph",
+}
+
+/** Imperative surface the shell toolbar drives while the rich editor is mounted. */
+export interface RichEditorHandle {
+  applyFormat: (format: InlineFormat) => void
+  setBlockType: (type: string) => void
+  insert: (kind: "wikilink" | "embed" | "comment") => void
+  undo: () => void
+  redo: () => void
+  insertText: (text: string) => void
+}
+
+export const BLOCK_TYPE_ITEMS: Array<{ value: BlockType; label: string }> = [
   { value: "paragraph", label: "Paragraph" },
   { value: "h1", label: "Heading 1" },
   { value: "h2", label: "Heading 2" },
@@ -101,6 +125,80 @@ export interface EditorToolbarAction {
   id: string
   label: string
   onRun: (editor: LexicalEditor) => void
+}
+
+function detectBlockType(selection: RangeSelection): BlockType {
+  const anchorNode = selection.anchor.getNode()
+  const element =
+    anchorNode.getKey() === "root"
+      ? anchorNode
+      : anchorNode.getTopLevelElementOrThrow()
+  if ($isHeadingNode(element)) {
+    const tag = element.getTag()
+    if (tag === "h1" || tag === "h2" || tag === "h3") return tag
+  }
+  const type = element.getType()
+  if (type === "quote") return "quote"
+  if (type === "code") return "code"
+  if (type === "list") {
+    return (element as ListNode).getListType() === "number" ? "number" : "bullet"
+  }
+  return "paragraph"
+}
+
+function applyBlockTypeToEditor(editor: LexicalEditor, next: string) {
+  const value = next as BlockType
+  if (value === "bullet" || value === "number") {
+    const current = editor.getEditorState().read(() => {
+      const selection = $getSelection()
+      return $isRangeSelection(selection) ? detectBlockType(selection) : null
+    })
+    if (value === "bullet") {
+      editor.dispatchCommand(
+        current === "bullet" ? REMOVE_LIST_COMMAND : INSERT_UNORDERED_LIST_COMMAND,
+        undefined
+      )
+    } else {
+      editor.dispatchCommand(
+        current === "number" ? REMOVE_LIST_COMMAND : INSERT_ORDERED_LIST_COMMAND,
+        undefined
+      )
+    }
+    return
+  }
+  editor.update(() => {
+    const selection = $getSelection()
+    if (!$isRangeSelection(selection)) return
+    if (value === "paragraph") {
+      $setBlocksType(selection, () => $createParagraphNode())
+    } else if (value === "h1" || value === "h2" || value === "h3") {
+      $setBlocksType(selection, () => $createHeadingNode(value))
+    } else if (value === "quote") {
+      $setBlocksType(selection, () => $createQuoteNode())
+    } else if (value === "code") {
+      $setBlocksType(selection, () => $createCodeNode())
+    }
+  })
+}
+
+function insertObsidianNodeInto(
+  editor: LexicalEditor,
+  kind: "wikilink" | "embed" | "comment"
+) {
+  editor.update(() => {
+    const selection = $getSelection()
+    if (!$isRangeSelection(selection)) return
+    const text = selection.getTextContent().trim()
+    if (kind === "wikilink") {
+      selection.insertNodes([
+        $createObsidianWikilinkNode(text || "notes/welcome.md"),
+      ])
+    } else if (kind === "embed") {
+      selection.insertNodes([$createObsidianEmbedNode(text || "p01.jpg")])
+    } else {
+      selection.insertNodes([$createObsidianCommentNode(text || "TN: note")])
+    }
+  })
 }
 
 function EditorToolbar({
@@ -130,104 +228,26 @@ function EditorToolbar({
           strikethrough: selection.hasFormat("strikethrough"),
           code: selection.hasFormat("code"),
         })
-        const anchorNode = selection.anchor.getNode()
-        const element =
-          anchorNode.getKey() === "root"
-            ? anchorNode
-            : anchorNode.getTopLevelElementOrThrow()
-        if ($isHeadingNode(element)) {
-          const tag = element.getTag()
-          if (tag === "h1" || tag === "h2" || tag === "h3") {
-            setBlockType(tag)
-            return
-          }
-        }
-        const type = element.getType()
-        if (type === "quote") setBlockType("quote")
-        else if (type === "code") setBlockType("code")
-        else if (type === "list") {
-          const listNode = element as ListNode
-          setBlockType(
-            listNode.getListType() === "number" ? "number" : "bullet"
-          )
-        } else {
-          setBlockType("paragraph")
-        }
+        setBlockType(detectBlockType(selection))
       })
     })
   }, [editor])
 
-  const applyBlockType = (next: string | null) => {
-    if (!next) return
-    const value = next as BlockType
-    if (value === "bullet") {
-      if (blockType === "bullet") {
-        editor.dispatchCommand(REMOVE_LIST_COMMAND, undefined)
-      } else {
-        editor.dispatchCommand(INSERT_UNORDERED_LIST_COMMAND, undefined)
-      }
-      return
-    }
-    if (value === "number") {
-      if (blockType === "number") {
-        editor.dispatchCommand(REMOVE_LIST_COMMAND, undefined)
-      } else {
-        editor.dispatchCommand(INSERT_ORDERED_LIST_COMMAND, undefined)
-      }
-      return
-    }
-    editor.update(() => {
-      const selection = $getSelection()
-      if (!$isRangeSelection(selection)) return
-      if (value === "paragraph") {
-        $setBlocksType(selection, () => $createParagraphNode())
-      } else if (value === "h1" || value === "h2" || value === "h3") {
-        $setBlocksType(selection, () => $createHeadingNode(value))
-      } else if (value === "quote") {
-        $setBlocksType(selection, () => $createQuoteNode())
-      }
-    })
-  }
-
-  const insertObsidianNode = (kind: "wikilink" | "embed" | "comment") => {
-    editor.update(() => {
-      const selection = $getSelection()
-      if (!$isRangeSelection(selection)) return
-      const text = selection.getTextContent().trim()
-      if (kind === "wikilink") {
-        selection.insertNodes([
-          $createObsidianWikilinkNode(text || "notes/welcome.md"),
-        ])
-      } else if (kind === "embed") {
-        selection.insertNodes([$createObsidianEmbedNode(text || "p01.jpg")])
-      } else {
-        selection.insertNodes([
-          $createObsidianCommentNode(text || "TN: note"),
-        ])
-      }
-    })
-  }
-
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-[var(--ui-border)] bg-[var(--vsc-tab-strip-bg)] px-3 py-1">
-      <Select
-        items={BLOCK_TYPE_ITEMS}
-        value={blockType}
-        onValueChange={(v) => applyBlockType(v as string | null)}
+    <div className="flex flex-wrap items-center gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-3 py-1">
+      <Toolbar
+        aria-label="Rich text formatting"
+        className="flex flex-wrap items-center gap-1"
       >
-        <SelectTrigger aria-label="Block format" className="w-36">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {BLOCK_TYPE_ITEMS.map((item) => (
-            <SelectItem key={item.value} value={item.value}>
-              {item.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+        <ToolbarButton
+          aria-label={`Block format: ${blockType}`}
+          onClick={() => applyBlockTypeToEditor(editor, "paragraph")}
+        >
+          {BLOCK_TYPE_ITEMS.find((item) => item.value === blockType)?.label}
+        </ToolbarButton>
 
-      <Toolbar aria-label="Rich text formatting" className="flex flex-wrap items-center gap-1">
+        <ToolbarSeparator />
+
         <Toggle
           aria-label="Bold"
           pressed={formats.bold}
@@ -264,21 +284,21 @@ function EditorToolbar({
             <ToolbarSeparator />
             <ToolbarButton
               aria-label="Insert Wikilink"
-              onClick={() => insertObsidianNode("wikilink")}
+              onClick={() => insertObsidianNodeInto(editor, "wikilink")}
             >
               <Link2Icon className="size-4" aria-hidden="true" />
               <span className="ml-1 text-xs">[[Link]]</span>
             </ToolbarButton>
             <ToolbarButton
               aria-label="Insert Image Embed"
-              onClick={() => insertObsidianNode("embed")}
+              onClick={() => insertObsidianNodeInto(editor, "embed")}
             >
               <ImagePlusIcon className="size-4" aria-hidden="true" />
               <span className="ml-1 text-xs">![[Embed]]</span>
             </ToolbarButton>
             <ToolbarButton
               aria-label="Insert Obsidian Comment"
-              onClick={() => insertObsidianNode("comment")}
+              onClick={() => insertObsidianNodeInto(editor, "comment")}
             >
               <MessageSquareTextIcon className="size-4" aria-hidden="true" />
               <span className="ml-1 text-xs">%% Note %%</span>
@@ -302,6 +322,60 @@ function EditorToolbar({
       </Toolbar>
     </div>
   )
+}
+
+function ShellBridge({
+  handleRef,
+  onFormatStateChange,
+}: {
+  handleRef: React.MutableRefObject<RichEditorHandle | null>
+  onFormatStateChange?: (state: RichFormatState) => void
+}) {
+  const [editor] = useLexicalComposerContext()
+  const onChangeRef = React.useRef(onFormatStateChange)
+  onChangeRef.current = onFormatStateChange
+
+  React.useEffect(() => {
+    handleRef.current = {
+      applyFormat: (format) => editor.dispatchCommand(FORMAT_TEXT_COMMAND, format),
+      setBlockType: (type) => applyBlockTypeToEditor(editor, type),
+      insert: (kind) => insertObsidianNodeInto(editor, kind),
+      undo: () => editor.dispatchCommand(UNDO_COMMAND, undefined),
+      redo: () => editor.dispatchCommand(REDO_COMMAND, undefined),
+      insertText: (text) =>
+        editor.update(() => {
+          const selection = $getSelection()
+          if ($isRangeSelection(selection)) selection.insertText(text)
+        }),
+    }
+    return () => {
+      handleRef.current = null
+    }
+  }, [editor, handleRef])
+
+  React.useEffect(() => {
+    let last = ""
+    return editor.registerUpdateListener(({ editorState }) => {
+      editorState.read(() => {
+        const selection = $getSelection()
+        const next: RichFormatState = $isRangeSelection(selection)
+          ? {
+              bold: selection.hasFormat("bold"),
+              italic: selection.hasFormat("italic"),
+              strikethrough: selection.hasFormat("strikethrough"),
+              code: selection.hasFormat("code"),
+              blockType: detectBlockType(selection),
+            }
+          : EMPTY_RICH_FORMAT
+        const signature = `${next.bold}|${next.italic}|${next.strikethrough}|${next.code}|${next.blockType}`
+        if (signature === last) return
+        last = signature
+        onChangeRef.current?.(next)
+      })
+    })
+  }, [editor])
+
+  return null
 }
 
 function MarkdownSyncPlugin({
@@ -341,6 +415,9 @@ export function LexicalObsidianEditor({
   resolveAssetUrl,
   enableObsidian = true,
   extraActions,
+  embeddedInShell = false,
+  shellHandleRef,
+  onFormatStateChange,
 }: {
   docKey: string
   markdown: string
@@ -349,6 +426,9 @@ export function LexicalObsidianEditor({
   resolveAssetUrl: (ref: string) => string
   enableObsidian?: boolean
   extraActions?: EditorToolbarAction[]
+  embeddedInShell?: boolean
+  shellHandleRef?: React.MutableRefObject<RichEditorHandle | null>
+  onFormatStateChange?: (state: RichFormatState) => void
 }) {
   const fm = React.useMemo(() => parseFrontmatter(markdown), [markdown])
   const frontmatterPrefix = React.useMemo(() => {
@@ -365,6 +445,8 @@ export function LexicalObsidianEditor({
     [enableObsidian]
   )
   const lastEmittedBodyRef = React.useRef<string>(bodyMarkdown)
+  const localHandleRef = React.useRef<RichEditorHandle | null>(null)
+  const bridgeRef = shellHandleRef ?? localHandleRef
 
   const initialConfig = React.useMemo(
     () => ({
@@ -414,16 +496,16 @@ export function LexicalObsidianEditor({
 
   return (
     <ObsidianEditorProvider value={{ onOpenWikilink, resolveAssetUrl }}>
-      <div className="flex h-full min-h-0 flex-col bg-[var(--vsc-editor-bg)]">
+      <div className="flex h-full min-h-0 flex-col">
         {fm.hasFrontmatter && !fm.error ? (
-          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--ui-border)] bg-[var(--vsc-sidebar-bg)] px-4 py-1 text-xs">
+          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-4 py-1 text-xs">
             <span className="font-mono font-semibold text-[var(--ui-foreground)]">
               YAML Frontmatter
             </span>
             {Object.entries(fm.frontmatter).map(([k, v]) => (
               <span
                 key={k}
-                className="rounded border border-[var(--ui-border)] bg-[var(--ui-background)] px-1.5 py-0.5 font-mono"
+                className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)] px-1.5 py-0.5 font-mono"
               >
                 {k}: {Array.isArray(v) ? v.join(", ") : String(v)}
               </span>
@@ -432,11 +514,17 @@ export function LexicalObsidianEditor({
         ) : null}
 
         <LexicalComposer key={docKey} initialConfig={initialConfig}>
-          <EditorToolbar
-            enableObsidian={enableObsidian}
-            extraActions={extraActions}
+          {embeddedInShell ? null : (
+            <EditorToolbar
+              enableObsidian={enableObsidian}
+              extraActions={extraActions}
+            />
+          )}
+          <ShellBridge
+            handleRef={bridgeRef}
+            onFormatStateChange={onFormatStateChange}
           />
-          <div className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-8">
             <div className="relative mx-auto max-w-3xl">
               <RichTextPlugin
                 contentEditable={

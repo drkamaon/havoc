@@ -150,19 +150,31 @@ export function CommandPalette({
                 </CommandItemIcon>
                 <span>View: Switch to Markdown Source</span>
               </CommandItem>
-              <CommandItem value="cmd:toggle-primary-sidebar" shortcut="mod+b">
+              <CommandItem value="cmd:toggle-explorer" shortcut="mod+b">
                 <CommandItemIcon>
                   <FolderOpenIcon className="size-3.5" aria-hidden="true" />
                 </CommandItemIcon>
-                <span>View: Toggle Primary Side Bar</span>
+                <span>Panels: Toggle Explorer</span>
                 <CommandShortcut />
               </CommandItem>
-              <CommandItem value="cmd:toggle-bottom-panel" shortcut="mod+j">
+              <CommandItem value="cmd:toggle-validator" shortcut="mod+j">
                 <CommandItemIcon>
                   <TerminalIcon className="size-3.5" aria-hidden="true" />
                 </CommandItemIcon>
-                <span>View: Toggle Bottom Panel</span>
+                <span>Panels: Toggle Proof Validator</span>
                 <CommandShortcut />
+              </CommandItem>
+              <CommandItem value="cmd:panel:dataset">
+                <CommandItemIcon>
+                  <TerminalIcon className="size-3.5" aria-hidden="true" />
+                </CommandItemIcon>
+                <span>Panels: Open Dataset Export</span>
+              </CommandItem>
+              <CommandItem value="cmd:panel:collab">
+                <CommandItemIcon>
+                  <GitBranchIcon className="size-3.5" aria-hidden="true" />
+                </CommandItemIcon>
+                <span>Panels: Open Co-Authoring</span>
               </CommandItem>
               <CommandItem value="cmd:view-scm">
                 <CommandItemIcon>
@@ -176,23 +188,23 @@ export function CommandPalette({
                 </CommandItemIcon>
                 <span>View: Open Extensions</span>
               </CommandItem>
-              <CommandItem value="cmd:theme-espresso">
+              <CommandItem value="cmd:theme:cutting-mat">
                 <CommandItemIcon>
                   <PaletteIcon className="size-3.5" aria-hidden="true" />
                 </CommandItemIcon>
-                <span>Preferences: Color Theme — Warm Espresso</span>
+                <span>Preferences: Color Theme — Cutting Mat</span>
               </CommandItem>
-              <CommandItem value="cmd:theme-dark">
+              <CommandItem value="cmd:theme:dark">
                 <CommandItemIcon>
                   <PaletteIcon className="size-3.5" aria-hidden="true" />
                 </CommandItemIcon>
-                <span>Preferences: Color Theme — Dark Modern</span>
+                <span>Preferences: Color Theme — Studio Dark</span>
               </CommandItem>
-              <CommandItem value="cmd:theme-light">
+              <CommandItem value="cmd:theme:light">
                 <CommandItemIcon>
                   <PaletteIcon className="size-3.5" aria-hidden="true" />
                 </CommandItemIcon>
-                <span>Preferences: Color Theme — Light Modern</span>
+                <span>Preferences: Color Theme — Drafting Paper</span>
               </CommandItem>
               <CommandItem value="cmd:open-settings" shortcut="mod+,">
                 <CommandItemIcon>

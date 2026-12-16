@@ -18,9 +18,9 @@ import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import type { WorkbenchTheme } from "./types"
 
 const THEME_ITEMS: Array<{ value: WorkbenchTheme; label: string }> = [
-  { value: "espresso", label: "Warm Espresso (Default)" },
-  { value: "dark", label: "VS Code Dark Modern" },
-  { value: "light", label: "VS Code Light Modern" },
+  { value: "cutting-mat", label: "Cutting Mat (Default)" },
+  { value: "dark", label: "Studio Dark" },
+  { value: "light", label: "Drafting Paper" },
 ]
 
 export function SettingsDialog({
@@ -44,7 +44,7 @@ export function SettingsDialog({
       <DialogContent className="max-w-md">
         <DialogTitle>Workbench Settings</DialogTitle>
         <DialogDescription>
-          Customize the VS Code-inspired Havoc appearance and editor preferences.
+          Customize the Havoc proofing workbench appearance and editor preferences.
         </DialogDescription>
 
         <div className="mt-4 flex flex-col gap-4">
@@ -54,7 +54,7 @@ export function SettingsDialog({
               items={THEME_ITEMS}
               value={theme}
               onValueChange={(val) => {
-                if (val === "espresso" || val === "dark" || val === "light") {
+                if (val === "cutting-mat" || val === "dark" || val === "light") {
                   onChangeTheme(val)
                 }
               }}
@@ -71,7 +71,7 @@ export function SettingsDialog({
               </SelectContent>
             </Select>
             <FieldDescription>
-              Warm Espresso matches the default Havoc studio theme.
+              Cutting Mat is the default Havoc proofing surface.
             </FieldDescription>
           </Field>
 
@@ -95,9 +95,9 @@ export function SettingsDialog({
             <div className="grid grid-cols-2 gap-y-1 text-[11px]">
               <span>Command Palette</span>
               <span className="text-right font-mono">Ctrl+P / Ctrl+Shift+P</span>
-              <span>Toggle Primary Side Bar</span>
+              <span>Toggle Explorer Panel</span>
               <span className="text-right font-mono">Ctrl+B</span>
-              <span>Toggle Bottom Panel</span>
+              <span>Toggle Proof Validator Panel</span>
               <span className="text-right font-mono">Ctrl+J</span>
               <span>Save Revision Snapshot</span>
               <span className="text-right font-mono">Ctrl+S</span>

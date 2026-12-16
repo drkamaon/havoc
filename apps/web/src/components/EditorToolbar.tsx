@@ -1,0 +1,522 @@
+import {
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuSeparator,
+  MenuTrigger,
+} from "@ui-sdk/react/menu"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@ui-sdk/react/select"
+import {
+  Toolbar,
+  ToolbarButton,
+  ToolbarGroup,
+  ToolbarSeparator,
+} from "@ui-sdk/react/toolbar"
+import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle"
+import {
+  BoldIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  ClipboardPasteIcon,
+  CodeIcon,
+  CopyIcon,
+  FilesIcon,
+  FolderOpenIcon,
+  ItalicIcon,
+  MoreHorizontalIcon,
+  Redo2Icon,
+  SaveIcon,
+  ShieldCheckIcon,
+  StrikethroughIcon,
+  Undo2Icon,
+  ZoomInIcon,
+  ZoomOutIcon,
+} from "lucide-react"
+import type {
+  BlockType,
+  InlineFormat,
+  RichFormatState,
+} from "../editor/LexicalObsidianEditor"
+import type { EditorMode } from "./types"
+
+const RICH_BLOCK_ITEMS: Array<{ value: BlockType; label: string }> = [
+  { value: "paragraph", label: "Paragraph" },
+  { value: "h1", label: "H1" },
+  { value: "h2", label: "H2" },
+  { value: "h3", label: "H3" },
+  { value: "quote", label: "Quote" },
+  { value: "code", label: "Code" },
+]
+
+const MODE_VALUE: Record<EditorMode, "split" | "rich" | "code"> = {
+  split: "split",
+  rich: "rich",
+  markdown: "code",
+}
+
+const MODE_FROM_VALUE: Record<"split" | "rich" | "code", EditorMode> = {
+  split: "split",
+  rich: "rich",
+  code: "markdown",
+}
+
+export interface EditorToolbarProps {
+  mode: EditorMode
+  onModeChange: (mode: EditorMode) => void
+  hasDoc: boolean
+  wordWrap: boolean
+  onToggleWordWrap: (wrap: boolean) => void
+  onAction: (action: string) => void
+  splitPages: Array<{ value: string; label: string }>
+  splitPageIndex: number
+  onSplitPageIndexChange: (index: number) => void
+  splitZoom: number
+  onSplitZoomChange: (zoom: number) => void
+  hasActiveBlock: boolean
+  activeBlockType: "bubble" | "free"
+  activeBlockSkip: boolean
+  prefixItems: Array<{ value: string; label: string }>
+  onSetBlockType: (type: "bubble" | "free") => void
+  onToggleBlockSkip: (skip: boolean) => void
+  onApplyPrefix: (prefix: string) => void
+  richFormat: RichFormatState
+  onRichFormat: (format: InlineFormat) => void
+  onRichBlockType: (type: string) => void
+  onRichInsert: (kind: "wikilink" | "embed" | "comment") => void
+}
+
+export function EditorToolbar({
+  mode,
+  onModeChange,
+  hasDoc,
+  wordWrap,
+  onToggleWordWrap,
+  onAction,
+  splitPages,
+  splitPageIndex,
+  onSplitPageIndexChange,
+  splitZoom,
+  onSplitZoomChange,
+  hasActiveBlock,
+  activeBlockType,
+  activeBlockSkip,
+  prefixItems,
+  onSetBlockType,
+  onToggleBlockSkip,
+  onApplyPrefix,
+  richFormat,
+  onRichFormat,
+  onRichBlockType,
+  onRichInsert,
+}: EditorToolbarProps) {
+  const pageTotal = splitPages.length
+
+  return (
+    <Toolbar
+      aria-label="Editor Toolbar"
+      className="havoc-toolbar flex shrink-0 items-center gap-1"
+    >
+      <ToolbarGroup
+        aria-label="File and Edit"
+        className="havoc-tb-wide flex items-center gap-1"
+      >
+        <ToolbarButton aria-label="Open File" onClick={() => onAction("quick-open")}>
+          <FolderOpenIcon className="size-3.5" aria-hidden="true" />
+        </ToolbarButton>
+        <ToolbarButton
+          aria-label="Save Snapshot"
+          disabled={!hasDoc}
+          onClick={() => onAction("save-snapshot")}
+        >
+          <SaveIcon className="size-3.5" aria-hidden="true" />
+        </ToolbarButton>
+
+        <Menu onAction={onAction}>
+          <ToolbarButton
+            render={<MenuTrigger />}
+            aria-label="Export Script"
+            disabled={!hasDoc}
+          >
+            Export
+          </ToolbarButton>
+          <MenuContent>
+            <MenuItem value="export-typer">TypeR Script (.txt)</MenuItem>
+            <MenuItem value="export-jsonl">Dataset (.jsonl)</MenuItem>
+            <MenuItem value="export-md">Obsidian Markdown (.md)</MenuItem>
+          </MenuContent>
+        </Menu>
+
+        <ToolbarSeparator />
+
+        <ToolbarButton
+          aria-label="Undo"
+          disabled={!hasDoc}
+          onClick={() => onAction("undo")}
+        >
+          <Undo2Icon className="size-3.5" aria-hidden="true" />
+        </ToolbarButton>
+        <ToolbarButton
+          aria-label="Redo"
+          disabled={!hasDoc}
+          onClick={() => onAction("redo")}
+        >
+          <Redo2Icon className="size-3.5" aria-hidden="true" />
+        </ToolbarButton>
+        <ToolbarButton
+          aria-label="Copy"
+          disabled={!hasDoc}
+          onClick={() => onAction("copy")}
+        >
+          <CopyIcon className="size-3.5" aria-hidden="true" />
+        </ToolbarButton>
+        <ToolbarButton
+          aria-label="Paste"
+          disabled={!hasDoc}
+          onClick={() => onAction("paste")}
+        >
+          <ClipboardPasteIcon className="size-3.5" aria-hidden="true" />
+        </ToolbarButton>
+      </ToolbarGroup>
+
+      <ToolbarSeparator className="havoc-tb-wide" />
+
+      <ToggleGroup
+        aria-label="Editor Mode"
+        value={[MODE_VALUE[mode]]}
+        deselectable={false}
+        onValueChange={(value) => {
+          const next = value[0]
+          if (next === "split" || next === "rich" || next === "code") {
+            onModeChange(MODE_FROM_VALUE[next])
+          }
+        }}
+        className="shrink-0"
+      >
+        <Toggle value="split">Split</Toggle>
+        <Toggle value="rich">Rich</Toggle>
+        <Toggle value="code">Code</Toggle>
+      </ToggleGroup>
+
+      {hasDoc ? <ToolbarSeparator className="havoc-tb-wide" /> : null}
+
+      {hasDoc && mode === "split" ? (
+        <ToolbarGroup
+          aria-label="Split Script Formatting"
+          className="havoc-tb-wide flex min-w-0 items-center gap-1"
+        >
+          <ToolbarButton
+            aria-label="Add Block"
+            disabled={!hasDoc}
+            onClick={() => onAction("add-block")}
+          >
+            Add Block
+          </ToolbarButton>
+
+          <ToggleGroup
+            aria-label="Active Block Region Type"
+            value={hasActiveBlock ? [activeBlockType] : []}
+            deselectable={false}
+            onValueChange={(value) => {
+              const next = value[0]
+              if (next === "bubble" || next === "free") onSetBlockType(next)
+            }}
+          >
+            <Toggle value="bubble" disabled={!hasActiveBlock}>
+              bubble
+            </Toggle>
+            <Toggle value="free" disabled={!hasActiveBlock}>
+              free
+            </Toggle>
+          </ToggleGroup>
+
+          <Toggle
+            aria-label="Toggle #skip"
+            pressed={activeBlockSkip}
+            disabled={!hasActiveBlock}
+            onPressedChange={onToggleBlockSkip}
+          >
+            #skip
+          </Toggle>
+
+          {prefixItems.length > 0 ? (
+            <Select
+              items={prefixItems}
+              value={null}
+              onValueChange={(value) => {
+                if (typeof value === "string") onApplyPrefix(value)
+              }}
+            >
+              <ToolbarButton
+                render={<SelectTrigger />}
+                aria-label="TypeR Prefix"
+                disabled={!hasActiveBlock}
+              >
+                <SelectValue placeholder="TypeR prefix" />
+              </ToolbarButton>
+              <SelectContent>
+                {prefixItems.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : null}
+
+          <ToolbarButton
+            aria-label="Insert TN Note"
+            disabled={!hasDoc}
+            onClick={() => onAction("insert-tn")}
+          >
+            %% TN %%
+          </ToolbarButton>
+        </ToolbarGroup>
+      ) : null}
+
+      {hasDoc && mode === "rich" ? (
+        <ToolbarGroup
+          aria-label="Rich Text Formatting"
+          className="havoc-tb-wide flex min-w-0 items-center gap-1"
+        >
+          <Select
+            items={RICH_BLOCK_ITEMS}
+            value={richFormat.blockType}
+            onValueChange={(value) => {
+              if (typeof value === "string") onRichBlockType(value)
+            }}
+          >
+            <ToolbarButton render={<SelectTrigger />} aria-label="Block Format">
+              <SelectValue />
+            </ToolbarButton>
+            <SelectContent>
+              {RICH_BLOCK_ITEMS.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Toggle
+            aria-label="Bold"
+            pressed={richFormat.bold}
+            onPressedChange={() => onRichFormat("bold")}
+          >
+            <BoldIcon className="size-3.5" aria-hidden="true" />
+          </Toggle>
+          <Toggle
+            aria-label="Italic"
+            pressed={richFormat.italic}
+            onPressedChange={() => onRichFormat("italic")}
+          >
+            <ItalicIcon className="size-3.5" aria-hidden="true" />
+          </Toggle>
+          <Toggle
+            aria-label="Strikethrough"
+            pressed={richFormat.strikethrough}
+            onPressedChange={() => onRichFormat("strikethrough")}
+          >
+            <StrikethroughIcon className="size-3.5" aria-hidden="true" />
+          </Toggle>
+          <Toggle
+            aria-label="Inline Code"
+            pressed={richFormat.code}
+            onPressedChange={() => onRichFormat("code")}
+          >
+            <CodeIcon className="size-3.5" aria-hidden="true" />
+          </Toggle>
+
+          <ToolbarSeparator />
+
+          <ToolbarButton
+            aria-label="Insert Wikilink"
+            onClick={() => onRichInsert("wikilink")}
+          >
+            [[Link]]
+          </ToolbarButton>
+          <ToolbarButton
+            aria-label="Insert Image Embed"
+            onClick={() => onRichInsert("embed")}
+          >
+            ![[Embed]]
+          </ToolbarButton>
+          <ToolbarButton
+            aria-label="Insert Obsidian Comment"
+            onClick={() => onRichInsert("comment")}
+          >
+            %% Note %%
+          </ToolbarButton>
+        </ToolbarGroup>
+      ) : null}
+
+      {hasDoc && mode === "markdown" ? (
+        <ToolbarGroup
+          aria-label="Markdown Formatting"
+          className="havoc-tb-wide flex min-w-0 items-center gap-1"
+        >
+          <Toggle
+            aria-label="Word Wrap"
+            pressed={wordWrap}
+            onPressedChange={onToggleWordWrap}
+          >
+            Word Wrap
+          </Toggle>
+          <ToolbarButton
+            aria-label="Insert Page"
+            disabled={!hasDoc}
+            onClick={() => onAction("add-page")}
+          >
+            Page
+          </ToolbarButton>
+          <ToolbarButton
+            aria-label="Insert Block"
+            disabled={!hasDoc}
+            onClick={() => onAction("add-block")}
+          >
+            Block
+          </ToolbarButton>
+          <ToolbarButton
+            aria-label="Insert TN Note"
+            disabled={!hasDoc}
+            onClick={() => onAction("insert-tn")}
+          >
+            %% TN %%
+          </ToolbarButton>
+        </ToolbarGroup>
+      ) : null}
+
+      {mode === "split" && hasDoc ? (
+        <ToolbarGroup
+          aria-label="Page Navigation"
+          className="havoc-tb-wide ms-auto flex shrink-0 items-center gap-1"
+        >
+          <ToolbarButton
+            aria-label="Previous Page"
+            disabled={splitPageIndex <= 0}
+            onClick={() => onSplitPageIndexChange(splitPageIndex - 1)}
+          >
+            <ChevronLeftIcon className="size-3.5" aria-hidden="true" />
+          </ToolbarButton>
+
+          <Select
+            items={splitPages}
+            value={pageTotal > 0 ? String(splitPageIndex) : null}
+            onValueChange={(value) => {
+              if (typeof value === "string") {
+                onSplitPageIndexChange(Number.parseInt(value, 10))
+              }
+            }}
+          >
+            <ToolbarButton
+              render={<SelectTrigger />}
+              aria-label="Active Script Page"
+              disabled={pageTotal === 0}
+            >
+              <SelectValue placeholder="No pages" />
+            </ToolbarButton>
+            <SelectContent>
+              {splitPages.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <ToolbarButton
+            aria-label="Next Page"
+            disabled={splitPageIndex >= pageTotal - 1}
+            onClick={() => onSplitPageIndexChange(splitPageIndex + 1)}
+          >
+            <ChevronRightIcon className="size-3.5" aria-hidden="true" />
+          </ToolbarButton>
+
+          <ToolbarSeparator />
+
+          <ToolbarButton
+            aria-label="Zoom Out"
+            onClick={() => onSplitZoomChange(Math.max(40, splitZoom - 15))}
+          >
+            <ZoomOutIcon className="size-3.5" aria-hidden="true" />
+          </ToolbarButton>
+          <ToolbarButton
+            aria-label="Reset Zoom"
+            className="tabular-nums"
+            onClick={() => onSplitZoomChange(100)}
+          >
+            {splitZoom}%
+          </ToolbarButton>
+          <ToolbarButton
+            aria-label="Zoom In"
+            onClick={() => onSplitZoomChange(Math.min(220, splitZoom + 15))}
+          >
+            <ZoomInIcon className="size-3.5" aria-hidden="true" />
+          </ToolbarButton>
+        </ToolbarGroup>
+      ) : null}
+
+      <ToolbarGroup
+        aria-label="Overflow"
+        className="havoc-tb-overflow ms-auto flex shrink-0 items-center gap-1"
+      >
+        <ToolbarButton
+          aria-label="Toggle Vault Drawer"
+          data-panel-toggle=""
+          onClick={() => onAction("panel:explorer")}
+        >
+          <FilesIcon className="size-3.5" aria-hidden="true" />
+        </ToolbarButton>
+        <ToolbarButton
+          aria-label="Toggle Proof Drawer"
+          data-panel-toggle=""
+          onClick={() => onAction("panel:validator")}
+        >
+          <ShieldCheckIcon className="size-3.5" aria-hidden="true" />
+        </ToolbarButton>
+        <Menu onAction={onAction}>
+          <ToolbarButton render={<MenuTrigger />} aria-label="Overflow Actions">
+            <MoreHorizontalIcon className="size-4" aria-hidden="true" />
+          </ToolbarButton>
+          <MenuContent align="end">
+            <MenuItem value="quick-open">Open File…</MenuItem>
+            <MenuItem value="save-snapshot">Save Snapshot…</MenuItem>
+            <MenuSeparator />
+            <MenuItem value="undo">Undo</MenuItem>
+            <MenuItem value="redo">Redo</MenuItem>
+            <MenuItem value="copy">Copy</MenuItem>
+            <MenuItem value="paste">Paste</MenuItem>
+            <MenuSeparator />
+            <MenuItem value="prev-page" disabled={splitPageIndex <= 0}>
+              Previous Page
+            </MenuItem>
+            <MenuItem
+              value="next-page"
+              disabled={splitPageIndex >= pageTotal - 1}
+            >
+              Next Page
+            </MenuItem>
+            <MenuItem value="add-page">Add Page</MenuItem>
+            <MenuItem value="add-block">Add Block</MenuItem>
+            <MenuItem value="insert-tn">Insert TN %% Note</MenuItem>
+            <MenuSeparator />
+            <MenuItem value="zoom-out">Zoom Out</MenuItem>
+            <MenuItem value="zoom-reset">Reset Zoom</MenuItem>
+            <MenuItem value="zoom-in">Zoom In</MenuItem>
+            <MenuSeparator />
+            <MenuItem value="export-typer">Export TypeR Script…</MenuItem>
+            <MenuSeparator />
+            <MenuItem value="panel:explorer">Vault Explorer</MenuItem>
+            <MenuItem value="panel:validator">Proof Validator</MenuItem>
+            <MenuItem value="open-settings">Settings…</MenuItem>
+          </MenuContent>
+        </Menu>
+      </ToolbarGroup>
+    </Toolbar>
+  )
+}

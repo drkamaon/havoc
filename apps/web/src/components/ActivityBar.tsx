@@ -14,15 +14,31 @@ import { Toggle } from "@ui-sdk/react/toggle"
 import { Toolbar } from "@ui-sdk/react/toolbar"
 import {
   BlocksIcon,
+  DatabaseIcon,
   FilesIcon,
   GitBranchIcon,
+  ListTreeIcon,
   SearchIcon,
   SettingsIcon,
   ShieldCheckIcon,
   TypeIcon,
+  UsersIcon,
 } from "lucide-react"
 import type { CollabPeer, SyncStatus } from "../lib/collab"
-import type { ActivityView } from "./types"
+import { PANEL_META } from "../lib/panelLayout"
+import type { PanelId, PanelSide } from "./types"
+
+const PANEL_ICONS: Record<PanelId, typeof FilesIcon> = {
+  explorer: FilesIcon,
+  search: SearchIcon,
+  scm: GitBranchIcon,
+  extensions: BlocksIcon,
+  validator: ShieldCheckIcon,
+  typer: TypeIcon,
+  outline: ListTreeIcon,
+  collab: UsersIcon,
+  dataset: DatabaseIcon,
+}
 
 function initials(name: string): string {
   return (
@@ -35,54 +51,50 @@ function initials(name: string): string {
   )
 }
 
-const ACTIVITY_ITEMS: Array<{
-  id: ActivityView
-  label: string
-  icon: typeof FilesIcon
-}> = [
-  { id: "explorer", label: "Activity: Explorer", icon: FilesIcon },
-  { id: "search", label: "Activity: Search", icon: SearchIcon },
-  { id: "scm", label: "Activity: Version Control", icon: GitBranchIcon },
-  { id: "typer", label: "Activity: TypeR Studio", icon: TypeIcon },
-  { id: "extensions", label: "Activity: Extensions", icon: BlocksIcon },
-  { id: "validator", label: "Activity: Validator", icon: ShieldCheckIcon },
-]
-
-export function ActivityBar({
-  activeView,
-  sidebarOpen,
+export function PanelRail({
+  side,
+  order,
+  activeId,
   issueCount,
   revisionCount,
   userName,
   peers,
   syncStatus,
-  onSelectActivity,
+  onTogglePanel,
   onChangeUserName,
   onOpenSettings,
 }: {
-  activeView: ActivityView
-  sidebarOpen: boolean
+  side: PanelSide
+  order: PanelId[]
+  activeId: PanelId | null
   issueCount: number
   revisionCount: number
   userName: string
   peers: CollabPeer[]
   syncStatus: SyncStatus
-  onSelectActivity: (view: ActivityView) => void
+  onTogglePanel: (id: PanelId) => void
   onChangeUserName: (name: string) => void
   onOpenSettings: () => void
 }) {
+  const railLabel = side === "left" ? "Left Panel Rail" : "Right Panel Rail"
+
   return (
     <aside
-      aria-label="Workbench Activity"
-      className="flex w-12 shrink-0 flex-col items-stretch justify-between border-r border-[var(--ui-border)] bg-[var(--vsc-activitybar-bg)] py-1 select-none"
+      aria-label={railLabel}
+      data-side={side}
+      className={`havoc-rail flex shrink-0 flex-col justify-between py-1 select-none ${
+        side === "left"
+          ? "border-e border-[var(--havoc-hairline)]"
+          : "border-s border-[var(--havoc-hairline)]"
+      }`}
     >
       <Toolbar
-        aria-label="Activity Bar"
+        aria-label={side === "left" ? "Left Rail Actions" : "Right Rail Actions"}
         orientation="vertical"
-        className="flex flex-col items-center gap-0.5 rounded-none border-0 bg-transparent p-0"
+        className="flex flex-col items-center gap-0.5"
       >
-        {ACTIVITY_ITEMS.map(({ id, label, icon: Icon }) => {
-          const isPressed = sidebarOpen && activeView === id
+        {order.map((id) => {
+          const Icon = PANEL_ICONS[id]
           const badge =
             id === "validator" && issueCount > 0
               ? issueCount
@@ -92,57 +104,53 @@ export function ActivityBar({
           return (
             <Toggle
               key={id}
-              aria-label={label}
-              pressed={isPressed}
-              onPressedChange={() => onSelectActivity(id)}
-              className="vsc-activity-btn"
+              aria-label={`Panel: ${PANEL_META[id].title}`}
+              pressed={activeId === id}
+              data-panel-toggle=""
+              onPressedChange={() => onTogglePanel(id)}
+              className="havoc-rail-btn"
             >
-              <Icon className="size-5" strokeWidth={1.6} aria-hidden="true" />
+              <Icon className="size-4.5" strokeWidth={1.6} aria-hidden="true" />
               {badge > 0 ? (
-                <span className="absolute right-1.5 bottom-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--ui-primary)] px-1 font-mono text-[10px] font-bold text-[var(--ui-primary-foreground)]">
-                  {badge}
-                </span>
+                <span className="havoc-rail-badge tabular-nums">{badge}</span>
               ) : null}
             </Toggle>
           )
         })}
       </Toolbar>
 
-      <div className="flex flex-col items-center gap-1 pb-1">
-        <Popover>
-          <PopoverTrigger
-            aria-label="Collaborator Account"
-            className="vsc-activity-btn"
-          >
-            <Avatar
-              role="img"
-              aria-label={`Account ${userName}`}
-              className="flex size-6 items-center justify-center rounded-full border border-[var(--ui-border)] bg-[var(--vsc-selection-bg)] text-[11px] font-semibold text-[var(--ui-foreground)]"
+      {side === "left" ? (
+        <div className="flex flex-col items-center gap-1 pb-1">
+          <Popover>
+            <PopoverTrigger
+              aria-label="Collaborator Account"
+              className="havoc-rail-btn"
             >
-              <AvatarFallback aria-hidden="true">
-                {initials(userName)}
-              </AvatarFallback>
-            </Avatar>
-          </PopoverTrigger>
-          <PopoverContent side="right" align="end" sideOffset={8} className="w-72 p-3">
-            <PopoverTitle>Collaborator Account</PopoverTitle>
-            <PopoverDescription>
-              Sync: {syncStatus} · {peers.length} active peer(s)
-            </PopoverDescription>
-            <div className="mt-2.5 flex flex-col gap-2">
-              <Field>
-                <FieldLabel>Author Display Name</FieldLabel>
-                <Input
-                  value={userName}
-                  onValueChange={(val) => onChangeUserName(val || "Translator")}
-                />
-              </Field>
-              {peers.length > 0 ? (
-                <div className="rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] p-2">
-                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
-                    Active Collaborators
-                  </div>
-                  <ul className="space-y-1 text-xs">
+              <Avatar
+                role="img"
+                aria-label={`Account ${userName}`}
+                className="flex size-6 items-center justify-center rounded-full border border-[var(--ui-border)] bg-[var(--ui-secondary)] text-[11px] font-semibold text-[var(--ui-foreground)]"
+              >
+                <AvatarFallback aria-hidden="true">
+                  {initials(userName)}
+                </AvatarFallback>
+              </Avatar>
+            </PopoverTrigger>
+            <PopoverContent side="right" align="end" sideOffset={8} className="w-72 p-3">
+              <PopoverTitle>Collaborator Account</PopoverTitle>
+              <PopoverDescription>
+                Sync: {syncStatus} · {peers.length} active peer(s)
+              </PopoverDescription>
+              <div className="mt-2.5 flex flex-col gap-2">
+                <Field>
+                  <FieldLabel>Author Display Name</FieldLabel>
+                  <Input
+                    value={userName}
+                    onValueChange={(val) => onChangeUserName(val || "Translator")}
+                  />
+                </Field>
+                {peers.length > 0 ? (
+                  <ul className="space-y-1 rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 text-xs">
                     {peers.map((peer) => (
                       <li key={peer.clientId} className="flex items-center gap-2">
                         <span
@@ -154,31 +162,28 @@ export function ActivityBar({
                           {peer.name}
                           {peer.isLocal ? " (you)" : ""}
                         </span>
-                        {peer.activeBlockId ? (
-                          <span className="ms-auto font-mono text-[10px] text-[var(--ui-muted-foreground)]">
-                            {peer.activeBlockId}
-                          </span>
-                        ) : null}
                       </li>
                     ))}
                   </ul>
-                </div>
-              ) : null}
-            </div>
-            <div className="mt-3 flex justify-end">
-              <PopoverClose data-variant="solid">Close Account</PopoverClose>
-            </div>
-          </PopoverContent>
-        </Popover>
+                ) : null}
+              </div>
+              <div className="mt-3 flex justify-end">
+                <PopoverClose data-variant="solid">Close Account</PopoverClose>
+              </div>
+            </PopoverContent>
+          </Popover>
 
-        <Button
-          aria-label="Open Settings"
-          onClick={onOpenSettings}
-          className="vsc-activity-btn"
-        >
-          <SettingsIcon className="size-5" strokeWidth={1.6} aria-hidden="true" />
-        </Button>
-      </div>
+          <Button
+            aria-label="Open Settings"
+            onClick={onOpenSettings}
+            className="havoc-rail-btn"
+          >
+            <SettingsIcon className="size-4.5" strokeWidth={1.6} aria-hidden="true" />
+          </Button>
+        </div>
+      ) : (
+        <span aria-hidden="true" className="h-1" />
+      )}
     </aside>
   )
 }

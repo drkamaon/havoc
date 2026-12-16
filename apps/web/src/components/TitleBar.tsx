@@ -1,8 +1,12 @@
 import { Button } from "@ui-sdk/react/button"
 import {
   Menu,
+  MenuCheckboxItem,
   MenuContent,
   MenuItem,
+  MenuItemIndicator,
+  MenuRadioGroup,
+  MenuRadioItem,
   MenuSeparator,
   MenuSub,
   MenuSubContent,
@@ -10,222 +14,439 @@ import {
   MenuTrigger,
 } from "@ui-sdk/react/menu"
 import { Menubar } from "@ui-sdk/react/menubar"
-import { Toggle } from "@ui-sdk/react/toggle"
 import {
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@ui-sdk/react/popover"
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  BellIcon,
+  CheckIcon,
   ChevronRightIcon,
-  PanelBottomIcon,
-  PanelLeftIcon,
-  PanelRightIcon,
+  MenuIcon,
   SearchIcon,
-  Settings2Icon,
 } from "lucide-react"
-import type { WorkbenchTheme } from "./types"
+import * as React from "react"
+import type { CollabPeer, SyncStatus } from "../lib/collab"
+import { PANEL_IDS, PANEL_META } from "../lib/panelLayout"
+import type {
+  EditorMode,
+  NotificationEntry,
+  PanelId,
+  PanelLayoutState,
+  WorkbenchTheme,
+} from "./types"
+
+function breadcrumb(docPath: string | null): string {
+  if (!docPath) return "vault"
+  const parts = docPath.split("/").filter(Boolean)
+  if (parts.length <= 2) return parts.join("/")
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+}
+
+const THEME_ITEMS: Array<{ value: WorkbenchTheme; label: string }> = [
+  { value: "cutting-mat", label: "Cutting Mat" },
+  { value: "dark", label: "Studio Dark" },
+  { value: "light", label: "Drafting Paper" },
+]
 
 export function TitleBar({
   theme,
-  primarySidebarOpen,
-  bottomPanelOpen,
-  secondarySidebarOpen,
-  onOpenCommandPalette,
-  onTogglePrimarySidebar,
-  onToggleBottomPanel,
-  onToggleSecondarySidebar,
-  onOpenSettings,
+  activeDocPath,
+  mode,
+  cursorLine,
+  cursorCol,
+  pageIndex,
+  pageCount,
+  activeBlockId,
+  issueCount,
+  syncStatus,
+  peers,
+  notifications,
+  canGoBack,
+  canGoForward,
+  panelLayout,
   onMenuAction,
+  onGoBack,
+  onGoForward,
+  onOpenQuickOpen,
+  onClearNotifications,
 }: {
   theme: WorkbenchTheme
-  primarySidebarOpen: boolean
-  bottomPanelOpen: boolean
-  secondarySidebarOpen: boolean
-  onOpenCommandPalette: (initialQuery?: string) => void
-  onTogglePrimarySidebar: () => void
-  onToggleBottomPanel: () => void
-  onToggleSecondarySidebar: () => void
-  onOpenSettings: () => void
+  activeDocPath: string | null
+  mode: EditorMode
+  cursorLine: number
+  cursorCol: number
+  pageIndex: number
+  pageCount: number
+  activeBlockId: string | null
+  issueCount: number
+  syncStatus: SyncStatus
+  peers: CollabPeer[]
+  notifications: NotificationEntry[]
+  canGoBack: boolean
+  canGoForward: boolean
+  panelLayout: PanelLayoutState
   onMenuAction: (action: string) => void
+  onGoBack: () => void
+  onGoForward: () => void
+  onOpenQuickOpen: () => void
+  onClearNotifications: () => void
 }) {
+  const syncLabel =
+    syncStatus === "synced"
+      ? `Synced (${peers.length})`
+      : syncStatus === "connected"
+        ? "Connected"
+        : syncStatus === "connecting"
+          ? "Connecting…"
+          : "Local"
+
+  const readout = !activeDocPath
+    ? null
+    : mode === "split"
+      ? `PG ${String(pageIndex + 1).padStart(2, "0")}/${String(
+          Math.max(1, pageCount)
+        ).padStart(2, "0")}${activeBlockId ? ` · ${activeBlockId}` : ""}`
+      : `Ln ${cursorLine}, Col ${cursorCol}`
+
+  const fileMenu = (
+    <>
+      <MenuItem value="new-script" shortcut="mod+alt+n">
+        New Comic Script
+      </MenuItem>
+      <MenuItem value="quick-open" shortcut="mod+p">
+        Quick Open File
+      </MenuItem>
+      <MenuItem value="open-workspace">Open Folder / Workspace…</MenuItem>
+      <MenuSeparator />
+      <MenuItem value="save-snapshot" shortcut="mod+s" disabled={!activeDocPath}>
+        Save Revision Snapshot
+      </MenuItem>
+      <MenuItem value="delete-active-doc" disabled={!activeDocPath}>
+        Delete Active Document
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="import-legacy">Import Legacy Script…</MenuItem>
+      <MenuItem value="open-settings" shortcut="mod+,">
+        Open Settings
+      </MenuItem>
+    </>
+  )
+
+  const editMenu = (
+    <>
+      <MenuItem value="undo" shortcut="mod+z" disabled={!activeDocPath}>
+        Undo
+      </MenuItem>
+      <MenuItem value="redo" shortcut="mod+shift+z" disabled={!activeDocPath}>
+        Redo
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="copy" disabled={!activeDocPath}>
+        Copy
+      </MenuItem>
+      <MenuItem value="paste" disabled={!activeDocPath}>
+        Paste
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="search-vault" shortcut="mod+shift+f">
+        Find in Vault
+      </MenuItem>
+    </>
+  )
+
+  const scriptMenu = (
+    <>
+      <MenuRadioGroup
+        value={mode}
+        onValueChange={(value) => {
+          if (typeof value === "string") onMenuAction(`mode:${value}`)
+        }}
+      >
+        <MenuRadioItem value="split">Mode: Split</MenuRadioItem>
+        <MenuRadioItem value="rich">Mode: Rich</MenuRadioItem>
+        <MenuRadioItem value="markdown">Mode: Code</MenuRadioItem>
+      </MenuRadioGroup>
+      <MenuSeparator />
+      <MenuItem value="add-page" disabled={!activeDocPath}>
+        Add Page
+      </MenuItem>
+      <MenuItem value="add-block" disabled={!activeDocPath}>
+        Add Block
+      </MenuItem>
+      <MenuItem value="toggle-skip" disabled={!activeBlockId}>
+        Toggle #skip on Active Block
+      </MenuItem>
+      <MenuItem value="insert-tn" disabled={!activeDocPath}>
+        Insert TN %% Note
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="run-validate">Run Proof Validator</MenuItem>
+    </>
+  )
+
+  const panelsMenu = (
+    <>
+      {PANEL_IDS.map((id: PanelId) => {
+        const open =
+          panelLayout.left.activeId === id || panelLayout.right.activeId === id
+        return (
+          <MenuCheckboxItem
+            key={id}
+            value={id}
+            checked={open}
+            onCheckedChange={() => onMenuAction(`panel:${id}`)}
+          >
+            {PANEL_META[id].title}
+            <MenuItemIndicator>
+              <CheckIcon className="size-3.5" aria-hidden="true" />
+            </MenuItemIndicator>
+          </MenuCheckboxItem>
+        )
+      })}
+      <MenuSeparator />
+      <MenuItem value="panels-reset">Reset Panel Layout</MenuItem>
+    </>
+  )
+
+  const viewMenu = (
+    <>
+      <MenuItem value="command-palette" shortcut="mod+shift+p">
+        Command Palette
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="prev-tab" disabled={!activeDocPath}>
+        Previous Tab
+      </MenuItem>
+      <MenuItem value="next-tab" disabled={!activeDocPath}>
+        Next Tab
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="zoom-out">Zoom Out</MenuItem>
+      <MenuItem value="zoom-reset">Reset Zoom</MenuItem>
+      <MenuItem value="zoom-in">Zoom In</MenuItem>
+      <MenuSeparator />
+      <MenuRadioGroup
+        value={theme}
+        onValueChange={(value) => {
+          if (typeof value === "string") onMenuAction(`theme:${value}`)
+        }}
+      >
+        {THEME_ITEMS.map((item) => (
+          <MenuRadioItem key={item.value} value={item.value}>
+            {item.label}
+          </MenuRadioItem>
+        ))}
+      </MenuRadioGroup>
+    </>
+  )
+
+  const exportMenu = (
+    <>
+      <MenuItem value="export-typer" disabled={!activeDocPath}>
+        Export TypeR Script…
+      </MenuItem>
+      <MenuItem value="export-jsonl" disabled={!activeDocPath}>
+        Export Dataset JSON/CSV…
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="import-legacy">Open Legacy Importer</MenuItem>
+    </>
+  )
+
+  const menus: Array<{ name: string; content: React.ReactNode }> = [
+    { name: "File", content: fileMenu },
+    { name: "Edit", content: editMenu },
+    { name: "Script", content: scriptMenu },
+    { name: "Panels", content: panelsMenu },
+    { name: "View", content: viewMenu },
+    { name: "Export", content: exportMenu },
+  ]
 
   return (
-    <header className="vsc-titlebar flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--vsc-titlebar-bg)] px-2 select-none">
-      <div className="flex min-w-0 items-center gap-1.5">
-        <div
-          aria-hidden="true"
-          className="flex size-6 shrink-0 items-center justify-center rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] font-mono text-xs font-bold text-[var(--ui-primary)]"
-          title="Havoc Studio"
+    <header className="havoc-menubar flex shrink-0 items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] px-2 select-none">
+      <div className="flex min-w-0 items-center gap-2">
+        <span className="flex shrink-0 items-center gap-1.5">
+          <span className="text-[11px] font-semibold tracking-[0.06em] text-[var(--ui-foreground)]">
+            HAVOC
+          </span>
+          <span
+            aria-hidden="true"
+            className="size-1.5 rounded-full bg-[var(--ui-primary)]"
+          />
+        </span>
+
+        <Menubar
+          aria-label="Application Menu"
+          className="havoc-menubar-wide flex items-center"
         >
-          H
+          {menus.map((menu) => (
+            <Menu key={menu.name} onAction={onMenuAction}>
+              <MenuTrigger>{menu.name}</MenuTrigger>
+              <MenuContent>{menu.content}</MenuContent>
+            </Menu>
+          ))}
+        </Menubar>
+
+        <div className="havoc-menubar-compact">
+          <Menu onAction={onMenuAction}>
+            <MenuTrigger aria-label="Application Menus" className="havoc-icon-btn">
+              <MenuIcon className="size-3.5" aria-hidden="true" />
+            </MenuTrigger>
+            <MenuContent align="start">
+              {menus.map((menu) => (
+                <MenuSub key={menu.name}>
+                  <MenuSubTrigger>
+                    {menu.name}
+                    <ChevronRightIcon className="ms-auto size-3.5" aria-hidden="true" />
+                  </MenuSubTrigger>
+                  <MenuSubContent>{menu.content}</MenuSubContent>
+                </MenuSub>
+              ))}
+            </MenuContent>
+          </Menu>
         </div>
 
-        <Menubar aria-label="Application Menu" className="hidden items-center sm:flex">
-          <Menu onAction={onMenuAction}>
-            <MenuTrigger>File</MenuTrigger>
-            <MenuContent>
-              <MenuItem value="new-script" shortcut="mod+alt+n">
-                New Comic Script…
-              </MenuItem>
-              <MenuItem value="new-note">New Obsidian Note…</MenuItem>
-              <MenuItem value="new-untitled" shortcut="mod+n">
-                New Untitled Tab
-              </MenuItem>
-              <MenuSeparator />
-              <MenuItem value="save-snapshot" shortcut="mod+s">
-                Save Snapshot…
-              </MenuItem>
-              <MenuItem value="import-legacy">Import Legacy Script…</MenuItem>
-              <MenuSeparator />
-              <MenuSub>
-                <MenuSubTrigger>
-                  Export
-                  <ChevronRightIcon aria-hidden="true" />
-                </MenuSubTrigger>
-                <MenuSubContent>
-                  <MenuItem value="export-md">Obsidian Markdown (.md)</MenuItem>
-                  <MenuItem value="export-typer">TypeR Script (.txt)</MenuItem>
-                  <MenuItem value="export-jsonl">Dataset (.jsonl)</MenuItem>
-                </MenuSubContent>
-              </MenuSub>
-              <MenuSeparator />
-              <MenuItem value="close-tab" shortcut="mod+w">
-                Close Editor
-              </MenuItem>
-            </MenuContent>
-          </Menu>
-
-          <Menu onAction={onMenuAction}>
-            <MenuTrigger>Edit</MenuTrigger>
-            <MenuContent>
-              <MenuItem value="search-vault" shortcut="mod+shift+f">
-                Find in Vault
-              </MenuItem>
-              <MenuSeparator />
-              <MenuItem value="insert-tn">Insert Translator Note (%%)</MenuItem>
-              <MenuItem value="add-block">Add Script Block</MenuItem>
-              <MenuItem value="add-page">Add Script Page</MenuItem>
-            </MenuContent>
-          </Menu>
-
-          <Menu onAction={onMenuAction}>
-            <MenuTrigger>Selection</MenuTrigger>
-            <MenuContent>
-              <MenuItem value="mode-split">Switch to Split Script</MenuItem>
-              <MenuItem value="mode-rich">Switch to Rich Text</MenuItem>
-              <MenuItem value="mode-markdown">Switch to Markdown</MenuItem>
-            </MenuContent>
-          </Menu>
-
-          <Menu onAction={onMenuAction}>
-            <MenuTrigger>View</MenuTrigger>
-            <MenuContent>
-              <MenuItem value="command-palette" shortcut="mod+shift+p">
-                Command Palette…
-              </MenuItem>
-              <MenuSeparator />
-              <MenuItem value="view-explorer">Explorer</MenuItem>
-              <MenuItem value="view-search">Search</MenuItem>
-              <MenuItem value="view-scm">Version Control</MenuItem>
-              <MenuItem value="view-typer">TypeR Studio</MenuItem>
-              <MenuItem value="view-extensions">Extensions</MenuItem>
-              <MenuItem value="view-validator">Validator</MenuItem>
-              <MenuSeparator />
-              <MenuItem value="toggle-primary-sidebar" shortcut="mod+b">
-                Toggle Primary Side Bar
-              </MenuItem>
-              <MenuItem value="toggle-bottom-panel" shortcut="mod+j">
-                Toggle Bottom Panel
-              </MenuItem>
-              <MenuItem value="toggle-secondary-sidebar">
-                Toggle Secondary Side Bar
-              </MenuItem>
-              <MenuSeparator />
-              <MenuSub>
-                <MenuSubTrigger>
-                  Color Theme ({theme})
-                  <ChevronRightIcon aria-hidden="true" />
-                </MenuSubTrigger>
-                <MenuSubContent>
-                  <MenuItem value="theme-espresso">Warm Espresso</MenuItem>
-                  <MenuItem value="theme-dark">Dark Modern</MenuItem>
-                  <MenuItem value="theme-light">Light Modern</MenuItem>
-                </MenuSubContent>
-              </MenuSub>
-            </MenuContent>
-          </Menu>
-
-          <Menu onAction={onMenuAction}>
-            <MenuTrigger>Go</MenuTrigger>
-            <MenuContent>
-              <MenuItem value="quick-open" shortcut="mod+p">
-                Go to File…
-              </MenuItem>
-              <MenuItem value="go-back">Back</MenuItem>
-              <MenuItem value="go-forward">Forward</MenuItem>
-            </MenuContent>
-          </Menu>
-
-          <Menu onAction={onMenuAction}>
-            <MenuTrigger>Run</MenuTrigger>
-            <MenuContent>
-              <MenuItem value="run-validate">Validate Script Format</MenuItem>
-              <MenuItem value="export-typer">Export to TypeR (.txt)</MenuItem>
-              <MenuItem value="export-jsonl">Export Dataset (.jsonl)</MenuItem>
-            </MenuContent>
-          </Menu>
-
-          <Menu onAction={onMenuAction}>
-            <MenuTrigger>Help</MenuTrigger>
-            <MenuContent>
-              <MenuItem value="open-welcome">Welcome View</MenuItem>
-              <MenuItem value="open-settings">Settings</MenuItem>
-            </MenuContent>
-          </Menu>
-        </Menubar>
-      </div>
-
-      <div className="flex min-w-0 flex-1 items-center justify-center gap-1">
         <Button
           aria-label="Open Command Palette"
-          onClick={() => onOpenCommandPalette("")}
-          className="flex h-6 w-full max-w-md items-center justify-center gap-2 rounded border border-[var(--ui-border)] bg-[var(--vsc-search-bg)] px-2.5 text-xs text-[var(--ui-muted-foreground)] hover:border-[var(--ui-input)] hover:text-[var(--ui-foreground)]"
+          className="havoc-icon-btn"
+          onClick={onOpenQuickOpen}
         >
-          <span className="flex min-w-0 items-center gap-1.5">
-            <SearchIcon className="size-3 shrink-0" aria-hidden="true" />
-            <span className="truncate">havoc</span>
-          </span>
+          <SearchIcon className="size-3.5" aria-hidden="true" />
         </Button>
       </div>
 
-      <div className="flex shrink-0 items-center gap-0.5">
-        <Toggle
-          aria-label="Toggle Primary Side Bar"
-          className="vsc-icon-btn"
-          pressed={primarySidebarOpen}
-          onPressedChange={onTogglePrimarySidebar}
-        >
-          <PanelLeftIcon className="size-3.5" aria-hidden="true" />
-        </Toggle>
-        <Toggle
-          aria-label="Toggle Bottom Panel"
-          className="vsc-icon-btn"
-          pressed={bottomPanelOpen}
-          onPressedChange={onToggleBottomPanel}
-        >
-          <PanelBottomIcon className="size-3.5" aria-hidden="true" />
-        </Toggle>
-        <Toggle
-          aria-label="Toggle Secondary Side Bar"
-          className="vsc-icon-btn"
-          pressed={secondarySidebarOpen}
-          onPressedChange={onToggleSecondarySidebar}
-        >
-          <PanelRightIcon className="size-3.5" aria-hidden="true" />
-        </Toggle>
+      <div
+        aria-label="Proof Stamps"
+        className="flex shrink-0 items-center gap-1"
+      >
         <Button
-          aria-label="Open Layout Settings"
-          className="vsc-icon-btn"
-          onClick={onOpenSettings}
+          aria-label="Go Back"
+          className="havoc-icon-btn"
+          disabled={!canGoBack}
+          onClick={onGoBack}
         >
-          <Settings2Icon className="size-3.5" aria-hidden="true" />
+          <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
         </Button>
+        <Button
+          aria-label="Go Forward"
+          className="havoc-icon-btn"
+          disabled={!canGoForward}
+          onClick={onGoForward}
+        >
+          <ArrowRightIcon className="size-3.5" aria-hidden="true" />
+        </Button>
+        <Button
+          aria-label="Quick Open Active Path"
+          className="havoc-stamp havoc-stamp-path min-w-0"
+          title={activeDocPath ?? "No active document"}
+          onClick={onOpenQuickOpen}
+        >
+          <span className="max-w-[26ch] truncate font-mono text-[11px]">
+            {breadcrumb(activeDocPath)}
+          </span>
+        </Button>
+        {readout ? (
+          <span
+            aria-label="Cursor Readout"
+            className="havoc-stamp havoc-stamp-readout tabular-nums"
+          >
+            {readout}
+          </span>
+        ) : null}
+        <Button
+          aria-label="Proof Flags"
+          className="havoc-stamp tabular-nums"
+          data-panel-toggle=""
+          onClick={() => onMenuAction("panel:validator")}
+        >
+          <span
+            className={
+              issueCount > 0
+                ? "text-[var(--havoc-vermilion-ink)]"
+                : "text-[var(--havoc-teal)]"
+            }
+          >
+            {issueCount} FLAGS
+          </span>
+        </Button>
+        <Button
+          aria-label={`Co-authoring Status: ${syncLabel}`}
+          className="havoc-stamp"
+          data-panel-toggle=""
+          onClick={() => onMenuAction("panel:collab")}
+        >
+          <span
+            aria-hidden="true"
+            className="size-1.5 rounded-full"
+            style={{
+              backgroundColor:
+                syncStatus === "synced"
+                  ? "var(--havoc-teal)"
+                  : syncStatus === "connected"
+                    ? "var(--havoc-amber)"
+                    : "var(--ui-muted-foreground)",
+            }}
+          />
+          <span className="hidden sm:inline">{syncLabel}</span>
+        </Button>
+
+        <Popover>
+          <PopoverTrigger
+            aria-label={`Notifications (${notifications.length})`}
+            className="havoc-stamp"
+          >
+            <BellIcon className="size-3.5" aria-hidden="true" />
+            {notifications.length > 0 ? (
+              <span className="tabular-nums text-[10px] font-bold text-[var(--havoc-vermilion-ink)]">
+                {notifications.length}
+              </span>
+            ) : null}
+          </PopoverTrigger>
+          <PopoverContent side="bottom" align="end" sideOffset={6} className="w-80 p-3">
+            <div className="flex items-center justify-between">
+              <PopoverTitle>Notifications</PopoverTitle>
+              {notifications.length > 0 ? (
+                <Button onClick={onClearNotifications} className="h-6 px-2 text-xs">
+                  Clear All
+                </Button>
+              ) : null}
+            </div>
+            <PopoverDescription>
+              Recent workspace events and export confirmations.
+            </PopoverDescription>
+            <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto">
+              {notifications.length === 0 ? (
+                <p className="text-xs text-[var(--ui-muted-foreground)]">
+                  No new notifications.
+                </p>
+              ) : (
+                notifications.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 text-xs"
+                  >
+                    <div className="font-semibold">{entry.title}</div>
+                    {entry.description ? (
+                      <div className="text-[11px] text-[var(--ui-muted-foreground)]">
+                        {entry.description}
+                      </div>
+                    ) : null}
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="mt-3 flex justify-end">
+              <PopoverClose data-variant="solid">Close Notifications</PopoverClose>
+            </div>
+          </PopoverContent>
+        </Popover>
       </div>
     </header>
   )

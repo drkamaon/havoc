@@ -1,0 +1,571 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-16T12:28:00+07:00",
+  "title": "Design System: Havoc — Cutting-Mat & Proof-Table Workbench",
+  "extensions": {
+    "colorMeta": {
+      "vermilion-proof": {
+        "role": "primary",
+        "displayName": "Vermilion Proof-Mark",
+        "canonical": "oklch(63.6% 0.174 34.7)",
+        "tonalRamp": [
+          "oklch(16.0% 0.050 34.7)",
+          "oklch(26.0% 0.094 34.7)",
+          "oklch(37.0% 0.133 34.7)",
+          "oklch(49.0% 0.164 34.7)",
+          "oklch(61.0% 0.172 34.7)",
+          "oklch(73.0% 0.150 34.7)",
+          "oklch(85.0% 0.113 34.7)",
+          "oklch(95.0% 0.030 34.7)"
+        ]
+      },
+      "vermilion-ink": {
+        "role": "primary",
+        "displayName": "Vermilion Ink",
+        "canonical": "oklch(73.0% 0.140 35.8)",
+        "tonalRamp": [
+          "oklch(16.0% 0.041 35.8)",
+          "oklch(26.0% 0.076 35.8)",
+          "oklch(37.0% 0.107 35.8)",
+          "oklch(49.0% 0.132 35.8)",
+          "oklch(61.0% 0.139 35.8)",
+          "oklch(73.0% 0.121 35.8)",
+          "oklch(85.0% 0.091 35.8)",
+          "oklch(95.0% 0.030 35.8)"
+        ]
+      },
+      "vermilion-ring": {
+        "role": "primary",
+        "displayName": "Vermilion Ring",
+        "canonical": "oklch(71.4% 0.149 36.1)",
+        "tonalRamp": [
+          "oklch(16.0% 0.043 36.1)",
+          "oklch(26.0% 0.080 36.1)",
+          "oklch(37.0% 0.114 36.1)",
+          "oklch(49.0% 0.140 36.1)",
+          "oklch(61.0% 0.147 36.1)",
+          "oklch(73.0% 0.128 36.1)",
+          "oklch(85.0% 0.097 36.1)",
+          "oklch(95.0% 0.030 36.1)"
+        ]
+      },
+      "destructive-crimson": {
+        "role": "primary",
+        "displayName": "Destructive Crimson",
+        "canonical": "oklch(60.3% 0.183 28.8)",
+        "tonalRamp": [
+          "oklch(16.0% 0.050 28.8)",
+          "oklch(26.0% 0.099 28.8)",
+          "oklch(37.0% 0.140 28.8)",
+          "oklch(49.0% 0.172 28.8)",
+          "oklch(61.0% 0.182 28.8)",
+          "oklch(73.0% 0.158 28.8)",
+          "oklch(85.0% 0.119 28.8)",
+          "oklch(95.0% 0.030 28.8)"
+        ]
+      },
+      "teal-sage": {
+        "role": "secondary",
+        "displayName": "Teal-Sage",
+        "canonical": "oklch(67.7% 0.082 177.8)",
+        "tonalRamp": [
+          "oklch(16.0% 0.024 177.8)",
+          "oklch(26.0% 0.044 177.8)",
+          "oklch(37.0% 0.063 177.8)",
+          "oklch(49.0% 0.077 177.8)",
+          "oklch(61.0% 0.081 177.8)",
+          "oklch(73.0% 0.071 177.8)",
+          "oklch(85.0% 0.053 177.8)",
+          "oklch(95.0% 0.018 177.8)"
+        ]
+      },
+      "proofing-amber": {
+        "role": "tertiary",
+        "displayName": "Proofing Amber",
+        "canonical": "oklch(80.0% 0.111 78.2)",
+        "tonalRamp": [
+          "oklch(16.0% 0.032 78.2)",
+          "oklch(26.0% 0.060 78.2)",
+          "oklch(37.0% 0.085 78.2)",
+          "oklch(49.0% 0.104 78.2)",
+          "oklch(61.0% 0.110 78.2)",
+          "oklch(73.0% 0.096 78.2)",
+          "oklch(85.0% 0.072 78.2)",
+          "oklch(95.0% 0.024 78.2)"
+        ]
+      },
+      "mat-ink-dark": {
+        "role": "neutral",
+        "displayName": "Mat Ink Dark",
+        "canonical": "oklch(19.9% 0.009 169.3)",
+        "tonalRamp": [
+          "oklch(16.0% 0.002 169.3)",
+          "oklch(26.0% 0.005 169.3)",
+          "oklch(37.0% 0.007 169.3)",
+          "oklch(49.0% 0.008 169.3)",
+          "oklch(61.0% 0.009 169.3)",
+          "oklch(73.0% 0.007 169.3)",
+          "oklch(85.0% 0.006 169.3)",
+          "oklch(95.0% 0.002 169.3)"
+        ]
+      },
+      "menubar-slate": {
+        "role": "neutral",
+        "displayName": "Menubar Slate",
+        "canonical": "oklch(21.2% 0.008 169.4)",
+        "tonalRamp": [
+          "oklch(16.0% 0.002 169.4)",
+          "oklch(26.0% 0.005 169.4)",
+          "oklch(37.0% 0.007 169.4)",
+          "oklch(49.0% 0.008 169.4)",
+          "oklch(61.0% 0.008 169.4)",
+          "oklch(73.0% 0.007 169.4)",
+          "oklch(85.0% 0.006 169.4)",
+          "oklch(95.0% 0.002 169.4)"
+        ]
+      },
+      "rail-slate": {
+        "role": "neutral",
+        "displayName": "Rail Slate",
+        "canonical": "oklch(21.6% 0.008 169.5)",
+        "tonalRamp": [
+          "oklch(16.0% 0.002 169.5)",
+          "oklch(26.0% 0.005 169.5)",
+          "oklch(37.0% 0.006 169.5)",
+          "oklch(49.0% 0.008 169.5)",
+          "oklch(61.0% 0.008 169.5)",
+          "oklch(73.0% 0.007 169.5)",
+          "oklch(85.0% 0.005 169.5)",
+          "oklch(95.0% 0.002 169.5)"
+        ]
+      },
+      "ruler-slate": {
+        "role": "neutral",
+        "displayName": "Ruler Slate",
+        "canonical": "oklch(23.2% 0.010 173.3)",
+        "tonalRamp": [
+          "oklch(16.0% 0.003 173.3)",
+          "oklch(26.0% 0.005 173.3)",
+          "oklch(37.0% 0.007 173.3)",
+          "oklch(49.0% 0.009 173.3)",
+          "oklch(61.0% 0.010 173.3)",
+          "oklch(73.0% 0.008 173.3)",
+          "oklch(85.0% 0.006 173.3)",
+          "oklch(95.0% 0.002 173.3)"
+        ]
+      },
+      "pasteboard-mat": {
+        "role": "neutral",
+        "displayName": "Pasteboard Mat",
+        "canonical": "oklch(24.5% 0.010 173.4)",
+        "tonalRamp": [
+          "oklch(16.0% 0.003 173.4)",
+          "oklch(26.0% 0.005 173.4)",
+          "oklch(37.0% 0.007 173.4)",
+          "oklch(49.0% 0.009 173.4)",
+          "oklch(61.0% 0.009 173.4)",
+          "oklch(73.0% 0.008 173.4)",
+          "oklch(85.0% 0.006 173.4)",
+          "oklch(95.0% 0.002 173.4)"
+        ]
+      },
+      "toolbar-slate": {
+        "role": "neutral",
+        "displayName": "Toolbar Slate",
+        "canonical": "oklch(26.1% 0.011 167.7)",
+        "tonalRamp": [
+          "oklch(16.0% 0.003 167.7)",
+          "oklch(26.0% 0.006 167.7)",
+          "oklch(37.0% 0.009 167.7)",
+          "oklch(49.0% 0.011 167.7)",
+          "oklch(61.0% 0.011 167.7)",
+          "oklch(73.0% 0.010 167.7)",
+          "oklch(85.0% 0.007 167.7)",
+          "oklch(95.0% 0.003 167.7)"
+        ]
+      },
+      "card-slate": {
+        "role": "neutral",
+        "displayName": "Card Slate",
+        "canonical": "oklch(26.9% 0.011 167.8)",
+        "tonalRamp": [
+          "oklch(16.0% 0.003 167.8)",
+          "oklch(26.0% 0.006 167.8)",
+          "oklch(37.0% 0.009 167.8)",
+          "oklch(49.0% 0.011 167.8)",
+          "oklch(61.0% 0.011 167.8)",
+          "oklch(73.0% 0.010 167.8)",
+          "oklch(85.0% 0.007 167.8)",
+          "oklch(95.0% 0.003 167.8)"
+        ]
+      },
+      "sheet-board": {
+        "role": "neutral",
+        "displayName": "Sheet Board",
+        "canonical": "oklch(28.5% 0.011 167.8)",
+        "tonalRamp": [
+          "oklch(16.0% 0.003 167.8)",
+          "oklch(26.0% 0.006 167.8)",
+          "oklch(37.0% 0.009 167.8)",
+          "oklch(49.0% 0.011 167.8)",
+          "oklch(61.0% 0.011 167.8)",
+          "oklch(73.0% 0.010 167.8)",
+          "oklch(85.0% 0.007 167.8)",
+          "oklch(95.0% 0.002 167.8)"
+        ]
+      },
+      "surface-inset": {
+        "role": "neutral",
+        "displayName": "Surface Inset",
+        "canonical": "oklch(31.2% 0.012 170.9)",
+        "tonalRamp": [
+          "oklch(16.0% 0.004 170.9)",
+          "oklch(26.0% 0.007 170.9)",
+          "oklch(37.0% 0.009 170.9)",
+          "oklch(49.0% 0.011 170.9)",
+          "oklch(61.0% 0.012 170.9)",
+          "oklch(73.0% 0.011 170.9)",
+          "oklch(85.0% 0.008 170.9)",
+          "oklch(95.0% 0.003 170.9)"
+        ]
+      },
+      "hairline-rule": {
+        "role": "neutral",
+        "displayName": "Hairline Rule",
+        "canonical": "oklch(35.6% 0.016 171.4)",
+        "tonalRamp": [
+          "oklch(16.0% 0.005 171.4)",
+          "oklch(26.0% 0.009 171.4)",
+          "oklch(37.0% 0.012 171.4)",
+          "oklch(49.0% 0.015 171.4)",
+          "oklch(61.0% 0.016 171.4)",
+          "oklch(73.0% 0.014 171.4)",
+          "oklch(85.0% 0.010 171.4)",
+          "oklch(95.0% 0.004 171.4)"
+        ]
+      },
+      "drafting-border": {
+        "role": "neutral",
+        "displayName": "Drafting Border",
+        "canonical": "oklch(56.7% 0.018 166.3)",
+        "tonalRamp": [
+          "oklch(16.0% 0.005 166.3)",
+          "oklch(26.0% 0.010 166.3)",
+          "oklch(37.0% 0.014 166.3)",
+          "oklch(49.0% 0.017 166.3)",
+          "oklch(61.0% 0.018 166.3)",
+          "oklch(73.0% 0.015 166.3)",
+          "oklch(85.0% 0.012 166.3)",
+          "oklch(95.0% 0.004 166.3)"
+        ]
+      },
+      "input-stroke": {
+        "role": "neutral",
+        "displayName": "Input Stroke",
+        "canonical": "oklch(59.3% 0.019 168.1)",
+        "tonalRamp": [
+          "oklch(16.0% 0.005 168.1)",
+          "oklch(26.0% 0.010 168.1)",
+          "oklch(37.0% 0.014 168.1)",
+          "oklch(49.0% 0.018 168.1)",
+          "oklch(61.0% 0.019 168.1)",
+          "oklch(73.0% 0.016 168.1)",
+          "oklch(85.0% 0.012 168.1)",
+          "oklch(95.0% 0.004 168.1)"
+        ]
+      },
+      "graphite-muted": {
+        "role": "neutral",
+        "displayName": "Graphite Muted",
+        "canonical": "oklch(70.8% 0.015 162.3)",
+        "tonalRamp": [
+          "oklch(16.0% 0.004 162.3)",
+          "oklch(26.0% 0.008 162.3)",
+          "oklch(37.0% 0.012 162.3)",
+          "oklch(49.0% 0.014 162.3)",
+          "oklch(61.0% 0.015 162.3)",
+          "oklch(73.0% 0.013 162.3)",
+          "oklch(85.0% 0.010 162.3)",
+          "oklch(95.0% 0.003 162.3)"
+        ]
+      },
+      "muted-bone": {
+        "role": "neutral",
+        "displayName": "Muted Bone",
+        "canonical": "oklch(83.5% 0.011 149.8)",
+        "tonalRamp": [
+          "oklch(16.0% 0.003 149.8)",
+          "oklch(26.0% 0.006 149.8)",
+          "oklch(37.0% 0.009 149.8)",
+          "oklch(49.0% 0.011 149.8)",
+          "oklch(61.0% 0.011 149.8)",
+          "oklch(73.0% 0.010 149.8)",
+          "oklch(85.0% 0.007 149.8)",
+          "oklch(95.0% 0.002 149.8)"
+        ]
+      },
+      "warm-bone": {
+        "role": "neutral",
+        "displayName": "Warm Bone",
+        "canonical": "oklch(93.1% 0.012 91.5)",
+        "tonalRamp": [
+          "oklch(16.0% 0.004 91.5)",
+          "oklch(26.0% 0.007 91.5)",
+          "oklch(37.0% 0.010 91.5)",
+          "oklch(49.0% 0.012 91.5)",
+          "oklch(61.0% 0.012 91.5)",
+          "oklch(73.0% 0.011 91.5)",
+          "oklch(85.0% 0.008 91.5)",
+          "oklch(95.0% 0.003 91.5)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Cold-start ProofTableCard heading and modal dialog titles."
+      },
+      "prose-h1": {
+        "displayName": "Prose H1",
+        "purpose": "Top-level document headings inside the Lexical Rich editor."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Split-view page headings (Page 01) and section subheaders."
+      },
+      "body": {
+        "displayName": "UI Body",
+        "purpose": "Global workbench baseline copy, buttons, inputs, and lists."
+      },
+      "prose": {
+        "displayName": "Prose Body",
+        "purpose": "Long-form Obsidian Markdown reading and editing inside Lexical."
+      },
+      "code": {
+        "displayName": "Code / Source",
+        "purpose": "Raw Markdown source view and monospaced script editing."
+      },
+      "label": {
+        "displayName": "Label / Chrome",
+        "purpose": "Menubar triggers, toolbar buttons, panel titles, and field labels."
+      },
+      "stamp": {
+        "displayName": "Stamp / Pill",
+        "purpose": "Tabular menubar proof stamps, region pills, and block ID badges."
+      },
+      "ruler-mark": {
+        "displayName": "Ruler Mark",
+        "purpose": "Non-selectable coordinate tick labels along the 16px pasteboard ruler."
+      }
+    },
+    "shadows": [
+      {
+        "name": "sheet-elevation",
+        "value": "0 12px 32px rgba(0, 0, 0, 0.28)",
+        "purpose": "Anchors the centered active chapter sheet and cold-start ProofTableCard above the Cutting Mat pasteboard."
+      },
+      {
+        "name": "panel-float-elevation",
+        "value": "0 16px 40px rgba(0, 0, 0, 0.38)",
+        "purpose": "Lifts floating side panels (z-30) cleanly above the pasteboard margins and sheet edges."
+      },
+      {
+        "name": "sheet-elevation-dark",
+        "value": "0 12px 32px rgba(0, 0, 0, 0.36)",
+        "purpose": "Studio Dark theme shadow for the centered chapter sheet."
+      },
+      {
+        "name": "panel-float-elevation-dark",
+        "value": "0 16px 40px rgba(0, 0, 0, 0.46)",
+        "purpose": "Studio Dark theme shadow for floating side panels."
+      },
+      {
+        "name": "sheet-elevation-light",
+        "value": "0 8px 24px rgba(28, 32, 30, 0.08)",
+        "purpose": "Drafting Paper theme shadow for the centered chapter sheet."
+      },
+      {
+        "name": "panel-float-elevation-light",
+        "value": "0 16px 40px rgba(28, 32, 30, 0.16)",
+        "purpose": "Drafting Paper theme shadow for floating side panels."
+      }
+    ],
+    "motion": [
+      {
+        "name": "panel-enter",
+        "value": "180ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Floating panel entrance (opacity 0 to 1, translateY 4px to 0); disabled under prefers-reduced-motion."
+      },
+      {
+        "name": "sheet-resize",
+        "value": "180ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Smooth max-width transition on .havoc-sheet between Split (1040px) and Rich/Code (780px) modes."
+      },
+      {
+        "name": "handle-accent",
+        "value": "120ms ease",
+        "purpose": "Color transition on resizable split handles shifting from Hairline Rule to Vermilion Ring."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "wide",
+        "value": "900px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Solid Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "High-emphasis Vermilion commit action (Commit Snapshot, Create File, New Comic Script) paired with Mat Ink Dark text.",
+      "html": "<div class=\"ds-btn-row\"><button type=\"button\" class=\"ds-btn-primary\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z\"/><line x1=\"12\" x2=\"12\" y1=\"7\" y2=\"13\"/><line x1=\"15\" x2=\"9\" y1=\"10\" y2=\"10\"/></svg><span>Commit Snapshot</span></button><button type=\"button\" class=\"ds-btn-secondary\">Cancel</button></div>",
+      "css": ".ds-btn-row { display: inline-flex; align-items: center; gap: 8px; } .ds-btn-primary, .ds-btn-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--ui-radius, 4px); font-family: var(--havoc-font-ui, system-ui, sans-serif); font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease; } .ds-btn-primary { border: 1px solid var(--ui-primary, #e05a3a); background: var(--ui-primary, #e05a3a); color: var(--ui-primary-foreground, #121715); } .ds-btn-primary:hover { background: color-mix(in oklab, var(--ui-primary, #e05a3a) 85%, var(--ui-background, #1c2220)); } .ds-btn-secondary { border: 1px solid var(--ui-input, #74827c); background: var(--ui-background, #1c2220); color: var(--ui-foreground, #ebe8df); } .ds-btn-secondary:hover { background: var(--ui-muted, #2b3330); } .ds-btn-primary:focus-visible, .ds-btn-secondary:focus-visible { outline: 2px solid var(--ui-ring, #f07d5e); outline-offset: 2px; }"
+    },
+    {
+      "name": "Toolbar Mode Switcher",
+      "kind": "button",
+      "refersTo": "button-toolbar",
+      "description": "Compact 34px toolbar strip housing ghost action buttons and the segmented Split / Rich / Code mode toggle group with a 2px Vermilion bottom bar.",
+      "html": "<div class=\"ds-toolbar\" role=\"toolbar\" aria-label=\"Editor Toolbar\"><button type=\"button\" class=\"ds-tb-btn\" aria-label=\"Save Snapshot\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z\"/><path d=\"M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7\"/><path d=\"M7 3v4a1 1 0 0 0 1 1h7\"/></svg></button><span class=\"ds-tb-sep\" aria-hidden=\"true\"></span><div class=\"ds-mode-group\" role=\"group\" aria-label=\"Editor Mode\"><button type=\"button\" class=\"ds-mode-btn\" aria-pressed=\"true\">Split</button><button type=\"button\" class=\"ds-mode-btn\" aria-pressed=\"false\">Rich</button><button type=\"button\" class=\"ds-mode-btn\" aria-pressed=\"false\">Code</button></div><span class=\"ds-tb-sep\" aria-hidden=\"true\"></span><button type=\"button\" class=\"ds-tb-btn\" aria-pressed=\"true\">#skip</button></div>",
+      "css": ".ds-toolbar { display: inline-flex; align-items: center; gap: 4px; height: 34px; padding: 0 8px; background: var(--havoc-toolbar-bg, #1f2623); border-bottom: 1px solid var(--havoc-hairline, #343f3b); font-family: var(--havoc-font-ui, system-ui, sans-serif); } .ds-tb-sep { width: 1px; height: 16px; margin: 0 3px; background: var(--havoc-hairline, #343f3b); } .ds-tb-btn, .ds-mode-btn { display: inline-flex; align-items: center; justify-content: center; height: 24px; min-width: 24px; padding: 0 6px; border: 1px solid transparent; border-radius: 3px; background: transparent; color: var(--ui-foreground, #ebe8df); font-size: 11.5px; cursor: pointer; } .ds-tb-btn:hover, .ds-mode-btn:hover { background: var(--ui-secondary, #2b3330); } .ds-tb-btn[aria-pressed=\"true\"] { border-color: var(--ui-border, #6d7a74); background: var(--ui-secondary, #2b3330); } .ds-mode-group { display: inline-flex; gap: 1px; padding: 1px; border: 1px solid var(--ui-border, #6d7a74); border-radius: 4px; } .ds-mode-btn[aria-pressed=\"true\"] { border-color: var(--ui-primary, #e05a3a); background: var(--ui-secondary, #2b3330); box-shadow: inset 0 -2px 0 var(--ui-primary, #e05a3a); } .ds-tb-btn:focus-visible, .ds-mode-btn:focus-visible { outline: 2px solid var(--ui-ring, #f07d5e); outline-offset: -2px; }"
+    },
+    {
+      "name": "Proof Stamp Telemetry Bar",
+      "kind": "chip",
+      "refersTo": "stamp-pill",
+      "description": "Fixed-width tabular-nums proof stamps embedded in the 26px top menubar replacing legacy bottom status bars.",
+      "html": "<div class=\"ds-stamps\"><button type=\"button\" class=\"ds-stamp ds-stamp-mono\">chapters/ch01.md</button><span class=\"ds-stamp ds-stamp-mono ds-stamp-muted\">PG 01/05 · p01_001</span><button type=\"button\" class=\"ds-stamp ds-stamp-mono ds-stamp-flag\">2 FLAGS</button><button type=\"button\" class=\"ds-stamp\"><span class=\"ds-dot-teal\" aria-hidden=\"true\"></span><span>Synced (2)</span></button></div>",
+      "css": ".ds-stamps { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; background: var(--havoc-menubar-bg, #151a18); font-family: var(--havoc-font-ui, system-ui, sans-serif); } .ds-stamp { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 20px; padding: 0 6px; border: 1px solid var(--havoc-hairline, #343f3b); border-radius: 3px; background: var(--ui-card, #212825); color: var(--ui-secondary-foreground, #c4cbc5); font-size: 11px; line-height: 1; font-variant-numeric: tabular-nums; cursor: pointer; } .ds-stamp:hover { background: var(--ui-secondary, #2b3330); color: var(--ui-foreground, #ebe8df); } .ds-stamp-mono { font-family: var(--havoc-font-mono, ui-monospace, monospace); } .ds-stamp-muted { color: var(--ui-muted-foreground, #99a49e); cursor: default; } .ds-stamp-flag { color: var(--havoc-vermilion-ink, #f28568); } .ds-dot-teal { width: 6px; height: 6px; border-radius: 999px; background: var(--havoc-teal, #5aa897); } .ds-stamp:focus-visible { outline: 2px solid var(--ui-ring, #f07d5e); outline-offset: -2px; }"
+    },
+    {
+      "name": "Region & Skip Proof Pills",
+      "kind": "chip",
+      "refersTo": "pill-bubble",
+      "description": "Semantic script-block pills distinguishing dialogue bubble regions, free text, and #skip export exclusions.",
+      "html": "<div class=\"ds-pill-row\"><span class=\"ds-block-id\">p01_001</span><span class=\"ds-pill ds-pill-bubble\">bubble</span><span class=\"ds-pill ds-pill-free\">free</span><span class=\"ds-pill ds-pill-skip\">#SKIP</span></div>",
+      "css": ".ds-pill-row { display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--ui-card, #212825); border-radius: 4px; } .ds-block-id { padding: 2px 8px; border-radius: 3px; background: var(--ui-secondary, #2b3330); color: var(--ui-foreground, #ebe8df); font-family: var(--havoc-font-mono, ui-monospace, monospace); font-size: 12px; font-weight: 600; } .ds-pill { display: inline-flex; align-items: center; padding: 2px 6px; border-radius: 3px; font-family: var(--havoc-font-mono, ui-monospace, monospace); font-size: 10px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; line-height: 1.2; } .ds-pill-bubble { border: 1px solid var(--havoc-teal, #5aa897); background: color-mix(in srgb, var(--havoc-teal, #5aa897) 14%, var(--ui-card, #212825)); color: var(--havoc-teal, #5aa897); } .ds-pill-free { border: 1px solid var(--havoc-hairline, #343f3b); background: var(--ui-secondary, #2b3330); color: var(--ui-secondary-foreground, #c4cbc5); } .ds-pill-skip { border: 1px solid var(--ui-primary, #e05a3a); background: color-mix(in srgb, var(--ui-primary, #e05a3a) 16%, var(--ui-card, #212825)); color: var(--havoc-vermilion-ink, #f28568); }"
+    },
+    {
+      "name": "Edge Panel Rail",
+      "kind": "nav",
+      "refersTo": "rail-button",
+      "description": "42px vertical edge rail with 34px icon toggles, 2px outer Vermilion active edge bar, and tabular count badge.",
+      "html": "<aside class=\"ds-rail\" aria-label=\"Left Panel Rail\"><button type=\"button\" class=\"ds-rail-btn\" aria-pressed=\"true\" aria-label=\"Panel: Explorer\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M20 7h-3a2 2 0 0 1-2-2V2\"/><path d=\"M9 18a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7l4 4v10a2 2 0 0 1-2 2Z\"/><path d=\"M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8\"/></svg></button><button type=\"button\" class=\"ds-rail-btn\" aria-pressed=\"false\" aria-label=\"Panel: Proof Validator\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"/><path d=\"m9 12 2 2 4-4\"/></svg><span class=\"ds-rail-badge\">3</span></button></aside>",
+      "css": ".ds-rail { display: inline-flex; flex-direction: column; align-items: center; gap: 4px; width: 42px; padding: 6px 0; background: var(--havoc-rail-bg, #161b19); border-right: 1px solid var(--havoc-hairline, #343f3b); } .ds-rail-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--ui-muted-foreground, #99a49e); cursor: pointer; } .ds-rail-btn:hover { background: var(--ui-secondary, #2b3330); color: var(--ui-foreground, #ebe8df); } .ds-rail-btn[aria-pressed=\"true\"] { border-color: var(--ui-border, #6d7a74); background: var(--ui-secondary, #2b3330); color: var(--ui-foreground, #ebe8df); } .ds-rail-btn[aria-pressed=\"true\"]::before { content: \"\"; position: absolute; left: -4px; top: 5px; bottom: 5px; width: 2px; border-radius: 2px; background: var(--ui-primary, #e05a3a); } .ds-rail-btn:focus-visible { outline: 2px solid var(--ui-ring, #f07d5e); outline-offset: -2px; } .ds-rail-badge { position: absolute; right: 3px; bottom: 3px; display: flex; align-items: center; justify-content: center; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 999px; background: var(--ui-primary, #e05a3a); color: var(--ui-primary-foreground, #121715); font-family: var(--havoc-font-mono, ui-monospace, monospace); font-size: 9px; font-weight: 700; font-variant-numeric: tabular-nums; }"
+    },
+    {
+      "name": "Drafting Input Field",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Crisp 32px text input with 4px drafting radius, Vermilion caret, and Vermilion Ring focus highlight.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-label\">Chapter ID</span><input type=\"text\" class=\"ds-input\" value=\"ch01\" placeholder=\"ch01\" /></label>",
+      "css": ".ds-field { display: flex; flex-direction: column; gap: 4px; width: 220px; font-family: var(--havoc-font-ui, system-ui, sans-serif); } .ds-field-label { font-size: 12px; font-weight: 500; color: var(--ui-foreground, #ebe8df); } .ds-input { width: 100%; height: 32px; padding: 0 10px; border: 1px solid var(--ui-input, #74827c); border-radius: var(--ui-radius, 4px); background: var(--ui-background, #1c2220); color: var(--ui-foreground, #ebe8df); caret-color: var(--ui-primary, #e05a3a); font-family: inherit; font-size: 13px; } .ds-input::placeholder { color: var(--ui-muted-foreground, #99a49e); } .ds-input:focus-visible { border-color: var(--ui-ring-border, #f07d5e); outline: 2px solid var(--ui-ring, #f07d5e); outline-offset: 2px; }"
+    },
+    {
+      "name": "Floating Panel Frame",
+      "kind": "card",
+      "refersTo": "panel-floating",
+      "description": "Default floating overlay panel (228–248px) with 36px header, Move-side / Pin-dock / Close controls, and elevated panel shadow.",
+      "html": "<section class=\"ds-panel\" aria-label=\"Explorer Panel\"><header class=\"ds-panel-hdr\"><h2 class=\"ds-panel-title\">Explorer</h2><div class=\"ds-panel-actions\"><button type=\"button\" class=\"ds-icon-btn\" aria-label=\"Move to Right Rail\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M5 12h14\"/><path d=\"m12 5 7 7-7 7\"/></svg></button><button type=\"button\" class=\"ds-icon-btn\" aria-pressed=\"false\" aria-label=\"Pin Panel\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 17v5\"/><path d=\"M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z\"/></svg></button><button type=\"button\" class=\"ds-icon-btn\" aria-label=\"Close Panel\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/></svg></button></div></header><div class=\"ds-panel-body\"><div class=\"ds-tree-row ds-tree-active\">chapters/ch01.md</div><div class=\"ds-tree-row\">chapters/ch02.md</div></div></section>",
+      "css": ".ds-panel { display: flex; flex-direction: column; width: 244px; border: 1px solid var(--ui-border, #6d7a74); border-radius: 6px; background: var(--ui-popover, #212825); color: var(--ui-popover-foreground, #ebe8df); box-shadow: var(--havoc-panel-shadow, 0 16px 40px rgba(0, 0, 0, 0.38)); font-family: var(--havoc-font-ui, system-ui, sans-serif); } .ds-panel-hdr { display: flex; align-items: center; justify-content: space-between; height: 36px; padding: 0 8px; border-bottom: 1px solid var(--havoc-hairline, #343f3b); } .ds-panel-title { margin: 0; font-size: 12px; font-weight: 600; } .ds-panel-actions { display: inline-flex; gap: 2px; } .ds-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 1px solid transparent; border-radius: 3px; background: transparent; color: var(--ui-secondary-foreground, #c4cbc5); cursor: pointer; } .ds-icon-btn:hover { background: var(--ui-secondary, #2b3330); color: var(--ui-foreground, #ebe8df); } .ds-icon-btn:focus-visible { outline: 2px solid var(--ui-ring, #f07d5e); outline-offset: 2px; } .ds-panel-body { display: flex; flex-direction: column; gap: 2px; padding: 6px; } .ds-tree-row { padding: 4px 6px; border-radius: 3px; font-size: 12.5px; color: var(--ui-secondary-foreground, #c4cbc5); } .ds-tree-active { background: var(--ui-secondary, #2b3330); color: var(--ui-foreground, #ebe8df); }"
+    },
+    {
+      "name": "Active Script Block Card",
+      "kind": "custom",
+      "refersTo": "script-block-card",
+      "description": "Focused dialogue block inside SplitScriptEditor pairing monospaced OCR source (SRC) and translated dialogue (TL) under a Vermilion Ring active border.",
+      "html": "<article class=\"ds-block-card\"><div class=\"ds-block-meta\"><span class=\"ds-block-id\">p01_001</span><span class=\"ds-pill-bubble\">bubble</span></div><div class=\"ds-block-grid\"><label class=\"ds-field-sm\"><span class=\"ds-mono-label\">SRC for p01_001</span><textarea class=\"ds-ta ds-ta-mono\" rows=\"2\">ここは俺に任せろ！</textarea></label><label class=\"ds-field-sm\"><span class=\"ds-mono-label\">TL for p01_001</span><textarea class=\"ds-ta\" rows=\"2\">[n]Leave this to me!</textarea></label></div></article>",
+      "css": ".ds-block-card { display: flex; flex-direction: column; gap: 10px; max-width: 520px; padding: 12px; border: 1px solid var(--ui-ring-border, #f07d5e); border-radius: 6px; background: var(--ui-card, #212825); color: var(--ui-card-foreground, #ebe8df); font-family: var(--havoc-font-ui, system-ui, sans-serif); } .ds-block-meta { display: flex; align-items: center; gap: 8px; } .ds-block-id { padding: 2px 8px; border-radius: 3px; background: var(--ui-secondary, #2b3330); font-family: var(--havoc-font-mono, ui-monospace, monospace); font-size: 12px; font-weight: 600; } .ds-pill-bubble { padding: 2px 6px; border: 1px solid var(--havoc-teal, #5aa897); border-radius: 3px; background: color-mix(in srgb, var(--havoc-teal, #5aa897) 14%, var(--ui-card, #212825)); color: var(--havoc-teal, #5aa897); font-family: var(--havoc-font-mono, ui-monospace, monospace); font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; } .ds-block-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } .ds-field-sm { display: flex; flex-direction: column; gap: 4px; } .ds-mono-label { font-family: var(--havoc-font-mono, ui-monospace, monospace); font-size: 11px; color: var(--ui-muted-foreground, #99a49e); } .ds-ta { width: 100%; padding: 6px 8px; border: 1px solid var(--ui-input, #74827c); border-radius: 4px; background: var(--ui-background, #1c2220); color: var(--ui-foreground, #ebe8df); caret-color: var(--ui-primary, #e05a3a); font-family: inherit; font-size: 13px; resize: vertical; } .ds-ta-mono { font-family: var(--havoc-font-mono, ui-monospace, monospace); } .ds-ta:focus-visible { border-color: var(--ui-ring-border, #f07d5e); outline: 2px solid var(--ui-ring, #f07d5e); outline-offset: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Cutting-Mat Proof Table",
+    "overview": "Havoc is a utility-first comic-script studio and Obsidian-compatible Markdown workbench built around a single spatial metaphor: a matte olive-slate cutting mat where the active chapter sheet stays physically centered and still while reference tools float over the margins on demand. It refuses the cramped VS Code IDE frame, bottom-docked terminal/status chrome stacks, and generic indigo SaaS polish in favor of compact, IrfanView-grade top utility strips and calm peripheral restraint.\n\nVisual energy is deliberately conserved for the work itself—manga scans, OCR source text, translated dialogue blocks, and inline proof marks. Recessed olive-slate chrome recedes into the mat so the elevated studio-board sheet carries maximum legibility during long evening scanlation sessions. Vermilion proof-marks appear strictly for active focus, drafts, `#skip` flags, and error counts, while teal-sage cues mark live Yjs sync, `bubble` regions, and passing checks.\n\nThree shipped themes share the same spatial skeleton and semantic tokens: Cutting Mat (default, `#1c2220` olive-slate mat), Studio Dark (`#161618` neutral charcoal), and Drafting Paper (`#e8e4da` warm light paper). All interactive primitives are built on `@ui-sdk/react` and `@ui-sdk/core` so keyboard navigation, ARIA states, and focus visibility remain durable across every mode.",
+    "keyCharacteristics": [
+      "Full-bleed 24px dot-grid cutting-mat pasteboard topped by a 16px hairline coordinate ruler (60px major / 12px minor ticks, 120px tabular marks).",
+      "Compact 60px two-row top chrome (26px menubar with right-aligned `tabular-nums` proof stamps + 34px single-row contextual action toolbar); zero bottom status bar or bottom panel.",
+      "Dual 42px configurable edge rails (Left default: Explorer, Search, Source Control, Extensions; Right default: Proof Validator, TypeR Export, Outline, Co-Authoring, Dataset Pairs) driving floating drawers by default or pinnable docked-pushing splits.",
+      "Centered elevated sheet (`1040px` max in Split mode, `780px` max in Rich/Code modes) that stays stationary when floating overlays open.",
+      "Split Vermilion fill (`#e05a3a`) vs high-contrast Vermilion ink (`#f28568`) paired with Teal-Sage (`#5aa897`) and Proofing Amber (`#e5b567`) to hold >= 4.5:1 text contrast across all shipped themes."
+    ],
+    "rules": [
+      {
+        "name": "The Proof-Mark Rarity Rule",
+        "body": "Reserve Vermilion Proof-Mark (`#e05a3a`) and Vermilion Ink (`#f28568`) strictly for active focus indicators, primary commits, dirty-file dots, `#skip` pills, and validation error counts—never as decorative chrome fills. Its scarcity is what makes proof flags scannable at a glance.",
+        "section": "colors"
+      },
+      {
+        "name": "The Split Fill-vs-Ink Rule",
+        "body": "Use `#e05a3a` (`--ui-primary`) only for solid fills with dark ink (`#121715`), 2px edge bars, dots, and borders; always use `#f28568` (`--havoc-vermilion-ink`) for vermilion text on dark card and secondary surfaces so copy stays >= 5.1:1.",
+        "section": "colors"
+      },
+      {
+        "name": "The Semantic Token Rule",
+        "body": "Express every status, diff, and proof state through CSS custom properties (`--havoc-teal`, `--havoc-amber`, `--havoc-vermilion-ink`, `--ui-*`) rather than raw Tailwind palette hues so Cutting Mat, Studio Dark, and Drafting Paper switch cleanly.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Telemetry Rule",
+        "body": "Apply `tabular-nums` (`font-variant-numeric: tabular-nums`) to every changing numeric readout—page indices (`PG 01/05`), cursor coordinates, flag counters, zoom percentages, rail badges, and coordinate ruler marks—so top chrome never jitters as you work.",
+        "section": "typography"
+      },
+      {
+        "name": "The Script-vs-Prose Pairing Rule",
+        "body": "Keep UI chrome and dialogue translations in the CJK-capable sans stack (`--havoc-font-ui` / `--havoc-font-prose`) and render block IDs, OCR source text, diffs, paths, shortcuts, and raw Markdown in `--havoc-font-mono` so structural metadata separates visually from dialogue.",
+        "section": "typography"
+      },
+      {
+        "name": "The Chapter-Stays-Still Rule",
+        "body": "Panels open floating over the pasteboard margins by default (`clamp(228px, 18vw, 248px)`) and never shift the centered chapter sheet unless the user explicitly pins them into docked resizable layout (`>= 900px`).",
+        "section": "layout"
+      },
+      {
+        "name": "The Zero-Bottom-Chrome Rule",
+        "body": "Never add a bottom status bar or bottom drawer; document telemetry belongs in the 26px top menubar proof stamps and document inspectors belong on the configurable 42px edge rails.",
+        "section": "layout"
+      },
+      {
+        "name": "The Two-Shadow Ceiling Rule",
+        "body": "Recessed chrome, rails, docked panels, and nested block cards remain completely flat using tonal stepping and 1px rules; only the centered chapter sheet (`--havoc-sheet-shadow`) and floating overlays (`--havoc-panel-shadow`) cast drop shadows.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Hairline-vs-Rule Border Rule",
+        "body": "Use Hairline Rule (`#343f3b`) for passive structural dividers (chrome seams, coordinate ticks, card headers, inactive block outlines) and Drafting Border (`#6d7a74`) for elevated boundaries, active buttons, and interactive input enclosures.",
+        "section": "shapes"
+      },
+      {
+        "name": "The Inset-Edge Focus Rule",
+        "body": "Global `:focus-visible` uses a 2px Vermilion Ring (`#f07d5e`) offset outward by `2px`, while edge-clipped chrome (`.havoc-menubar`, `.havoc-toolbar`, `.havoc-rail`) uses `outline-offset: -2px` so keyboard focus is never clipped by viewport edges.",
+        "section": "shapes"
+      },
+      {
+        "name": "The Primitive-First Rule",
+        "body": "Build every interactive control on `@ui-sdk/react` (`menubar`, `toolbar`, `toggle`, `tabs`, `resizable`, `dialog`, `alert-dialog`, `popover`, `select`, `switch`, `command`, `toast`) rather than hand-rolling custom ARIA widgets.",
+        "section": "components"
+      }
+    ],
+    "dos": [
+      "Do keep the centered chapter sheet visually dominant on the `#1c2220` 24px dot-grid pasteboard, capping Split mode at `1040px` and Rich/Code modes at `780px`.",
+      "Do use `tabular-nums` and `--havoc-font-mono` for page counters, block IDs (`p01_001`), line numbers, zoom percentages, and ruler marks.",
+      "Do pair `--ui-primary` (`#e05a3a`) solid buttons with `--ui-primary-foreground` (`#121715`) dark ink, and use `--havoc-vermilion-ink` (`#f28568`) for vermilion text on dark cards.",
+      "Do default every side panel to floating overlay mode over the pasteboard margins, and preserve Pin/Dock and Move-to-Left/Right controls in `PanelFrame`.",
+      "Do verify every new text/surface pair clears >= 4.5:1 contrast (and UI controls >= 3:1) across Cutting Mat, Studio Dark, and Drafting Paper, without dimming text via low opacity.",
+      "Do respect `@media (prefers-reduced-motion: reduce)` by disabling panel entrance animations and sheet width transitions."
+    ],
+    "donts": [
+      "Don't reintroduce VS Code-style bottom status bars, bottom panels, or multi-row chrome stacks—top chrome stays strictly two rows (`26px` menubar + `34px` toolbar).",
+      "Don't hardcode raw Tailwind palette classes (such as `emerald-500/15`, `amber-500/15`, or `red-500/10`) where `--havoc-teal`, `--havoc-amber`, and `--havoc-vermilion-ink` govern theme parity.",
+      "Don't lower text or inline syntax delimiter opacity (e.g. `opacity-65`) when doing so drops contrast below the 4.5:1 floor.",
+      "Don't apply drop shadows to rails, menubars, docked sidebars, or inner script block cards; reserve shadows for the centered sheet and floating overlays.",
+      "Don't auto-open a chapter on cold start or shift the centered sheet when a floating drawer opens.",
+      "Don't hand-roll menus, dialogs, popovers, selects, tabs, or resizable panes that `@ui-sdk/react` already provides."
+    ]
+  }
+}

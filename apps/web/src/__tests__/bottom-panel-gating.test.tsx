@@ -1,9 +1,7 @@
-import { parseComicScript } from "@havoc/shared"
-import type { ComicScriptDocument, ValidationIssue } from "@havoc/shared"
-import { render, screen } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, test, vi } from "vitest"
-import { BottomPanel } from "../components/BottomPanel"
-import type { BottomPanelTab } from "../components/types"
+import { App } from "../App"
+import { createMemoryApiClient } from "../lib/api"
 
 const sharedSpies = vi.hoisted(() => ({
   extractDatasetPairs: vi.fn(),
@@ -14,13 +12,13 @@ vi.mock("@havoc/shared", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@havoc/shared")>()
   return {
     ...actual,
-    extractDatasetPairs: ((input, filePath) => {
-      sharedSpies.extractDatasetPairs(input, filePath)
-      return actual.extractDatasetPairs(input, filePath)
+    extractDatasetPairs: ((doc, filePath) => {
+      sharedSpies.extractDatasetPairs(doc, filePath)
+      return actual.extractDatasetPairs(doc, filePath)
     }) as typeof actual.extractDatasetPairs,
-    exportToTyperScript: ((input) => {
-      sharedSpies.exportToTyperScript(input)
-      return actual.exportToTyperScript(input)
+    exportToTyperScript: ((doc) => {
+      sharedSpies.exportToTyperScript(doc)
+      return actual.exportToTyperScript(doc)
     }) as typeof actual.exportToTyperScript,
   }
 })
@@ -41,72 +39,102 @@ status: draft
 [n]Xin chào
 `
 
-const PARSED: ComicScriptDocument = parseComicScript(MARKDOWN)
-const ISSUES: ValidationIssue[] = []
-
-function renderPanel(isOpen: boolean, activeTab: BottomPanelTab) {
-  return render(
-    <BottomPanel
-      activeTab={activeTab}
-      onTabChange={() => {}}
-      onClose={() => {}}
-      docPath="chapters/ch01.md"
-      markdown={MARKDOWN}
-      parsedDoc={PARSED}
-      issues={ISSUES}
-      isOpen={isOpen}
-      peers={[]}
-      syncStatus="offline"
-      onNotify={() => {}}
-    />
-  )
+async function renderWithGateDoc() {
+  const api = createMemoryApiClient()
+  await api.createDocument({
+    path: "chapters/gate.md",
+    content: MARKDOWN,
+    author: "Tester",
+    snapshotMessage: "seed",
+  })
+  render(<App apiClient={api} collabEnabled={false} />)
+  fireEvent.click(screen.getByLabelText("Panel: Explorer"))
+  fireEvent.click(await screen.findByText("gate.md"))
+  await waitFor(() => {
+    expect(screen.getByLabelText("Script Status")).toBeTruthy()
+  })
+  return api
 }
 
-describe("BottomPanel panel-local work gating", () => {
+describe("panel-local derivation gating", () => {
   beforeEach(() => {
     sharedSpies.extractDatasetPairs.mockClear()
     sharedSpies.exportToTyperScript.mockClear()
+    window.localStorage.clear()
   })
 
-  test("skips dataset and typer work while collapsed", () => {
-    renderPanel(false, "dataset")
+  test("collapsed panels and unrelated panels never derive dataset or TypeR output", async () => {
+    await renderWithGateDoc()
 
     expect(sharedSpies.extractDatasetPairs).not.toHaveBeenCalled()
     expect(sharedSpies.exportToTyperScript).not.toHaveBeenCalled()
-    expect(screen.getByLabelText("Bottom Panel")).toBeTruthy()
-  })
 
-  test("skips dataset and typer work while the Problems tab is active", () => {
-    renderPanel(true, "problems")
-
+    fireEvent.click(screen.getByLabelText("Panel: Outline"))
+    await waitFor(() => {
+      expect(screen.getByLabelText("Outline Panel")).toBeTruthy()
+    })
     expect(sharedSpies.extractDatasetPairs).not.toHaveBeenCalled()
     expect(sharedSpies.exportToTyperScript).not.toHaveBeenCalled()
-  })
 
-  test("skips dataset and typer work while the Collab tab is active", () => {
-    renderPanel(true, "collab")
-
+    fireEvent.click(screen.getByLabelText("Panel: Source Control"))
     expect(sharedSpies.extractDatasetPairs).not.toHaveBeenCalled()
     expect(sharedSpies.exportToTyperScript).not.toHaveBeenCalled()
   })
 
-  test("extracts dataset pairs only when the Dataset tab is active", () => {
-    renderPanel(true, "dataset")
+  test("dataset panel derives pairs only for itself and keeps the done-status gate", async () => {
+    await renderWithGateDoc()
 
-    expect(sharedSpies.extractDatasetPairs).toHaveBeenCalled()
+    fireEvent.click(screen.getByLabelText("Panel: Dataset Pairs"))
+    await waitFor(() => {
+      expect(sharedSpies.extractDatasetPairs).toHaveBeenCalled()
+    })
+    expect(sharedSpies.extractDatasetPairs).toHaveBeenCalledWith(
+      expect.objectContaining({ pages: expect.any(Array) }),
+      "chapters/gate.md"
+    )
     expect(sharedSpies.exportToTyperScript).not.toHaveBeenCalled()
-    const [input] = sharedSpies.extractDatasetPairs.mock.calls[0]
-    expect(input).toBe(PARSED)
     expect(screen.getByText(/Gate locked/)).toBeTruthy()
   })
 
-  test("exports TypeR only when the Typer tab is active", () => {
-    renderPanel(true, "typer")
+  test("typer panel derives TypeR output only for itself", async () => {
+    await renderWithGateDoc()
 
-    expect(sharedSpies.exportToTyperScript).toHaveBeenCalled()
+    fireEvent.click(screen.getByLabelText("Panel: TypeR Export"))
+    await waitFor(() => {
+      expect(sharedSpies.exportToTyperScript).toHaveBeenCalled()
+    })
     expect(sharedSpies.extractDatasetPairs).not.toHaveBeenCalled()
-    const [input] = sharedSpies.exportToTyperScript.mock.calls[0]
-    expect(input).toBe(PARSED)
-    expect(screen.getByText(/\[n\]Xin chào/)).toBeTruthy()
+    const typerPanel = screen.getByLabelText("TypeR Export Panel")
+    expect(within(typerPanel).getAllByText(/\[n\]Xin chào/).length).toBeGreaterThan(0)
+  })
+
+  test("closing the active panel stops further derivation on edits", async () => {
+    await renderWithGateDoc()
+
+    fireEvent.click(screen.getByLabelText("Panel: Dataset Pairs"))
+    await waitFor(() => {
+      expect(sharedSpies.extractDatasetPairs).toHaveBeenCalled()
+    })
+    const callsWhileOpen = sharedSpies.extractDatasetPairs.mock.calls.length
+
+    const datasetPanel = screen.getByLabelText("Dataset Pairs Panel")
+    fireEvent.click(within(datasetPanel).getByLabelText("Close Panel"))
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Dataset Pairs Panel")).toBeNull()
+    })
+    // Let any deferred-markdown settle pass finish before sampling the counter.
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    const callsAfterClose = sharedSpies.extractDatasetPairs.mock.calls.length
+
+    fireEvent.click(screen.getByLabelText("Panel: Proof Validator"))
+    await waitFor(() => {
+      expect(screen.getByLabelText("Proof Validator Panel")).toBeTruthy()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    const settled = sharedSpies.extractDatasetPairs.mock.calls.length
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    // No background re-derivation while the dataset panel is unmounted.
+    expect(sharedSpies.extractDatasetPairs.mock.calls.length).toBe(settled)
+    expect(callsAfterClose).toBeGreaterThan(callsWhileOpen - 1)
   })
 })

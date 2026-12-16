@@ -36,10 +36,10 @@ function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
             Dataset Export Gate
           </span>
           <span
-            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ${
+            className={`inline-flex items-center gap-1 rounded border border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-2 py-0.5 text-xs font-medium ${
               dataset.eligible
-                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                : "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                ? "text-[var(--havoc-teal)]"
+                : "text-[var(--havoc-amber)]"
             }`}
           >
             {dataset.eligible ? (
@@ -77,7 +77,7 @@ function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
           </span>
         </div>
         {issues.length === 0 ? (
-          <div className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+          <div className="flex items-center gap-2 rounded-md border border-[var(--havoc-teal)] bg-[var(--ui-secondary)] px-3 py-2 text-xs text-[var(--havoc-teal)]">
             <CheckCircle2Icon className="size-4 shrink-0" aria-hidden="true" />
             <span>Valid Obsidian Comic Script format.</span>
           </div>
@@ -86,7 +86,7 @@ function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
             {issues.map((issue, idx) => (
               <li
                 key={`${issue.line}-${issue.blockId ?? idx}`}
-                className="rounded-md border border-red-500/35 bg-red-500/10 px-2.5 py-2 text-xs text-red-800 dark:text-red-200"
+                className="rounded-md border border-[var(--havoc-vermilion-ink)] bg-[var(--ui-secondary)] px-2.5 py-2 text-xs text-[var(--havoc-vermilion-ink)]"
               >
                 <div className="font-mono font-semibold">
                   Line {issue.line}

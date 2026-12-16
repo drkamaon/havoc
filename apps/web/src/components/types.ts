@@ -1,16 +1,31 @@
-export type WorkbenchTheme = "espresso" | "dark" | "light"
+export type WorkbenchTheme = "cutting-mat" | "dark" | "light"
 
-export type ActivityView =
+export type PanelId =
   | "explorer"
   | "search"
   | "scm"
-  | "typer"
   | "extensions"
   | "validator"
+  | "typer"
+  | "outline"
+  | "collab"
+  | "dataset"
+
+export type PanelSide = "left" | "right"
+
+export interface RailSideState {
+  activeId: PanelId | null
+  pinned: boolean
+}
+
+export interface PanelLayoutState {
+  version: 1
+  left: RailSideState
+  right: RailSideState
+  order: { left: PanelId[]; right: PanelId[] }
+}
 
 export type EditorMode = "rich" | "split" | "markdown"
-
-export type BottomPanelTab = "problems" | "dataset" | "typer" | "collab"
 
 export interface NotificationEntry {
   id: string

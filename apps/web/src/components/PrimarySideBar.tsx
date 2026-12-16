@@ -1,28 +1,20 @@
 import {
-  AlertDialog,
-  AlertDialogBackdrop,
-  AlertDialogClose,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@ui-sdk/react/alert-dialog"
+  exportToTyperScript,
+  extractDatasetPairs,
+  type ComicScriptDocument,
+  type DatasetExtractionResult,
+  type ValidationIssue,
+} from "@havoc/shared"
 import { Button } from "@ui-sdk/react/button"
+import { AlertDialog, AlertDialogBackdrop, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogTitle, AlertDialogTrigger } from "@ui-sdk/react/alert-dialog"
 import {
   Collapsible,
   CollapsiblePanel,
   CollapsibleTrigger,
 } from "@ui-sdk/react/collapsible"
-import {
-  Dialog,
-  DialogBackdrop,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-} from "@ui-sdk/react/dialog"
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
+import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import {
   Select,
   SelectContent,
@@ -30,29 +22,25 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@ui-sdk/react/select"
-import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import { Toggle } from "@ui-sdk/react/toggle"
 import {
-  Tree,
-  TreeGroup,
-  TreeItem,
-  TreeItemIndicator,
-  TreeItemLabel,
-} from "@ui-sdk/react/tree"
-import {
+  AlertTriangleIcon,
   BookmarkPlusIcon,
   CaseSensitiveIcon,
+  CheckCircle2Icon,
   ChevronRightIcon,
+  CopyIcon,
+  DownloadIcon,
   FileCode2Icon,
   FilePlus2Icon,
   FileTextIcon,
   FolderIcon,
-  HistoryIcon,
   ImageIcon,
   RotateCcwIcon,
   ScrollTextIcon,
   Trash2Icon,
   XIcon,
+  HistoryIcon as TimelineIcon,
 } from "lucide-react"
 import * as React from "react"
 import type {
@@ -62,12 +50,43 @@ import type {
   VaultSearchResult,
   VaultTreeNode,
 } from "../lib/api"
+import type { CollabPeer, SyncStatus } from "../lib/collab"
 import { usePlugins, type PluginInspectorContext } from "../plugins/registry"
-import type { ActivityView, OutlineSymbol } from "./types"
+import type { OutlineSymbol, PanelId } from "./types"
 
-const TEMPLATE_ITEMS = [
-  { value: "script", label: "Comic Script (.md)" },
-  { value: "note", label: "Obsidian Note (.md)" },
+export interface PanelBodyProps {
+  panelId: PanelId
+  tree: VaultTreeNode[]
+  openDocPaths: string[]
+  dirtyPaths: ReadonlySet<string>
+  activeDocPath: string | null
+  editorMode?: "split" | "rich" | "markdown"
+  markdown: string
+  parsedDoc: ComicScriptDocument
+  issues: ValidationIssue[]
+  outline: OutlineSymbol[]
+  revisions: RevisionSummary[]
+  api: ApiClient
+  inspectorContext: PluginInspectorContext
+  peers: CollabPeer[]
+  syncStatus: SyncStatus
+  activeBlockId: string | null
+  scriptStatus: string
+  onSetStatus: (status: string) => void
+  onSelectDoc: (path: string, line?: number) => void
+  onCloseDoc: (path: string) => void
+  onRequestDelete: (path: string) => void
+  onOpenNewDoc: (template: "script" | "note") => void
+  onCommitSnapshot: (message: string) => Promise<void>
+  onRestoreRevision: (id: number) => Promise<void>
+  onJumpToOutline: (symbol: OutlineSymbol) => void
+  onNotify: (title: string, description?: string) => void
+}
+
+const STATUS_ITEMS = [
+  { value: "draft", label: "draft" },
+  { value: "in-review", label: "in-review" },
+  { value: "done", label: "done" },
 ]
 
 function computeLineDiff(
@@ -91,123 +110,20 @@ function computeLineDiff(
   return out
 }
 
-function TreeNodes({ items }: { items: VaultTreeNode[] }) {
-  return (
-    <>
-      {items.map((item) => (
-        <TreeItem key={item.path} value={item.path}>
-          <TreeItemLabel className="flex items-center gap-1.5">
-            {item.kind === "folder" ? (
-              <>
-                <TreeItemIndicator>
-                  <ChevronRightIcon className="size-3.5" aria-hidden="true" />
-                </TreeItemIndicator>
-                <FolderIcon className="size-3.5 shrink-0 text-[var(--ui-primary)]" aria-hidden="true" />
-              </>
-            ) : item.kind === "asset" ? (
-              <ImageIcon className="size-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
-            ) : item.docKind === "script" ? (
-              <ScrollTextIcon className="size-3.5 shrink-0 text-[var(--ui-primary)]" aria-hidden="true" />
-            ) : (
-              <FileTextIcon className="size-3.5 shrink-0 text-sky-400" aria-hidden="true" />
-            )}
-            <span className="truncate">{item.name}</span>
-          </TreeItemLabel>
-          {item.children && item.children.length > 0 ? (
-            <TreeGroup>
-              <TreeNodes items={item.children} />
-            </TreeGroup>
-          ) : null}
-        </TreeItem>
-      ))}
-    </>
-  )
-}
-
-export function PrimarySideBar({
-  activeView,
-  tree,
-  openTabs,
-  dirtyPaths,
-  activePath,
-  markdown,
-  outline,
-  revisions,
-  api,
-  inspectorContext,
-  newDocDialogOpen,
-  newDocDefaultTemplate,
-  onNewDocDialogOpenChange,
-  onSelectDoc,
-  onCloseTab,
-  onCreateDoc,
-  onDeleteDoc,
-  onCommitSnapshot,
-  onRestoreRevision,
-  onJumpToOutline,
-}: {
-  activeView: ActivityView
-  tree: VaultTreeNode[]
-  openTabs: string[]
-  dirtyPaths: ReadonlySet<string>
-  activePath: string | null
-  markdown: string
-  outline: OutlineSymbol[]
-  revisions: RevisionSummary[]
-  api: ApiClient
-  inspectorContext: PluginInspectorContext
-  newDocDialogOpen: boolean
-  newDocDefaultTemplate: "script" | "note"
-  onNewDocDialogOpenChange: (open: boolean) => void
-  onSelectDoc: (path: string, line?: number) => void
-  onCloseTab: (path: string) => void
-  onCreateDoc: (path: string, template: "script" | "note") => Promise<void>
-  onDeleteDoc: (path: string) => Promise<void>
-  onCommitSnapshot: (message: string) => Promise<void>
-  onRestoreRevision: (revisionId: number) => Promise<void>
-  onJumpToOutline: (symbol: OutlineSymbol) => void
-}) {
-  const { plugins, isEnabled, togglePlugin } = usePlugins()
-  const [newPath, setNewPath] = React.useState("chapters/ch02.md")
-  const [template, setTemplate] = React.useState<"script" | "note">(
-    newDocDefaultTemplate
-  )
-  const [searchQuery, setSearchQuery] = React.useState("")
-  const [caseSensitive, setCaseSensitive] = React.useState(false)
-  const [searchResults, setSearchResults] = React.useState<VaultSearchResult[]>(
-    []
-  )
-  const [commitMessage, setCommitMessage] = React.useState("")
-  const [selectedRevision, setSelectedRevision] =
-    React.useState<RevisionDetail | null>(null)
-
-  React.useEffect(() => {
-    setTemplate(newDocDefaultTemplate)
-    setNewPath(
-      newDocDefaultTemplate === "script"
-        ? "chapters/ch02.md"
-        : "notes/untitled.md"
-    )
-  }, [newDocDefaultTemplate, newDocDialogOpen])
-
-  React.useEffect(() => {
-    if (activeView !== "search") return
-    const timer = setTimeout(() => {
-      if (!searchQuery.trim()) {
-        setSearchResults([])
-        return
-      }
-      void api
-        .searchVault(searchQuery, caseSensitive)
-        .then(setSearchResults)
-        .catch(() => {})
-    }, 150)
-    return () => clearTimeout(timer)
-  }, [activeView, searchQuery, caseSensitive, api])
-
-  React.useEffect(() => {
-    setSelectedRevision(null)
-  }, [activePath])
+function ExplorerPanel(props: PanelBodyProps) {
+  const {
+    tree,
+    openDocPaths,
+    dirtyPaths,
+    activeDocPath,
+    editorMode = "split",
+    scriptStatus,
+    onSetStatus,
+    onSelectDoc,
+    onCloseDoc,
+    onRequestDelete,
+    onOpenNewDoc,
+  } = props
 
   const docPathSet = React.useMemo(() => {
     const set = new Set<string>()
@@ -220,516 +136,696 @@ export function PrimarySideBar({
     walk(tree)
     return set
   }, [tree])
-
-  const defaultExpanded = React.useMemo(
-    () => tree.filter((n) => n.kind === "folder").map((n) => n.path),
-    [tree]
-  )
-
-  const handleCreate = async () => {
-    if (!newPath.trim()) return
-    await onCreateDoc(newPath.trim(), template)
-    onNewDocDialogOpenChange(false)
-  }
-
-  const headerTitle =
-    activeView === "explorer"
-      ? "EXPLORER"
-      : activeView === "search"
-        ? "SEARCH"
-        : activeView === "scm"
-          ? "VERSION CONTROL"
-          : activeView === "typer"
-            ? "TYPER STUDIO"
-            : activeView === "extensions"
-              ? "EXTENSIONS"
-              : "VALIDATOR & IMPORT"
-
-  const typerPlugin = plugins.find((p) => p.manifest.id === "typer-studio")
-  const validatorPlugin = plugins.find((p) => p.manifest.id === "script-validator")
-  const importerPlugin = plugins.find((p) => p.manifest.id === "legacy-importer")
+  void docPathSet
 
   return (
-    <aside
-      aria-label="Primary Side Bar"
-      className="flex h-full min-h-0 flex-col bg-[var(--vsc-sidebar-bg)] text-[var(--ui-foreground)]"
-    >
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--ui-border)] px-3">
-        <span className="text-[11px] font-semibold tracking-wider text-[var(--ui-muted-foreground)]">
-          {headerTitle}
-        </span>
-
-        {activeView === "explorer" ? (
-          <div className="flex items-center gap-0.5">
-            <Button
-              aria-label="New Comic Script"
-              className="vsc-icon-btn"
-              onClick={() => {
-                setTemplate("script")
-                onNewDocDialogOpenChange(true)
-              }}
-            >
-              <FilePlus2Icon className="size-3.5" aria-hidden="true" />
-            </Button>
-            <Button
-              aria-label="New Obsidian Note"
-              className="vsc-icon-btn"
-              onClick={() => {
-                setTemplate("note")
-                onNewDocDialogOpenChange(true)
-              }}
-            >
-              <FileCode2Icon className="size-3.5" aria-hidden="true" />
-            </Button>
-            {activePath ? (
-              <AlertDialog>
-                <AlertDialogTrigger
-                  aria-label="Delete Document"
-                  className="vsc-icon-btn"
-                >
-                  <Trash2Icon className="size-3.5" aria-hidden="true" />
-                </AlertDialogTrigger>
-                <AlertDialogBackdrop />
-                <AlertDialogContent>
-                  <AlertDialogTitle>Delete this document?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    This permanently deletes <strong>{activePath}</strong> and its revision history from the server.
-                  </AlertDialogDescription>
-                  <div className="mt-4 flex justify-end gap-2">
-                    <AlertDialogClose>Cancel</AlertDialogClose>
-                    <AlertDialogClose
-                      value="confirm"
-                      data-variant="solid"
-                      data-agent-confirm={`Permanently deletes ${activePath} and its revision history`}
-                      onClick={() => void onDeleteDoc(activePath)}
-                    >
-                      Confirm Delete
-                    </AlertDialogClose>
-                  </div>
-                </AlertDialogContent>
-              </AlertDialog>
-            ) : null}
-          </div>
+    <div className="flex flex-col">
+      <div className="flex items-center justify-end gap-0.5 border-b border-[var(--havoc-hairline)] px-1.5 py-1">
+        <Button
+          aria-label="New Comic Script"
+          className="havoc-icon-btn"
+          onClick={() => onOpenNewDoc("script")}
+        >
+          <FilePlus2Icon className="size-3.5" aria-hidden="true" />
+        </Button>
+        <Button
+          aria-label="New Obsidian Note"
+          className="havoc-icon-btn"
+          onClick={() => onOpenNewDoc("note")}
+        >
+          <FileCode2Icon className="size-3.5" aria-hidden="true" />
+        </Button>
+        {activeDocPath ? (
+          <Button
+            aria-label="Delete Document"
+            className="havoc-icon-btn"
+            onClick={() => onRequestDelete(activeDocPath)}
+          >
+            <Trash2Icon className="size-3.5" aria-hidden="true" />
+          </Button>
         ) : null}
       </div>
 
-      <Dialog open={newDocDialogOpen} onOpenChange={onNewDocDialogOpenChange}>
-        <DialogBackdrop />
-        <DialogContent>
-          <DialogTitle>Create New Document</DialogTitle>
-          <DialogDescription>
-            Choose a vault path and template for the new Markdown file.
-          </DialogDescription>
-          <div className="mt-3 flex flex-col gap-3">
-            <Field>
-              <FieldLabel>Document Path</FieldLabel>
-              <Input
-                value={newPath}
-                onValueChange={setNewPath}
-                placeholder="chapters/ch02.md"
-              />
-            </Field>
-            <Field>
-              <FieldLabel>Document Template</FieldLabel>
-              <Select
-                items={TEMPLATE_ITEMS}
-                value={template}
-                onValueChange={(v) => {
-                  if (v === "script" || v === "note") setTemplate(v)
-                }}
-              >
-                <SelectTrigger aria-label="Document Template">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {TEMPLATE_ITEMS.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                      {item.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-          </div>
-          <div className="mt-4 flex justify-end gap-2">
-            <DialogClose>Cancel</DialogClose>
-            <Button data-variant="solid" onClick={() => void handleCreate()}>
-              Create File
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {activeView === "explorer" ? (
-          <div className="flex flex-col">
-            <Collapsible defaultOpen>
-              <CollapsibleTrigger className="flex w-full items-center gap-1 border-b border-[var(--ui-border)] px-2 py-1 text-[11px] font-bold uppercase tracking-wide text-[var(--ui-foreground)] hover:bg-[var(--vsc-hover-bg)]">
-                <ChevronRightIcon className="size-3.5 transition-transform in-data-open:rotate-90" aria-hidden="true" />
-                <span>Havoc Vault</span>
-              </CollapsibleTrigger>
-              <CollapsiblePanel className="vsc-tree px-1 py-1">
-                <Tree
-                  aria-label="Vault Explorer"
-                  defaultExpanded={defaultExpanded}
-                  value={activePath}
-                  onValueChange={(val) => {
-                    if (typeof val === "string" && docPathSet.has(val)) {
-                      onSelectDoc(val)
-                    }
-                  }}
-                >
-                  <TreeNodes items={tree} />
-                </Tree>
-              </CollapsiblePanel>
-            </Collapsible>
-
-            <Collapsible defaultOpen>
-              <CollapsibleTrigger className="flex w-full items-center gap-1 border-y border-[var(--ui-border)] px-2 py-1 text-[11px] font-bold uppercase tracking-wide text-[var(--ui-foreground)] hover:bg-[var(--vsc-hover-bg)]">
-                <ChevronRightIcon className="size-3.5 transition-transform in-data-open:rotate-90" aria-hidden="true" />
-                <span>Open Editors ({openTabs.length})</span>
-              </CollapsibleTrigger>
-              <CollapsiblePanel className="px-1 py-1">
-                {openTabs.length === 0 ? (
-                  <p className="px-2 py-1 text-xs text-[var(--ui-muted-foreground)]">
-                    No open tabs
-                  </p>
-                ) : (
-                  <ul className="space-y-0.5">
-                    {openTabs.map((tabPath) => {
-                      const active = tabPath === activePath
-                      const isDirty = dirtyPaths.has(tabPath)
-                      const name = tabPath.split("/").pop() ?? tabPath
-                      return (
-                        <li
-                          key={tabPath}
-                          className={`flex items-center justify-between gap-1 rounded px-1.5 py-0.5 text-xs ${
-                            active
-                              ? "bg-[var(--vsc-selection-bg)] text-[var(--ui-foreground)]"
-                              : "hover:bg-[var(--vsc-hover-bg)]"
-                          }`}
-                        >
-                          <Button
-                            aria-label={`Close open editor ${tabPath}`}
-                            className="vsc-icon-btn h-5 min-w-5 px-0"
-                            onClick={() => onCloseTab(tabPath)}
-                          >
-                            <XIcon className="size-3" aria-hidden="true" />
-                          </Button>
-                          <Button
-                            aria-label={`Focus open editor ${tabPath}`}
-                            onClick={() => onSelectDoc(tabPath)}
-                            className="h-5 min-w-0 flex-1 justify-start truncate border-0 bg-transparent px-1 text-left text-xs font-normal"
-                          >
-                            <span className="truncate">{name}</span>
-                            {isDirty ? (
-                              <span className="ml-1 text-[var(--ui-primary)]">●</span>
-                            ) : null}
-                          </Button>
-                        </li>
-                      )
-                    })}
-                  </ul>
-                )}
-              </CollapsiblePanel>
-            </Collapsible>
-
-            <Collapsible defaultOpen={false}>
-              <CollapsibleTrigger className="flex w-full items-center gap-1 border-y border-[var(--ui-border)] px-2 py-1 text-[11px] font-bold uppercase tracking-wide text-[var(--ui-foreground)] hover:bg-[var(--vsc-hover-bg)]">
-                <ChevronRightIcon className="size-3.5 transition-transform in-data-open:rotate-90" aria-hidden="true" />
-                <span>Outline ({outline.length})</span>
-              </CollapsibleTrigger>
-              <CollapsiblePanel className="px-1 py-1">
-                {outline.length === 0 ? (
-                  <p className="px-2 py-1 text-xs text-[var(--ui-muted-foreground)]">
-                    No headings or blocks in active file
-                  </p>
-                ) : (
-                  <ul className="space-y-0.5">
-                    {outline.map((sym) => (
-                      <li key={sym.id}>
-                        <Button
-                          onClick={() => onJumpToOutline(sym)}
-                          className="h-6 w-full justify-start border-0 bg-transparent px-2 text-left text-xs font-normal hover:bg-[var(--vsc-hover-bg)]"
-                          style={{ paddingLeft: `${sym.level * 10}px` }}
-                        >
-                          <span className="truncate font-mono text-[11px]">
-                            {sym.label}
-                          </span>
-                          <span className="ms-auto text-[10px] text-[var(--ui-muted-foreground)]">
-                            :{sym.line}
-                          </span>
-                        </Button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </CollapsiblePanel>
-            </Collapsible>
-
-            <Collapsible defaultOpen={false}>
-              <CollapsibleTrigger className="flex w-full items-center gap-1 border-y border-[var(--ui-border)] px-2 py-1 text-[11px] font-bold uppercase tracking-wide text-[var(--ui-foreground)] hover:bg-[var(--vsc-hover-bg)]">
-                <ChevronRightIcon className="size-3.5 transition-transform in-data-open:rotate-90" aria-hidden="true" />
-                <span>Timeline ({revisions.length})</span>
-              </CollapsibleTrigger>
-              <CollapsiblePanel className="px-2 py-1.5">
-                {revisions.length === 0 ? (
-                  <p className="text-xs text-[var(--ui-muted-foreground)]">
-                    No snapshots recorded yet.
-                  </p>
-                ) : (
-                  <ul className="space-y-1">
-                    {revisions.slice(0, 12).map((rev) => (
-                      <li
-                        key={rev.id}
-                        className="flex items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-[var(--vsc-hover-bg)]"
-                      >
-                        <HistoryIcon className="size-3 shrink-0 text-[var(--ui-primary)]" aria-hidden="true" />
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate font-medium">
-                            {rev.message}
-                          </div>
-                          <div className="text-[10px] text-[var(--ui-muted-foreground)]">
-                            {rev.author} · {new Date(rev.created_at).toLocaleTimeString()}
-                          </div>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </CollapsiblePanel>
-            </Collapsible>
-          </div>
-        ) : null}
-
-        {activeView === "search" ? (
-          <div className="flex flex-col gap-3 p-3">
-            <div className="flex items-end gap-1.5">
-              <Field className="min-w-0 flex-1">
-                <FieldLabel className="text-xs">Search Vault</FieldLabel>
-                <Input
-                  value={searchQuery}
-                  onValueChange={setSearchQuery}
-                  placeholder="Search dialogue, IDs, or notes…"
-                />
-              </Field>
-              <Toggle
-                aria-label="Match Case"
-                pressed={caseSensitive}
-                onPressedChange={setCaseSensitive}
-                className="vsc-icon-btn h-8 w-8 border border-[var(--ui-border)]"
-              >
-                <CaseSensitiveIcon className="size-4" aria-hidden="true" />
-              </Toggle>
-            </div>
-
-            {searchQuery.trim() ? (
-              <div className="space-y-2">
-                <div className="text-[11px] text-[var(--ui-muted-foreground)]">
-                  {searchResults.reduce((sum, r) => sum + r.matches.length, 0)} matches in {searchResults.length} files
-                </div>
-                {searchResults.map((file) => (
-                  <div
-                    key={file.path}
-                    className="rounded border border-[var(--ui-border)] bg-[var(--ui-background)]"
-                  >
-                    <div className="border-b border-[var(--ui-border)] bg-[var(--ui-muted)] px-2 py-1 font-mono text-[11px] font-semibold">
-                      {file.path}
-                    </div>
-                    <ul className="divide-y divide-[var(--ui-border)]">
-                      {file.matches.map((m, idx) => (
-                        <li key={`${file.path}-${m.line}-${idx}`}>
-                          <Button
-                            onClick={() => onSelectDoc(file.path, m.line)}
-                            className="h-auto w-full justify-start border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--vsc-hover-bg)]"
-                          >
-                            <span className="mr-2 font-mono text-[11px] text-[var(--ui-primary)]">
-                              {m.line}
-                            </span>
-                            <span className="truncate">{m.text}</span>
-                          </Button>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="text-xs text-[var(--ui-muted-foreground)]">
-                Type to search across every Markdown chapter and note in the vault.
-              </p>
-            )}
-          </div>
-        ) : null}
-
-        {activeView === "scm" ? (
-          <div className="flex flex-col gap-3 p-3">
-            <Field>
-              <FieldLabel className="text-xs">Commit Message</FieldLabel>
-              <Input
-                value={commitMessage}
-                onValueChange={setCommitMessage}
-                placeholder="Finished Page 01 translation"
-              />
-            </Field>
-            <Button
-              data-variant="solid"
-              disabled={!activePath}
-              onClick={async () => {
-                const msg = commitMessage.trim() || "Manual checkpoint"
-                await onCommitSnapshot(msg)
-                setCommitMessage("")
+      {activeDocPath && editorMode !== "split" ? (
+        <div className="border-b border-[var(--havoc-hairline)] p-2">
+          <Field>
+            <FieldLabel className="text-[11px]">Script Status</FieldLabel>
+            <Select
+              items={STATUS_ITEMS}
+              value={scriptStatus}
+              onValueChange={(value) => {
+                if (typeof value === "string") onSetStatus(value)
               }}
             >
-              <BookmarkPlusIcon className="mr-1.5 size-3.5" aria-hidden="true" />
-              Commit Snapshot
-            </Button>
+              <SelectTrigger aria-label="Script Status" className="h-7">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {STATUS_ITEMS.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+        </div>
+      ) : null}
 
-            <div className="border-t border-[var(--ui-border)] pt-2">
-              <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
-                Revisions ({revisions.length})
-              </div>
-              <ul className="space-y-1.5">
-                {revisions.map((rev) => (
-                  <li
-                    key={rev.id}
-                    className={`rounded border p-2 text-xs ${
-                      selectedRevision?.id === rev.id
-                        ? "border-[var(--ui-ring-border)] bg-[var(--vsc-selection-bg)]"
-                        : "border-[var(--ui-border)] bg-[var(--ui-background)]"
+      <Collapsible defaultOpen>
+        <CollapsibleTrigger className="flex w-full items-center gap-1 border-b border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
+          <ChevronRightIcon
+            className="size-3.5 transition-transform in-data-open:rotate-90"
+            aria-hidden="true"
+          />
+          <span>Havoc Vault</span>
+        </CollapsibleTrigger>
+      <div aria-label="Vault Explorer" role="group" className="havoc-tree flex flex-col gap-0.5 px-1 py-1">
+        {tree.map((node) =>
+          node.kind === "folder" ? (
+            <Collapsible key={node.path} defaultOpen>
+              <CollapsibleTrigger className="flex w-full items-center gap-1 rounded px-1 py-1 text-xs font-medium text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]">
+                <ChevronRightIcon
+                  className="size-3.5 transition-transform in-data-open:rotate-90"
+                  aria-hidden="true"
+                />
+                <FolderIcon
+                  className="size-3.5 shrink-0 text-[var(--ui-primary)]"
+                  aria-hidden="true"
+                />
+                <span className="truncate">{node.name}</span>
+              </CollapsibleTrigger>
+              <CollapsiblePanel className="ms-3 flex flex-col gap-0.5 border-s border-[var(--havoc-hairline)] ps-1">
+                {(node.children ?? []).map((child) => (
+                  <Button
+                    key={child.path}
+                    aria-label={`Open ${child.path}`}
+                    data-active={child.path === activeDocPath ? "" : undefined}
+                    onClick={() => onSelectDoc(child.path)}
+                    className={`h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
+                      child.path === activeDocPath
+                        ? "bg-[var(--ui-secondary)] text-[var(--ui-foreground)]"
+                        : "bg-transparent text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate font-semibold">
-                        #{rev.id} · {rev.message}
+                    {child.docKind === "script" ? (
+                      <ScrollTextIcon
+                        className="size-3.5 shrink-0 text-[var(--ui-primary)]"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <FileTextIcon
+                        className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="truncate">{child.name}</span>
+                  </Button>
+                ))}
+              </CollapsiblePanel>
+            </Collapsible>
+          ) : (
+            <Button
+              key={node.path}
+              aria-label={`Open ${node.path}`}
+              onClick={() => onSelectDoc(node.path)}
+              className="h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal"
+            >
+              <FileTextIcon
+                className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+                aria-hidden="true"
+              />
+              <span className="truncate">{node.name}</span>
+            </Button>
+          )
+        )}
+      </div>
+      </Collapsible>
+
+      <Collapsible defaultOpen>
+        <CollapsibleTrigger className="flex w-full items-center gap-1 border-y border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
+          <ChevronRightIcon
+            className="size-3.5 transition-transform in-data-open:rotate-90"
+            aria-hidden="true"
+          />
+          <span>Open Editors ({openDocPaths.length})</span>
+        </CollapsibleTrigger>
+        <CollapsiblePanel className="px-1 py-1">
+          {openDocPaths.length === 0 ? (
+            <p className="px-2 py-1 text-xs text-[var(--ui-muted-foreground)]">
+              No open tabs
+            </p>
+          ) : (
+            <ul className="space-y-0.5">
+              {openDocPaths.map((tabPath) => {
+                const active = tabPath === activeDocPath
+                const isDirty = dirtyPaths.has(tabPath)
+                const name = tabPath.split("/").pop() ?? tabPath
+                return (
+                  <li
+                    key={tabPath}
+                    className={`flex items-center justify-between gap-1 rounded px-1.5 py-0.5 text-xs ${
+                      active
+                        ? "bg-[var(--ui-secondary)] text-[var(--ui-foreground)]"
+                        : "hover:bg-[var(--ui-secondary)]"
+                    }`}
+                  >
+                    <Button
+                      aria-label={`Focus open editor ${tabPath}`}
+                      onClick={() => onSelectDoc(tabPath)}
+                      className="h-5 min-w-0 flex-1 justify-start truncate border-0 bg-transparent px-1 text-left text-xs font-normal"
+                    >
+                      <span className="truncate">{name}</span>
+                      {isDirty ? (
+                        <span
+                          role="img"
+                          aria-label="Unsaved changes"
+                          className="ms-1 inline-block size-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
+                        />
+                      ) : null}
+                    </Button>
+                    <Button
+                      aria-label={`Close open editor ${tabPath}`}
+                      className="havoc-icon-btn h-5 min-w-5 px-0"
+                      onClick={() => onCloseDoc(tabPath)}
+                    >
+                      <XIcon className="size-3" aria-hidden="true" />
+                    </Button>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </CollapsiblePanel>
+      </Collapsible>
+    </div>
+  )
+}
+
+function SearchPanel({ api, onSelectDoc }: PanelBodyProps) {
+  const [searchQuery, setSearchQuery] = React.useState("")
+  const [caseSensitive, setCaseSensitive] = React.useState(false)
+  const [searchResults, setSearchResults] = React.useState<VaultSearchResult[]>([])
+
+  React.useEffect(() => {
+    const timer = setTimeout(() => {
+      if (!searchQuery.trim()) {
+        setSearchResults([])
+        return
+      }
+      void api
+        .searchVault(searchQuery, caseSensitive)
+        .then(setSearchResults)
+        .catch(() => {})
+    }, 150)
+    return () => clearTimeout(timer)
+  }, [searchQuery, caseSensitive, api])
+
+  return (
+    <div className="flex flex-col gap-3 p-3">
+      <div className="flex items-end gap-1.5">
+        <Field className="min-w-0 flex-1">
+          <FieldLabel className="text-xs">Search Vault</FieldLabel>
+          <Input
+            value={searchQuery}
+            onValueChange={setSearchQuery}
+            placeholder="Search dialogue, IDs, or notes…"
+          />
+        </Field>
+        <Toggle
+          aria-label="Match Case"
+          pressed={caseSensitive}
+          onPressedChange={setCaseSensitive}
+          className="havoc-icon-btn h-8 w-8 border border-[var(--ui-border)]"
+        >
+          <CaseSensitiveIcon className="size-4" aria-hidden="true" />
+        </Toggle>
+      </div>
+
+      {searchQuery.trim() ? (
+        <div className="space-y-2">
+          <div className="text-[11px] text-[var(--ui-muted-foreground)]">
+            {searchResults.reduce((sum, r) => sum + r.matches.length, 0)} matches in{" "}
+            {searchResults.length} files
+          </div>
+          {searchResults.map((file) => (
+            <div
+              key={file.path}
+              className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]"
+            >
+              <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[11px] font-semibold">
+                {file.path}
+              </div>
+              <ul className="divide-y divide-[var(--ui-border)]">
+                {file.matches.map((m, idx) => (
+                  <li key={`${file.path}-${m.line}-${idx}`}>
+                    <Button
+                      onClick={() => onSelectDoc(file.path, m.line)}
+                      className="h-auto w-full justify-start border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+                    >
+                      <span className="me-2 font-mono text-[11px] text-[var(--havoc-vermilion-ink)]">
+                        {m.line}
                       </span>
-                      <Button
-                        aria-label={`Inspect revision #${rev.id}`}
-                        className="h-6 px-2 text-[11px]"
-                        onClick={async () => {
-                          const detail = await api.getRevision(rev.id)
-                          setSelectedRevision(detail)
-                        }}
-                      >
-                        Diff
-                      </Button>
-                    </div>
-                    <div className="mt-1 text-[11px] text-[var(--ui-muted-foreground)]">
-                      {rev.author} · {rev.lines} lines · {new Date(rev.created_at).toLocaleString()}
-                    </div>
+                      <span className="truncate">{m.text}</span>
+                    </Button>
                   </li>
                 ))}
               </ul>
             </div>
+          ))}
+        </div>
+      ) : (
+        <p className="text-xs text-[var(--ui-muted-foreground)]">
+          Type to search across every Markdown chapter and note in the vault.
+        </p>
+      )}
+    </div>
+  )
+}
 
-            {selectedRevision ? (
-              <div className="flex flex-col gap-2 border-t border-[var(--ui-border)] pt-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-xs font-semibold">
-                    Diff #{selectedRevision.id} vs Current
-                  </span>
-                  <AlertDialog>
-                    <AlertDialogTrigger data-variant="solid" className="h-6 px-2 text-xs">
-                      <RotateCcwIcon className="mr-1 size-3" aria-hidden="true" />
-                      Restore Revision
-                    </AlertDialogTrigger>
-                    <AlertDialogBackdrop />
-                    <AlertDialogContent>
-                      <AlertDialogTitle>Restore selected revision?</AlertDialogTitle>
-                      <AlertDialogDescription>
-                        Replaces {activePath} with revision #{selectedRevision.id} ({selectedRevision.message}).
-                      </AlertDialogDescription>
-                      <div className="mt-4 flex justify-end gap-2">
-                        <AlertDialogClose>Cancel</AlertDialogClose>
-                        <AlertDialogClose
-                          value="confirm"
-                          data-variant="solid"
-                          data-agent-confirm={`Replaces ${activePath} with revision #${selectedRevision.id}`}
-                          onClick={async () => {
-                            await onRestoreRevision(selectedRevision.id)
-                            setSelectedRevision(null)
-                          }}
-                        >
-                          Confirm Restore
-                        </AlertDialogClose>
-                      </div>
-                    </AlertDialogContent>
-                  </AlertDialog>
-                </div>
-                <div className="max-h-52 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] p-1.5 font-mono text-[11px]">
-                  {computeLineDiff(selectedRevision.content, markdown)
-                    .slice(0, 120)
-                    .map((line, i) => (
-                      <div
-                        key={i}
-                        className={
-                          line.kind === "add"
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : line.kind === "del"
-                              ? "bg-red-500/15 text-red-300"
-                              : "opacity-75"
-                        }
-                      >
-                        {line.kind === "add" ? "+ " : line.kind === "del" ? "- " : "  "}
-                        {line.text}
-                      </div>
-                    ))}
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
+function ScmPanel({
+  api,
+  activeDocPath,
+  markdown,
+  revisions,
+  onCommitSnapshot,
+  onRestoreRevision,
+}: PanelBodyProps) {
+  const [commitMessage, setCommitMessage] = React.useState("")
+  const [selectedRevision, setSelectedRevision] =
+    React.useState<RevisionDetail | null>(null)
 
-        {activeView === "typer" && typerPlugin?.renderInspector ? (
-          isEnabled("typer-studio") ? (
-            typerPlugin.renderInspector(inspectorContext)
-          ) : (
-            <p className="p-3 text-xs text-[var(--ui-muted-foreground)]">
-              TypeR Studio extension is disabled. Enable it in Extensions.
-            </p>
-          )
-        ) : null}
+  React.useEffect(() => {
+    setSelectedRevision(null)
+  }, [activeDocPath])
 
-        {activeView === "validator" ? (
-          <div className="flex flex-col divide-y divide-[var(--ui-border)]">
-            {validatorPlugin?.renderInspector && isEnabled("script-validator") ? (
-              validatorPlugin.renderInspector(inspectorContext)
-            ) : null}
-            {importerPlugin?.renderInspector && isEnabled("legacy-importer") ? (
-              importerPlugin.renderInspector(inspectorContext)
-            ) : null}
-          </div>
-        ) : null}
+  return (
+    <div className="flex flex-col gap-3 p-3">
+      <Field>
+        <FieldLabel className="text-xs">Commit Message</FieldLabel>
+        <Input
+          value={commitMessage}
+          onValueChange={setCommitMessage}
+          placeholder="Finished Page 01 translation"
+        />
+      </Field>
+      <Button
+        data-variant="solid"
+        disabled={!activeDocPath}
+        onClick={async () => {
+          const msg = commitMessage.trim() || "Manual checkpoint"
+          await onCommitSnapshot(msg)
+          setCommitMessage("")
+        }}
+      >
+        <BookmarkPlusIcon className="me-1.5 size-3.5" aria-hidden="true" />
+        Commit Snapshot
+      </Button>
 
-        {activeView === "extensions" ? (
-          <div className="flex flex-col gap-2.5 p-3">
-            {plugins.map((plugin) => (
-              <Field
-                key={plugin.manifest.id}
-                data-variant="card"
-                className="flex items-start justify-between gap-2 rounded border border-[var(--ui-border)] bg-[var(--ui-background)] p-2.5"
-              >
-                <div className="min-w-0 flex-1">
-                  <FieldLabel className="text-xs font-semibold">
-                    {plugin.manifest.name}
-                  </FieldLabel>
-                  <FieldDescription className="mt-0.5 text-[11px] text-[var(--ui-muted-foreground)]">
-                    {plugin.manifest.description} · v{plugin.manifest.version}
-                  </FieldDescription>
-                </div>
-                <Switch
-                  checked={isEnabled(plugin.manifest.id)}
-                  onCheckedChange={(checked) => {
-                    void togglePlugin(plugin.manifest.id, checked)
+      <div className="border-t border-[var(--ui-border)] pt-2">
+        <h3 className="mb-2 text-xs font-semibold">Revisions ({revisions.length})</h3>
+        <ul className="space-y-1.5">
+          {revisions.map((rev) => (
+            <li
+              key={rev.id}
+              className={`rounded border p-2 text-xs ${
+                selectedRevision?.id === rev.id
+                  ? "border-[var(--ui-ring-border)] bg-[var(--ui-secondary)]"
+                  : "border-[var(--ui-border)] bg-[var(--ui-card)]"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="truncate font-semibold">
+                  #{rev.id} · {rev.message}
+                </span>
+                <Button
+                  aria-label={`Inspect revision #${rev.id}`}
+                  className="h-6 px-2 text-[11px]"
+                  onClick={async () => {
+                    const detail = await api.getRevision(rev.id)
+                    setSelectedRevision(detail)
                   }}
                 >
-                  <SwitchThumb />
-                </Switch>
-              </Field>
-            ))}
-          </div>
-        ) : null}
+                  Diff
+                </Button>
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--ui-muted-foreground)]">
+                {rev.author} · {rev.lines} lines ·{" "}
+                {new Date(rev.created_at).toLocaleString()}
+              </div>
+            </li>
+          ))}
+        </ul>
       </div>
-    </aside>
+
+      {selectedRevision ? (
+        <div className="flex flex-col gap-2 border-t border-[var(--ui-border)] pt-2">
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-xs font-semibold">
+              Diff #{selectedRevision.id} vs Current
+            </span>
+            <AlertDialog>
+              <AlertDialogTrigger data-variant="solid" className="h-6 px-2 text-xs">
+                <RotateCcwIcon className="me-1 size-3" aria-hidden="true" />
+                Restore Revision
+              </AlertDialogTrigger>
+              <AlertDialogBackdrop />
+              <AlertDialogContent>
+                <AlertDialogTitle>Restore selected revision?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Replaces {activeDocPath} with revision #{selectedRevision.id} (
+                  {selectedRevision.message}).
+                </AlertDialogDescription>
+                <div className="mt-4 flex justify-end gap-2">
+                  <AlertDialogClose>Cancel</AlertDialogClose>
+                  <AlertDialogClose
+                    value="confirm"
+                    data-variant="solid"
+                    data-agent-confirm={`Replaces ${activeDocPath} with revision #${selectedRevision.id}`}
+                    onClick={async () => {
+                      await onRestoreRevision(selectedRevision.id)
+                      setSelectedRevision(null)
+                    }}
+                  >
+                    Confirm Restore
+                  </AlertDialogClose>
+                </div>
+              </AlertDialogContent>
+            </AlertDialog>
+          </div>
+          <div className="max-h-52 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-1.5 font-mono text-[11px]">
+            {computeLineDiff(selectedRevision.content, markdown)
+              .slice(0, 120)
+              .map((line, i) => (
+                <div
+                  key={i}
+                  className={
+                    line.kind === "add"
+                      ? "text-[var(--havoc-teal)]"
+                      : line.kind === "del"
+                        ? "text-[var(--havoc-vermilion-ink)]"
+                        : "text-[var(--ui-muted-foreground)]"
+                  }
+                >
+                  {line.kind === "add" ? "+ " : line.kind === "del" ? "- " : "  "}
+                  {line.text}
+                </div>
+              ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
   )
+}
+
+function ExtensionsPanel() {
+  const { plugins, isEnabled, togglePlugin } = usePlugins()
+  return (
+    <div className="flex flex-col gap-2.5 p-3">
+      {plugins.map((plugin) => (
+        <Field
+          key={plugin.manifest.id}
+          data-variant="card"
+          className="flex items-start justify-between gap-2 rounded border border-[var(--ui-border)] bg-[var(--ui-card)] p-2.5"
+        >
+          <div className="min-w-0 flex-1">
+            <FieldLabel className="text-xs font-semibold">
+              {plugin.manifest.name}
+            </FieldLabel>
+            <FieldDescription className="mt-0.5 text-[11px] text-[var(--ui-muted-foreground)]">
+              {plugin.manifest.description} · v{plugin.manifest.version}
+            </FieldDescription>
+          </div>
+          <Switch
+            checked={isEnabled(plugin.manifest.id)}
+            onCheckedChange={(checked) => {
+              void togglePlugin(plugin.manifest.id, checked)
+            }}
+          >
+            <SwitchThumb />
+          </Switch>
+        </Field>
+      ))}
+    </div>
+  )
+}
+
+function ValidatorPanel({
+  issues,
+  inspectorContext,
+  onSelectDoc,
+  activeBlockId,
+}: PanelBodyProps) {
+  const { plugins, isEnabled } = usePlugins()
+  const validator = plugins.find((p) => p.manifest.id === "script-validator")
+  const importer = plugins.find((p) => p.manifest.id === "legacy-importer")
+
+  return (
+    <div className="flex flex-col">
+      <div className="border-b border-[var(--ui-border)] p-3">
+        {issues.length === 0 ? (
+          <div className="flex items-center gap-2 text-xs text-[var(--havoc-teal)]">
+            <CheckCircle2Icon className="size-4" aria-hidden="true" />
+            <span>No problems detected in the active script.</span>
+          </div>
+        ) : (
+          <ul className="space-y-1">
+            {issues.map((issue, idx) => (
+              <li key={`${issue.line}-${idx}`}>
+                <Button
+                  className="h-auto w-full justify-start gap-2 border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+                  onClick={() => {
+                    if (issue.blockId) onSelectDoc("", issue.line)
+                  }}
+                >
+                  <AlertTriangleIcon
+                    className="size-3.5 shrink-0 text-[var(--havoc-amber)]"
+                    aria-hidden="true"
+                  />
+                  <span className="font-mono text-[var(--havoc-vermilion-ink)]">
+                    Ln {issue.line}
+                  </span>
+                  {issue.blockId ? (
+                    <span className="rounded bg-[var(--ui-secondary)] px-1 font-mono text-[11px]">
+                      {issue.blockId}
+                    </span>
+                  ) : null}
+                  <span>{issue.message}</span>
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {validator?.renderInspector && isEnabled("script-validator")
+        ? validator.renderInspector(inspectorContext)
+        : null}
+      {importer?.renderInspector && isEnabled("legacy-importer")
+        ? importer.renderInspector(inspectorContext)
+        : null}
+      {activeBlockId ? (
+        <p className="px-3 py-2 text-[11px] text-[var(--ui-muted-foreground)]">
+          Active block: <span className="font-mono">{activeBlockId}</span>
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+function TyperPanel({ parsedDoc, activeDocPath, inspectorContext, onNotify }: PanelBodyProps) {
+  const { plugins, isEnabled } = usePlugins()
+  const typer = plugins.find((p) => p.manifest.id === "typer-studio")
+  // Gated: only computed while this panel is the mounted active panel.
+  const typerOutput = React.useMemo(
+    () => (activeDocPath ? exportToTyperScript(parsedDoc) : ""),
+    [activeDocPath, parsedDoc]
+  )
+
+  return (
+    <div className="flex flex-col">
+      <div className="border-b border-[var(--ui-border)] p-3">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--ui-muted-foreground)]">
+            TypeR preview (`Page N`, prefixes preserved, `#skip` omitted)
+          </span>
+          <Button
+            className="shrink-0"
+            onClick={async () => {
+              await navigator.clipboard?.writeText(typerOutput).catch(() => {})
+              onNotify("Copied TypeR script", "Ready to paste in Photoshop")
+            }}
+          >
+            <CopyIcon className="me-1.5 size-3.5" aria-hidden="true" />
+            Copy
+          </Button>
+        </div>
+        <pre className="max-h-64 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap">
+          {typerOutput || "No TypeR output for this document."}
+        </pre>
+      </div>
+
+      {typer?.renderInspector && isEnabled("typer-studio") ? (
+        typer.renderInspector(inspectorContext)
+      ) : (
+        <p className="p-3 text-xs text-[var(--ui-muted-foreground)]">
+          TypeR Studio extension is disabled. Enable it in Extensions.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function OutlinePanel({ outline, onJumpToOutline }: PanelBodyProps) {
+  if (outline.length === 0) {
+    return (
+      <p className="p-3 text-xs text-[var(--ui-muted-foreground)]">
+        No headings or blocks in the active file.
+      </p>
+    )
+  }
+  return (
+    <div className="havoc-tree flex flex-col gap-0.5 p-1">
+      {outline.map((sym) => (
+        <Button
+          key={sym.id}
+          aria-label={`Jump to ${sym.label}`}
+          onClick={() => onJumpToOutline(sym)}
+          className="h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+        >
+          <TimelineIcon
+            className="size-3 shrink-0 text-[var(--havoc-teal)]"
+            aria-hidden="true"
+          />
+          <span className="truncate font-mono text-[11px]">{sym.label}</span>
+          <span className="ms-auto text-[10px] text-[var(--ui-muted-foreground)]">
+            :{sym.line}
+          </span>
+        </Button>
+      ))}
+    </div>
+  )
+}
+
+function CollabPanel({ peers, syncStatus, activeDocPath }: PanelBodyProps) {
+  return (
+    <div className="p-3">
+      <div className="mb-2 text-xs">
+        Room: <code className="font-mono">{activeDocPath || "none"}</code> · Status:{" "}
+        <strong>{syncStatus}</strong>
+      </div>
+      {peers.length === 0 ? (
+        <p className="text-xs text-[var(--ui-muted-foreground)]">
+          Working locally. Open this same document in another tab or browser when
+          the server is running to see live cursors &amp; awareness.
+        </p>
+      ) : (
+        <ul className="space-y-1 text-xs">
+          {peers.map((peer) => (
+            <li key={peer.clientId} className="flex items-center gap-2">
+              <span
+                className="size-2.5 rounded-full"
+                style={{ backgroundColor: peer.color }}
+                aria-hidden="true"
+              />
+              <span>
+                {peer.name}
+                {peer.isLocal ? " (you)" : ""}
+              </span>
+              {peer.activeBlockId ? (
+                <span className="rounded bg-[var(--ui-secondary)] px-1.5 py-0.5 font-mono text-[10px]">
+                  editing {peer.activeBlockId}
+                </span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+function DatasetPanel({
+  parsedDoc,
+  activeDocPath,
+  issues,
+  onNotify,
+}: PanelBodyProps) {
+  // Gated: only computed while this panel is the mounted active panel.
+  const dataset = React.useMemo<DatasetExtractionResult>(
+    () =>
+      activeDocPath
+        ? extractDatasetPairs(parsedDoc, activeDocPath)
+        : { eligible: false, pairs: [], skippedCount: 0, issues: [] },
+    [activeDocPath, parsedDoc]
+  )
+
+  const downloadJsonl = () => {
+    const lines = dataset.pairs.map((p) => JSON.stringify(p)).join("\n")
+    const blob = new Blob([`${lines}\n`], {
+      type: "application/x-ndjson;charset=utf-8",
+    })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `${(activeDocPath || "dataset").replace(/\.md$/i, "").replace(/\//g, "_")}.jsonl`
+    a.click()
+    URL.revokeObjectURL(url)
+    onNotify("Exported JSONL Dataset", `${dataset.pairs.length} pairs`)
+  }
+
+  return (
+    <div className="p-3">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className="text-xs text-[var(--ui-muted-foreground)]">
+          {dataset.eligible
+            ? `Eligible (status: done) — ${dataset.pairs.length} pairs ready, ${dataset.skippedCount} skipped.`
+            : "Gate locked: set frontmatter status to 'done' to enable JSONL export."}
+        </span>
+        <Button
+          disabled={!dataset.eligible || issues.length > 0}
+          onClick={downloadJsonl}
+        >
+          <DownloadIcon className="me-1.5 size-3.5" aria-hidden="true" />
+          Download .jsonl
+        </Button>
+      </div>
+      <pre className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap">
+        {dataset.pairs
+          .slice(0, 6)
+          .map((p) => JSON.stringify(p))
+          .join("\n") || "No exportable pairs."}
+      </pre>
+      {dataset.pairs.length > 6 ? (
+        <p className="mt-2 text-[11px] text-[var(--ui-muted-foreground)]">
+          Showing first 6 of {dataset.pairs.length} pairs.
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+export function PanelBody(props: PanelBodyProps) {
+  switch (props.panelId) {
+    case "explorer":
+      return <ExplorerPanel {...props} />
+    case "search":
+      return <SearchPanel {...props} />
+    case "scm":
+      return <ScmPanel {...props} />
+    case "extensions":
+      return <ExtensionsPanel />
+    case "validator":
+      return <ValidatorPanel {...props} />
+    case "typer":
+      return <TyperPanel {...props} />
+    case "outline":
+      return <OutlinePanel {...props} />
+    case "collab":
+      return <CollabPanel {...props} />
+    case "dataset":
+      return <DatasetPanel {...props} />
+    default:
+      return null
+  }
 }

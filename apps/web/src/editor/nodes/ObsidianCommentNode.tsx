@@ -17,16 +17,12 @@ export type SerializedObsidianCommentNode = Spread<
 function CommentBadge({ comment }: { comment: string }) {
   return (
     <span
-      className="mx-0.5 inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-xs text-amber-800 dark:text-amber-200"
+      className="mx-0.5 inline-flex items-center gap-1 rounded border border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-1.5 py-0.5 font-mono text-xs text-[var(--havoc-amber)]"
       title="Obsidian comment (excluded from exports)"
     >
-      <span aria-hidden="true" className="opacity-65">
-        %%
-      </span>
+      <span aria-hidden="true">%%</span>
       <span>{comment.trim()}</span>
-      <span aria-hidden="true" className="opacity-65">
-        %%
-      </span>
+      <span aria-hidden="true">%%</span>
     </span>
   )
 }

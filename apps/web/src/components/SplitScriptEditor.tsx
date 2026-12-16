@@ -281,16 +281,31 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
     <div
       onFocus={() => onFocusBlock(blockId)}
       onBlur={onFlushDrafts}
+      data-skipped={skip ? "" : undefined}
       className={`rounded-md border p-3 transition-colors ${
         isActive
-          ? "border-[var(--ui-ring-border)] bg-[var(--ui-background)]"
-          : "border-[var(--ui-border)] bg-[var(--ui-background)]"
-      } ${skip ? "opacity-75" : ""}`}
+          ? "border-[var(--ui-ring-border)] bg-[var(--ui-card)]"
+          : "border-[var(--havoc-hairline)] bg-[var(--ui-card)]"
+      }`}
     >
       <div className="mb-2.5 flex flex-wrap items-center gap-2">
-        <span className="rounded bg-[var(--ui-muted)] px-2 py-0.5 font-mono text-xs font-semibold">
+        <span className="rounded bg-[var(--ui-secondary)] px-2 py-0.5 font-mono text-xs font-semibold">
           {blockId}
         </span>
+
+        <span
+          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide ${
+            blockType === "bubble" ? "havoc-pill-bubble" : "havoc-pill-free"
+          }`}
+        >
+          {blockType}
+        </span>
+
+        {skip ? (
+          <span className="havoc-pill-skip rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide">
+            #SKIP
+          </span>
+        ) : null}
 
         <Select
           items={REGION_TYPE_ITEMS}
@@ -431,6 +446,11 @@ export function SplitScriptEditor({
   onUploadAsset,
   activeBlockId,
   onFocusBlock,
+  embeddedInShell = false,
+  pageIndex,
+  onPageIndexChange,
+  zoom: zoomProp,
+  onZoomChange,
 }: {
   markdown: string
   onChange: (nextMarkdown: string) => void
@@ -439,12 +459,52 @@ export function SplitScriptEditor({
   onUploadAsset: (file: File) => Promise<{ path: string; name: string }>
   activeBlockId: string | null
   onFocusBlock: (blockId: string) => void
+  embeddedInShell?: boolean
+  pageIndex?: number
+  onPageIndexChange?: (index: number) => void
+  zoom?: number
+  onZoomChange?: (zoom: number) => void
 }) {
   const doc = React.useMemo(() => parseComicScript(markdown), [markdown])
-  const [selectedPageIdx, setSelectedPageIdx] = React.useState(0)
-  const [zoom, setZoom] = React.useState(100)
+  const [internalPageIdx, setInternalPageIdx] = React.useState(0)
+  const [internalZoom, setInternalZoom] = React.useState(100)
   const [imgFailed, setImgFailed] = React.useState(false)
+  const [isCompact, setIsCompact] = React.useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 899px)").matches
+      : false
+  )
+  const [compactPane, setCompactPane] = React.useState<"script" | "scan">("script")
+  const [compactMetaOpen, setCompactMetaOpen] = React.useState(false)
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return
+    }
+    const mq = window.matchMedia("(max-width: 899px)")
+    const onChange = (event: MediaQueryListEvent) => setIsCompact(event.matches)
+    setIsCompact(mq.matches)
+    mq.addEventListener("change", onChange)
+    return () => mq.removeEventListener("change", onChange)
+  }, [])
   const [revision, setRevision] = React.useState(0)
+
+  const selectedPageIdx = pageIndex ?? internalPageIdx
+  const zoom = zoomProp ?? internalZoom
+  const setSelectedPageIdx = React.useCallback(
+    (next: number) => {
+      if (pageIndex === undefined) setInternalPageIdx(next)
+      onPageIndexChange?.(next)
+    },
+    [onPageIndexChange, pageIndex]
+  )
+  const setZoom = React.useCallback(
+    (next: number) => {
+      if (zoomProp === undefined) setInternalZoom(next)
+      onZoomChange?.(next)
+    },
+    [onZoomChange, zoomProp]
+  )
 
   const clampedPageIdx = Math.min(
     selectedPageIdx,
@@ -627,14 +687,14 @@ export function SplitScriptEditor({
       return nextDoc
     })
     setSelectedPageIdx(Math.max(0, (nextPageCount || next.pages.length) - 1))
-  }, [commitDoc])
+  }, [commitDoc, setSelectedPageIdx])
 
   const handleSelectPage = React.useCallback(
     (pageIdx: number) => {
       flushPendingDrafts()
       setSelectedPageIdx(Math.max(0, pageIdx))
     },
-    [flushPendingDrafts]
+    [flushPendingDrafts, setSelectedPageIdx]
   )
 
   const updateFrontmatter = React.useCallback(
@@ -734,10 +794,29 @@ export function SplitScriptEditor({
     />
   )
 
-  return (
-    <Resizable aria-label="Script Split View" className="h-full min-h-0 w-full">
-      <ResizablePanel defaultSize={44} minSize={25} className="flex min-h-0 flex-col border-r border-[var(--ui-border)] bg-[var(--vsc-sidebar-bg)]">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--vsc-tab-strip-bg)] px-3 py-1.5">
+  const imagePaneContent = (
+    <>
+        {embeddedInShell ? (
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1">
+            <span className="min-w-0 truncate text-[11px] text-[var(--ui-muted-foreground)]">
+              {activePage?.heading ?? "No pages"}
+            </span>
+            {activePage ? (
+              <FileInput
+                accept={["image/*"]}
+                onValueChange={(files) =>
+                  void handleAttachPageImage(files, clampedPageIdx)
+                }
+              >
+                <FileInputTrigger>
+                  <ImageIcon className="mr-1.5 size-3.5" aria-hidden="true" />
+                  Page Image
+                </FileInputTrigger>
+              </FileInput>
+            ) : null}
+          </div>
+        ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
           <div className="flex items-center gap-1.5">
             <Button
               aria-label="Previous Page"
@@ -780,7 +859,7 @@ export function SplitScriptEditor({
           <div className="flex items-center gap-1">
             <Button
               aria-label="Zoom Out"
-              onClick={() => setZoom((z) => Math.max(40, z - 15))}
+              onClick={() => setZoom(Math.max(40, zoom - 15))}
             >
               <ZoomOutIcon className="size-4" aria-hidden="true" />
             </Button>
@@ -792,7 +871,7 @@ export function SplitScriptEditor({
             </Button>
             <Button
               aria-label="Zoom In"
-              onClick={() => setZoom((z) => Math.min(220, z + 15))}
+              onClick={() => setZoom(Math.min(220, zoom + 15))}
             >
               <ZoomInIcon className="size-4" aria-hidden="true" />
             </Button>
@@ -812,6 +891,7 @@ export function SplitScriptEditor({
             ) : null}
           </div>
         </div>
+        )}
 
         <div className="min-h-0 flex-1 overflow-auto p-4">
           {activePage?.imageEmbed && !imgFailed ? (
@@ -840,12 +920,82 @@ export function SplitScriptEditor({
             </div>
           )}
         </div>
-      </ResizablePanel>
+    </>
+  )
 
-      <ResizableHandle aria-label="Resize image and script panes" />
-
-      <ResizablePanel defaultSize={56} minSize={30} className="flex min-h-0 flex-col bg-[var(--vsc-editor-bg)]">
-        <div className="flex flex-wrap items-end gap-3 border-b border-[var(--ui-border)] bg-[var(--vsc-tab-strip-bg)] px-4 py-2">
+  const scriptPaneContent = (
+    <>
+        {isCompact ? (
+          <div className="border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate font-mono text-[11px] text-[var(--ui-secondary-foreground)]">
+                {doc.frontmatter.chapter ?? "chapter"} · {doc.frontmatter.src ?? "ja"}→{doc.frontmatter.tgt ?? "vi"} · {doc.frontmatter.status ?? "draft"}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                <Button
+                  className="havoc-icon-btn h-6 px-2 text-[11px]"
+                  onClick={() => setCompactMetaOpen((prev) => !prev)}
+                >
+                  {compactMetaOpen ? "Hide Meta" : "Meta"}
+                </Button>
+                <Button className="h-6 px-2 text-[11px]" onClick={handleAddPage}>
+                  <PlusIcon className="mr-1 size-3" aria-hidden="true" />
+                  Page
+                </Button>
+              </div>
+            </div>
+            {compactMetaOpen ? (
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <Field>
+                  <FieldLabel className="text-[11px]">Chapter ID</FieldLabel>
+                  <Input
+                    value={doc.frontmatter.chapter ?? ""}
+                    onValueChange={(val) => updateFrontmatter("chapter", val)}
+                    placeholder="ch01"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel className="text-[11px]">Script Status</FieldLabel>
+                  <Select
+                    items={STATUS_ITEMS}
+                    value={doc.frontmatter.status ?? "draft"}
+                    onValueChange={(val) => {
+                      if (typeof val === "string") updateFrontmatter("status", val)
+                    }}
+                  >
+                    <SelectTrigger aria-label="Script Status">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {STATUS_ITEMS.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field>
+                  <FieldLabel className="text-[11px]">Source Lang</FieldLabel>
+                  <Input
+                    value={doc.frontmatter.src ?? ""}
+                    onValueChange={(val) => updateFrontmatter("src", val)}
+                    placeholder="ja"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel className="text-[11px]">Target Lang</FieldLabel>
+                  <Input
+                    value={doc.frontmatter.tgt ?? ""}
+                    onValueChange={(val) => updateFrontmatter("tgt", val)}
+                    placeholder="vi"
+                  />
+                </Field>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+        <div className="flex flex-wrap items-end gap-3 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-4 py-2">
           <Field className="w-28">
             <FieldLabel className="whitespace-nowrap text-xs">Chapter ID</FieldLabel>
             <Input
@@ -899,6 +1049,7 @@ export function SplitScriptEditor({
             </Button>
           </div>
         </div>
+        )}
 
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
           {doc.pages.length === 0 ? (
@@ -908,8 +1059,8 @@ export function SplitScriptEditor({
           ) : null}
 
           {doc.orphanBlocks.length > 0 ? (
-            <section className="rounded border border-[var(--ui-border)] bg-[var(--vsc-sidebar-bg)]">
-              <div className="border-b border-[var(--ui-border)] bg-[var(--vsc-tab-strip-bg)] px-3 py-1.5">
+            <section className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]">
+              <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-3 py-1.5">
                 <h3 className="text-sm font-semibold">
                   Orphan blocks
                   <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
@@ -926,9 +1077,9 @@ export function SplitScriptEditor({
           {activePage ? (
             <section
               key={activePage.heading}
-              className="rounded border border-[var(--ui-ring-border)] bg-[var(--vsc-sidebar-bg)]"
+              className="rounded border border-[var(--havoc-hairline)] bg-[var(--ui-card)]"
             >
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--vsc-tab-strip-bg)] px-3 py-1.5">
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
                 <h3 className="text-sm font-semibold">
                   {activePage.heading}
                   {activePage.imageEmbed ? (
@@ -956,6 +1107,61 @@ export function SplitScriptEditor({
             </section>
           ) : null}
         </div>
+    </>
+  )
+
+  if (isCompact) {
+    return (
+      <div
+        aria-label="Script Split View"
+        className="flex h-full min-h-0 w-full flex-col bg-[var(--havoc-sheet-bg)]"
+      >
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-card)] px-2 py-1">
+          <div className="flex items-center gap-1">
+            <Button
+              data-variant={compactPane === "script" ? "solid" : undefined}
+              className="h-6 px-2.5 text-xs"
+              onClick={() => setCompactPane("script")}
+            >
+              Script
+            </Button>
+            <Button
+              data-variant={compactPane === "scan" ? "solid" : undefined}
+              className="h-6 px-2.5 text-xs"
+              onClick={() => setCompactPane("scan")}
+            >
+              Scan ({activePage?.heading ?? "Page"})
+            </Button>
+          </div>
+          <span className="font-mono text-[11px] text-[var(--ui-muted-foreground)] tabular-nums">
+            {clampedPageIdx + 1}/{Math.max(1, doc.pages.length)}
+          </span>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col">
+          {compactPane === "scan" ? imagePaneContent : scriptPaneContent}
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <Resizable aria-label="Script Split View" className="h-full min-h-0 w-full">
+      <ResizablePanel
+        defaultSize={44}
+        minSize={25}
+        className="flex min-h-0 flex-col bg-[var(--ui-card)]"
+      >
+        {imagePaneContent}
+      </ResizablePanel>
+
+      <ResizableHandle aria-label="Resize image and script panes" />
+
+      <ResizablePanel
+        defaultSize={56}
+        minSize={30}
+        className="flex min-h-0 flex-col bg-[var(--havoc-sheet-bg)]"
+      >
+        {scriptPaneContent}
       </ResizablePanel>
     </Resizable>
   )

@@ -25,16 +25,12 @@ function WikilinkBadge({ target, alias }: { target: string; alias?: string }) {
         e.preventDefault()
         onOpenWikilink(target)
       }}
-      className="mx-0.5 inline-flex items-center gap-1 rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 text-sm font-medium text-blue-700 hover:bg-blue-500/20 dark:text-blue-300"
+      className="mx-0.5 inline-flex items-center gap-1 rounded border border-[var(--havoc-teal)] bg-[var(--ui-secondary)] px-1.5 py-0.5 text-sm font-medium text-[var(--havoc-teal)] hover:brightness-110"
       title={`Open [[${target}]]`}
     >
-      <span aria-hidden="true" className="opacity-65">
-        [[
-      </span>
+      <span aria-hidden="true">[[</span>
       <span>{alias || target}</span>
-      <span aria-hidden="true" className="opacity-65">
-        ]]
-      </span>
+      <span aria-hidden="true">]]</span>
     </button>
   )
 }

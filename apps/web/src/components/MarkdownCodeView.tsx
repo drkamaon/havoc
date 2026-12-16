@@ -28,11 +28,11 @@ export function MarkdownCodeView({
   }
 
   return (
-    <div className="flex h-full min-h-0 bg-[var(--vsc-editor-bg)] font-mono text-[13px] leading-6">
+    <div className="flex h-full min-h-0 bg-[var(--havoc-sheet-bg)] font-mono text-[13px] leading-6">
       <div
         ref={gutterRef}
         aria-hidden="true"
-        className="w-12 shrink-0 overflow-hidden border-r border-[var(--ui-border)] bg-[var(--vsc-editor-bg)] py-3 pr-3 text-right text-xs leading-6 text-[var(--vsc-gutter-fg)] select-none"
+        className="w-12 shrink-0 overflow-hidden border-r border-[var(--ui-border)] bg-[var(--havoc-sheet-bg)] py-3 pr-3 text-right text-xs leading-6 text-[var(--ui-muted-foreground)] select-none"
       >
         {Array.from({ length: lineCount }, (_, idx) => (
           <div key={idx + 1}>{idx + 1}</div>
