@@ -32,7 +32,9 @@ import {
   SearchIcon,
 } from "lucide-react"
 import * as React from "react"
+import { formatLabelInName } from "../lib/a11y"
 import type { CollabPeer, SyncStatus } from "../lib/collab"
+import { useMediaQuery } from "../lib/mediaQuery"
 import { PANEL_IDS, PANEL_META } from "../lib/panelLayout"
 import type {
   EditorMode,
@@ -55,7 +57,222 @@ const THEME_ITEMS: Array<{ value: WorkbenchTheme; label: string }> = [
   { value: "light", label: "Drafting Paper" },
 ]
 
-export function TitleBar({
+function isPanelOpen(panelLayout: PanelLayoutState, id: PanelId): boolean {
+  return panelLayout.left.activeId === id || panelLayout.right.activeId === id
+}
+
+/**
+ * The menu trees live behind their own memo boundary. `TitleBar` re-renders on
+ * every cursor move; the menus must not, so this component receives only the
+ * values that actually change their contents — booleans for document/block
+ * presence, never the raw path or block id.
+ */
+export const TitleBarMenus = React.memo(function TitleBarMenus({
+  compact,
+  theme,
+  mode,
+  hasActiveDoc,
+  hasActiveBlock,
+  panelLayout,
+  onMenuAction,
+}: {
+  compact: boolean
+  theme: WorkbenchTheme
+  mode: EditorMode
+  hasActiveDoc: boolean
+  hasActiveBlock: boolean
+  panelLayout: PanelLayoutState
+  onMenuAction: (action: string) => void
+}) {
+  const fileMenu = (
+    <>
+      <MenuItem value="new-script" shortcut="mod+alt+n">
+        New Comic Script
+      </MenuItem>
+      <MenuItem value="quick-open" shortcut="mod+p">
+        Quick Open File
+      </MenuItem>
+      <MenuItem value="open-workspace">Open Folder / Workspace…</MenuItem>
+      <MenuSeparator />
+      <MenuItem value="save-snapshot" shortcut="mod+s" disabled={!hasActiveDoc}>
+        Save Revision Snapshot
+      </MenuItem>
+      <MenuItem value="delete-active-doc" disabled={!hasActiveDoc}>
+        Delete Active Document
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="import-legacy">Import Legacy Script…</MenuItem>
+      <MenuItem value="open-settings" shortcut="mod+,">
+        Open Settings
+      </MenuItem>
+    </>
+  )
+
+  const editMenu = (
+    <>
+      <MenuItem value="undo" shortcut="mod+z" disabled={!hasActiveDoc}>
+        Undo
+      </MenuItem>
+      <MenuItem value="redo" shortcut="mod+shift+z" disabled={!hasActiveDoc}>
+        Redo
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="copy" disabled={!hasActiveDoc}>
+        Copy
+      </MenuItem>
+      <MenuItem value="paste" disabled={!hasActiveDoc}>
+        Paste
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="search-vault" shortcut="mod+shift+f">
+        Find in Vault
+      </MenuItem>
+    </>
+  )
+
+  const scriptMenu = (
+    <>
+      <MenuRadioGroup
+        value={mode}
+        onValueChange={(value) => {
+          if (typeof value === "string") onMenuAction(`mode:${value}`)
+        }}
+      >
+        <MenuRadioItem value="split">Mode: Split</MenuRadioItem>
+        <MenuRadioItem value="rich">Mode: Rich</MenuRadioItem>
+        <MenuRadioItem value="markdown">Mode: Code</MenuRadioItem>
+      </MenuRadioGroup>
+      <MenuSeparator />
+      <MenuItem value="add-page" disabled={!hasActiveDoc}>
+        Add Page
+      </MenuItem>
+      <MenuItem value="add-block" disabled={!hasActiveDoc}>
+        Add Block
+      </MenuItem>
+      <MenuItem value="toggle-skip" disabled={!hasActiveBlock}>
+        Toggle #skip on Active Block
+      </MenuItem>
+      <MenuItem value="insert-tn" disabled={!hasActiveDoc}>
+        Insert TN %% Note
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="run-validate">Run Proof Validator</MenuItem>
+    </>
+  )
+
+  const panelsMenu = (
+    <>
+      {PANEL_IDS.map((id: PanelId) => (
+        <MenuCheckboxItem
+          key={id}
+          value={id}
+          checked={isPanelOpen(panelLayout, id)}
+          onCheckedChange={() => onMenuAction(`panel:${id}`)}
+        >
+          {PANEL_META[id].title}
+          <MenuItemIndicator>
+            <CheckIcon className="size-3.5" aria-hidden="true" />
+          </MenuItemIndicator>
+        </MenuCheckboxItem>
+      ))}
+      <MenuSeparator />
+      <MenuItem value="panels-reset">Reset Panel Layout</MenuItem>
+    </>
+  )
+
+  const viewMenu = (
+    <>
+      <MenuItem value="command-palette" shortcut="mod+shift+p">
+        Command Palette
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="prev-tab" disabled={!hasActiveDoc}>
+        Previous Tab
+      </MenuItem>
+      <MenuItem value="next-tab" disabled={!hasActiveDoc}>
+        Next Tab
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="zoom-out">Zoom Out</MenuItem>
+      <MenuItem value="zoom-reset">Reset Zoom</MenuItem>
+      <MenuItem value="zoom-in">Zoom In</MenuItem>
+      <MenuSeparator />
+      <MenuRadioGroup
+        value={theme}
+        onValueChange={(value) => {
+          if (typeof value === "string") onMenuAction(`theme:${value}`)
+        }}
+      >
+        {THEME_ITEMS.map((item) => (
+          <MenuRadioItem key={item.value} value={item.value}>
+            {item.label}
+          </MenuRadioItem>
+        ))}
+      </MenuRadioGroup>
+    </>
+  )
+
+  const exportMenu = (
+    <>
+      <MenuItem value="export-typer" disabled={!hasActiveDoc}>
+        Export TypeR Script…
+      </MenuItem>
+      <MenuItem value="export-jsonl" disabled={!hasActiveDoc}>
+        Export Dataset JSON/CSV…
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="import-legacy">Open Legacy Importer</MenuItem>
+    </>
+  )
+
+  const menus: Array<{ name: string; content: React.ReactNode }> = [
+    { name: "File", content: fileMenu },
+    { name: "Edit", content: editMenu },
+    { name: "Script", content: scriptMenu },
+    { name: "Panels", content: panelsMenu },
+    { name: "View", content: viewMenu },
+    { name: "Export", content: exportMenu },
+  ]
+
+  // Exactly one tree mounts: the wide Menubar above 640px, the single overflow
+  // Menu below it. `index.css` still carries the matching breakpoint classes as
+  // a no-JS/hydration safety net, but only one branch is ever in the DOM.
+  if (compact) {
+    return (
+      <div className="havoc-menubar-compact flex items-center">
+        <Menu onAction={onMenuAction}>
+          <MenuTrigger aria-label="Application Menus" className="havoc-icon-btn">
+            <MenuIcon className="size-3.5" aria-hidden="true" />
+          </MenuTrigger>
+          <MenuContent align="start">
+            {menus.map((menu) => (
+              <MenuSub key={menu.name}>
+                <MenuSubTrigger>
+                  {menu.name}
+                  <ChevronRightIcon className="ms-auto size-3.5" aria-hidden="true" />
+                </MenuSubTrigger>
+                <MenuSubContent>{menu.content}</MenuSubContent>
+              </MenuSub>
+            ))}
+          </MenuContent>
+        </Menu>
+      </div>
+    )
+  }
+
+  return (
+    <Menubar aria-label="Application Menu" className="flex items-center">
+      {menus.map((menu) => (
+        <Menu key={menu.name} onAction={onMenuAction}>
+          <MenuTrigger>{menu.name}</MenuTrigger>
+          <MenuContent>{menu.content}</MenuContent>
+        </Menu>
+      ))}
+    </Menubar>
+  )
+})
+
+export const TitleBar = React.memo(function TitleBar({
   theme,
   activeDocPath,
   mode,
@@ -98,6 +315,8 @@ export function TitleBar({
   onOpenQuickOpen: () => void
   onClearNotifications: () => void
 }) {
+  const compact = useMediaQuery("(max-width: 639.98px)")
+
   const syncLabel =
     syncStatus === "synced"
       ? `Synced (${peers.length})`
@@ -115,162 +334,19 @@ export function TitleBar({
         ).padStart(2, "0")}${activeBlockId ? ` · ${activeBlockId}` : ""}`
       : `Ln ${cursorLine}, Col ${cursorCol}`
 
-  const fileMenu = (
-    <>
-      <MenuItem value="new-script" shortcut="mod+alt+n">
-        New Comic Script
-      </MenuItem>
-      <MenuItem value="quick-open" shortcut="mod+p">
-        Quick Open File
-      </MenuItem>
-      <MenuItem value="open-workspace">Open Folder / Workspace…</MenuItem>
-      <MenuSeparator />
-      <MenuItem value="save-snapshot" shortcut="mod+s" disabled={!activeDocPath}>
-        Save Revision Snapshot
-      </MenuItem>
-      <MenuItem value="delete-active-doc" disabled={!activeDocPath}>
-        Delete Active Document
-      </MenuItem>
-      <MenuSeparator />
-      <MenuItem value="import-legacy">Import Legacy Script…</MenuItem>
-      <MenuItem value="open-settings" shortcut="mod+,">
-        Open Settings
-      </MenuItem>
-    </>
-  )
-
-  const editMenu = (
-    <>
-      <MenuItem value="undo" shortcut="mod+z" disabled={!activeDocPath}>
-        Undo
-      </MenuItem>
-      <MenuItem value="redo" shortcut="mod+shift+z" disabled={!activeDocPath}>
-        Redo
-      </MenuItem>
-      <MenuSeparator />
-      <MenuItem value="copy" disabled={!activeDocPath}>
-        Copy
-      </MenuItem>
-      <MenuItem value="paste" disabled={!activeDocPath}>
-        Paste
-      </MenuItem>
-      <MenuSeparator />
-      <MenuItem value="search-vault" shortcut="mod+shift+f">
-        Find in Vault
-      </MenuItem>
-    </>
-  )
-
-  const scriptMenu = (
-    <>
-      <MenuRadioGroup
-        value={mode}
-        onValueChange={(value) => {
-          if (typeof value === "string") onMenuAction(`mode:${value}`)
-        }}
-      >
-        <MenuRadioItem value="split">Mode: Split</MenuRadioItem>
-        <MenuRadioItem value="rich">Mode: Rich</MenuRadioItem>
-        <MenuRadioItem value="markdown">Mode: Code</MenuRadioItem>
-      </MenuRadioGroup>
-      <MenuSeparator />
-      <MenuItem value="add-page" disabled={!activeDocPath}>
-        Add Page
-      </MenuItem>
-      <MenuItem value="add-block" disabled={!activeDocPath}>
-        Add Block
-      </MenuItem>
-      <MenuItem value="toggle-skip" disabled={!activeBlockId}>
-        Toggle #skip on Active Block
-      </MenuItem>
-      <MenuItem value="insert-tn" disabled={!activeDocPath}>
-        Insert TN %% Note
-      </MenuItem>
-      <MenuSeparator />
-      <MenuItem value="run-validate">Run Proof Validator</MenuItem>
-    </>
-  )
-
-  const panelsMenu = (
-    <>
-      {PANEL_IDS.map((id: PanelId) => {
-        const open =
-          panelLayout.left.activeId === id || panelLayout.right.activeId === id
-        return (
-          <MenuCheckboxItem
-            key={id}
-            value={id}
-            checked={open}
-            onCheckedChange={() => onMenuAction(`panel:${id}`)}
-          >
-            {PANEL_META[id].title}
-            <MenuItemIndicator>
-              <CheckIcon className="size-3.5" aria-hidden="true" />
-            </MenuItemIndicator>
-          </MenuCheckboxItem>
-        )
-      })}
-      <MenuSeparator />
-      <MenuItem value="panels-reset">Reset Panel Layout</MenuItem>
-    </>
-  )
-
-  const viewMenu = (
-    <>
-      <MenuItem value="command-palette" shortcut="mod+shift+p">
-        Command Palette
-      </MenuItem>
-      <MenuSeparator />
-      <MenuItem value="prev-tab" disabled={!activeDocPath}>
-        Previous Tab
-      </MenuItem>
-      <MenuItem value="next-tab" disabled={!activeDocPath}>
-        Next Tab
-      </MenuItem>
-      <MenuSeparator />
-      <MenuItem value="zoom-out">Zoom Out</MenuItem>
-      <MenuItem value="zoom-reset">Reset Zoom</MenuItem>
-      <MenuItem value="zoom-in">Zoom In</MenuItem>
-      <MenuSeparator />
-      <MenuRadioGroup
-        value={theme}
-        onValueChange={(value) => {
-          if (typeof value === "string") onMenuAction(`theme:${value}`)
-        }}
-      >
-        {THEME_ITEMS.map((item) => (
-          <MenuRadioItem key={item.value} value={item.value}>
-            {item.label}
-          </MenuRadioItem>
-        ))}
-      </MenuRadioGroup>
-    </>
-  )
-
-  const exportMenu = (
-    <>
-      <MenuItem value="export-typer" disabled={!activeDocPath}>
-        Export TypeR Script…
-      </MenuItem>
-      <MenuItem value="export-jsonl" disabled={!activeDocPath}>
-        Export Dataset JSON/CSV…
-      </MenuItem>
-      <MenuSeparator />
-      <MenuItem value="import-legacy">Open Legacy Importer</MenuItem>
-    </>
-  )
-
-  const menus: Array<{ name: string; content: React.ReactNode }> = [
-    { name: "File", content: fileMenu },
-    { name: "Edit", content: editMenu },
-    { name: "Script", content: scriptMenu },
-    { name: "Panels", content: panelsMenu },
-    { name: "View", content: viewMenu },
-    { name: "Export", content: exportMenu },
-  ]
+  // Visible labels lead every accessible name (WCAG 2.2 SC 2.5.3).
+  const pathLabel = breadcrumb(activeDocPath)
+  const flagsLabel = `${issueCount} FLAGS`
+  const hasActiveDoc = Boolean(activeDocPath)
+  const hasActiveBlock = Boolean(activeBlockId)
+  const validatorOpen = isPanelOpen(panelLayout, "validator")
+  const collabOpen = isPanelOpen(panelLayout, "collab")
 
   return (
-    <header className="havoc-menubar flex shrink-0 items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] px-2 select-none">
+    <header
+      aria-label="Application Header"
+      className="havoc-menubar flex shrink-0 items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] px-2 select-none"
+    >
       <div className="flex min-w-0 items-center gap-2">
         <span className="flex shrink-0 items-center gap-1.5">
           <span className="text-[11px] font-semibold tracking-[0.06em] text-[var(--ui-foreground)]">
@@ -282,36 +358,15 @@ export function TitleBar({
           />
         </span>
 
-        <Menubar
-          aria-label="Application Menu"
-          className="havoc-menubar-wide flex items-center"
-        >
-          {menus.map((menu) => (
-            <Menu key={menu.name} onAction={onMenuAction}>
-              <MenuTrigger>{menu.name}</MenuTrigger>
-              <MenuContent>{menu.content}</MenuContent>
-            </Menu>
-          ))}
-        </Menubar>
-
-        <div className="havoc-menubar-compact">
-          <Menu onAction={onMenuAction}>
-            <MenuTrigger aria-label="Application Menus" className="havoc-icon-btn">
-              <MenuIcon className="size-3.5" aria-hidden="true" />
-            </MenuTrigger>
-            <MenuContent align="start">
-              {menus.map((menu) => (
-                <MenuSub key={menu.name}>
-                  <MenuSubTrigger>
-                    {menu.name}
-                    <ChevronRightIcon className="ms-auto size-3.5" aria-hidden="true" />
-                  </MenuSubTrigger>
-                  <MenuSubContent>{menu.content}</MenuSubContent>
-                </MenuSub>
-              ))}
-            </MenuContent>
-          </Menu>
-        </div>
+        <TitleBarMenus
+          compact={compact}
+          theme={theme}
+          mode={mode}
+          hasActiveDoc={hasActiveDoc}
+          hasActiveBlock={hasActiveBlock}
+          panelLayout={panelLayout}
+          onMenuAction={onMenuAction}
+        />
 
         <Button
           aria-label="Open Command Palette"
@@ -323,6 +378,7 @@ export function TitleBar({
       </div>
 
       <div
+        role="group"
         aria-label="Proof Stamps"
         className="flex shrink-0 items-center gap-1"
       >
@@ -343,13 +399,13 @@ export function TitleBar({
           <ArrowRightIcon className="size-3.5" aria-hidden="true" />
         </Button>
         <Button
-          aria-label="Quick Open Active Path"
+          aria-label={formatLabelInName(pathLabel, "Quick Open Active Path")}
           className="havoc-stamp havoc-stamp-path min-w-0"
           title={activeDocPath ?? "No active document"}
           onClick={onOpenQuickOpen}
         >
           <span className="max-w-[26ch] truncate font-mono text-[11px]">
-            {breadcrumb(activeDocPath)}
+            {pathLabel}
           </span>
         </Button>
         {readout ? (
@@ -361,7 +417,8 @@ export function TitleBar({
           </span>
         ) : null}
         <Button
-          aria-label="Proof Flags"
+          aria-label={formatLabelInName(flagsLabel, "open Proof Validator")}
+          aria-pressed={validatorOpen}
           className="havoc-stamp tabular-nums"
           data-panel-toggle=""
           onClick={() => onMenuAction("panel:validator")}
@@ -373,11 +430,12 @@ export function TitleBar({
                 : "text-[var(--havoc-teal)]"
             }
           >
-            {issueCount} FLAGS
+            {flagsLabel}
           </span>
         </Button>
         <Button
-          aria-label={`Co-authoring Status: ${syncLabel}`}
+          aria-label={formatLabelInName(syncLabel, "Co-authoring Status")}
+          aria-pressed={collabOpen}
           className="havoc-stamp"
           data-panel-toggle=""
           onClick={() => onMenuAction("panel:collab")}
@@ -404,7 +462,10 @@ export function TitleBar({
           >
             <BellIcon className="size-3.5" aria-hidden="true" />
             {notifications.length > 0 ? (
-              <span className="tabular-nums text-[10px] font-bold text-[var(--havoc-vermilion-ink)]">
+              <span
+                aria-hidden="true"
+                className="tabular-nums text-[10px] font-bold text-[var(--havoc-vermilion-ink)]"
+              >
                 {notifications.length}
               </span>
             ) : null}
@@ -413,7 +474,7 @@ export function TitleBar({
             <div className="flex items-center justify-between">
               <PopoverTitle>Notifications</PopoverTitle>
               {notifications.length > 0 ? (
-                <Button onClick={onClearNotifications} className="h-6 px-2 text-xs">
+                <Button onClick={onClearNotifications} className="min-h-[24px] px-2 text-xs">
                   Clear All
                 </Button>
               ) : null}
@@ -450,4 +511,4 @@ export function TitleBar({
       </div>
     </header>
   )
-}
+})

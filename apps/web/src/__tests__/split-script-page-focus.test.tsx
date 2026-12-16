@@ -165,7 +165,7 @@ describe("SplitScriptEditor surgical page rendering", () => {
     expect(screen.queryByLabelText("TL for p02_001")).toBeNull()
     expect(screen.queryByLabelText("TL for p20_010")).toBeNull()
 
-    const headings = screen.getAllByRole("heading", { level: 3 })
+    const headings = screen.getAllByRole("heading", { level: 2 })
     expect(headings).toHaveLength(1)
     expect(headings[0].textContent).toContain("Page 01")
   })
@@ -311,7 +311,7 @@ describe("SplitScriptEditor surgical page rendering", () => {
     await renderChapter({ markdown: buildChapter(2, 3, true) })
 
     expect(
-      screen.getByRole("heading", { level: 3, name: /Orphan blocks/ })
+      screen.getByRole("heading", { level: 2, name: /Orphan blocks/ })
     ).toBeTruthy()
     expect(screen.getByLabelText("TL for p00_900")).toBeTruthy()
     expect(tlTextareas()).toHaveLength(4)

@@ -1,5 +1,4 @@
 import { Button } from "@ui-sdk/react/button"
-import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import { XIcon } from "lucide-react"
 import * as React from "react"
 import type {
@@ -14,6 +13,12 @@ import { SplitScriptEditor } from "./SplitScriptEditor"
 import type { EditorMode } from "./types"
 
 const RULER_MARKS = [0, 120, 240, 360, 480, 600, 720, 840, 960, 1080, 1200]
+
+const MODE_LABEL: Record<EditorMode, string> = {
+  split: "Split Script Editor",
+  rich: "Rich Text Editor",
+  markdown: "Markdown Source Editor",
+}
 
 function CoordinateRuler() {
   return (
@@ -63,6 +68,7 @@ function ProofTableCard({
           <Button
             key={row.label}
             data-variant={row.action === "new" ? "solid" : undefined}
+            data-proof-action={row.action}
             className="flex h-10 w-full items-center justify-between px-3 text-sm"
             onClick={handlers[row.action]}
           >
@@ -136,6 +142,36 @@ export function EditorArea({
   onOpenQuickOpen: () => void
   onOpenSettings: () => void
 }) {
+  // Which document tab to focus once `openDocPaths` settles after a close.
+  const pendingTabFocusRef = React.useRef<string | null>(null)
+  const tabRefs = React.useRef(new Map<string, HTMLButtonElement | null>())
+
+  React.useLayoutEffect(() => {
+    const target = pendingTabFocusRef.current
+    if (!target) return
+    pendingTabFocusRef.current = null
+    if (target === "__main__") {
+      document.getElementById("main-editor")?.focus()
+      return
+    }
+    const node = tabRefs.current.get(target)
+    if (node) node.focus()
+    else document.getElementById("main-editor")?.focus()
+  }, [openDocPaths])
+
+  const handleTabClose = React.useCallback(
+    (tabPath: string) => {
+      // Decide the destination before the list mutates so the resolver stays
+      // deterministic across the concurrent close + document-select updates.
+      const index = openDocPaths.indexOf(tabPath)
+      const nextPath =
+        openDocPaths[index + 1] ?? openDocPaths[index - 1] ?? null
+      pendingTabFocusRef.current = nextPath ?? "__main__"
+      onCloseDoc(tabPath)
+    },
+    [onCloseDoc, openDocPaths]
+  )
+
   const editor = activeDocPath ? (
     mode === "split" ? (
       <SplitScriptEditor
@@ -175,9 +211,18 @@ export function EditorArea({
     )
   ) : null
 
+  const activeFileName = activeDocPath
+    ? (activeDocPath.split("/").pop() ?? activeDocPath)
+    : null
+
   if (!activeDocPath) {
     return (
-      <div className="havoc-pasteboard flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <main
+        id="main-editor"
+        aria-label="Editor Workspace"
+        tabIndex={-1}
+        className="havoc-pasteboard flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      >
         <CoordinateRuler />
         <div className="flex min-h-0 flex-1 overflow-y-auto p-3 sm:p-6">
           <ProofTableCard
@@ -187,13 +232,23 @@ export function EditorArea({
             onOpenSettings={onOpenSettings}
           />
         </div>
-      </div>
+      </main>
     )
   }
 
   return (
-    <div className="havoc-pasteboard flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+    <main
+      id="main-editor"
+      aria-label="Editor Workspace"
+      tabIndex={-1}
+      className="havoc-pasteboard flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+    >
       <CoordinateRuler />
+      {/* Keeps exactly one <h1> on every view while the visible title lives in
+          the menubar stamp and the active document tab. */}
+      <h1 className="sr-only">
+        {activeFileName}, {MODE_LABEL[mode]}
+      </h1>
       <div
         className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-2 sm:p-4"
         style={{ scrollbarGutter: "stable" }}
@@ -207,61 +262,63 @@ export function EditorArea({
           }
         >
           {openDocPaths.length > 0 ? (
-            <Tabs
-              value={activeDocPath}
-              onValueChange={(value) => {
-                if (typeof value === "string") onSelectDoc(value)
-              }}
-              className="flex h-full min-h-0 flex-col"
-            >
-              <div className="havoc-doc-tabs flex h-8 shrink-0 items-center border-b border-[var(--havoc-hairline)]">
-                <TabsList
-                  aria-label="Open Documents"
-                  className="flex min-w-0 flex-1 items-center overflow-x-auto"
-                >
+            <>
+              <nav
+                aria-label="Open Documents"
+                className="havoc-doc-tabs flex h-8 shrink-0 items-center border-b border-[var(--havoc-hairline)]"
+              >
+                <ul className="flex min-w-0 flex-1 items-center overflow-x-auto">
                   {openDocPaths.map((tabPath) => {
                     const fileName = tabPath.split("/").pop() ?? tabPath
                     const isDirty = dirtyPaths.has(tabPath)
+                    const isActive = tabPath === activeDocPath
                     return (
-                      <div
+                      <li
                         key={tabPath}
                         className="flex shrink-0 items-center border-e border-[var(--havoc-hairline)]"
                       >
-                        <TabsTab value={tabPath} className="max-w-[200px] truncate">
-                          {fileName}
-                        </TabsTab>
-                        {isDirty ? (
-                          <span
-                            role="img"
-                            aria-label="Unsaved changes"
-                            className="mx-1 size-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
-                          />
-                        ) : null}
+                        <button
+                          type="button"
+                          data-doc-tab={tabPath}
+                          ref={(node) => {
+                            if (node) tabRefs.current.set(tabPath, node)
+                            else tabRefs.current.delete(tabPath)
+                          }}
+                          aria-current={isActive ? "page" : undefined}
+                          onClick={() => onSelectDoc(tabPath)}
+                        >
+                          <span className="truncate">{fileName}</span>
+                          {isDirty ? (
+                            <>
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
+                              />
+                              <span className="sr-only"> (unsaved)</span>
+                            </>
+                          ) : null}
+                        </button>
                         <Button
                           aria-label={`Close ${fileName}`}
-                          className="havoc-icon-btn me-1 h-5 min-w-5 px-0"
-                          onClick={() => onCloseDoc(tabPath)}
+                          data-doc-close={tabPath}
+                          className="havoc-icon-btn me-1 px-0"
+                          onClick={() => handleTabClose(tabPath)}
                         >
                           <XIcon className="size-3" aria-hidden="true" />
                         </Button>
-                      </div>
+                      </li>
                     )
                   })}
-                </TabsList>
-              </div>
+                </ul>
+              </nav>
 
-              <TabsPanel
-                value={activeDocPath}
-                className="flex min-h-0 flex-1 flex-col"
-              >
-                {editor}
-              </TabsPanel>
-            </Tabs>
+              <div className="flex min-h-0 flex-1 flex-col">{editor}</div>
+            </>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">{editor}</div>
           )}
         </div>
       </div>
-    </div>
+    </main>
   )
 }

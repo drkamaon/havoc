@@ -3,6 +3,9 @@ import {
   MenuContent,
   MenuItem,
   MenuSeparator,
+  MenuSub,
+  MenuSubContent,
+  MenuSubTrigger,
   MenuTrigger,
 } from "@ui-sdk/react/menu"
 import {
@@ -43,6 +46,8 @@ import type {
   InlineFormat,
   RichFormatState,
 } from "../editor/LexicalObsidianEditor"
+import { formatLabelInName } from "../lib/a11y"
+import * as React from "react"
 import type { EditorMode } from "./types"
 
 const RICH_BLOCK_ITEMS: Array<{ value: BlockType; label: string }> = [
@@ -91,7 +96,7 @@ export interface EditorToolbarProps {
   onRichInsert: (kind: "wikilink" | "embed" | "comment") => void
 }
 
-export function EditorToolbar({
+export const EditorToolbar = React.memo(function EditorToolbar({
   mode,
   onModeChange,
   hasDoc,
@@ -116,6 +121,30 @@ export function EditorToolbar({
   onRichInsert,
 }: EditorToolbarProps) {
   const pageTotal = splitPages.length
+
+  // The overflow menu carries rich-formatting actions so narrow (< 900px)
+  // viewports never lose access to them. Route those prefixed values to the
+  // rich-editor handles and pass everything else through to the shell.
+  const handleOverflowAction = React.useCallback(
+    (value: string) => {
+      if (value.startsWith("rich-block:")) {
+        onRichBlockType(value.slice("rich-block:".length))
+        return
+      }
+      if (value.startsWith("rich-format:")) {
+        onRichFormat(value.slice("rich-format:".length) as InlineFormat)
+        return
+      }
+      if (value.startsWith("rich-insert:")) {
+        onRichInsert(
+          value.slice("rich-insert:".length) as "wikilink" | "embed" | "comment"
+        )
+        return
+      }
+      onAction(value)
+    },
+    [onAction, onRichBlockType, onRichFormat, onRichInsert]
+  )
 
   return (
     <Toolbar
@@ -270,7 +299,7 @@ export function EditorToolbar({
           ) : null}
 
           <ToolbarButton
-            aria-label="Insert TN Note"
+            aria-label={formatLabelInName("%% TN %%", "insert TN note")}
             disabled={!hasDoc}
             onClick={() => onAction("insert-tn")}
           >
@@ -335,19 +364,19 @@ export function EditorToolbar({
           <ToolbarSeparator />
 
           <ToolbarButton
-            aria-label="Insert Wikilink"
+            aria-label={formatLabelInName("[[Link]]", "insert wikilink")}
             onClick={() => onRichInsert("wikilink")}
           >
             [[Link]]
           </ToolbarButton>
           <ToolbarButton
-            aria-label="Insert Image Embed"
+            aria-label={formatLabelInName("![[Embed]]", "insert image embed")}
             onClick={() => onRichInsert("embed")}
           >
             ![[Embed]]
           </ToolbarButton>
           <ToolbarButton
-            aria-label="Insert Obsidian Comment"
+            aria-label={formatLabelInName("%% Note %%", "insert Obsidian comment")}
             onClick={() => onRichInsert("comment")}
           >
             %% Note %%
@@ -382,7 +411,7 @@ export function EditorToolbar({
             Block
           </ToolbarButton>
           <ToolbarButton
-            aria-label="Insert TN Note"
+            aria-label={formatLabelInName("%% TN %%", "insert TN note")}
             disabled={!hasDoc}
             onClick={() => onAction("insert-tn")}
           >
@@ -446,7 +475,7 @@ export function EditorToolbar({
             <ZoomOutIcon className="size-3.5" aria-hidden="true" />
           </ToolbarButton>
           <ToolbarButton
-            aria-label="Reset Zoom"
+            aria-label={formatLabelInName(`${splitZoom}%`, "reset zoom")}
             className="tabular-nums"
             onClick={() => onSplitZoomChange(100)}
           >
@@ -479,7 +508,7 @@ export function EditorToolbar({
         >
           <ShieldCheckIcon className="size-3.5" aria-hidden="true" />
         </ToolbarButton>
-        <Menu onAction={onAction}>
+        <Menu onAction={handleOverflowAction}>
           <ToolbarButton render={<MenuTrigger />} aria-label="Overflow Actions">
             <MoreHorizontalIcon className="size-4" aria-hidden="true" />
           </ToolbarButton>
@@ -492,6 +521,42 @@ export function EditorToolbar({
             <MenuItem value="copy">Copy</MenuItem>
             <MenuItem value="paste">Paste</MenuItem>
             <MenuSeparator />
+            {mode === "rich" ? (
+              <MenuSub>
+                <MenuSubTrigger>
+                  Rich Formatting
+                  <ChevronRightIcon className="ms-auto size-3.5" aria-hidden="true" />
+                </MenuSubTrigger>
+                <MenuSubContent>
+                  {RICH_BLOCK_ITEMS.map((item) => (
+                    <MenuItem
+                      key={item.value}
+                      value={`rich-block:${item.value}`}
+                      disabled={richFormat.blockType === item.value}
+                    >
+                      {item.label}
+                    </MenuItem>
+                  ))}
+                  <MenuSeparator />
+                  <MenuItem value="rich-format:bold">
+                    {richFormat.bold ? "Bold ✓" : "Bold"}
+                  </MenuItem>
+                  <MenuItem value="rich-format:italic">
+                    {richFormat.italic ? "Italic ✓" : "Italic"}
+                  </MenuItem>
+                  <MenuItem value="rich-format:strikethrough">
+                    {richFormat.strikethrough ? "Strikethrough ✓" : "Strikethrough"}
+                  </MenuItem>
+                  <MenuItem value="rich-format:code">
+                    {richFormat.code ? "Inline Code ✓" : "Inline Code"}
+                  </MenuItem>
+                  <MenuSeparator />
+                  <MenuItem value="rich-insert:wikilink">Insert [[Wikilink]]</MenuItem>
+                  <MenuItem value="rich-insert:embed">Insert ![[Embed]]</MenuItem>
+                  <MenuItem value="rich-insert:comment">Insert %% Note %%</MenuItem>
+                </MenuSubContent>
+              </MenuSub>
+            ) : null}
             <MenuItem value="prev-page" disabled={splitPageIndex <= 0}>
               Previous Page
             </MenuItem>
@@ -519,4 +584,4 @@ export function EditorToolbar({
       </ToolbarGroup>
     </Toolbar>
   )
-}
+})

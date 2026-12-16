@@ -7,6 +7,7 @@ import {
   DialogTitle,
 } from "@ui-sdk/react/dialog"
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
+import { Input } from "@ui-sdk/react/input"
 import {
   Select,
   SelectContent,
@@ -15,6 +16,7 @@ import {
   SelectValue,
 } from "@ui-sdk/react/select"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
+import * as React from "react"
 import type { WorkbenchTheme } from "./types"
 
 const THEME_ITEMS: Array<{ value: WorkbenchTheme; label: string }> = [
@@ -23,13 +25,15 @@ const THEME_ITEMS: Array<{ value: WorkbenchTheme; label: string }> = [
   { value: "light", label: "Drafting Paper" },
 ]
 
-export function SettingsDialog({
+export const SettingsDialog = React.memo(function SettingsDialog({
   open,
   onOpenChange,
   theme,
   onChangeTheme,
   wordWrap,
   onChangeWordWrap,
+  authorName,
+  onChangeAuthorName,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -37,6 +41,8 @@ export function SettingsDialog({
   onChangeTheme: (theme: WorkbenchTheme) => void
   wordWrap: boolean
   onChangeWordWrap: (wrap: boolean) => void
+  authorName: string
+  onChangeAuthorName: (name: string) => void
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -72,6 +78,18 @@ export function SettingsDialog({
             </Select>
             <FieldDescription>
               Cutting Mat is the default Havoc proofing surface.
+            </FieldDescription>
+          </Field>
+
+          <Field>
+            <FieldLabel>Author Display Name</FieldLabel>
+            <Input
+              aria-label="Author Display Name"
+              value={authorName}
+              onValueChange={(val) => onChangeAuthorName(val || "Translator")}
+            />
+            <FieldDescription>
+              Shown to collaborators in the Co-Authoring panel.
             </FieldDescription>
           </Field>
 
@@ -113,4 +131,4 @@ export function SettingsDialog({
       </DialogContent>
     </Dialog>
   )
-}
+})

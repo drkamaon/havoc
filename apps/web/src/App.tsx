@@ -420,10 +420,21 @@ function HavocWorkbench({
           setActiveDocPath(null)
           setMarkdown("")
           setRevisions([])
+          // Last tab closed: keep keyboard focus deterministic instead of
+          // letting it drop to <body>.
+          document.getElementById("main-editor")?.focus()
         }
       }
     },
     [activeDocPath, openDocument, openDocPaths]
+  )
+
+  const handleSelectDocWithLine = React.useCallback(
+    (path: string, line?: number) => {
+      if (line) setCursorLine(line)
+      if (path) void openDocument(path)
+    },
+    [openDocument]
   )
 
   const handleDeleteDoc = React.useCallback(
@@ -441,6 +452,7 @@ function HavocWorkbench({
           setActiveDocPath(null)
           setMarkdown("")
           setRevisions([])
+          document.getElementById("main-editor")?.focus()
         }
       }
       notify("Deleted document", docPath)
@@ -959,6 +971,7 @@ function HavocWorkbench({
   const inspectorContext: PluginInspectorContext = {
     docPath: activeDocPath,
     markdown: deferredMarkdown,
+    parsedDoc,
     onChangeMarkdown: handleMarkdownChange,
     activeBlockId,
     activeProfile,
@@ -1038,10 +1051,7 @@ function HavocWorkbench({
           activeBlockId={activeBlockId}
           scriptStatus={scriptStatus}
           onSetStatus={handleSetStatus}
-          onSelectDoc={(path, line) => {
-            if (line) setCursorLine(line)
-            if (path) void openDocument(path)
-          }}
+          onSelectDoc={handleSelectDocWithLine}
           onCloseDoc={handleCloseDoc}
           onRequestDelete={setDeleteTarget}
           onOpenNewDoc={requestNewDoc}
@@ -1065,8 +1075,93 @@ function HavocWorkbench({
   const leftPanel = leftActive ? renderPanel(leftActive, "left") : null
   const rightPanel = rightActive ? renderPanel(rightActive, "right") : null
 
+  // Stable identities for the memoized shell chrome. Inline arrows here would
+  // defeat React.memo on TitleBar/EditorToolbar/PanelRail on every keystroke.
+  const collabRef = React.useRef(collab)
+  collabRef.current = collab
+  const openCommandPalette = React.useCallback(() => setCommandOpen(true), [])
+  const clearNotifications = React.useCallback(() => setNotifications([]), [])
+  const handleTogglePanel = React.useCallback(
+    (id: PanelId) => setPanelLayout((prev) => togglePanel(prev, id)),
+    []
+  )
+  const openSettings = React.useCallback(() => setSettingsOpen(true), [])
+  const handleCursorChange = React.useCallback((line: number, col: number) => {
+    setCursorLine((prevLine) => (prevLine === line ? prevLine : line))
+    setCursorCol((prevCol) => (prevCol === col ? prevCol : col))
+  }, [])
+  const handleSelectDocPath = React.useCallback(
+    (path: string) => {
+      void openDocument(path)
+    },
+    [openDocument]
+  )
+  const handleNewScriptDoc = React.useCallback(
+    () => requestNewDoc("script"),
+    [requestNewDoc]
+  )
+  const handleFocusBlock = React.useCallback((blockId: string) => {
+    setActiveBlockId(blockId)
+    collabRef.current.setActiveBlockAwareness(blockId)
+  }, [])
+  const handleSetBlockType = React.useCallback(
+    (type: "bubble" | "free") =>
+      updateActiveBlock((block) => ({ ...block, type })),
+    [updateActiveBlock]
+  )
+  const handleToggleBlockSkip = React.useCallback(
+    (skip: boolean) => updateActiveBlock((block) => ({ ...block, skip })),
+    [updateActiveBlock]
+  )
+  const handleRichFormat = React.useCallback((format: InlineFormat) => {
+    richHandleRef.current?.applyFormat(format)
+  }, [])
+  const handleRichBlockType = React.useCallback((type: string) => {
+    richHandleRef.current?.setBlockType(type)
+  }, [])
+  const handleRichInsert = React.useCallback(
+    (kind: "wikilink" | "embed" | "comment") => {
+      richHandleRef.current?.insert(kind)
+    },
+    []
+  )
+  const resolveAssetUrl = React.useCallback(
+    (ref: string) => api.assetUrl(ref),
+    [api]
+  )
+  const handleUploadAsset = React.useCallback(
+    async (file: File) => {
+      const uploaded = await api.uploadAsset(file)
+      const nextTree = await api.getVaultTree()
+      setTree(nextTree)
+      notify("Uploaded asset", uploaded.path)
+      return uploaded
+    },
+    [api, notify]
+  )
+  const handleOpenWikilink = React.useCallback(
+    (target: string) => {
+      const match = findMatchingDoc(tree, target)
+      if (match) void openDocument(match)
+      else notify("Target not found in vault", `[[${target}]]`)
+    },
+    [tree, openDocument, notify]
+  )
+
   return (
     <div className="havoc-shell flex h-dvh w-full flex-col overflow-hidden bg-[var(--havoc-pasteboard-bg)] text-[var(--ui-foreground)]">
+      <a href="#main-editor" className="havoc-skip-link">
+        Skip to editor
+      </a>
+      <div role="status" aria-live="polite" className="sr-only">
+        {collab.status === "connected"
+          ? `Co-authoring connected${collab.peers.length > 0 ? `, ${collab.peers.length} peer${collab.peers.length === 1 ? "" : "s"}` : ""}`
+          : collab.status === "connecting"
+            ? "Co-authoring connecting"
+            : collab.status === "synced"
+              ? "Co-authoring synced"
+              : "Co-authoring offline"}
+      </div>
       <TitleBar
         theme={theme}
         activeDocPath={activeDocPath}
@@ -1086,8 +1181,8 @@ function HavocWorkbench({
         onMenuAction={handleAction}
         onGoBack={handleGoBack}
         onGoForward={handleGoForward}
-        onOpenQuickOpen={() => setCommandOpen(true)}
-        onClearNotifications={() => setNotifications([])}
+        onOpenQuickOpen={openCommandPalette}
+        onClearNotifications={clearNotifications}
       />
 
       <EditorToolbar
@@ -1106,19 +1201,13 @@ function HavocWorkbench({
         activeBlockType={activeBlock?.type ?? "bubble"}
         activeBlockSkip={activeBlock?.skip ?? false}
         prefixItems={prefixItems}
-        onSetBlockType={(type) =>
-          updateActiveBlock((block) => ({ ...block, type }))
-        }
-        onToggleBlockSkip={(skip) =>
-          updateActiveBlock((block) => ({ ...block, skip }))
-        }
+        onSetBlockType={handleSetBlockType}
+        onToggleBlockSkip={handleToggleBlockSkip}
         onApplyPrefix={applyPrefixToActiveBlock}
         richFormat={richFormat}
-        onRichFormat={(format: InlineFormat) =>
-          richHandleRef.current?.applyFormat(format)
-        }
-        onRichBlockType={(type) => richHandleRef.current?.setBlockType(type)}
-        onRichInsert={(kind) => richHandleRef.current?.insert(kind)}
+        onRichFormat={handleRichFormat}
+        onRichBlockType={handleRichBlockType}
+        onRichInsert={handleRichInsert}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -1131,9 +1220,9 @@ function HavocWorkbench({
           userName={userName}
           peers={collab.peers}
           syncStatus={collab.status}
-          onTogglePanel={(id) => setPanelLayout((prev) => togglePanel(prev, id))}
+          onTogglePanel={handleTogglePanel}
           onChangeUserName={setUserName}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={openSettings}
         />
 
         <div className="relative min-w-0 flex-1">
@@ -1180,34 +1269,18 @@ function HavocWorkbench({
                 onSplitZoomChange={setSplitZoom}
                 richHandleRef={richHandleRef}
                 onRichFormatState={setRichFormat}
-                onSelectDoc={(path) => void openDocument(path)}
+                onSelectDoc={handleSelectDocPath}
                 onCloseDoc={handleCloseDoc}
                 onChangeMarkdown={handleMarkdownChange}
-                onCursorChange={(line, col) => {
-                  setCursorLine(line)
-                  setCursorCol(col)
-                }}
-                onOpenWikilink={(target) => {
-                  const match = findMatchingDoc(tree, target)
-                  if (match) void openDocument(match)
-                  else notify("Target not found in vault", `[[${target}]]`)
-                }}
-                resolveAssetUrl={(ref) => api.assetUrl(ref)}
-                onUploadAsset={async (file) => {
-                  const uploaded = await api.uploadAsset(file)
-                  const nextTree = await api.getVaultTree()
-                  setTree(nextTree)
-                  notify("Uploaded asset", uploaded.path)
-                  return uploaded
-                }}
-                onFocusBlock={(blockId) => {
-                  setActiveBlockId(blockId)
-                  collab.setActiveBlockAwareness(blockId)
-                }}
-                onNewScript={() => requestNewDoc("script")}
-                onOpenCommandPalette={() => setCommandOpen(true)}
-                onOpenQuickOpen={() => setCommandOpen(true)}
-                onOpenSettings={() => setSettingsOpen(true)}
+                onCursorChange={handleCursorChange}
+                onOpenWikilink={handleOpenWikilink}
+                resolveAssetUrl={resolveAssetUrl}
+                onUploadAsset={handleUploadAsset}
+                onFocusBlock={handleFocusBlock}
+                onNewScript={handleNewScriptDoc}
+                onOpenCommandPalette={openCommandPalette}
+                onOpenQuickOpen={openCommandPalette}
+                onOpenSettings={openSettings}
               />
             </ResizablePanel>
 
@@ -1237,9 +1310,9 @@ function HavocWorkbench({
           userName={userName}
           peers={collab.peers}
           syncStatus={collab.status}
-          onTogglePanel={(id) => setPanelLayout((prev) => togglePanel(prev, id))}
+          onTogglePanel={handleTogglePanel}
           onChangeUserName={setUserName}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={openSettings}
         />
       </div>
 
@@ -1369,7 +1442,7 @@ function HavocWorkbench({
         open={commandOpen}
         onOpenChange={setCommandOpen}
         tree={tree}
-        onSelectDoc={(path) => void openDocument(path)}
+        onSelectDoc={handleSelectDocPath}
         onRunCommand={handleAction}
       />
 
@@ -1380,6 +1453,8 @@ function HavocWorkbench({
         onChangeTheme={setTheme}
         wordWrap={wordWrap}
         onChangeWordWrap={setWordWrap}
+        authorName={userName}
+        onChangeAuthorName={setUserName}
       />
 
       <ToastRegion toaster={toaster} data-agent-hidden="">

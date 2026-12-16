@@ -29,7 +29,11 @@ import {
   QuoteNode,
 } from "@lexical/rich-text"
 import { $setBlocksType } from "@lexical/selection"
-import { normalizeNewlines, parseFrontmatter } from "@havoc/shared"
+import {
+  normalizeNewlines,
+  parseFrontmatter,
+  type ParsedFrontmatter,
+} from "@havoc/shared"
 import { Toggle } from "@ui-sdk/react/toggle"
 import {
   Toolbar,
@@ -430,7 +434,29 @@ export function LexicalObsidianEditor({
   shellHandleRef?: React.MutableRefObject<RichEditorHandle | null>
   onFormatStateChange?: (state: RichFormatState) => void
 }) {
-  const fm = React.useMemo(() => parseFrontmatter(markdown), [markdown])
+  // Self-echo cache: `handleChange` only rewrites the body, so the frontmatter
+  // metadata it emitted is still valid. Cache the emitted string alongside its
+  // parse and reuse it when the parent replays that exact markdown. Anything
+  // else (collab, restore, doc switch) misses and re-parses YAML.
+  const selfEchoRef = React.useRef<{
+    docKey: string
+    markdown: string
+    fm: ParsedFrontmatter
+  } | null>(null)
+  const fm = React.useMemo(() => {
+    const cached = selfEchoRef.current
+    if (cached && cached.docKey === docKey && cached.markdown === markdown) {
+      return cached.fm
+    }
+    return parseFrontmatter(markdown)
+  }, [markdown, docKey])
+  React.useEffect(() => {
+    const cached = selfEchoRef.current
+    if (cached && (cached.markdown !== markdown || cached.docKey !== docKey)) {
+      selfEchoRef.current = null
+    }
+  }, [markdown, docKey])
+
   const frontmatterPrefix = React.useMemo(() => {
     if (!fm.hasFrontmatter || fm.error) return ""
     return `---\n${fm.rawFrontmatter}\n---\n\n`
@@ -486,12 +512,22 @@ export function LexicalObsidianEditor({
         const nextBody = $convertToMarkdownString(transformers)
         if (nextBody === lastEmittedBodyRef.current) return
         lastEmittedBodyRef.current = nextBody
-        onChange(
-          `${frontmatterPrefix}${nextBody}${nextBody.endsWith("\n") ? "" : "\n"}`
-        )
+        const tail = nextBody.endsWith("\n") ? "" : "\n"
+        const nextMarkdown = `${frontmatterPrefix}${nextBody}${tail}`
+        // Keep the cached metadata but refresh `body` to the emitted text,
+        // matching parseFrontmatter's exact slicing (a leading blank line
+        // follows the closing frontmatter fence).
+        const emittedBody =
+          fm.hasFrontmatter && !fm.error ? `\n${nextBody}${tail}` : `${nextBody}${tail}`
+        selfEchoRef.current = {
+          docKey,
+          markdown: nextMarkdown,
+          fm: { ...fm, body: emittedBody },
+        }
+        onChange(nextMarkdown)
       })
     },
-    [transformers, onChange, frontmatterPrefix]
+    [transformers, onChange, frontmatterPrefix, fm, docKey]
   )
 
   return (

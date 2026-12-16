@@ -10,7 +10,31 @@ import * as React from "react"
 import { PANEL_META } from "../lib/panelLayout"
 import type { PanelId, PanelSide } from "./types"
 
-export function PanelFrame({
+/**
+ * Move focus to a stable owner after this panel disappears. The rail toggle is
+ * hidden below 900px (`index.css`), so visibility is probed before falling back
+ * to the main editor region.
+ */
+function restoreFocusAfterClose(panelId: PanelId) {
+  // Rail toggles carry the panel id; menubar/toolbar overflow toggles are
+  // bare `data-panel-toggle=""`, so fall back to any visible toggle.
+  const specific = document.querySelector<HTMLElement>(
+    `[data-panel-toggle="${panelId}"]`
+  )
+  const toggle =
+    specific && specific.getClientRects().length > 0
+      ? specific
+      : Array.from(
+          document.querySelectorAll<HTMLElement>("[data-panel-toggle]")
+        ).find((el) => el.getClientRects().length > 0) ?? specific
+  if (toggle) {
+    toggle.focus()
+    return
+  }
+  document.getElementById("main-editor")?.focus()
+}
+
+export const PanelFrame = React.memo(function PanelFrame({
   panelId,
   side,
   pinned,
@@ -32,6 +56,17 @@ export function PanelFrame({
   const meta = PANEL_META[panelId]
   const frameRef = React.useRef<HTMLElement | null>(null)
 
+  // Latest-callback ref: listeners must not detach/reattach when the parent
+  // hands us a fresh `onClose` on every render.
+  const onCloseRef = React.useRef(onClose)
+  React.useLayoutEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
+  const panelIdRef = React.useRef(panelId)
+  React.useLayoutEffect(() => {
+    panelIdRef.current = panelId
+  }, [panelId])
+
   React.useEffect(() => {
     if (!floating) return
     // Popovers/menus render in the top layer but stay inside the panel subtree,
@@ -48,7 +83,7 @@ export function PanelFrame({
       ) {
         return
       }
-      onClose()
+      onCloseRef.current()
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return
@@ -60,7 +95,9 @@ export function PanelFrame({
       ) {
         return
       }
-      onClose()
+      const hadFocus = frameRef.current?.contains(document.activeElement) ?? false
+      onCloseRef.current()
+      if (hadFocus) restoreFocusAfterClose(panelIdRef.current)
     }
     document.addEventListener("pointerdown", onPointerDown)
     document.addEventListener("keydown", onKeyDown)
@@ -68,7 +105,16 @@ export function PanelFrame({
       document.removeEventListener("pointerdown", onPointerDown)
       document.removeEventListener("keydown", onKeyDown)
     }
-  }, [floating, meta.title, onClose])
+    // Intentionally depends only on `floating`: see onCloseRef above.
+  }, [floating])
+
+  const handleClose = React.useCallback(() => {
+    const hadFocus = frameRef.current?.contains(document.activeElement) ?? false
+    onCloseRef.current()
+    // Only reclaim focus when it would otherwise drop to <body> because the
+    // focused control lived inside this panel.
+    if (hadFocus) restoreFocusAfterClose(panelId)
+  }, [panelId])
 
   return (
     <section
@@ -119,7 +165,7 @@ export function PanelFrame({
           <Button
             aria-label="Close Panel"
             className="havoc-icon-btn"
-            onClick={onClose}
+            onClick={handleClose}
           >
             <XIcon className="size-3.5" aria-hidden="true" />
           </Button>
@@ -129,4 +175,4 @@ export function PanelFrame({
       <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
     </section>
   )
-}
+})

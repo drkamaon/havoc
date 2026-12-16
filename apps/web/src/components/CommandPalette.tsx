@@ -44,7 +44,7 @@ function collectDocPaths(nodes: VaultTreeNode[]): VaultTreeNode[] {
   return docs
 }
 
-export function CommandPalette({
+export const CommandPalette = React.memo(function CommandPalette({
   open,
   onOpenChange,
   tree,
@@ -57,23 +57,32 @@ export function CommandPalette({
   onSelectDoc: (docPath: string) => void
   onRunCommand: (commandId: string) => void
 }) {
-  const docs = React.useMemo(() => collectDocPaths(tree), [tree])
+  // Walking the whole vault tree is wasted work while the palette is closed —
+  // on a 200-file vault that is a full recursive pass per render.
+  const docs = React.useMemo(
+    () => (open ? collectDocPaths(tree) : []),
+    [tree, open]
+  )
 
-  const handleAction = (value: string) => {
-    if (value.startsWith("file:")) {
-      onSelectDoc(value.slice("file:".length))
-    } else if (value.startsWith("cmd:")) {
-      onRunCommand(value.slice("cmd:".length))
-    }
-    onOpenChange(false)
-  }
+  const handleAction = React.useCallback(
+    (value: string) => {
+      if (value.startsWith("file:")) {
+        onSelectDoc(value.slice("file:".length))
+      } else if (value.startsWith("cmd:")) {
+        onRunCommand(value.slice("cmd:".length))
+      }
+      onOpenChange(false)
+    },
+    [onOpenChange, onRunCommand, onSelectDoc]
+  )
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogBackdrop />
       <DialogContent className="max-w-xl overflow-hidden p-0">
         <DialogTitle className="sr-only">Command Palette</DialogTitle>
-        <Command onAction={handleAction} className="w-full">
+        {open ? (
+          <Command onAction={handleAction} className="w-full">
           <div className="flex items-center gap-2 border-b border-[var(--ui-border)] px-3 py-2">
             <SearchIcon className="size-4 shrink-0 text-[var(--ui-muted-foreground)]" aria-hidden="true" />
             <CommandInput
@@ -216,7 +225,8 @@ export function CommandPalette({
             </CommandGroup>
           </CommandList>
         </Command>
+        ) : null}
       </DialogContent>
     </Dialog>
   )
-}
+})

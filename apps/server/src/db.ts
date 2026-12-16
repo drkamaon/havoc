@@ -22,6 +22,17 @@ export interface RevisionRow {
   created_at: number
 }
 
+export interface RevisionSummaryRow {
+  id: number
+  doc_path: string
+  message: string
+  author: string
+  content_hash: string
+  created_at: number
+  bytes: number
+  lines: number
+}
+
 export interface TyperProfileRow {
   id: string
   name: string
@@ -176,13 +187,22 @@ export class HavocDatabase {
     return this.getRevision(Number(res.lastInsertRowid)) ?? null
   }
 
-  listRevisions(docPath: string, limit = 50): Array<Omit<RevisionRow, "content"> & { bytes: number; lines: number }> {
+  listRevisions(docPath: string, limit = 50): RevisionSummaryRow[] {
+    // Sizes and line counts are computed in SQL so full revision bodies are
+    // never materialised in memory just to be discarded.
     const rows = this.db
       .prepare(
-        `SELECT id, doc_path, message, author, content, content_hash, created_at
+        `SELECT id,
+                doc_path,
+                message,
+                author,
+                content_hash,
+                created_at,
+                length(CAST(content AS BLOB)) AS bytes,
+                length(content) - length(replace(content, char(10), '')) + 1 AS lines
          FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT ?`
       )
-      .all(docPath, limit) as unknown as RevisionRow[]
+      .all(docPath, limit) as unknown as RevisionSummaryRow[]
 
     return rows.map((row) => ({
       id: row.id,
@@ -191,8 +211,8 @@ export class HavocDatabase {
       author: row.author,
       content_hash: row.content_hash,
       created_at: row.created_at,
-      bytes: Buffer.byteLength(row.content, "utf8"),
-      lines: row.content.split("\n").length,
+      bytes: Number(row.bytes),
+      lines: Number(row.lines),
     }))
   }
 

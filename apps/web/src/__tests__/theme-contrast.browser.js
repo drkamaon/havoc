@@ -49,6 +49,12 @@ const fixtures = [
   ['wikilink badge (hover surface)', 'bg-[var(--ui-secondary)]', wikilinkBadge('Linked page')],
   ['remote status (hover opacity)', 'bg-[var(--havoc-menubar-bg)]', '<button data-slot="button" class="text-[var(--ui-secondary-foreground)]" style="opacity:1"><span>Local</span></button>'],
   ['count badge', 'bg-[var(--havoc-rail-bg)]', '<span class="havoc-rail-badge">2</span>'],
+  // Script block pills (Spec c2e0e3d3): representative production markup — the
+  // pill itself carries the solid Surface Inset background and semantic ink,
+  // measured over the block-card surface it actually renders on.
+  ['pill bubble', 'bg-[var(--ui-card)]', '<span class="havoc-pill-bubble">bubble</span>'],
+  ['pill skip', 'bg-[var(--ui-card)]', '<span class="havoc-pill-skip">#skip</span>'],
+  ['pill free', 'bg-[var(--ui-card)]', '<span class="havoc-pill-free">free</span>'],
 ]
 
 // Let Chromium resolve CSS variables, Tailwind's OKLCH and color-mix().

@@ -10,6 +10,7 @@ import {
   type TyperProfile,
 } from "@havoc/shared"
 import { Button } from "@ui-sdk/react/button"
+import { formatLabelInName } from "../lib/a11y"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { FileInput, FileInputTrigger } from "@ui-sdk/react/file-input"
 import { Input } from "@ui-sdk/react/input"
@@ -281,6 +282,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
     <div
       onFocus={() => onFocusBlock(blockId)}
       onBlur={onFlushDrafts}
+      data-block-id={blockId}
       data-skipped={skip ? "" : undefined}
       className={`rounded-md border p-3 transition-colors ${
         isActive
@@ -465,7 +467,19 @@ export function SplitScriptEditor({
   zoom?: number
   onZoomChange?: (zoom: number) => void
 }) {
-  const doc = React.useMemo(() => parseComicScript(markdown), [markdown])
+  // Self-echo cache: `commitDoc` records the exact string it emitted alongside
+  // the parsed document it came from, so the re-render triggered by replaying
+  // our own serialization skips re-parsing YAML we just wrote. External markdown
+  // (collab, restore, tab switch) never matches, so it always re-parses.
+  const lastEmittedDocRef = React.useRef<
+    { markdown: string; doc: ComicScriptDocument } | null
+  >(null)
+  const doc = React.useMemo(() => {
+    if (lastEmittedDocRef.current?.markdown === markdown) {
+      return lastEmittedDocRef.current.doc
+    }
+    return parseComicScript(markdown)
+  }, [markdown])
   const [internalPageIdx, setInternalPageIdx] = React.useState(0)
   const [internalZoom, setInternalZoom] = React.useState(100)
   const [imgFailed, setImgFailed] = React.useState(false)
@@ -513,6 +527,9 @@ export function SplitScriptEditor({
   const activePage: ScriptPage | undefined = doc.pages[clampedPageIdx]
 
   const docRef = React.useRef(doc)
+  // Block delete: remember the surviving neighbour before the commit, then
+  // focus it after the new DOM lands so focus never falls to <body>.
+  const pendingBlockFocusRef = React.useRef<string | null>(null)
   const onChangeRef = React.useRef(onChange)
   const activeProfileRef = React.useRef(activeProfile)
   const onFocusBlockRef = React.useRef(onFocusBlock)
@@ -542,6 +559,7 @@ export function SplitScriptEditor({
       docRef.current = next
       const serialized = serializeComicScript(next)
       lastEmittedRef.current = serialized
+      lastEmittedDocRef.current = { markdown: serialized, doc: next }
       if (transform) setRevision((value) => value + 1)
       onChangeRef.current(serialized)
       return next
@@ -588,6 +606,9 @@ export function SplitScriptEditor({
   React.useEffect(() => {
     if (markdown === lastEmittedRef.current) return
     lastEmittedRef.current = markdown
+    // External markdown invalidates the self-echo cache: a later remote revert
+    // back to an earlier string must still trigger a full parse.
+    lastEmittedDocRef.current = null
     const nextChapter = doc.frontmatter.chapter ?? ""
     const sameDocument = nextChapter === docChapterRef.current
     docChapterRef.current = nextChapter
@@ -632,10 +653,34 @@ export function SplitScriptEditor({
 
   const handleDeleteBlock = React.useCallback(
     (blockId: string) => {
+      const current = docRef.current
+      const ordered = [
+        ...current.orphanBlocks,
+        ...current.pages.flatMap((page) => page.blocks),
+      ]
+      const idx = ordered.findIndex((block) => block.id === blockId)
+      const neighbor =
+        idx >= 0 ? (ordered[idx + 1] ?? ordered[idx - 1] ?? null) : null
+      pendingBlockFocusRef.current = neighbor ? neighbor.id : "__main__"
       commitDoc((base) => transformBlock(base, blockId, () => null))
     },
     [commitDoc]
   )
+
+  React.useLayoutEffect(() => {
+    const target = pendingBlockFocusRef.current
+    if (!target) return
+    pendingBlockFocusRef.current = null
+    if (target === "__main__") {
+      document.getElementById("main-editor")?.focus()
+      return
+    }
+    const card = document.querySelector<HTMLElement>(
+      `[data-block-id="${target}"]`
+    )
+    const field = card?.querySelector<HTMLElement>("textarea, input, button")
+    ;(field ?? card ?? document.getElementById("main-editor"))?.focus()
+  }, [doc])
 
   const handleAddNote = React.useCallback(
     (blockId: string) => {
@@ -859,18 +904,21 @@ export function SplitScriptEditor({
           <div className="flex items-center gap-1">
             <Button
               aria-label="Zoom Out"
+              className="min-h-6 min-w-6"
               onClick={() => setZoom(Math.max(40, zoom - 15))}
             >
               <ZoomOutIcon className="size-4" aria-hidden="true" />
             </Button>
             <Button
-              aria-label="Reset Zoom"
+              aria-label={formatLabelInName(`${zoom}%`, "reset zoom")}
+              className="min-h-6 min-w-6"
               onClick={() => setZoom(100)}
             >
               {zoom}%
             </Button>
             <Button
               aria-label="Zoom In"
+              className="min-h-6 min-w-6"
               onClick={() => setZoom(Math.min(220, zoom + 15))}
             >
               <ZoomInIcon className="size-4" aria-hidden="true" />
@@ -893,7 +941,11 @@ export function SplitScriptEditor({
         </div>
         )}
 
-        <div className="min-h-0 flex-1 overflow-auto p-4">
+        <div
+          className="min-h-0 flex-1 overflow-auto p-4"
+          tabIndex={0}
+          aria-label="Page scan viewport"
+        >
           {activePage?.imageEmbed && !imgFailed ? (
             <div className="flex min-h-full items-start justify-center">
               <img
@@ -907,7 +959,10 @@ export function SplitScriptEditor({
           ) : (
             <div className="flex h-full flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-[var(--ui-border)] bg-[var(--ui-background)] p-6 text-center">
               <ImageIcon className="size-8 text-[var(--ui-muted-foreground)]" aria-hidden="true" />
-              <p className="text-sm font-medium">
+              <p
+                role={activePage?.imageEmbed ? "alert" : undefined}
+                className="text-sm font-medium"
+              >
                 {activePage
                   ? activePage.imageEmbed
                     ? `Could not load ![[${activePage.imageEmbed}]]`
@@ -1061,12 +1116,12 @@ export function SplitScriptEditor({
           {doc.orphanBlocks.length > 0 ? (
             <section className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]">
               <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-3 py-1.5">
-                <h3 className="text-sm font-semibold">
+                <h2 className="text-sm font-semibold">
                   Orphan blocks
                   <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
                     {doc.orphanBlocks.length} outside any page
                   </span>
-                </h3>
+                </h2>
               </div>
               <div className="space-y-3 p-3">
                 {doc.orphanBlocks.map((block) => renderBlockCard(block))}
@@ -1080,14 +1135,14 @@ export function SplitScriptEditor({
               className="rounded border border-[var(--havoc-hairline)] bg-[var(--ui-card)]"
             >
               <div className="flex items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
-                <h3 className="text-sm font-semibold">
+                <h2 className="text-sm font-semibold">
                   {activePage.heading}
                   {activePage.imageEmbed ? (
                     <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
                       ![[{activePage.imageEmbed}]]
                     </span>
                   ) : null}
-                </h3>
+                </h2>
                 <div className="flex items-center gap-1.5">
                   <Button onClick={() => handleAddBlock(clampedPageIdx)}>
                     <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
@@ -1119,6 +1174,7 @@ export function SplitScriptEditor({
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-card)] px-2 py-1">
           <div className="flex items-center gap-1">
             <Button
+              aria-pressed={compactPane === "script"}
               data-variant={compactPane === "script" ? "solid" : undefined}
               className="h-6 px-2.5 text-xs"
               onClick={() => setCompactPane("script")}
@@ -1126,6 +1182,7 @@ export function SplitScriptEditor({
               Script
             </Button>
             <Button
+              aria-pressed={compactPane === "scan"}
               data-variant={compactPane === "scan" ? "solid" : undefined}
               className="h-6 px-2.5 text-xs"
               onClick={() => setCompactPane("scan")}

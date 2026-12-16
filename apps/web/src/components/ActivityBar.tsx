@@ -12,6 +12,7 @@ import {
 } from "@ui-sdk/react/popover"
 import { Toggle } from "@ui-sdk/react/toggle"
 import { Toolbar } from "@ui-sdk/react/toolbar"
+import * as React from "react"
 import {
   BlocksIcon,
   DatabaseIcon,
@@ -51,7 +52,7 @@ function initials(name: string): string {
   )
 }
 
-export function PanelRail({
+export const PanelRail = React.memo(function PanelRail({
   side,
   order,
   activeId,
@@ -82,7 +83,7 @@ export function PanelRail({
     <aside
       aria-label={railLabel}
       data-side={side}
-      className={`havoc-rail flex shrink-0 flex-col justify-between py-1 select-none ${
+      className={`havoc-rail flex min-h-0 shrink-0 flex-col justify-between overflow-x-hidden overflow-y-auto py-1 select-none ${
         side === "left"
           ? "border-e border-[var(--havoc-hairline)]"
           : "border-s border-[var(--havoc-hairline)]"
@@ -106,7 +107,7 @@ export function PanelRail({
               key={id}
               aria-label={`Panel: ${PANEL_META[id].title}`}
               pressed={activeId === id}
-              data-panel-toggle=""
+              data-panel-toggle={id}
               onPressedChange={() => onTogglePanel(id)}
               className="havoc-rail-btn"
             >
@@ -186,4 +187,4 @@ export function PanelRail({
       )}
     </aside>
   )
-}
+})

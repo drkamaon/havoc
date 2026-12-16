@@ -10,7 +10,10 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
   const db = new HavocDatabase(config.vaultDir)
   seedDemoVaultIfEmpty(config.vaultDir, config.specDemoDir, db)
 
-  const collab = new CollabHub(config.vaultDir, db)
+  const collab = new CollabHub(config.vaultDir, db, {
+    maxCollabRooms: config.maxCollabRooms,
+    maxWsPayloadBytes: config.maxWsPayloadBytes,
+  })
   const app = createApp({ config, db, collab })
 
   let resolveReady!: (port: number) => void

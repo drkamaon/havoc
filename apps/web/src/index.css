@@ -169,6 +169,34 @@ body,
   outline-offset: -2px;
 }
 
+/* Bypass-blocks skip link (WCAG 2.2 SC 2.4.1). Position:fixed escapes the
+   shell's `overflow-x: clip`; the ring comes from the global :focus-visible. */
+.havoc-skip-link {
+  position: fixed;
+  z-index: 60;
+  top: 4px;
+  left: 8px;
+  padding: 3px 10px;
+  border: 1px solid var(--ui-primary);
+  border-radius: 3px;
+  background: var(--ui-primary);
+  color: var(--ui-primary-foreground);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: var(--havoc-panel-shadow);
+}
+
+.havoc-skip-link:not(:focus-visible) {
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
@@ -277,8 +305,10 @@ body,
 }
 
 .havoc-menubar [data-slot="menu-trigger"] {
-  height: 22px;
-  min-width: 0;
+  height: 24px;
+  min-height: 24px;
+  min-width: 24px;
+  flex-shrink: 0;
   padding: 0 7px;
   border: 0;
   border-radius: 3px;
@@ -436,31 +466,35 @@ body,
   }
 }
 
-.havoc-doc-tabs [data-slot="tabs-list"] {
-  gap: 0;
-  border: 0;
-  background: transparent;
-  padding: 0;
+/* Pointer/touch target floor (WCAG 2.2 SC 2.5.8): tree rows and icon rows in
+   the Explorer stay >= 24px tall without changing the compact 12.5px type. */
+.havoc-tree button,
+.havoc-tree [data-slot="tree-item-label"] {
+  min-height: 24px;
 }
 
-.havoc-doc-tabs [data-slot="tabs-tab"] {
+/* Document navigation: a semantic <nav> of document buttons marked
+   aria-current="page". No tablist/tab roles, so each row may carry a sibling
+   close button without breaking required ARIA ownership. */
+.havoc-doc-tabs [data-doc-tab] {
+  display: inline-flex;
   height: 31px;
   max-width: 200px;
+  align-items: center;
+  gap: 4px;
   border: 0;
-  border-radius: 0;
-  border-inline-end: 1px solid var(--havoc-hairline);
   background: transparent;
   padding: 0 8px;
   font-size: 12px;
   color: var(--ui-muted-foreground);
 }
 
-.havoc-doc-tabs [data-slot="tabs-tab"]:hover {
+.havoc-doc-tabs [data-doc-tab]:hover {
   background: var(--ui-secondary);
   color: var(--ui-foreground);
 }
 
-.havoc-doc-tabs [data-slot="tabs-tab"][data-selected] {
+.havoc-doc-tabs [data-doc-tab][aria-current="page"] {
   background: var(--ui-secondary);
   color: var(--ui-foreground);
   box-shadow: inset 0 2px 0 var(--ui-primary);
@@ -542,11 +576,17 @@ body,
 /* Lexical rich text surface */
 .havoc-lexical-root {
   min-height: 100%;
-  outline: none;
+  border-radius: 4px;
   font-family: var(--havoc-font-prose);
   font-size: 0.96rem;
   line-height: 1.65;
   color: var(--ui-foreground);
+}
+
+/* Keep the global 2px --ui-ring ring visible on the contenteditable and clear
+   of prose text via a 4px offset (the sheet scroll container pads 1.25rem). */
+.havoc-lexical-root:focus-visible {
+  outline-offset: 4px;
 }
 
 .havoc-lexical-root h1 {
@@ -617,8 +657,10 @@ body,
 
 .havoc-icon-btn {
   display: inline-flex;
-  height: 22px;
-  min-width: 22px;
+  height: 24px;
+  min-height: 24px;
+  min-width: 24px;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   gap: 4px;
@@ -642,8 +684,10 @@ body,
 
 .havoc-stamp {
   display: inline-flex;
-  height: 20px;
-  min-width: 20px;
+  height: 24px;
+  min-height: 24px;
+  min-width: 24px;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   gap: 4px;
@@ -658,7 +702,7 @@ body,
 
 .havoc-pill-bubble {
   border: 1px solid var(--havoc-teal);
-  background: color-mix(in srgb, var(--havoc-teal) 14%, var(--ui-card));
+  background: var(--ui-secondary);
   color: var(--havoc-teal);
 }
 
@@ -670,7 +714,7 @@ body,
 
 .havoc-pill-skip {
   border: 1px solid var(--ui-primary);
-  background: color-mix(in srgb, var(--ui-primary) 16%, var(--ui-card));
+  background: var(--ui-secondary);
   color: var(--havoc-vermilion-ink);
 }
 
@@ -687,6 +731,20 @@ body,
 .havoc-stamp-readout {
   color: var(--ui-muted-foreground);
   font-family: var(--havoc-font-mono);
+}
+
+/* Keep the compact switch pill but widen its pointer target to >=24px tall
+   without changing the visible track geometry. Scoped to the script #skip
+   control so SDK switches elsewhere keep their own pseudo-element budget. */
+.havoc-skip-switch [data-slot="switch"] {
+  position: relative;
+}
+
+.havoc-skip-switch [data-slot="switch"]::after {
+  content: "";
+  position: absolute;
+  inset-block: -3px;
+  inset-inline: 0;
 }
 
 .havoc-menubar-compact {

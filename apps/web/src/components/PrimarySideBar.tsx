@@ -221,6 +221,7 @@ function ExplorerPanel(props: PanelBodyProps) {
                     key={child.path}
                     aria-label={`Open ${child.path}`}
                     data-active={child.path === activeDocPath ? "" : undefined}
+                    aria-current={child.path === activeDocPath ? "page" : undefined}
                     onClick={() => onSelectDoc(child.path)}
                     className={`h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
                       child.path === activeDocPath
@@ -248,6 +249,7 @@ function ExplorerPanel(props: PanelBodyProps) {
             <Button
               key={node.path}
               aria-label={`Open ${node.path}`}
+              aria-current={node.path === activeDocPath ? "page" : undefined}
               onClick={() => onSelectDoc(node.path)}
               className="h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal"
             >
@@ -292,6 +294,7 @@ function ExplorerPanel(props: PanelBodyProps) {
                   >
                     <Button
                       aria-label={`Focus open editor ${tabPath}`}
+                      aria-current={active ? "page" : undefined}
                       onClick={() => onSelectDoc(tabPath)}
                       className="h-5 min-w-0 flex-1 justify-start truncate border-0 bg-transparent px-1 text-left text-xs font-normal"
                     >
@@ -306,7 +309,7 @@ function ExplorerPanel(props: PanelBodyProps) {
                     </Button>
                     <Button
                       aria-label={`Close open editor ${tabPath}`}
-                      className="havoc-icon-btn h-5 min-w-5 px-0"
+                      className="havoc-icon-btn h-6 min-w-6 px-0"
                       onClick={() => onCloseDoc(tabPath)}
                     >
                       <XIcon className="size-3" aria-hidden="true" />
@@ -364,7 +367,11 @@ function SearchPanel({ api, onSelectDoc }: PanelBodyProps) {
 
       {searchQuery.trim() ? (
         <div className="space-y-2">
-          <div className="text-[11px] text-[var(--ui-muted-foreground)]">
+          <div
+            role="status"
+            aria-live="polite"
+            className="text-[11px] text-[var(--ui-muted-foreground)]"
+          >
             {searchResults.reduce((sum, r) => sum + r.matches.length, 0)} matches in{" "}
             {searchResults.length} files
           </div>
@@ -513,7 +520,12 @@ function ScmPanel({
               </AlertDialogContent>
             </AlertDialog>
           </div>
-          <div className="max-h-52 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-1.5 font-mono text-[11px]">
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Revision diff preview"
+            className="max-h-52 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-1.5 font-mono text-[11px]"
+          >
             {computeLineDiff(selectedRevision.content, markdown)
               .slice(0, 120)
               .map((line, i) => (
@@ -583,6 +595,11 @@ function ValidatorPanel({
   return (
     <div className="flex flex-col">
       <div className="border-b border-[var(--ui-border)] p-3">
+        <div role="status" aria-live="polite" className="sr-only">
+          {issues.length === 0
+            ? "No validation problems in the active script."
+            : `${issues.length} validation ${issues.length === 1 ? "problem" : "problems"} in the active script.`}
+        </div>
         {issues.length === 0 ? (
           <div className="flex items-center gap-2 text-xs text-[var(--havoc-teal)]">
             <CheckCircle2Icon className="size-4" aria-hidden="true" />
@@ -660,7 +677,11 @@ function TyperPanel({ parsedDoc, activeDocPath, inspectorContext, onNotify }: Pa
             Copy
           </Button>
         </div>
-        <pre className="max-h-64 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap">
+        <pre
+          tabIndex={0}
+          aria-label="TypeR export preview"
+          className="max-h-64 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap"
+        >
           {typerOutput || "No TypeR output for this document."}
         </pre>
       </div>
@@ -676,7 +697,7 @@ function TyperPanel({ parsedDoc, activeDocPath, inspectorContext, onNotify }: Pa
   )
 }
 
-function OutlinePanel({ outline, onJumpToOutline }: PanelBodyProps) {
+function OutlinePanel({ outline, onJumpToOutline, activeBlockId }: PanelBodyProps) {
   if (outline.length === 0) {
     return (
       <p className="p-3 text-xs text-[var(--ui-muted-foreground)]">
@@ -690,6 +711,9 @@ function OutlinePanel({ outline, onJumpToOutline }: PanelBodyProps) {
         <Button
           key={sym.id}
           aria-label={`Jump to ${sym.label}`}
+          aria-current={
+            sym.blockId && sym.blockId === activeBlockId ? "location" : undefined
+          }
           onClick={() => onJumpToOutline(sym)}
           className="h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
         >
@@ -790,7 +814,11 @@ function DatasetPanel({
           Download .jsonl
         </Button>
       </div>
-      <pre className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap">
+      <pre
+        tabIndex={0}
+        aria-label="Dataset pairs preview"
+        className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap"
+      >
         {dataset.pairs
           .slice(0, 6)
           .map((p) => JSON.stringify(p))

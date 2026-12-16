@@ -1,4 +1,4 @@
-import { PluginManager, type HavocPluginBase } from "@havoc/shared"
+import { PluginManager, type ComicScriptDocument, type HavocPluginBase } from "@havoc/shared"
 import * as React from "react"
 import type { EditorToolbarAction } from "../editor/LexicalObsidianEditor"
 import type { ApiClient, StoredTyperProfile } from "../lib/api"
@@ -6,6 +6,8 @@ import type { ApiClient, StoredTyperProfile } from "../lib/api"
 export interface PluginInspectorContext {
   docPath: string | null
   markdown: string
+  /** Shared deferred parse of `markdown`; inspectors reuse it instead of re-parsing YAML. */
+  parsedDoc: ComicScriptDocument
   onChangeMarkdown: (next: string) => void
   activeBlockId: string | null
   activeProfile: StoredTyperProfile | null

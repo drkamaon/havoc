@@ -1,8 +1,12 @@
+import type { Stats } from "node:fs"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { parseTyperExport } from "@havoc/shared"
-import { Hono } from "hono"
+import { Hono, type Context } from "hono"
+import { bodyLimit } from "hono/body-limit"
+import { compress } from "hono/compress"
 import { cors } from "hono/cors"
+import { secureHeaders } from "hono/secure-headers"
 import type { CollabHub } from "./collab.js"
 import type { ServerConfig } from "./config.js"
 import type { HavocDatabase } from "./db.js"
@@ -26,6 +30,121 @@ const MIME_MAP: Record<string, string> = {
   ".svg": "image/svg+xml",
 }
 
+/** Uploads may only overwrite raster page images; SVG stays read-only. */
+const UPLOAD_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"])
+
+const STATIC_CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".txt": "text/plain; charset=utf-8",
+}
+
+const ASSET_CACHE_CONTROL = "private, max-age=60, must-revalidate"
+const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+const HTML_CACHE_CONTROL = "no-cache"
+
+type FileValidatorHeaders = Record<string, string>
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/**
+ * Maps vault errors to HTTP statuses. Confinement violations (symlinks escaping
+ * the vault, unreadable parents) are forbidden; unknown documents are 404.
+ */
+function vaultErrorStatus(err: unknown): 400 | 403 | 404 {
+  const message = errorMessage(err)
+  if (/not found/i.test(message)) return 404
+  if (/escapes vault directory|broken symlink|not accessible/i.test(message)) {
+    return 403
+  }
+  return 400
+}
+
+function requireMarkdownPath(rawPath: string): string {
+  const clean = normalizeRelPath(rawPath)
+  if (!clean.toLowerCase().endsWith(".md")) {
+    throw new Error(`Invalid document path (expected .md): ${rawPath}`)
+  }
+  return clean
+}
+
+function weakEtag(stat: Stats): string {
+  return `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`
+}
+
+function statFile(absPath: string): Stats | null {
+  try {
+    const stat = statSync(absPath)
+    return stat.isFile() ? stat : null
+  } catch {
+    return null
+  }
+}
+
+function stripWeak(tag: string): string {
+  return tag.trim().replace(/^W\//, "")
+}
+
+/**
+ * Evaluates `If-None-Match` (preferred) and `If-Modified-Since` for the given
+ * validator pair. Everything is compared at HTTP second precision.
+ */
+function isNotModified(
+  c: Context,
+  etag: string,
+  mtimeMs: number
+): boolean {
+  const ifNoneMatch = c.req.header("if-none-match")
+  if (ifNoneMatch) {
+    const target = stripWeak(etag)
+    return ifNoneMatch
+      .split(",")
+      .some((candidate) => {
+        const tag = candidate.trim()
+        return tag === "*" || stripWeak(tag) === target
+      })
+  }
+  const ifModifiedSince = c.req.header("if-modified-since")
+  if (ifModifiedSince) {
+    const since = Date.parse(ifModifiedSince)
+    if (!Number.isNaN(since)) {
+      return Math.floor(mtimeMs / 1000) <= Math.floor(since / 1000)
+    }
+  }
+  return false
+}
+
+function fileHeaders(
+  stat: Stats,
+  contentType: string | null,
+  cacheControl: string
+): FileValidatorHeaders {
+  const headers: FileValidatorHeaders = {
+    "Cache-Control": cacheControl,
+    ETag: weakEtag(stat),
+    "Last-Modified": stat.mtime.toUTCString(),
+    Vary: "Accept-Encoding",
+  }
+  if (contentType) headers["Content-Type"] = contentType
+  return headers
+}
+
 export function createApp(deps: {
   config: ServerConfig
   db: HavocDatabase
@@ -34,33 +153,70 @@ export function createApp(deps: {
   const { config, db, collab } = deps
   const app = new Hono()
 
+  // `overwrite: false` keeps handler-authored headers such as the SVG
+  // `Content-Security-Policy: sandbox` while still applying the defaults to
+  // every response that does not set them. CORP/HSTS defaults are disabled so
+  // cross-port Vite dev previews and Tailscale hosts keep working.
+  app.use(
+    "*",
+    secureHeaders({
+      xFrameOptions: "DENY",
+      xContentTypeOptions: "nosniff",
+      contentSecurityPolicy: { frameAncestors: ["'none'"] },
+      crossOriginResourcePolicy: false,
+      strictTransportSecurity: false,
+      overwrite: false,
+    })
+  )
   app.use("*", cors())
+  app.use("*", compress())
+
+  const jsonBodyLimit = bodyLimit({
+    maxSize: config.maxJsonBodyBytes,
+    onError: (c) => c.json({ error: "Payload too large" }, 413),
+  })
+  const assetBodyLimit = bodyLimit({
+    // Multipart framing adds overhead on top of the file itself.
+    maxSize: config.maxAssetUploadBytes + 1024 * 1024,
+    onError: (c) => c.json({ error: "Asset upload is too large" }, 413),
+  })
+
+  app.use("/api/documents", jsonBodyLimit)
+  app.use("/api/documents/*", jsonBodyLimit)
+  app.use("/api/typer/profiles", jsonBodyLimit)
+  app.use("/api/typer/profiles/*", jsonBodyLimit)
+  app.use("/api/plugins/*", jsonBodyLimit)
 
   app.get("/api/health", (c) => {
-    return c.json({
-      ok: true,
-      vaultDir: config.vaultDir,
-      timestamp: Date.now(),
-    })
+    return c.json({ ok: true, timestamp: Date.now() })
   })
 
   app.get("/api/vault/tree", (c) => {
-    const tree = buildVaultTree(config.vaultDir, db)
-    return c.json({ tree })
+    try {
+      const tree = buildVaultTree(config.vaultDir, db)
+      return c.json({ tree })
+    } catch (err) {
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+    }
   })
 
   app.get("/api/vault/search", (c) => {
-    const q = c.req.query("q") ?? ""
-    const caseSensitive = c.req.query("caseSensitive") === "1"
-    const results = searchVaultDocuments(config.vaultDir, q, { caseSensitive })
-    return c.json({ results })
+    try {
+      const q = c.req.query("q") ?? ""
+      const caseSensitive = c.req.query("caseSensitive") === "1"
+      const results = searchVaultDocuments(config.vaultDir, q, { caseSensitive })
+      return c.json({ results })
+    } catch (err) {
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+    }
   })
 
   app.get("/api/documents", (c) => {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
     try {
-      const doc = readVaultDocument(config.vaultDir, rawPath)
+      const clean = requireMarkdownPath(rawPath)
+      const doc = readVaultDocument(config.vaultDir, clean)
       const row = db.getDocument(doc.path)
       return c.json({
         ...doc,
@@ -68,19 +224,22 @@ export function createApp(deps: {
         lastAuthor: row?.last_author ?? null,
       })
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      return c.json({ error: msg }, msg.includes("Invalid") || msg.includes("escapes") ? 400 : 404)
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
     }
   })
 
   app.post("/api/documents", async (c) => {
-    const body = await c.req.json<{
-      path?: string
-      content?: string
-      author?: string
-      snapshotMessage?: string
-    }>()
-    if (!body.path) return c.json({ error: "Missing path" }, 400)
+    const body = await c.req
+      .json<{
+        path?: string
+        content?: string
+        author?: string
+        snapshotMessage?: string
+      }>()
+      .catch(() => null)
+    if (!body || typeof body.path !== "string" || !body.path) {
+      return c.json({ error: "Missing path" }, 400)
+    }
     const targetPath = body.path.endsWith(".md") ? body.path : `${body.path}.md`
     try {
       const saved = writeVaultDocument(
@@ -96,29 +255,34 @@ export function createApp(deps: {
       collab.pushExternalContent(saved.path, saved.content)
       return c.json(saved, 201)
     } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : String(err) },
-        400
-      )
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
     }
   })
 
   app.put("/api/documents", async (c) => {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
-    const body = await c.req.json<{
-      content?: string
-      author?: string
-      snapshotMessage?: string
-    }>()
-    if (typeof body.content !== "string") {
+    let targetPath: string
+    try {
+      targetPath = requireMarkdownPath(rawPath)
+    } catch (err) {
+      return c.json({ error: errorMessage(err) }, 400)
+    }
+    const body = await c.req
+      .json<{
+        content?: string
+        author?: string
+        snapshotMessage?: string
+      }>()
+      .catch(() => null)
+    if (!body || typeof body.content !== "string") {
       return c.json({ error: "Missing string content" }, 400)
     }
     try {
       const saved = writeVaultDocument(
         config.vaultDir,
         db,
-        rawPath,
+        targetPath,
         body.content,
         {
           author: body.author ?? "user",
@@ -128,10 +292,7 @@ export function createApp(deps: {
       collab.pushExternalContent(saved.path, saved.content)
       return c.json(saved)
     } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : String(err) },
-        400
-      )
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
     }
   })
 
@@ -139,13 +300,11 @@ export function createApp(deps: {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
     try {
-      deleteVaultDocument(config.vaultDir, db, rawPath)
+      const clean = requireMarkdownPath(rawPath)
+      deleteVaultDocument(config.vaultDir, db, clean)
       return c.json({ ok: true })
     } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : String(err) },
-        400
-      )
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
     }
   })
 
@@ -153,14 +312,11 @@ export function createApp(deps: {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
     try {
-      const clean = normalizeRelPath(rawPath)
+      const clean = requireMarkdownPath(rawPath)
       const revisions = db.listRevisions(clean)
       return c.json({ revisions })
     } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : String(err) },
-        400
-      )
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
     }
   })
 
@@ -174,30 +330,29 @@ export function createApp(deps: {
   app.post("/api/documents/revisions", async (c) => {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
-    const body = await c.req.json<{
-      message?: string
-      author?: string
-      content?: string
-    }>()
+    const body = await c.req
+      .json<{
+        message?: string
+        author?: string
+        content?: string
+      }>()
+      .catch(() => null)
     try {
       const clean = normalizeRelPath(rawPath)
       const content =
-        typeof body.content === "string"
+        typeof body?.content === "string"
           ? body.content
           : readVaultDocument(config.vaultDir, clean).content
       const rev = db.createRevision({
         docPath: clean,
-        message: body.message?.trim() || "Manual snapshot",
-        author: body.author?.trim() || "user",
+        message: body?.message?.trim() || "Manual snapshot",
+        author: body?.author?.trim() || "user",
         content,
         force: true,
       })
       return c.json({ revision: rev }, 201)
     } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : String(err) },
-        400
-      )
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
     }
   })
 
@@ -206,54 +361,101 @@ export function createApp(deps: {
     const id = Number.parseInt(c.req.param("id"), 10)
     const rev = db.getRevision(id)
     if (!rev) return c.json({ error: "Revision not found" }, 404)
-    if (rawPath && normalizeRelPath(rawPath) !== rev.doc_path) {
-      return c.json({ error: "Revision does not belong to requested document" }, 400)
-    }
-    const body = await c.req.json<{ author?: string }>().catch(() => ({} as { author?: string }))
-    const saved = writeVaultDocument(
-      config.vaultDir,
-      db,
-      rev.doc_path,
-      rev.content,
-      {
-        author: body.author ?? "user",
-        snapshotMessage: `Restored from #${rev.id} (${rev.message})`,
+    try {
+      if (rawPath && normalizeRelPath(rawPath) !== rev.doc_path) {
+        return c.json(
+          { error: "Revision does not belong to requested document" },
+          400
+        )
       }
-    )
-    collab.pushExternalContent(saved.path, saved.content)
-    return c.json(saved)
+      const body = await c.req
+        .json<{ author?: string }>()
+        .catch(() => ({} as { author?: string }))
+      const saved = writeVaultDocument(
+        config.vaultDir,
+        db,
+        rev.doc_path,
+        rev.content,
+        {
+          author: body.author ?? "user",
+          snapshotMessage: `Restored from #${rev.id} (${rev.message})`,
+        }
+      )
+      collab.pushExternalContent(saved.path, saved.content)
+      return c.json(saved)
+    } catch (err) {
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+    }
   })
 
   app.get("/api/assets/*", (c) => {
-    const requested = decodeURIComponent(c.req.path.slice("/api/assets/".length))
+    let requested: string
+    try {
+      requested = decodeURIComponent(c.req.path.slice("/api/assets/".length))
+    } catch {
+      return c.json({ error: "Invalid asset path" }, 400)
+    }
     if (!requested) return c.json({ error: "Missing asset path" }, 400)
+
     const found = findAssetPath(config.vaultDir, requested)
-    if (!found) return c.json({ error: "Asset not found" }, 404)
+    const stat = found ? statFile(found) : null
+    if (!found || !stat) return c.json({ error: "Asset not found" }, 404)
+
     const ext = path.extname(found).toLowerCase()
     const mime = MIME_MAP[ext] ?? "application/octet-stream"
-    const bytes = readFileSync(found)
-    return new Response(bytes, {
-      status: 200,
-      headers: {
-        "Content-Type": mime,
-        "Cache-Control": "no-cache",
-      },
-    })
+    const headers = fileHeaders(stat, mime, ASSET_CACHE_CONTROL)
+    if (ext === ".svg") {
+      // Uploads never accept SVG, but pre-existing files still must not run
+      // script when opened directly.
+      headers["X-Content-Type-Options"] = "nosniff"
+      headers["Content-Security-Policy"] = "sandbox"
+      headers["Content-Disposition"] = "attachment"
+    }
+
+    if (isNotModified(c, headers.ETag, stat.mtimeMs)) {
+      delete headers["Content-Type"]
+      return new Response(null, { status: 304, headers })
+    }
+    return new Response(readFileSync(found), { status: 200, headers })
   })
 
-  app.post("/api/assets", async (c) => {
-    const form = await c.req.formData()
+  app.post("/api/assets", assetBodyLimit, async (c) => {
+    const form = await c.req.formData().catch(() => null)
+    if (!form) return c.json({ error: "Invalid multipart body" }, 400)
     const file = form.get("file")
     if (!(file instanceof File)) {
       return c.json({ error: "Missing multipart file field" }, 400)
     }
-    const targetName = path.posix.basename(file.name.replace(/\\/g, "/"))
-    const relPath = `assets/${targetName}`
-    const resolved = resolveVaultPath(config.vaultDir, relPath)
-    mkdirSync(path.dirname(resolved.absPath), { recursive: true })
-    const bytes = new Uint8Array(await file.arrayBuffer())
-    writeFileSync(resolved.absPath, bytes)
-    return c.json({ path: resolved.relPath, name: targetName }, 201)
+    const targetName = path.posix
+      .basename(file.name.replace(/\\/g, "/"))
+      .trim()
+    const ext = path.extname(targetName).toLowerCase()
+    if (
+      !targetName ||
+      targetName.startsWith(".") ||
+      !UPLOAD_EXTENSIONS.has(ext)
+    ) {
+      return c.json(
+        {
+          error:
+            "Unsupported asset type: only .png, .jpg, .jpeg, .webp and .gif uploads are allowed",
+        },
+        400
+      )
+    }
+    if (file.size > config.maxAssetUploadBytes) {
+      return c.json({ error: "Asset upload is too large" }, 413)
+    }
+    try {
+      const relPath = `assets/${targetName}`
+      const resolved = resolveVaultPath(config.vaultDir, relPath)
+      mkdirSync(path.dirname(resolved.absPath), { recursive: true })
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      writeFileSync(resolved.absPath, bytes)
+      return c.json({ path: resolved.relPath, name: targetName }, 201)
+    } catch (err) {
+      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+    }
   })
 
   app.get("/api/typer/profiles", (c) => {
@@ -269,12 +471,14 @@ export function createApp(deps: {
   })
 
   app.post("/api/typer/profiles", async (c) => {
-    const body = await c.req.json<{
-      name?: string
-      json?: unknown
-      activate?: boolean
-    }>()
-    if (!body.json) return c.json({ error: "Missing json payload" }, 400)
+    const body = await c.req
+      .json<{
+        name?: string
+        json?: unknown
+        activate?: boolean
+      }>()
+      .catch(() => null)
+    if (!body?.json) return c.json({ error: "Missing json payload" }, 400)
     try {
       const jsonStr =
         typeof body.json === "string" ? body.json : JSON.stringify(body.json)
@@ -290,10 +494,7 @@ export function createApp(deps: {
       })
       return c.json({ ok: true, id, profile: parsed }, 201)
     } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : String(err) },
-        400
-      )
+      return c.json({ error: errorMessage(err) }, 400)
     }
   })
 
@@ -320,10 +521,13 @@ export function createApp(deps: {
 
   app.put("/api/plugins/:id", async (c) => {
     const id = c.req.param("id")
-    const body = await c.req.json<{
-      enabled?: boolean
-      settings?: Record<string, unknown>
-    }>()
+    const body = await c.req
+      .json<{
+        enabled?: boolean
+        settings?: Record<string, unknown>
+      }>()
+      .catch(() => null)
+    if (!body) return c.json({ error: "Invalid JSON body" }, 400)
     db.upsertPluginConfig(
       id,
       body.enabled ?? true,
@@ -333,29 +537,42 @@ export function createApp(deps: {
   })
 
   if (process.env.NODE_ENV === "production" && existsSync(config.webDistDir)) {
-    app.get("*", (c) => {
+    const distRoot = path.resolve(config.webDistDir)
+    const assetsRoot = path.join(distRoot, "assets")
+    const indexHtml = path.join(distRoot, "index.html")
+
+    app.on(["GET", "HEAD"], "*", (c) => {
       const reqPath = c.req.path === "/" ? "/index.html" : c.req.path
-      const candidate = path.resolve(config.webDistDir, `.${reqPath}`)
-      const target =
-        candidate.startsWith(config.webDistDir) &&
-        existsSync(candidate) &&
-        statSync(candidate).isFile()
-          ? candidate
-          : path.join(config.webDistDir, "index.html")
+      const candidate = path.resolve(distRoot, `.${reqPath}`)
+      const relative = path.relative(distRoot, candidate)
+      const insideDist =
+        relative === "" ||
+        (!relative.startsWith("..") && !path.isAbsolute(relative))
+      const candidateStat =
+        insideDist && candidate !== indexHtml ? statFile(candidate) : null
+      const target = candidateStat ? candidate : indexHtml
+
+      const stat = candidateStat ?? statFile(indexHtml)
+      if (!stat) return c.text("Not Found", 404)
+
       const ext = path.extname(target).toLowerCase()
-      const contentTypes: Record<string, string> = {
-        ".html": "text/html; charset=utf-8",
-        ".js": "application/javascript; charset=utf-8",
-        ".css": "text/css; charset=utf-8",
-        ".svg": "image/svg+xml",
-        ".json": "application/json",
+      const isHashedAsset =
+        Boolean(candidateStat) &&
+        (target === assetsRoot || target.startsWith(`${assetsRoot}${path.sep}`))
+      const headers = fileHeaders(
+        stat,
+        STATIC_CONTENT_TYPES[ext] ?? "application/octet-stream",
+        isHashedAsset ? IMMUTABLE_CACHE_CONTROL : HTML_CACHE_CONTROL
+      )
+
+      if (isNotModified(c, headers.ETag, stat.mtimeMs)) {
+        delete headers["Content-Type"]
+        return new Response(null, { status: 304, headers })
       }
-      return new Response(readFileSync(target), {
-        status: 200,
-        headers: {
-          "Content-Type": contentTypes[ext] ?? "application/octet-stream",
-        },
-      })
+      if (c.req.method === "HEAD") {
+        return new Response(null, { status: 200, headers })
+      }
+      return new Response(readFileSync(target), { status: 200, headers })
     })
   }
 

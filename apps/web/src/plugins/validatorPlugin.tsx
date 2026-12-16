@@ -6,12 +6,12 @@ import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
 
 function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
   const issues = React.useMemo(
-    () => validateComicScript(ctx.markdown, ctx.docPath ?? undefined),
-    [ctx.markdown, ctx.docPath]
+    () => validateComicScript(ctx.parsedDoc, ctx.docPath ?? undefined),
+    [ctx.parsedDoc, ctx.docPath]
   )
   const dataset = React.useMemo(
-    () => extractDatasetPairs(ctx.markdown, ctx.docPath ?? undefined),
-    [ctx.markdown, ctx.docPath]
+    () => extractDatasetPairs(ctx.parsedDoc, ctx.docPath ?? undefined),
+    [ctx.parsedDoc, ctx.docPath]
   )
 
   const downloadJsonl = () => {
