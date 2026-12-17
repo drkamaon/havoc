@@ -7,6 +7,7 @@ import {
   importLegacyScript,
   isComicScript,
   parseComicScript,
+  parseFrontmatter,
   sanitizeText,
   serializeComicScript,
   validateComicScript,
@@ -207,5 +208,119 @@ c
     expect(validateComicScript(convertedOneshot)).toEqual([])
     const parsedOneshot = parseComicScript(convertedOneshot)
     expect(parsedOneshot.pages[0].blocks.length).toBeGreaterThan(5)
+  })
+
+  test("parseFrontmatter matches parseComicScript across BOM, line endings, fences, and invalid YAML", () => {
+    const cases: Array<{ name: string; input: string }> = [
+      {
+        name: "BOM + valid LF frontmatter",
+        input: "\uFEFF---\nchapter: ch01\nsrc: ja\ntgt: vi\n---\n\nHello\nWorld",
+      },
+      {
+        name: "BOM + plain note without frontmatter",
+        input: "\uFEFF# Plain Note\nJust text\n",
+      },
+      {
+        name: "CRLF frontmatter and body",
+        input: "---\r\nchapter: ch02\r\nsrc: ja\r\n---\r\n\r\nLine 1\r\nLine 2\r\n",
+      },
+      {
+        name: "lone CR frontmatter and body",
+        input: "---\rchapter: ch03\r---\rBody 1\rBody 2",
+      },
+      {
+        name: "trailing spaces and tabs on fences",
+        input: "---  \t \nchapter: ch04\n---   \t\nBody after fence",
+      },
+      {
+        name: "empty frontmatter block",
+        input: "---\n---\nBody text",
+      },
+      {
+        name: "closing fence at EOF with no trailing newline",
+        input: "---\nchapter: ch05\n---",
+      },
+      {
+        name: "closing fence with single trailing newline",
+        input: "---\nchapter: ch06\n---\n",
+      },
+      {
+        name: "unterminated single-line fence",
+        input: "---",
+      },
+      {
+        name: "unterminated fence with trailing newline",
+        input: "---\n",
+      },
+      {
+        name: "unterminated fence with blank lines",
+        input: "---\n\n",
+      },
+      {
+        name: "unterminated frontmatter with key-value body",
+        input: "---\nchapter: ch07\nstill open\n",
+      },
+      {
+        name: "unterminated CRLF frontmatter",
+        input: "---\r\nchapter: ch08\r\nstill open",
+      },
+      {
+        name: "malformed YAML syntax",
+        input: "---\nchapter: [unclosed\n---\nBody",
+      },
+      {
+        name: "non-mapping YAML array",
+        input: "---\n- alpha\n- beta\n---\nBody",
+      },
+      {
+        name: "non-mapping YAML scalar",
+        input: "---\njust a string\n---\nBody",
+      },
+      {
+        name: "plain note with horizontal rule",
+        input: "# Note\n\n---\n\nParagraph",
+      },
+      {
+        name: "frontmatter followed by horizontal rule in body",
+        input: "---\nchapter: ch09\n---\n\nIntro\n\n---\n\nOutro",
+      },
+    ]
+
+    for (const { name, input } of cases) {
+      const fm = parseFrontmatter(input)
+      const doc = parseComicScript(input)
+      expect(fm.hasFrontmatter, `${name}: hasFrontmatter`).toBe(doc.hasFrontmatter)
+      expect(fm.frontmatter, `${name}: frontmatter`).toEqual(doc.frontmatter)
+      expect(fm.rawFrontmatter, `${name}: rawFrontmatter`).toBe(doc.rawFrontmatter)
+      expect(fm.body, `${name}: body`).toBe((doc.bodyLines ?? []).join("\n"))
+      expect(fm.bodyStartLine, `${name}: bodyStartLine`).toBe(doc.bodyStartLine)
+      expect(fm.error, `${name}: error`).toBe(doc.frontmatterError)
+    }
+  })
+
+  test("isComicScript accepts ParsedFrontmatter and detects block headings accurately", () => {
+    const withChapter = "---\nchapter: ch01\n---\n\nPlain body"
+    expect(isComicScript(parseFrontmatter(withChapter))).toBe(true)
+    expect(isComicScript(withChapter)).toBe(true)
+
+    const withLangPair = "---\nsrc: ja\ntgt: en\n---\n\nPlain body"
+    expect(isComicScript(parseFrontmatter(withLangPair))).toBe(true)
+
+    const headingAtStart = "### p01_001 `bubble`\n> Hi\n\nHello"
+    expect(isComicScript(parseFrontmatter(headingAtStart))).toBe(true)
+    expect(isComicScript(headingAtStart)).toBe(true)
+
+    const headingAfterNewline = "## Page 01\n\n### p01_002 `free` #skip\n> SFX"
+    expect(isComicScript(parseFrontmatter(headingAfterNewline))).toBe(true)
+
+    const inlineNotHeading = "Prose mentioning ### p01_001 `bubble` inline\nNext line"
+    expect(isComicScript(parseFrontmatter(inlineNotHeading))).toBe(false)
+    expect(isComicScript(inlineNotHeading)).toBe(false)
+
+    const h4AndMalformed = "#### p01_001 `bubble`\n### malformed heading with spaces\n"
+    expect(isComicScript(parseFrontmatter(h4AndMalformed))).toBe(false)
+
+    const plainWithFrontmatter = "---\ntitle: Glossary\ntags:\n  - ref\n---\n\n# Glossary\n"
+    expect(isComicScript(parseFrontmatter(plainWithFrontmatter))).toBe(false)
   })
 })

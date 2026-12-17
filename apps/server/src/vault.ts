@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type { Dirent, Stats } from "node:fs"
 import {
   copyFileSync,
@@ -17,8 +18,10 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises"
 import path from "node:path"
@@ -99,16 +102,10 @@ const searchSyncStateByDb = new WeakMap<
   Map<string, SearchSyncState>
 >()
 
-/**
- * Serializes mutating vault operations (quota checks, writes, deletes, and
- * usage-cache updates) per canonical vault root so concurrent requests cannot
- * race past `maxVaultDocuments`, `maxVaultAssets`, or `maxVaultTotalBytes`.
- */
-export async function withVaultWriteLock<T>(
-  vaultDir: string,
+async function withVaultWriteLockByRoot<T>(
+  key: string,
   fn: () => Promise<T>
 ): Promise<T> {
-  const key = await canonicalVaultRootAsync(vaultDir)
   const prev = vaultWriteLocks.get(key) ?? Promise.resolve()
   let release!: () => void
   const next = new Promise<void>((resolve) => {
@@ -125,6 +122,19 @@ export async function withVaultWriteLock<T>(
       vaultWriteLocks.delete(key)
     }
   }
+}
+
+/**
+ * Serializes mutating vault operations (quota checks, writes, deletes, and
+ * usage-cache updates) per canonical vault root so concurrent requests cannot
+ * race past `maxVaultDocuments`, `maxVaultAssets`, or `maxVaultTotalBytes`.
+ */
+export async function withVaultWriteLock<T>(
+  vaultDir: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = await canonicalVaultRootAsync(vaultDir)
+  return withVaultWriteLockByRoot(key, fn)
 }
 
 function getOrCreateAssetIndex(rootAbs: string): VaultAssetIndex {
@@ -663,10 +673,11 @@ export function resolveVaultPath(vaultDir: string, relPath: string): {
   return { relPath: cleanRel, absPath }
 }
 
-export async function resolveVaultPathAsync(
+async function resolveVaultPathWithRootAsync(
   vaultDir: string,
   relPath: string
 ): Promise<{
+  rootAbs: string
   relPath: string
   absPath: string
 }> {
@@ -681,6 +692,20 @@ export async function resolveVaultPathAsync(
     )
   }
   const absPath = await canonicalizeContainedPathAsync(rootAbs, cleanRel)
+  return { rootAbs, relPath: cleanRel, absPath }
+}
+
+export async function resolveVaultPathAsync(
+  vaultDir: string,
+  relPath: string
+): Promise<{
+  relPath: string
+  absPath: string
+}> {
+  const { relPath: cleanRel, absPath } = await resolveVaultPathWithRootAsync(
+    vaultDir,
+    relPath
+  )
   return { relPath: cleanRel, absPath }
 }
 
@@ -776,7 +801,7 @@ function detectDocMeta(content: string, relPath: string): {
   frontmatterJson: string | null
 } {
   const fm = parseFrontmatter(content)
-  const kind: "script" | "note" = isComicScript(content) ? "script" : "note"
+  const kind: "script" | "note" = isComicScript(fm) ? "script" : "note"
   const title =
     typeof fm.frontmatter.chapter === "string" && fm.frontmatter.chapter.trim()
       ? fm.frontmatter.chapter.trim()
@@ -960,15 +985,16 @@ export function writeVaultDocument(
   }
 }
 
-export async function writeVaultDocumentAsync(
-  vaultDir: string,
-  db: HavocDatabase,
-  relPath: string,
-  content: string,
-  options?: { author?: string; snapshotMessage?: string }
-): Promise<{ path: string; content: string; kind: "script" | "note" }> {
-  const resolved = await resolveVaultPathAsync(vaultDir, relPath)
-  const existing = await lstatSafeAsync(resolved.absPath)
+export interface WriteVaultDocumentOptions {
+  author?: string
+  snapshotMessage?: string
+  ftsQuietDebounceMs?: number
+}
+
+async function inspectExistingTargetAsync(
+  absPath: string
+): Promise<{ existsOnDisk: boolean; existingBytes: number }> {
+  const existing = await lstatSafeAsync(absPath)
   if (existing.inaccessible) {
     throw new VaultError(
       403,
@@ -976,44 +1002,65 @@ export async function writeVaultDocumentAsync(
       "Vault path is not accessible"
     )
   }
-  if (!existing.missing) {
-    if (existing.stat!.isSymbolicLink()) {
-      throw new VaultError(
-        403,
-        "SYMLINK_FORBIDDEN",
-        "Path escapes vault directory: symbolic links are not allowed"
-      )
-    }
-    if (!existing.stat!.isFile()) {
-      throw new VaultError(400, "NOT_A_FILE", "Not a file")
-    }
+  if (existing.missing) {
+    return { existsOnDisk: false, existingBytes: 0 }
   }
-  const rootAbs = await canonicalVaultRootAsync(vaultDir)
-  await mkdir(path.dirname(resolved.absPath), { recursive: true })
+  if (existing.stat!.isSymbolicLink()) {
+    throw new VaultError(
+      403,
+      "SYMLINK_FORBIDDEN",
+      "Path escapes vault directory: symbolic links are not allowed"
+    )
+  }
+  if (!existing.stat!.isFile()) {
+    throw new VaultError(400, "NOT_A_FILE", "Not a file")
+  }
+  return { existsOnDisk: true, existingBytes: existing.stat!.size }
+}
+
+export async function writeVaultDocumentAsync(
+  vaultDir: string,
+  db: HavocDatabase,
+  relPath: string,
+  content: string,
+  options?: WriteVaultDocumentOptions
+): Promise<{ path: string; content: string; kind: "script" | "note" }> {
+  const { rootAbs, relPath: cleanRel, absPath } =
+    await resolveVaultPathWithRootAsync(vaultDir, relPath)
+  await inspectExistingTargetAsync(absPath)
+  await mkdir(path.dirname(absPath), { recursive: true })
   const normalized = normalizeNewlines(content)
-  await writeFile(resolved.absPath, normalized, "utf8")
-  recordDocumentUsage(rootAbs, resolved.relPath, Buffer.byteLength(normalized, "utf8"))
+  const nextBytes = Buffer.byteLength(normalized, "utf8")
+  await writeFile(absPath, normalized, "utf8")
+  recordDocumentUsage(rootAbs, cleanRel, nextBytes)
   let mtimeMs = Date.now()
   try {
-    mtimeMs = (await stat(resolved.absPath)).mtimeMs
+    mtimeMs = (await stat(absPath)).mtimeMs
   } catch {
     // Fall back to wall clock if stat fails immediately after write.
   }
 
-  const meta = detectDocMeta(normalized, resolved.relPath)
+  const meta = detectDocMeta(normalized, cleanRel)
   db.upsertDocument({
-    path: resolved.relPath,
+    path: cleanRel,
     title: meta.title,
     kind: meta.kind,
     frontmatterJson: meta.frontmatterJson,
     author: options?.author ?? null,
   })
-  db.upsertSearchContent(resolved.relPath, mtimeMs, normalized)
+  db.upsertSearchContent(
+    cleanRel,
+    mtimeMs,
+    normalized,
+    options?.ftsQuietDebounceMs !== undefined
+      ? { ftsQuietDebounceMs: options.ftsQuietDebounceMs }
+      : undefined
+  )
 
   if (options?.snapshotMessage) {
     try {
       db.createRevision({
-        docPath: resolved.relPath,
+        docPath: cleanRel,
         message: options.snapshotMessage,
         author: options.author ?? "anonymous",
         content: normalized,
@@ -1024,7 +1071,7 @@ export async function writeVaultDocumentAsync(
   }
 
   return {
-    path: resolved.relPath,
+    path: cleanRel,
     content: normalized,
     kind: meta.kind,
   }
@@ -1296,11 +1343,85 @@ export async function writeVaultDocumentWithQuotaAsync(
   relPath: string,
   content: string,
   limits: VaultQuotaLimits,
-  options?: { author?: string; snapshotMessage?: string }
+  options?: WriteVaultDocumentOptions
 ): Promise<{ path: string; content: string; kind: "script" | "note" }> {
-  return withVaultWriteLock(vaultDir, async () => {
-    await assertVaultDocumentQuotaAsync(vaultDir, relPath, content, limits)
-    return writeVaultDocumentAsync(vaultDir, db, relPath, content, options)
+  const { rootAbs, relPath: cleanRel, absPath } =
+    await resolveVaultPathWithRootAsync(vaultDir, relPath)
+  const normalized = normalizeNewlines(content)
+  const nextBytes = Buffer.byteLength(normalized, "utf8")
+  const meta = detectDocMeta(normalized, cleanRel)
+
+  return withVaultWriteLockByRoot(rootAbs, async () => {
+    const { existsOnDisk, existingBytes } =
+      await inspectExistingTargetAsync(absPath)
+    const usage = await getOrScanVaultUsageAsync(rootAbs)
+
+    if (!existsOnDisk && usage.documents.size + 1 > limits.maxVaultDocuments) {
+      throw new VaultError(
+        507,
+        "VAULT_QUOTA_EXCEEDED",
+        "Vault document limit exceeded"
+      )
+    }
+    const prevBytes = existsOnDisk
+      ? (usage.documents.get(cleanRel) ?? existingBytes)
+      : 0
+    const byteDelta = nextBytes - prevBytes
+    if (
+      byteDelta > 0 &&
+      usage.totalBytes + byteDelta > limits.maxVaultTotalBytes
+    ) {
+      throw new VaultError(
+        507,
+        "VAULT_QUOTA_EXCEEDED",
+        "Vault storage quota exceeded"
+      )
+    }
+
+    await mkdir(path.dirname(absPath), { recursive: true })
+    await writeFile(absPath, normalized, "utf8")
+    recordDocumentUsage(rootAbs, cleanRel, nextBytes)
+    let mtimeMs = Date.now()
+    try {
+      mtimeMs = (await stat(absPath)).mtimeMs
+    } catch {
+      // Fall back to wall clock if stat fails immediately after write.
+    }
+
+    db.upsertDocument({
+      path: cleanRel,
+      title: meta.title,
+      kind: meta.kind,
+      frontmatterJson: meta.frontmatterJson,
+      author: options?.author ?? null,
+    })
+    db.upsertSearchContent(
+      cleanRel,
+      mtimeMs,
+      normalized,
+      options?.ftsQuietDebounceMs !== undefined
+        ? { ftsQuietDebounceMs: options.ftsQuietDebounceMs }
+        : undefined
+    )
+
+    if (options?.snapshotMessage) {
+      try {
+        db.createRevision({
+          docPath: cleanRel,
+          message: options.snapshotMessage,
+          author: options.author ?? "anonymous",
+          content: normalized,
+        })
+      } catch (err) {
+        if (!(err instanceof RevisionQuotaError)) throw err
+      }
+    }
+
+    return {
+      path: cleanRel,
+      content: normalized,
+      kind: meta.kind,
+    }
   })
 }
 
@@ -1310,24 +1431,67 @@ export async function writeVaultAssetWithQuotaAsync(
   bytes: Uint8Array,
   limits: VaultQuotaLimits
 ): Promise<{ relPath: string; absPath: string }> {
-  return withVaultWriteLock(vaultDir, async () => {
-    const resolved = await resolveVaultPathAsync(vaultDir, relPath)
-    await assertVaultAssetQuotaAsync(
-      vaultDir,
-      resolved.relPath,
-      bytes.byteLength,
-      limits
+  const { rootAbs, relPath: cleanRel, absPath } =
+    await resolveVaultPathWithRootAsync(vaultDir, relPath)
+  const parentDir = path.dirname(absPath)
+  if (
+    !isPathInside(rootAbs, parentDir) ||
+    hasDotSegmentRelativeTo(rootAbs, parentDir)
+  ) {
+    throw new VaultError(
+      403,
+      "PATH_ESCAPES_VAULT",
+      "Path escapes vault directory"
     )
-    await mkdir(path.dirname(resolved.absPath), { recursive: true })
-    await writeFile(resolved.absPath, bytes)
-    recordVaultAssetWrite(
-      vaultDir,
-      resolved.relPath,
-      resolved.absPath,
-      bytes.byteLength
-    )
-    return resolved
-  })
+  }
+  await mkdir(parentDir, { recursive: true })
+  const lockRootAbs = await canonicalVaultRootAsync(vaultDir)
+  const tempPath = path.join(
+    parentDir,
+    `.havoc-upload-${process.pid}-${randomUUID()}.tmp`
+  )
+  let renamed = false
+  try {
+    await writeFile(tempPath, bytes)
+    return await withVaultWriteLockByRoot(lockRootAbs, async () => {
+      const { existsOnDisk, existingBytes } =
+        await inspectExistingTargetAsync(absPath)
+      const usage = await getOrScanVaultUsageAsync(lockRootAbs)
+      const nextBytes = bytes.byteLength
+
+      if (!existsOnDisk && usage.assets.size + 1 > limits.maxVaultAssets) {
+        throw new VaultError(
+          507,
+          "VAULT_QUOTA_EXCEEDED",
+          "Vault asset limit exceeded"
+        )
+      }
+      const prevBytes = existsOnDisk
+        ? (usage.assets.get(cleanRel) ?? existingBytes)
+        : 0
+      const byteDelta = nextBytes - prevBytes
+      if (
+        byteDelta > 0 &&
+        usage.totalBytes + byteDelta > limits.maxVaultTotalBytes
+      ) {
+        throw new VaultError(
+          507,
+          "VAULT_QUOTA_EXCEEDED",
+          "Vault storage quota exceeded"
+        )
+      }
+
+      await rename(tempPath, absPath)
+      renamed = true
+      recordAssetUsage(lockRootAbs, cleanRel, nextBytes)
+      registerAssetInIndex(lockRootAbs, cleanRel, absPath, true)
+      return { relPath: cleanRel, absPath }
+    })
+  } finally {
+    if (!renamed) {
+      await unlink(tempPath).catch(() => undefined)
+    }
+  }
 }
 
 export async function deleteVaultDocumentLockedAsync(

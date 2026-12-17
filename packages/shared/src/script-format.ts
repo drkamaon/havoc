@@ -161,6 +161,80 @@ interface DetailedFrontmatter {
   bodyEnds: number[]
 }
 
+function parseFrontmatterYaml(
+  rawFrontmatter: string,
+  body: string,
+  bodyStartLine: number
+): ParsedFrontmatter {
+  try {
+    const parsed = parseYaml(rawFrontmatter)
+    if (parsed === null || parsed === undefined) {
+      return {
+        hasFrontmatter: true,
+        frontmatter: {},
+        rawFrontmatter,
+        body,
+        bodyStartLine,
+      }
+    }
+    if (typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        hasFrontmatter: true,
+        frontmatter: {},
+        rawFrontmatter,
+        body,
+        bodyStartLine,
+        error: "YAML frontmatter must be a mapping of key-value pairs.",
+      }
+    }
+    return {
+      hasFrontmatter: true,
+      frontmatter: parsed as ScriptFrontmatter,
+      rawFrontmatter,
+      body,
+      bodyStartLine,
+    }
+  } catch (err) {
+    return {
+      hasFrontmatter: true,
+      frontmatter: {},
+      rawFrontmatter,
+      body,
+      bodyStartLine,
+      error: `Malformed YAML frontmatter: ${err instanceof Error ? err.message : String(err)}`,
+    }
+  }
+}
+
+function readNextHeaderLine(
+  text: string,
+  pos: number,
+  hasCr: boolean
+): { line: string; nextPos: number; hasNewline: boolean } {
+  if (!hasCr) {
+    const nl = text.indexOf("\n", pos)
+    if (nl === -1) {
+      return { line: text.slice(pos), nextPos: text.length, hasNewline: false }
+    }
+    return { line: text.slice(pos, nl), nextPos: nl + 1, hasNewline: true }
+  }
+  const len = text.length
+  let end = pos
+  while (end < len) {
+    const ch = text.charCodeAt(end)
+    if (ch === 10) {
+      return { line: text.slice(pos, end), nextPos: end + 1, hasNewline: true }
+    }
+    if (ch === 13) {
+      const nextPos =
+        end + 1 < len && text.charCodeAt(end + 1) === 10 ? end + 2 : end + 1
+      return { line: text.slice(pos, end), nextPos, hasNewline: true }
+    }
+    end++
+  }
+  return { line: text.slice(pos), nextPos: len, hasNewline: false }
+}
+
 function parseFrontmatterDetailed(markdown: string): DetailedFrontmatter {
   const scanned = scanRawLines(markdown)
   const { lines, starts, ends } = scanned
@@ -217,76 +291,86 @@ function parseFrontmatterDetailed(markdown: string): DetailedFrontmatter {
     bodyStarts.length > 0 ? bodyStarts : [ends[endIdx]]
   const normalizedBodyEnds = bodyEnds.length > 0 ? bodyEnds : [ends[endIdx]]
 
-  try {
-    const parsed = parseYaml(rawFrontmatter)
-    if (parsed === null || parsed === undefined) {
-      return {
-        fm: {
-          hasFrontmatter: true,
-          frontmatter: {},
-          rawFrontmatter,
-          body,
-          bodyStartLine,
-        },
-        frontmatterSpan,
-        bodyLines: normalizedBodyLines,
-        bodyStarts: normalizedBodyStarts,
-        bodyEnds: normalizedBodyEnds,
-      }
-    }
-    if (typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {
-        fm: {
-          hasFrontmatter: true,
-          frontmatter: {},
-          rawFrontmatter,
-          body,
-          bodyStartLine,
-          error: "YAML frontmatter must be a mapping of key-value pairs.",
-        },
-        frontmatterSpan,
-        bodyLines: normalizedBodyLines,
-        bodyStarts: normalizedBodyStarts,
-        bodyEnds: normalizedBodyEnds,
-      }
-    }
-    return {
-      fm: {
-        hasFrontmatter: true,
-        frontmatter: parsed as ScriptFrontmatter,
-        rawFrontmatter,
-        body,
-        bodyStartLine,
-      },
-      frontmatterSpan,
-      bodyLines: normalizedBodyLines,
-      bodyStarts: normalizedBodyStarts,
-      bodyEnds: normalizedBodyEnds,
-    }
-  } catch (err) {
-    return {
-      fm: {
-        hasFrontmatter: true,
-        frontmatter: {},
-        rawFrontmatter,
-        body,
-        bodyStartLine,
-        error: `Malformed YAML frontmatter: ${err instanceof Error ? err.message : String(err)}`,
-      },
-      frontmatterSpan,
-      bodyLines: normalizedBodyLines,
-      bodyStarts: normalizedBodyStarts,
-      bodyEnds: normalizedBodyEnds,
-    }
+  return {
+    fm: parseFrontmatterYaml(rawFrontmatter, body, bodyStartLine),
+    frontmatterSpan,
+    bodyLines: normalizedBodyLines,
+    bodyStarts: normalizedBodyStarts,
+    bodyEnds: normalizedBodyEnds,
   }
 }
 
 export function parseFrontmatter(markdown: string): ParsedFrontmatter {
-  return parseFrontmatterDetailed(markdown).fm
+  const hasBom = markdown.charCodeAt(0) === 0xfeff
+  const startPos = hasBom ? 1 : 0
+  const hasCr = markdown.includes("\r")
+
+  const first = readNextHeaderLine(markdown, startPos, hasCr)
+  if (first.line.trimEnd() !== "---") {
+    const body = hasCr
+      ? normalizeNewlines(markdown)
+      : hasBom
+        ? markdown.slice(1)
+        : markdown
+    return {
+      hasFrontmatter: false,
+      frontmatter: {},
+      rawFrontmatter: "",
+      body,
+      bodyStartLine: 1,
+    }
+  }
+
+  const headerLines: string[] = []
+  let endIdx = -1
+  let bodyOffset = markdown.length
+
+  if (first.hasNewline) {
+    let pos = first.nextPos
+    let lineIndex = 1
+    while (true) {
+      const next = readNextHeaderLine(markdown, pos, hasCr)
+      if (next.line.trimEnd() === "---") {
+        endIdx = lineIndex
+        bodyOffset = next.nextPos
+        break
+      }
+      headerLines.push(next.line)
+      if (!next.hasNewline) {
+        break
+      }
+      pos = next.nextPos
+      lineIndex++
+    }
+  }
+
+  if (endIdx === -1) {
+    const body = hasCr
+      ? normalizeNewlines(markdown)
+      : hasBom
+        ? markdown.slice(1)
+        : markdown
+    return {
+      hasFrontmatter: true,
+      frontmatter: {},
+      rawFrontmatter: headerLines.join("\n"),
+      body,
+      bodyStartLine: 1,
+      error: "Unterminated YAML frontmatter block (missing closing '---').",
+    }
+  }
+
+  const rawFrontmatter = headerLines.join("\n")
+  const rawBody = markdown.slice(bodyOffset)
+  const body = hasCr ? rawBody.replace(/\r\n?/g, "\n") : rawBody
+  const bodyStartLine = endIdx + 2
+  return parseFrontmatterYaml(rawFrontmatter, body, bodyStartLine)
 }
 
-export function isComicScript(input: string | ComicScriptDocument): boolean {
-  if (typeof input !== "string") {
+export function isComicScript(
+  input: string | ComicScriptDocument | ParsedFrontmatter
+): boolean {
+  if (typeof input !== "string" && "pages" in input) {
     if (
       input.hasFrontmatter &&
       ("chapter" in input.frontmatter ||
@@ -299,7 +383,7 @@ export function isComicScript(input: string | ComicScriptDocument): boolean {
       input.pages.some((p) => p.blocks.length > 0)
     )
   }
-  const fm = parseFrontmatter(input)
+  const fm = typeof input === "string" ? parseFrontmatter(input) : input
   if (
     fm.hasFrontmatter &&
     ("chapter" in fm.frontmatter ||
@@ -307,15 +391,22 @@ export function isComicScript(input: string | ComicScriptDocument): boolean {
   ) {
     return true
   }
-  const lines = fm.body.split("\n")
-  let hasPage = false
-  let hasBlock = false
-  for (const line of lines) {
-    if (PAGE_HEADING_RE.test(line)) hasPage = true
-    if (BLOCK_HEADING_RE.test(line)) hasBlock = true
-    if (hasPage && hasBlock) return true
+  const body = fm.body
+  let searchFrom = 0
+  while (searchFrom < body.length) {
+    const idx = body.indexOf("###", searchFrom)
+    if (idx === -1) return false
+    if (idx === 0 || body.charCodeAt(idx - 1) === 10) {
+      const lineEnd = body.indexOf("\n", idx + 3)
+      const line = lineEnd === -1 ? body.slice(idx) : body.slice(idx, lineEnd)
+      if (BLOCK_HEADING_RE.test(line)) return true
+      if (lineEnd === -1) return false
+      searchFrom = lineEnd + 1
+    } else {
+      searchFrom = idx + 3
+    }
   }
-  return hasBlock
+  return false
 }
 
 function trimBlankEdges(lines: string[]): string[] {

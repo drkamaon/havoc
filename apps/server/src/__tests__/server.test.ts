@@ -28,7 +28,11 @@ import * as encoding from "lib0/encoding"
 import * as Y from "yjs"
 import { applyMinimalYTextDiff, type CollabHub } from "../collab.js"
 import { loadConfig } from "../config.js"
-import { HavocDatabase, YjsSnapshotQuotaError } from "../db.js"
+import {
+  HavocDatabase,
+  MAX_PENDING_FTS_PATHS,
+  YjsSnapshotQuotaError,
+} from "../db.js"
 import { startServer } from "../index.js"
 import {
   assertVaultAssetQuotaAsync,
@@ -3282,6 +3286,480 @@ describe("havoc server hardening", () => {
     const fetched = await fetch(`${baseUrl}/api/assets/cooldown_upload.png`)
     expect(fetched.status).toBe(200)
     expect(getAssetIndexStats(tmpVault).walks).toBe(1)
+  })
+
+  test("rejects multi-client mixed shared-root updates atomically and recovers from corrupted snapshots", async () => {
+    const { instance, port, tmpVault } = await boot()
+    const docPath = "notes/mixed-root-atomic.md"
+    mkdirSync(path.join(tmpVault, "notes"), { recursive: true })
+    writeFileSync(path.join(tmpVault, docPath), "initial\n")
+
+    const peer = await openCollabSocket(port, docPath)
+    const ws = await openCollabSocket(port, docPath)
+    // Drain initial sync frames before listening for unexpected broadcasts.
+    await new Promise((r) => setTimeout(r, 80))
+
+    let peerUpdateCount = 0
+    peer.on("message", (raw: Buffer) => {
+      const decoder = decoding.createDecoder(new Uint8Array(raw))
+      const msgType = decoding.readVarUint(decoder)
+      if (msgType === 0) {
+        const syncType = decoding.readVarUint(decoder)
+        if (syncType === syncProtocol.messageYjsUpdate) {
+          peerUpdateCount++
+        }
+      }
+    })
+
+    // Build a merged multi-client update: client1 edits valid `markdown`, client2 creates disallowed `evil` map.
+    const client1 = new Y.Doc()
+    const client2 = new Y.Doc()
+    cleanups.push(async () => {
+      client1.destroy()
+      client2.destroy()
+    })
+    client1.getText("markdown").insert(0, "should not land ")
+    client2.getMap("evil").set("k", "v")
+    const merged = Y.mergeUpdates([
+      Y.encodeStateAsUpdate(client1),
+      Y.encodeStateAsUpdate(client2),
+    ])
+
+    const closed = collabCloseInfo(ws)
+    sendCollabUpdate(ws, merged)
+    expect(await withTimeout(closed, 2000)).toEqual({
+      code: 1008,
+      reason: "Unsupported shared type",
+    })
+    await new Promise((r) => setTimeout(r, 60))
+
+    const room = instance.collab["rooms"].get(docPath)!
+    expect([...room.doc.share.keys()]).toEqual(["markdown"])
+    expect(room.doc.getText("markdown").toString()).toBe("initial\n")
+    expect(peerUpdateCount).toBe(0)
+    expect(peer.readyState).toBe(WebSocket.OPEN)
+
+    // Corrupted persisted snapshot containing an unsupported shared root must fall back cleanly to disk.
+    const corruptPath = "notes/corrupt-root-snapshot.md"
+    writeFileSync(path.join(tmpVault, corruptPath), "clean disk fallback\n")
+    const corruptDoc = new Y.Doc()
+    cleanups.push(async () => corruptDoc.destroy())
+    corruptDoc.getText("markdown").insert(0, "stale corrupt text\n")
+    corruptDoc.getArray("corruptRoot").push(["bad"])
+    instance.db.saveYjsSnapshot(corruptPath, Y.encodeStateAsUpdate(corruptDoc))
+
+    const recoveryClient = new Y.Doc()
+    cleanups.push(async () => recoveryClient.destroy())
+    const recoveryWs = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(corruptPath)}`,
+      recoveryClient
+    )
+    cleanups.push(async () => recoveryWs.terminate())
+    await vi.waitFor(() =>
+      expect(recoveryClient.getText("markdown").toString()).toBe(
+        "clean disk fallback\n"
+      )
+    )
+    const recoveredRoom = instance.collab["rooms"].get(corruptPath)!
+    expect([...recoveredRoom.doc.share.keys()]).toEqual(["markdown"])
+  })
+
+  test("reopens unmodified persisted snapshot without redundant Y.encodeStateAsUpdate", async () => {
+    const { instance, port, tmpVault } = await boot()
+    const docPath = "notes/reopen-no-reencode.md"
+    mkdirSync(path.join(tmpVault, "notes"), { recursive: true })
+    writeFileSync(path.join(tmpVault, docPath), "hello snapshot\n")
+
+    // Seed a valid persisted snapshot created with gc:false containing deleted content so its
+    // encoded byteLength is strictly larger than a freshly re-encoded gc:true doc.
+    const uncompacted = new Y.Doc({ gc: false })
+    cleanups.push(async () => uncompacted.destroy())
+    uncompacted.getText("markdown").insert(0, "Z".repeat(256))
+    uncompacted.getText("markdown").delete(0, 256)
+    uncompacted.getText("markdown").insert(0, "hello snapshot\n")
+    const rawSnapshot = Y.encodeStateAsUpdate(uncompacted)
+    // Ensure snapshot updated_at is strictly after file mtime so diskIsNewer is false.
+    await new Promise((r) => setTimeout(r, 25))
+    instance.db.saveYjsSnapshot(docPath, rawSnapshot)
+
+    const snapMeta = instance.db.getYjsSnapshotWithMeta(docPath)
+    expect(snapMeta).toBeDefined()
+    expect(snapMeta!.state).toBeInstanceOf(Uint8Array)
+    expect(snapMeta!.state.byteLength).toBe(rawSnapshot.byteLength)
+
+    const ws = await openCollabSocket(port, docPath)
+    const reopenedRoom = instance.collab["rooms"].get(docPath)!
+    const reencodedBytes = Y.encodeStateAsUpdate(reopenedRoom.doc).byteLength
+    expect(rawSnapshot.byteLength).toBeGreaterThan(reencodedBytes)
+    // Reusing snapshotMeta.state.byteLength avoids a redundant full-doc Y.encodeStateAsUpdate on open.
+    expect(reopenedRoom.encodedStateBytes).toBe(rawSnapshot.byteLength)
+    expect(reopenedRoom.doc.getText("markdown").toString()).toBe("hello snapshot\n")
+
+    ws.close()
+    await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+  })
+
+  test("skips redundant disk and snapshot writes on clean, post-autosave, and type-and-undo disconnects", async () => {
+    const { instance, port, tmpVault } = await boot()
+    const docPath = "notes/digest-guard.md"
+    const absPath = path.join(tmpVault, docPath)
+    mkdirSync(path.join(tmpVault, "notes"), { recursive: true })
+    writeFileSync(absPath, "seed content\n")
+
+    // Seed an aligned disk file + SQLite snapshot.
+    const seedClient = new Y.Doc()
+    cleanups.push(async () => seedClient.destroy())
+    const seedWs = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+      seedClient
+    )
+    await vi.waitFor(() =>
+      expect(seedClient.getText("markdown").toString()).toBe("seed content\n")
+    )
+    seedClient.getText("markdown").insert(0, "saved ")
+    await vi.waitFor(() =>
+      expect(
+        instance.collab["rooms"].get(docPath)?.doc.getText("markdown").toString()
+      ).toBe("saved seed content\n")
+    )
+    seedWs.close()
+    await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+    expect(readFileSync(absPath, "utf8")).toBe("saved seed content\n")
+
+    const upsertDocSpy = vi.spyOn(instance.db, "upsertDocument")
+    const upsertSearchSpy = vi.spyOn(instance.db, "upsertSearchContent")
+    const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
+    try {
+      // 1. Clean read-only connect -> disconnect triggers 0 disk writes and 0 snapshot writes.
+      const mtimeBefore = statSync(absPath).mtimeMs
+      const roClient = new Y.Doc()
+      cleanups.push(async () => roClient.destroy())
+      const roWs = await connectYjsClient(
+        `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+        roClient
+      )
+      await vi.waitFor(() =>
+        expect(roClient.getText("markdown").toString()).toBe("saved seed content\n")
+      )
+      roWs.close()
+      await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+      expect(upsertDocSpy).not.toHaveBeenCalled()
+      expect(upsertSearchSpy).not.toHaveBeenCalled()
+      expect(saveSnapSpy).not.toHaveBeenCalled()
+      expect(statSync(absPath).mtimeMs).toBe(mtimeBefore)
+
+      // 2. Edit -> autosave persistRoomAsync -> disconnect triggers 0 redundant writes on disconnect.
+      const editClient = new Y.Doc()
+      cleanups.push(async () => editClient.destroy())
+      const editWs = await connectYjsClient(
+        `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+        editClient
+      )
+      await vi.waitFor(() =>
+        expect(editClient.getText("markdown").toString()).toBe("saved seed content\n")
+      )
+      editClient.getText("markdown").insert(editClient.getText("markdown").length, "v2\n")
+      const editRoom = instance.collab["rooms"].get(docPath)!
+      await vi.waitFor(() =>
+        expect(editRoom.doc.getText("markdown").toString()).toBe(
+          "saved seed content\nv2\n"
+        )
+      )
+      await instance.collab["persistRoomAsync"](editRoom)
+      expect(upsertDocSpy).toHaveBeenCalledTimes(1)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+
+      editWs.close()
+      await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+      expect(upsertDocSpy).toHaveBeenCalledTimes(1)
+      expect(upsertSearchSpy).toHaveBeenCalledTimes(1)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+
+      // 3. Type-and-undo back to saved markdown skips disk & FTS write while persisting updated CRDT state vector.
+      upsertDocSpy.mockClear()
+      upsertSearchSpy.mockClear()
+      saveSnapSpy.mockClear()
+      const undoClient = new Y.Doc()
+      cleanups.push(async () => undoClient.destroy())
+      const undoWs = await connectYjsClient(
+        `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+        undoClient
+      )
+      await vi.waitFor(() =>
+        expect(undoClient.getText("markdown").toString()).toBe(
+          "saved seed content\nv2\n"
+        )
+      )
+      undoClient.getText("markdown").insert(0, "TEMP")
+      const undoRoom = instance.collab["rooms"].get(docPath)!
+      await vi.waitFor(() =>
+        expect(undoRoom.doc.getText("markdown").toString()).toBe(
+          "TEMPsaved seed content\nv2\n"
+        )
+      )
+      undoClient.getText("markdown").delete(0, 4)
+      await vi.waitFor(() =>
+        expect(undoRoom.doc.getText("markdown").toString()).toBe(
+          "saved seed content\nv2\n"
+        )
+      )
+      undoWs.close()
+      await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+      expect(upsertDocSpy).not.toHaveBeenCalled()
+      expect(upsertSearchSpy).not.toHaveBeenCalled()
+      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      expect(readFileSync(absPath, "utf8")).toBe("saved seed content\nv2\n")
+
+      // 4. Real edit persists reliably on CollabHub.close().
+      upsertDocSpy.mockClear()
+      saveSnapSpy.mockClear()
+      const closeClient = new Y.Doc()
+      cleanups.push(async () => closeClient.destroy())
+      const closeWs = await connectYjsClient(
+        `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+        closeClient
+      )
+      cleanups.push(async () => closeWs.terminate())
+      await vi.waitFor(() =>
+        expect(closeClient.getText("markdown").toString()).toBe(
+          "saved seed content\nv2\n"
+        )
+      )
+      closeClient.getText("markdown").insert(0, "final ")
+      await vi.waitFor(() =>
+        expect(
+          instance.collab["rooms"].get(docPath)?.doc.getText("markdown").toString()
+        ).toBe("final saved seed content\nv2\n")
+      )
+      await instance.collab.close()
+      expect(readFileSync(absPath, "utf8")).toBe("final saved seed content\nv2\n")
+      expect(upsertDocSpy).toHaveBeenCalledTimes(1)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      upsertDocSpy.mockRestore()
+      upsertSearchSpy.mockRestore()
+      saveSnapSpy.mockRestore()
+    }
+  })
+
+  test("cleans up staged asset temp files on quota rejection and accounts accurately under concurrent doc + asset writes", async () => {
+    const maxVaultTotalBytes = 4096
+    const { tmpVault, baseUrl } = await boot({
+      specDemoDir: path.join(os.tmpdir(), "havoc-nonexistent-spec-dir-staged"),
+      maxVaultTotalBytes,
+      maxVaultDocuments: 20,
+      maxVaultAssets: 20,
+    })
+
+    // Measure seeded demo vault bytes (chapters/ch01.md + notes/welcome.md).
+    const seededBytes =
+      statSync(path.join(tmpVault, "chapters", "ch01.md")).size +
+      statSync(path.join(tmpVault, "notes", "welcome.md")).size
+    expect(seededBytes).toBeLessThan(maxVaultTotalBytes - 1500)
+
+    // Oversized asset upload is rejected with 507 and leaves zero .havoc-upload-*.tmp files.
+    const oversizedPng = Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      Buffer.alloc(maxVaultTotalBytes, 0x41),
+    ])
+    const oversizedForm = new FormData()
+    oversizedForm.append(
+      "file",
+      new File([oversizedPng], "too-big.png", { type: "image/png" })
+    )
+    const rejectedRes = await fetch(`${baseUrl}/api/assets`, {
+      method: "POST",
+      body: oversizedForm,
+    })
+    expect(rejectedRes.status).toBe(507)
+    expect(await rejectedRes.json()).toMatchObject({
+      code: "VAULT_QUOTA_EXCEEDED",
+    })
+    const assetsDir = path.join(tmpVault, "assets")
+    if (directoryExists(assetsDir)) {
+      const leftover = (await readdir(assetsDir)).filter((name) =>
+        name.startsWith(".havoc-upload-")
+      )
+      expect(leftover).toEqual([])
+    }
+
+    // Concurrent document save + asset upload within remaining budget both succeed with exact quota accounting.
+    const docBody = "D".repeat(600)
+    const assetBytes = Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      Buffer.alloc(592, 0x42),
+    ]) // 600 bytes exact
+    const assetForm = new FormData()
+    assetForm.append(
+      "file",
+      new File([assetBytes], "concurrent-fit.png", { type: "image/png" })
+    )
+
+    const [docRes, assetRes] = await Promise.all([
+      fetch(`${baseUrl}/api/documents`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: "notes/concurrent-doc.md",
+          content: docBody,
+        }),
+      }),
+      fetch(`${baseUrl}/api/assets`, {
+        method: "POST",
+        body: assetForm,
+      }),
+    ])
+    expect(docRes.status).toBe(201)
+    expect(assetRes.status).toBe(201)
+    expect(
+      readFileSync(path.join(tmpVault, "notes", "concurrent-doc.md"), "utf8")
+    ).toBe(docBody)
+    expect(
+      readFileSync(path.join(tmpVault, "assets", "concurrent-fit.png"))
+    ).toEqual(assetBytes)
+
+    // Remaining budget is exact: remaining + 1 bytes must fail 507, remaining bytes must succeed.
+    const remainingBytes = maxVaultTotalBytes - seededBytes - 1200
+    expect(remainingBytes).toBeGreaterThan(0)
+    const overRemaining = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "notes/over-by-one.md",
+        content: "E".repeat(remainingBytes + 1),
+      }),
+    })
+    expect(overRemaining.status).toBe(507)
+
+    const exactFit = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "notes/exact-fit.md",
+        content: "F".repeat(remainingBytes),
+      }),
+    })
+    expect(exactFit.status).toBe(201)
+
+    const leftoverAfter = (await readdir(assetsDir)).filter((name) =>
+      name.startsWith(".havoc-upload-")
+    )
+    expect(leftoverAfter).toEqual([])
+  })
+
+  test("defers FTS5 rebuilds for active collab rooms, promotes on teardown, and bounds MAX_PENDING_FTS_PATHS", async () => {
+    // Part A: DB-level quiet debounce, promotePendingFtsPath, and MAX_PENDING_FTS_PATHS cap.
+    const db = new HavocDatabase(tempDir("havoc-collab-fts-defer-"))
+    cleanups.push(async () => db.close())
+    expect(db.hasFts5Trigram).toBe(true)
+    db.flushSearchIndex()
+    const baseline = db.ftsIndexRebuildCount
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    try {
+      for (let i = 0; i < 6; i++) {
+        db.upsertSearchContent(
+          "notes/collab-burst.md",
+          1000 + i,
+          `BurstToken${i} content`,
+          { ftsQuietDebounceMs: 5000 }
+        )
+        if (i < 5) {
+          vi.advanceTimersByTime(600)
+        }
+      }
+
+      // 6 edits over 3000ms stay pending (0 FTS5 rebuilds) while latest text is immediately searchable.
+      expect(db.ftsIndexRebuildCount).toBe(baseline)
+      expect(db.pendingFtsCount).toBe(1)
+      expect(
+        db.querySearchIndex("BurstToken5").map((r) => r.path)
+      ).toEqual(["notes/collab-burst.md"])
+      expect(db.querySearchIndex("BurstToken0")).toEqual([])
+
+      // Promoting on teardown drains promptly at ~150ms instead of waiting 5000ms.
+      db.promotePendingFtsPath("notes/collab-burst.md")
+      vi.advanceTimersByTime(149)
+      expect(db.pendingFtsCount).toBe(1)
+      vi.advanceTimersByTime(20)
+      expect(db.pendingFtsCount).toBe(0)
+      expect(db.ftsIndexRebuildCount).toBe(baseline + 1)
+      expect(
+        db.querySearchIndex("BurstToken5").map((r) => r.path)
+      ).toEqual(["notes/collab-burst.md"])
+
+      // Exceeding MAX_PENDING_FTS_PATHS evicts oldest entries so pendingFtsCount stays bounded <= 32.
+      const totalDocs = MAX_PENDING_FTS_PATHS + 10
+      for (let i = 0; i < totalDocs; i++) {
+        db.upsertSearchContent(
+          `notes/cap-${i}.md`,
+          2000 + i,
+          `CapUniqueToken${String(i).padStart(2, "0")}`,
+          { ftsQuietDebounceMs: 5000 }
+        )
+        expect(db.pendingFtsCount).toBeLessThanOrEqual(MAX_PENDING_FTS_PATHS)
+      }
+      expect(db.pendingFtsCount).toBe(MAX_PENDING_FTS_PATHS)
+      expect(db.ftsIndexRebuildCount).toBeGreaterThanOrEqual(
+        baseline + 1 + 10
+      )
+      for (let i = 0; i < totalDocs; i++) {
+        expect(
+          db
+            .querySearchIndex(`CapUniqueToken${String(i).padStart(2, "0")}`)
+            .map((r) => r.path)
+        ).toEqual([`notes/cap-${i}.md`])
+      }
+    } finally {
+      db.flushSearchIndex()
+      vi.useRealTimers()
+    }
+
+    // Part B: CollabHub integration — autosave defers FTS5 (5000ms), disconnect promotes to ~150ms.
+    const { instance, port, tmpVault } = await boot()
+    const docPath = "notes/collab-fts-live.md"
+    mkdirSync(path.join(tmpVault, "notes"), { recursive: true })
+    writeFileSync(path.join(tmpVault, docPath), "initial fts seed\n")
+    instance.db.flushSearchIndex()
+
+    const client = new Y.Doc()
+    cleanups.push(async () => client.destroy())
+    const ws = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+      client
+    )
+    await vi.waitFor(() =>
+      expect(client.getText("markdown").toString()).toBe("initial fts seed\n")
+    )
+    client.getText("markdown").insert(0, "CollabDeferredTokenAlpha ")
+    const room = instance.collab["rooms"].get(docPath)!
+    await vi.waitFor(() =>
+      expect(room.doc.getText("markdown").toString()).toBe(
+        "CollabDeferredTokenAlpha initial fts seed\n"
+      )
+    )
+
+    // Non-teardown autosave queues path with 5000ms quiet debounce.
+    await instance.collab["persistRoomAsync"](room)
+    expect(instance.db.pendingFtsCount).toBeGreaterThanOrEqual(1)
+    expect(
+      instance.db
+        .querySearchIndex("CollabDeferredTokenAlpha")
+        .map((r) => r.path)
+    ).toEqual([docPath])
+
+    // Disconnecting promotes the pending FTS path even though markdown digest is unchanged.
+    ws.close()
+    await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+    await vi.waitFor(
+      () => expect(instance.db.pendingFtsCount).toBe(0),
+      { timeout: 1500, interval: 25 }
+    )
+    expect(
+      instance.db
+        .querySearchIndex("CollabDeferredTokenAlpha")
+        .map((r) => r.path)
+    ).toEqual([docPath])
   })
 })
 

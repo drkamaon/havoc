@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { lstat } from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
@@ -40,6 +41,7 @@ const YJS_NEAR_CAP_RATIO = 0.9
 const YJS_STATE_REFRESH_COOLDOWN_MS = 1000
 const YJS_PROBE_RATE_WINDOW_MS = 2000
 const YJS_MAX_PROBES_PER_WINDOW = 5
+const COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS = 5000
 
 export interface CollabHubOptions {
   maxCollabRooms?: number
@@ -70,6 +72,8 @@ interface RoomState {
   saveTimer: NodeJS.Timeout | null
   persistPromise: Promise<void> | null
   persistPending: boolean
+  persistAllowClose: boolean
+  persistTeardown: boolean
   destroyed: boolean
   discarded: boolean
   lastAutoRevisionAt: number
@@ -78,6 +82,8 @@ interface RoomState {
   encodedStateBytes: number
   pendingUpdateBytes: number
   lastEncodedRefreshAt: number
+  lastPersistedMarkdownHash: string | null
+  lastPersistedStateVector: Uint8Array | null
 }
 
 /**
@@ -137,15 +143,46 @@ export function applyMinimalYTextDiff(yText: Y.Text, nextText: string): boolean 
   return true
 }
 
-function hasUnsupportedSharedRoot(update: Uint8Array): boolean {
-  // In Yjs V1 updates, only a named Item parent can introduce a root.
-  // Validate before applying: Yjs transactions cannot roll back an update.
-  return Y.decodeUpdate(update).structs.some(
-    (struct) =>
-      struct instanceof Y.Item &&
-      typeof struct.parent === "string" &&
-      struct.parent !== "markdown"
-  )
+class UnsupportedSharedRootError extends Error {
+  readonly rootName: string
+
+  constructor(rootName: string) {
+    super(`Unsupported shared type: ${rootName}`)
+    this.name = "UnsupportedSharedRootError"
+    this.rootName = rootName
+  }
+}
+
+function createMarkdownOnlyDoc(): Y.Doc {
+  const doc = new Y.Doc()
+  doc.getText("markdown")
+  const originalGet = doc.get.bind(doc)
+  doc.get = (<Type extends { new (): Y.AbstractType<any> }>(
+    name: string,
+    TypeConstructor?: Type
+  ): InstanceType<Type> => {
+    if (name !== "markdown") {
+      throw new UnsupportedSharedRootError(name)
+    }
+    return originalGet(name, TypeConstructor)
+  }) as Y.Doc["get"]
+  return doc
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex")
+}
+
+function uint8ArrayEquals(
+  a: Uint8Array | null,
+  b: Uint8Array | null
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.byteLength !== b.byteLength) return false
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
 }
 
 export class CollabHub {
@@ -594,7 +631,7 @@ export class CollabHub {
     }
   }
 
-  private saveRoomSnapshot(docPath: string, snapshot: Uint8Array): void {
+  private saveRoomSnapshot(docPath: string, snapshot: Uint8Array): boolean {
     try {
       if (snapshot.byteLength > this.maxYjsSnapshotTotalBytes) {
         throw new YjsSnapshotQuotaError(
@@ -602,9 +639,11 @@ export class CollabHub {
         )
       }
       this.db.saveYjsSnapshot(docPath, snapshot)
+      return true
     } catch (err) {
       if (!(err instanceof YjsSnapshotQuotaError)) throw err
       console.error(`[collab] Refused to persist Yjs snapshot for ${docPath}: ${err.message}`)
+      return false
     }
   }
 
@@ -644,26 +683,30 @@ export class CollabHub {
     const existing = this.rooms.get(docPath)
     if (existing && !existing.destroyed && !existing.discarded) return existing
 
-    let doc = new Y.Doc()
+    let doc = createMarkdownOnlyDoc()
     let yText = doc.getText("markdown")
     let snapshotMeta: YjsSnapshotRow | undefined
+    let initialEncodedBytes: number | undefined
+    let snapshotPersisted = false
     try {
       snapshotMeta = this.db.getYjsSnapshotWithMeta(docPath)
       if (snapshotMeta) {
-        if (hasUnsupportedSharedRoot(snapshotMeta.state)) {
-          throw new Error("Unsupported shared type")
-        }
         Y.applyUpdate(doc, snapshotMeta.state, "bootstrap")
+        initialEncodedBytes = snapshotMeta.state.byteLength
+        snapshotPersisted = true
       }
     } catch (err) {
       console.error(
         `[collab] Failed to load Yjs snapshot for ${docPath}: ${err instanceof Error ? err.message : String(err)}`
       )
       doc.destroy()
-      doc = new Y.Doc()
+      doc = createMarkdownOnlyDoc()
       yText = doc.getText("markdown")
       snapshotMeta = undefined
+      initialEncodedBytes = undefined
+      snapshotPersisted = false
     }
+    let diskSynced = false
     try {
       const resolved = await resolveVaultPathAsync(this.vaultDir, docPath)
       const st = await lstat(resolved.absPath)
@@ -683,11 +726,14 @@ export class CollabHub {
             doc.transact(() => {
               applyMinimalYTextDiff(yText, diskDoc.content)
             }, "bootstrap")
+            const reconciledState = Y.encodeStateAsUpdate(doc)
+            initialEncodedBytes = reconciledState.byteLength
             if (!isCancelled()) {
-              this.saveRoomSnapshot(docPath, Y.encodeStateAsUpdate(doc))
+              snapshotPersisted = this.saveRoomSnapshot(docPath, reconciledState)
             }
           }
         }
+        diskSynced = true
       }
     } catch (err) {
       if (
@@ -704,8 +750,10 @@ export class CollabHub {
       throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
     }
 
-    const initialTextBytes = Buffer.byteLength(yText.toString(), "utf8")
-    const initialEncodedBytes = Y.encodeStateAsUpdate(doc).byteLength
+    const initialMarkdown = yText.toString()
+    const initialTextBytes = Buffer.byteLength(initialMarkdown, "utf8")
+    const resolvedInitialEncodedBytes =
+      initialEncodedBytes ?? Y.encodeStateAsUpdate(doc).byteLength
     const awareness = new awarenessProtocol.Awareness(doc)
     const room: RoomState = {
       docPath,
@@ -718,14 +766,20 @@ export class CollabHub {
       saveTimer: null,
       persistPromise: null,
       persistPending: false,
+      persistAllowClose: false,
+      persistTeardown: false,
       destroyed: false,
       discarded: false,
       lastAutoRevisionAt: Date.now(),
       textBytes: initialTextBytes,
       textBytesDirty: false,
-      encodedStateBytes: initialEncodedBytes,
+      encodedStateBytes: resolvedInitialEncodedBytes,
       pendingUpdateBytes: 0,
       lastEncodedRefreshAt: 0,
+      lastPersistedMarkdownHash: diskSynced ? sha256Hex(initialMarkdown) : null,
+      lastPersistedStateVector: snapshotPersisted
+        ? Y.encodeStateVector(doc)
+        : null,
     }
 
     yText.observe((event) => {
@@ -827,9 +881,6 @@ export class CollabHub {
       }
     }
 
-    if (hasUnsupportedSharedRoot(update)) {
-      return { ok: false, closeCode: 1008, reason: "Unsupported shared type" }
-    }
     const estimatedEncoded =
       room.encodedStateBytes + room.pendingUpdateBytes + update.byteLength
     const estimatedText = room.textBytes + update.byteLength
@@ -845,7 +896,14 @@ export class CollabHub {
       estimatedEncoded + approachMargin <= this.maxYjsDocBytes &&
       estimatedText + approachMargin <= this.maxYjsDocBytes
     ) {
-      Y.applyUpdate(room.doc, update, origin)
+      try {
+        Y.applyUpdate(room.doc, update, origin)
+      } catch (err) {
+        if (err instanceof UnsupportedSharedRootError) {
+          return { ok: false, closeCode: 1008, reason: "Unsupported shared type" }
+        }
+        throw err
+      }
       room.pendingUpdateBytes += update.byteLength
       return { ok: true }
     }
@@ -878,12 +936,19 @@ export class CollabHub {
       room.encodedStateBytes + update.byteLength <= this.maxYjsDocBytes &&
       room.textBytes + update.byteLength <= this.maxYjsDocBytes
     ) {
-      Y.applyUpdate(room.doc, update, origin)
+      try {
+        Y.applyUpdate(room.doc, update, origin)
+      } catch (err) {
+        if (err instanceof UnsupportedSharedRootError) {
+          return { ok: false, closeCode: 1008, reason: "Unsupported shared type" }
+        }
+        throw err
+      }
       room.pendingUpdateBytes += update.byteLength
       return { ok: true }
     }
 
-    const probe = new Y.Doc()
+    const probe = createMarkdownOnlyDoc()
     const probeText = probe.getText("markdown")
     let nextStateBytes: number
     let nextTextBytes: number
@@ -902,6 +967,11 @@ export class CollabHub {
           reason: "Document size limit exceeded",
         }
       }
+    } catch (err) {
+      if (err instanceof UnsupportedSharedRootError) {
+        return { ok: false, closeCode: 1008, reason: "Unsupported shared type" }
+      }
+      throw err
     } finally {
       probe.destroy()
     }
@@ -1070,11 +1140,12 @@ export class CollabHub {
 
   private persistRoomAsync(
     room: RoomState,
-    options?: { allowDuringClose?: boolean }
+    options?: { allowDuringClose?: boolean; isTeardown?: boolean }
   ): Promise<void> {
-    const allowDuringClose = options?.allowDuringClose ?? false
+    if (options?.allowDuringClose) room.persistAllowClose = true
+    if (options?.isTeardown) room.persistTeardown = true
     if (
-      (this.closed && !allowDuringClose) ||
+      (this.closed && !room.persistAllowClose) ||
       room.destroyed ||
       room.discarded ||
       this.isDiscarding(room.docPath)
@@ -1090,7 +1161,7 @@ export class CollabHub {
       do {
         room.persistPending = false
         if (
-          (this.closed && !allowDuringClose) ||
+          (this.closed && !room.persistAllowClose) ||
           room.destroyed ||
           room.discarded ||
           this.isDiscarding(room.docPath)
@@ -1099,14 +1170,27 @@ export class CollabHub {
         }
         try {
           const markdown = room.doc.getText("markdown").toString()
-          const state = Y.encodeStateAsUpdate(room.doc)
+          const markdownHash = sha256Hex(markdown)
+          const stateVector = Y.encodeStateVector(room.doc)
+          const markdownChanged = markdownHash !== room.lastPersistedMarkdownHash
+          const stateChanged = !uint8ArrayEquals(
+            stateVector,
+            room.lastPersistedStateVector
+          )
+
           // Refresh before awaiting disk I/O so newer edits cannot be overwritten.
           room.textBytes = Buffer.byteLength(markdown, "utf8")
           room.textBytesDirty = false
-          room.encodedStateBytes = state.byteLength
-          room.pendingUpdateBytes = 0
-          room.lastEncodedRefreshAt = Date.now()
-          if (markdown.length > 0) {
+
+          let state: Uint8Array | null = null
+          if (stateChanged) {
+            state = Y.encodeStateAsUpdate(room.doc)
+            room.encodedStateBytes = state.byteLength
+            room.pendingUpdateBytes = 0
+            room.lastEncodedRefreshAt = Date.now()
+          }
+
+          if (markdownChanged && markdown.length > 0) {
             const now = Date.now()
             const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
             await writeVaultDocumentWithQuotaAsync(
@@ -1118,15 +1202,23 @@ export class CollabHub {
               {
                 author: "collab",
                 snapshotMessage: shouldSnapshot ? "Auto-checkpoint" : undefined,
+                ftsQuietDebounceMs: room.persistTeardown
+                  ? undefined
+                  : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
               }
             )
+            room.lastPersistedMarkdownHash = markdownHash
             if (shouldSnapshot) {
               room.lastAutoRevisionAt = now
             }
           }
 
           if (room.discarded || this.isDiscarding(room.docPath)) break
-          this.saveRoomSnapshot(room.docPath, state)
+          if (stateChanged && state !== null) {
+            if (this.saveRoomSnapshot(room.docPath, state)) {
+              room.lastPersistedStateVector = stateVector
+            }
+          }
         } catch (err) {
           if (err instanceof VaultError && err.code === "VAULT_QUOTA_EXCEEDED") {
             console.error(
@@ -1140,11 +1232,19 @@ export class CollabHub {
         }
       } while (
         room.persistPending &&
-        (!this.closed || allowDuringClose) &&
+        (!this.closed || room.persistAllowClose) &&
         !room.destroyed &&
         !room.discarded &&
         !this.isDiscarding(room.docPath)
       )
+
+      if (
+        room.persistTeardown &&
+        !room.discarded &&
+        !this.isDiscarding(room.docPath)
+      ) {
+        this.db.promotePendingFtsPath(room.docPath)
+      }
     })().finally(() => {
       room.persistPromise = null
       this.inflightPersists.delete(run)
@@ -1166,18 +1266,19 @@ export class CollabHub {
       this.rooms.delete(room.docPath)
     }
 
-    const flush = this.persistRoomAsync(room, { allowDuringClose: true }).finally(
-      () => {
-        if (!room.destroyed) {
-          room.destroyed = true
-          room.awareness.destroy()
-          room.doc.destroy()
-        }
-        if (this.closingPersists.get(room.docPath) === flush) {
-          this.closingPersists.delete(room.docPath)
-        }
+    const flush = this.persistRoomAsync(room, {
+      allowDuringClose: true,
+      isTeardown: true,
+    }).finally(() => {
+      if (!room.destroyed) {
+        room.destroyed = true
+        room.awareness.destroy()
+        room.doc.destroy()
       }
-    )
+      if (this.closingPersists.get(room.docPath) === flush) {
+        this.closingPersists.delete(room.docPath)
+      }
+    })
     this.closingPersists.set(room.docPath, flush)
   }
 
@@ -1232,9 +1333,10 @@ export class CollabHub {
           await room.persistPromise.catch(() => undefined)
         }
       } else if (!room.destroyed) {
-        await this.persistRoomAsync(room, { allowDuringClose: true }).catch(
-          () => undefined
-        )
+        await this.persistRoomAsync(room, {
+          allowDuringClose: true,
+          isTeardown: true,
+        }).catch(() => undefined)
       }
 
       if (!room.destroyed) {
@@ -1291,12 +1393,15 @@ export class CollabHub {
       )
       room.textBytes = Buffer.byteLength(markdown, "utf8")
       room.textBytesDirty = false
+      room.lastPersistedMarkdownHash = sha256Hex(markdown)
       if (changed) {
         const state = Y.encodeStateAsUpdate(room.doc)
         room.encodedStateBytes = state.byteLength
         room.pendingUpdateBytes = 0
         room.lastEncodedRefreshAt = Date.now()
-        this.saveRoomSnapshot(docPath, state)
+        if (this.saveRoomSnapshot(docPath, state)) {
+          room.lastPersistedStateVector = Y.encodeStateVector(room.doc)
+        }
       }
     } catch (err) {
       console.error(
@@ -1473,7 +1578,10 @@ export class CollabHub {
       room.connProbeWindows.clear()
       if (!room.destroyed && !room.discarded) {
         flushPromises.push(
-          this.persistRoomAsync(room, { allowDuringClose: true }).finally(() => {
+          this.persistRoomAsync(room, {
+            allowDuringClose: true,
+            isTeardown: true,
+          }).finally(() => {
             if (!room.destroyed) {
               room.destroyed = true
               room.awareness.destroy()

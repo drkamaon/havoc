@@ -16,6 +16,7 @@ const FTS_QUIET_DEBOUNCE_MS = 150
 const FTS_DRAIN_BUDGET_MS = 4
 const FTS_HYDRATION_CHUNK_SIZE = 20
 const PENDING_SEARCH_FALLBACK_CHUNK_SIZE = 64
+export const MAX_PENDING_FTS_PATHS = 32
 
 export class RevisionQuotaError extends Error {
   readonly status = 507
@@ -591,12 +592,72 @@ export class HavocDatabase {
     }
   }
 
-  upsertSearchContent(docPath: string, mtimeMs: number, content: string): void {
+  private enforcePendingFtsCeiling(): void {
+    if (
+      this.closed ||
+      !this.fts5TrigramEnabled ||
+      this.pendingFtsPaths.size <= MAX_PENDING_FTS_PATHS
+    ) {
+      return
+    }
+    const overflow = this.pendingFtsPaths.size - MAX_PENDING_FTS_PATHS
+    const toEvict: Array<[string, number]> = []
+    for (const entry of this.pendingFtsPaths) {
+      toEvict.push(entry)
+      if (toEvict.length >= overflow) break
+    }
+    for (const [docPath] of toEvict) {
+      this.pendingFtsPaths.delete(docPath)
+    }
+    try {
+      this.syncFtsPaths(toEvict.map(([docPath]) => docPath))
+    } catch (err) {
+      for (const [docPath, readyAt] of toEvict) {
+        if (!this.pendingFtsPaths.has(docPath)) {
+          this.pendingFtsPaths.set(docPath, readyAt)
+        }
+      }
+      throw err
+    }
+  }
+
+  promotePendingFtsPath(
+    docPath: string,
+    debounceMs = FTS_QUIET_DEBOUNCE_MS
+  ): void {
+    if (this.closed || !this.fts5TrigramEnabled) return
+    const existing = this.pendingFtsPaths.get(docPath)
+    if (existing === undefined) return
     const now = Date.now()
+    const safeDebounce =
+      Number.isFinite(debounceMs) && debounceMs >= 0
+        ? Math.floor(debounceMs)
+        : FTS_QUIET_DEBOUNCE_MS
+    const promotedReadyAt = Math.min(existing, now + safeDebounce)
+    if (promotedReadyAt < existing) {
+      this.pendingFtsPaths.set(docPath, promotedReadyAt)
+    }
+    this.scheduleFtsDrain(now)
+  }
+
+  upsertSearchContent(
+    docPath: string,
+    mtimeMs: number,
+    content: string,
+    options?: { ftsQuietDebounceMs?: number }
+  ): void {
+    const now = Date.now()
+    const debounceMs =
+      options?.ftsQuietDebounceMs !== undefined &&
+      Number.isFinite(options.ftsQuietDebounceMs) &&
+      options.ftsQuietDebounceMs >= 0
+        ? Math.floor(options.ftsQuietDebounceMs)
+        : FTS_QUIET_DEBOUNCE_MS
     this.upsertSearchContentRow(
       { path: docPath, mtimeMs, content },
-      now + FTS_QUIET_DEBOUNCE_MS
+      now + debounceMs
     )
+    this.enforcePendingFtsCeiling()
     this.scheduleFtsDrain(now)
   }
 
@@ -613,6 +674,7 @@ export class HavocDatabase {
       this.db.exec("ROLLBACK")
       throw err
     }
+    this.enforcePendingFtsCeiling()
     this.scheduleFtsDrain(now)
   }
 
@@ -1210,9 +1272,10 @@ export class HavocDatabase {
     const row = this.stmt(
       `SELECT state, updated_at FROM yjs_snapshots WHERE doc_path = ?`
     ).get(docPath) as { state: Uint8Array; updated_at: number } | undefined
-    return row
-      ? { state: new Uint8Array(row.state), updated_at: Number(row.updated_at) }
-      : undefined
+    if (!row) return undefined
+    const state =
+      row.state instanceof Uint8Array ? row.state : new Uint8Array(row.state)
+    return { state, updated_at: Number(row.updated_at) }
   }
 
   getYjsSnapshot(docPath: string): Uint8Array | null {
