@@ -8,10 +8,12 @@ import * as awarenessProtocol from "y-protocols/awareness"
 import * as syncProtocol from "y-protocols/sync"
 import * as Y from "yjs"
 import type { HavocDatabase } from "./db.js"
+import { DEFAULT_ALLOWED_ORIGINS, isOriginAllowed } from "./config.js"
 import {
-  normalizeRelPath,
   readVaultDocument,
+  requireMarkdownPath,
   resolveVaultPath,
+  VaultError,
   writeVaultDocument,
 } from "./vault.js"
 
@@ -24,6 +26,7 @@ const DEFAULT_MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024
 export interface CollabHubOptions {
   maxCollabRooms?: number
   maxWsPayloadBytes?: number
+  allowedOrigins?: readonly string[]
 }
 
 interface RoomState {
@@ -39,6 +42,7 @@ export class CollabHub {
   private readonly wss: WebSocketServer
   private readonly rooms = new Map<string, RoomState>()
   private readonly maxCollabRooms: number
+  private readonly allowedOrigins: readonly string[]
   private closed = false
 
   constructor(
@@ -50,6 +54,7 @@ export class CollabHub {
       options.maxCollabRooms !== undefined && options.maxCollabRooms > 0
         ? options.maxCollabRooms
         : DEFAULT_MAX_COLLAB_ROOMS
+    this.allowedOrigins = options.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS
     const maxPayload =
       options.maxWsPayloadBytes !== undefined && options.maxWsPayloadBytes > 0
         ? options.maxWsPayloadBytes
@@ -103,16 +108,26 @@ export class CollabHub {
     if (!url.pathname.startsWith("/collab/")) {
       return false
     }
+
+    const originHeader =
+      typeof request.headers?.origin === "string"
+        ? request.headers.origin
+        : undefined
+    const hostHeader =
+      typeof request.headers?.host === "string"
+        ? request.headers.host
+        : undefined
+    if (!isOriginAllowed(originHeader, hostHeader, this.allowedOrigins)) {
+      this.rejectUpgrade(socket, "403 Forbidden")
+      return true
+    }
+
     const rawRoom = url.pathname.slice("/collab/".length)
 
     let docPath: string
     try {
-      docPath = normalizeRelPath(decodeURIComponent(rawRoom))
+      docPath = requireMarkdownPath(decodeURIComponent(rawRoom))
     } catch {
-      this.rejectUpgrade(socket, "400 Bad Request")
-      return true
-    }
-    if (!docPath.toLowerCase().endsWith(".md")) {
       this.rejectUpgrade(socket, "400 Bad Request")
       return true
     }
@@ -120,8 +135,13 @@ export class CollabHub {
     let absPath: string
     try {
       absPath = resolveVaultPath(this.vaultDir, docPath).absPath
-    } catch {
-      this.rejectUpgrade(socket, "400 Bad Request")
+    } catch (err) {
+      this.rejectUpgrade(
+        socket,
+        err instanceof VaultError && err.status === 403
+          ? "403 Forbidden"
+          : "400 Bad Request"
+      )
       return true
     }
 

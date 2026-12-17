@@ -13,6 +13,7 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
   const collab = new CollabHub(config.vaultDir, db, {
     maxCollabRooms: config.maxCollabRooms,
     maxWsPayloadBytes: config.maxWsPayloadBytes,
+    allowedOrigins: config.allowedOrigins,
   })
   const app = createApp({ config, db, collab })
 

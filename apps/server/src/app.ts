@@ -1,5 +1,5 @@
 import type { Stats } from "node:fs"
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { parseTyperExport } from "@havoc/shared"
 import { Hono, type Context } from "hono"
@@ -8,16 +8,17 @@ import { compress } from "hono/compress"
 import { cors } from "hono/cors"
 import { secureHeaders } from "hono/secure-headers"
 import type { CollabHub } from "./collab.js"
-import type { ServerConfig } from "./config.js"
+import { isOriginAllowed, resolveAllowedOrigin, type ServerConfig } from "./config.js"
 import type { HavocDatabase } from "./db.js"
 import {
   buildVaultTree,
   deleteVaultDocument,
   findAssetPath,
-  normalizeRelPath,
   readVaultDocument,
+  requireMarkdownPath,
   resolveVaultPath,
   searchVaultDocuments,
+  VaultError,
   writeVaultDocument,
 } from "./vault.js"
 
@@ -59,29 +60,49 @@ const HTML_CACHE_CONTROL = "no-cache"
 
 type FileValidatorHeaders = Record<string, string>
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
+
+function sanitizeNodeError(err: unknown): {
+  status: 400 | 403 | 404 | 409 | 500
+  code: string
+  message: string
+} {
+  if (err instanceof VaultError) {
+    return {
+      status: err.status as 400 | 403 | 404 | 409 | 500,
+      code: err.code,
+      message: err.message,
+    }
+  }
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as NodeJS.ErrnoException).code)
+      : undefined
+  switch (code) {
+    case "ENOENT":
+      return { status: 404, code: "NOT_FOUND", message: "Resource not found" }
+    case "ENOTDIR":
+    case "EISDIR":
+    case "EINVAL":
+    case "ENAMETOOLONG":
+      return { status: 400, code: "INVALID_PATH", message: "Invalid vault path" }
+    case "EEXIST":
+      return { status: 409, code: "ALREADY_EXISTS", message: "Resource already exists" }
+    case "EACCES":
+    case "EPERM":
+      return { status: 403, code: "FORBIDDEN", message: "Vault path is not accessible" }
+    default:
+      return {
+        status: 500,
+        code: "INTERNAL_ERROR",
+        message: "Internal server error",
+      }
+  }
 }
 
-/**
- * Maps vault errors to HTTP statuses. Confinement violations (symlinks escaping
- * the vault, unreadable parents) are forbidden; unknown documents are 404.
- */
-function vaultErrorStatus(err: unknown): 400 | 403 | 404 {
-  const message = errorMessage(err)
-  if (/not found/i.test(message)) return 404
-  if (/escapes vault directory|broken symlink|not accessible/i.test(message)) {
-    return 403
-  }
-  return 400
-}
-
-function requireMarkdownPath(rawPath: string): string {
-  const clean = normalizeRelPath(rawPath)
-  if (!clean.toLowerCase().endsWith(".md")) {
-    throw new Error(`Invalid document path (expected .md): ${rawPath}`)
-  }
-  return clean
+function respondWithSafeError(c: Context, err: unknown): Response {
+  const safe = sanitizeNodeError(err)
+  return c.json({ error: safe.message, code: safe.code }, safe.status)
 }
 
 function weakEtag(stat: Stats): string {
@@ -92,6 +113,15 @@ function statFile(absPath: string): Stats | null {
   try {
     const stat = statSync(absPath)
     return stat.isFile() ? stat : null
+  } catch {
+    return null
+  }
+}
+
+function lstatRegularFile(absPath: string): Stats | null {
+  try {
+    const stat = lstatSync(absPath)
+    return !stat.isSymbolicLink() && stat.isFile() ? stat : null
   } catch {
     return null
   }
@@ -168,8 +198,31 @@ export function createApp(deps: {
       overwrite: false,
     })
   )
-  app.use("*", cors())
+  app.use(
+    "*",
+    cors({
+      origin: (origin, c) =>
+        resolveAllowedOrigin(origin, c.req.header("host"), config.allowedOrigins),
+    })
+  )
+  app.use("*", async (c, next) => {
+    if (MUTATING_METHODS.has(c.req.method.toUpperCase())) {
+      const origin = c.req.header("origin")
+      if (
+        origin !== undefined &&
+        !isOriginAllowed(origin, c.req.header("host"), config.allowedOrigins)
+      ) {
+        return c.json(
+          { error: "Origin not allowed", code: "FORBIDDEN_ORIGIN" },
+          403
+        )
+      }
+    }
+    await next()
+  })
   app.use("*", compress())
+
+  app.onError((err, c) => respondWithSafeError(c, err))
 
   const jsonBodyLimit = bodyLimit({
     maxSize: config.maxJsonBodyBytes,
@@ -196,7 +249,7 @@ export function createApp(deps: {
       const tree = buildVaultTree(config.vaultDir, db)
       return c.json({ tree })
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -207,7 +260,7 @@ export function createApp(deps: {
       const results = searchVaultDocuments(config.vaultDir, q, { caseSensitive })
       return c.json({ results })
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -224,7 +277,7 @@ export function createApp(deps: {
         lastAuthor: row?.last_author ?? null,
       })
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -240,8 +293,11 @@ export function createApp(deps: {
     if (!body || typeof body.path !== "string" || !body.path) {
       return c.json({ error: "Missing path" }, 400)
     }
-    const targetPath = body.path.endsWith(".md") ? body.path : `${body.path}.md`
+    const rawTarget = body.path.toLowerCase().endsWith(".md")
+      ? body.path
+      : `${body.path}.md`
     try {
+      const targetPath = requireMarkdownPath(rawTarget)
       const saved = writeVaultDocument(
         config.vaultDir,
         db,
@@ -255,7 +311,7 @@ export function createApp(deps: {
       collab.pushExternalContent(saved.path, saved.content)
       return c.json(saved, 201)
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -266,7 +322,7 @@ export function createApp(deps: {
     try {
       targetPath = requireMarkdownPath(rawPath)
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, 400)
+      return respondWithSafeError(c, err)
     }
     const body = await c.req
       .json<{
@@ -292,7 +348,7 @@ export function createApp(deps: {
       collab.pushExternalContent(saved.path, saved.content)
       return c.json(saved)
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -304,7 +360,7 @@ export function createApp(deps: {
       deleteVaultDocument(config.vaultDir, db, clean)
       return c.json({ ok: true })
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -316,7 +372,7 @@ export function createApp(deps: {
       const revisions = db.listRevisions(clean)
       return c.json({ revisions })
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -338,7 +394,7 @@ export function createApp(deps: {
       }>()
       .catch(() => null)
     try {
-      const clean = normalizeRelPath(rawPath)
+      const clean = requireMarkdownPath(rawPath)
       const content =
         typeof body?.content === "string"
           ? body.content
@@ -352,7 +408,7 @@ export function createApp(deps: {
       })
       return c.json({ revision: rev }, 201)
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -362,7 +418,8 @@ export function createApp(deps: {
     const rev = db.getRevision(id)
     if (!rev) return c.json({ error: "Revision not found" }, 404)
     try {
-      if (rawPath && normalizeRelPath(rawPath) !== rev.doc_path) {
+      const revDocPath = requireMarkdownPath(rev.doc_path)
+      if (rawPath && requireMarkdownPath(rawPath) !== revDocPath) {
         return c.json(
           { error: "Revision does not belong to requested document" },
           400
@@ -374,7 +431,7 @@ export function createApp(deps: {
       const saved = writeVaultDocument(
         config.vaultDir,
         db,
-        rev.doc_path,
+        revDocPath,
         rev.content,
         {
           author: body.author ?? "user",
@@ -384,7 +441,7 @@ export function createApp(deps: {
       collab.pushExternalContent(saved.path, saved.content)
       return c.json(saved)
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -397,26 +454,30 @@ export function createApp(deps: {
     }
     if (!requested) return c.json({ error: "Missing asset path" }, 400)
 
-    const found = findAssetPath(config.vaultDir, requested)
-    const stat = found ? statFile(found) : null
-    if (!found || !stat) return c.json({ error: "Asset not found" }, 404)
+    try {
+      const found = findAssetPath(config.vaultDir, requested)
+      const stat = found ? lstatRegularFile(found) : null
+      if (!found || !stat) return c.json({ error: "Asset not found" }, 404)
 
-    const ext = path.extname(found).toLowerCase()
-    const mime = MIME_MAP[ext] ?? "application/octet-stream"
-    const headers = fileHeaders(stat, mime, ASSET_CACHE_CONTROL)
-    if (ext === ".svg") {
-      // Uploads never accept SVG, but pre-existing files still must not run
-      // script when opened directly.
-      headers["X-Content-Type-Options"] = "nosniff"
-      headers["Content-Security-Policy"] = "sandbox"
-      headers["Content-Disposition"] = "attachment"
-    }
+      const ext = path.extname(found).toLowerCase()
+      const mime = MIME_MAP[ext] ?? "application/octet-stream"
+      const headers = fileHeaders(stat, mime, ASSET_CACHE_CONTROL)
+      if (ext === ".svg") {
+        // Uploads never accept SVG, but pre-existing files still must not run
+        // script when opened directly.
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers["Content-Security-Policy"] = "sandbox"
+        headers["Content-Disposition"] = "attachment"
+      }
 
-    if (isNotModified(c, headers.ETag, stat.mtimeMs)) {
-      delete headers["Content-Type"]
-      return new Response(null, { status: 304, headers })
+      if (isNotModified(c, headers.ETag, stat.mtimeMs)) {
+        delete headers["Content-Type"]
+        return new Response(null, { status: 304, headers })
+      }
+      return new Response(readFileSync(found), { status: 200, headers })
+    } catch (err) {
+      return respondWithSafeError(c, err)
     }
-    return new Response(readFileSync(found), { status: 200, headers })
   })
 
   app.post("/api/assets", assetBodyLimit, async (c) => {
@@ -454,7 +515,7 @@ export function createApp(deps: {
       writeFileSync(resolved.absPath, bytes)
       return c.json({ path: resolved.relPath, name: targetName }, 201)
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, vaultErrorStatus(err))
+      return respondWithSafeError(c, err)
     }
   })
 
@@ -494,7 +555,13 @@ export function createApp(deps: {
       })
       return c.json({ ok: true, id, profile: parsed }, 201)
     } catch (err) {
-      return c.json({ error: errorMessage(err) }, 400)
+      return c.json(
+        {
+          error:
+            err instanceof Error ? err.message : "Invalid TypeR profile payload",
+        },
+        400
+      )
     }
   })
 

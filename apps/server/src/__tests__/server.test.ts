@@ -15,6 +15,7 @@ import type { Duplex } from "node:stream"
 import { PassThrough } from "node:stream"
 import os from "node:os"
 import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
 import { gunzipSync } from "node:zlib"
 import { afterEach, describe, expect, test } from "vitest"
@@ -25,6 +26,7 @@ import * as decoding from "lib0/decoding"
 import * as encoding from "lib0/encoding"
 import * as Y from "yjs"
 import type { CollabHub } from "../collab.js"
+import { HavocDatabase } from "../db.js"
 import { startServer } from "../index.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -84,7 +86,8 @@ function rawGet(
 /** Sends a raw HTTP upgrade request and returns whatever the server wrote. */
 function rawUpgradeHandshake(
   port: number,
-  target: string
+  target: string,
+  origin: string | null = `http://127.0.0.1:${port}`
 ): Promise<string> {
   return new Promise((resolve) => {
     const socket = connect(port, "127.0.0.1")
@@ -96,9 +99,11 @@ function rawUpgradeHandshake(
     }
     const timer = setTimeout(finish, 4000)
     socket.on("connect", () => {
+      const originLine = origin !== null ? `Origin: ${origin}\r\n` : ""
       socket.write(
         `GET ${target} HTTP/1.1\r\n` +
           `Host: 127.0.0.1:${port}\r\n` +
+          originLine +
           `Connection: Upgrade\r\n` +
           `Upgrade: websocket\r\n` +
           `Sec-WebSocket-Version: 13\r\n` +
@@ -119,14 +124,18 @@ function rawUpgradeHandshake(
  */
 async function callHandleUpgrade(
   collab: CollabHub,
-  rawUrl: string
+  rawUrl: string,
+  headers: Record<string, string | undefined> = {
+    host: "127.0.0.1:3001",
+    origin: "http://127.0.0.1:3001",
+  }
 ): Promise<{ handled: boolean; response: string }> {
   const socket = new PassThrough()
   const chunks: string[] = []
   socket.on("data", (chunk: Buffer) => chunks.push(chunk.toString("utf8")))
   const ended = new Promise<void>((resolve) => socket.on("end", resolve))
   const handled = collab.handleUpgrade(
-    { url: rawUrl } as unknown as IncomingMessage,
+    { url: rawUrl, method: "GET", headers } as unknown as IncomingMessage,
     socket as unknown as Duplex,
     Buffer.alloc(0)
   )
@@ -136,9 +145,21 @@ async function callHandleUpgrade(
   return { handled, response: chunks.join("") }
 }
 
-function connectYjsClient(url: string, doc: Y.Doc): Promise<WebSocket> {
+function connectYjsClient(
+  url: string,
+  doc: Y.Doc,
+  options?: { origin?: string | null }
+): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url)
+    const parsed = new URL(url)
+    const origin =
+      options && "origin" in options
+        ? options.origin
+        : `http://${parsed.host}`
+    const ws = new WebSocket(
+      url,
+      origin ? { headers: { Origin: origin } } : undefined
+    )
     const awareness = new awarenessProtocol.Awareness(doc)
 
     ws.on("open", () => {
@@ -723,6 +744,296 @@ describe("havoc server hardening", () => {
       content: string
     }
     expect(decoded.content).toContain("row of text")
+  })
+
+  test("rejects in-vault symlinks to .env/.havoc and omits raw OS paths from errors", async () => {
+    const { tmpVault, baseUrl } = await boot()
+    writeFileSync(path.join(tmpVault, ".env"), "SECRET_TOKEN=supersecret\n")
+
+    const junctionPath = path.join(tmpVault, "notes", "havoc-link")
+    symlinkSync(
+      path.join(tmpVault, ".havoc"),
+      junctionPath,
+      process.platform === "win32" ? "junction" : "dir"
+    )
+
+    const envFileLink = path.join(tmpVault, "notes", "env-alias.md")
+    let createdFileSymlink = false
+    try {
+      symlinkSync(path.join(tmpVault, ".env"), envFileLink, "file")
+      createdFileSymlink = true
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== "EPERM" && code !== "EACCES" && code !== "ENOSYS") {
+        throw err
+      }
+    }
+
+    const treeRes = await fetch(`${baseUrl}/api/vault/tree`).then((r) => r.json())
+    const treeJson = JSON.stringify(treeRes.tree)
+    expect(treeJson).not.toContain("havoc-link")
+    expect(treeJson).not.toContain("env-alias")
+
+    const searchRes = await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("supersecret")}`
+    ).then((r) => r.json())
+    expect(searchRes.results).toEqual([])
+
+    const junctionDoc = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/havoc-link/schema.md")}`
+    )
+    expect(junctionDoc.status).toBe(403)
+    const junctionBody = await junctionDoc.text()
+    expect(junctionBody).not.toContain(tmpVault)
+    expect(junctionBody).not.toContain("D:\\")
+
+    if (createdFileSymlink) {
+      const aliasRes = await fetch(
+        `${baseUrl}/api/documents?path=${encodeURIComponent("notes/env-alias.md")}`
+      )
+      expect(aliasRes.status).toBe(403)
+      const aliasBody = await aliasRes.text()
+      expect(aliasBody).not.toContain("supersecret")
+      expect(aliasBody).not.toContain(tmpVault)
+    }
+
+    const missingRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/does-not-exist.md")}`
+    )
+    expect(missingRes.status).toBe(404)
+    const missingJson = (await missingRes.json()) as { error: string; code: string }
+    expect(missingJson.code).toBe("DOCUMENT_NOT_FOUND")
+    expect(missingJson.error).not.toContain(tmpVault)
+    expect(missingJson.error).not.toContain("does-not-exist.md")
+
+    mkdirSync(path.join(tmpVault, "notes", "dir-as-doc.md"))
+    const dirRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/dir-as-doc.md")}`
+    )
+    expect(dirRes.status).toBe(400)
+    const dirJson = (await dirRes.json()) as { error: string; code: string }
+    expect(dirJson.error).not.toContain(tmpVault)
+    expect(dirJson.error).not.toContain("EISDIR")
+  })
+
+  test("enforces extension allowlists on assets and revision endpoints", async () => {
+    const { tmpVault, baseUrl, instance } = await boot()
+
+    writeFileSync(path.join(tmpVault, "notes", "data.json"), '{"secret":1}\n')
+    writeFileSync(path.join(tmpVault, "assets", "vault.db"), "sqlite-bytes\n")
+
+    for (const assetPath of [
+      "chapters/ch01.md",
+      "notes/data.json",
+      "assets/vault.db",
+      "vault.db",
+      ".env",
+    ]) {
+      const res = await fetch(
+        `${baseUrl}/api/assets/${encodeURIComponent(assetPath)}`
+      )
+      expect(res.status, `expected ${assetPath} to be blocked`).toBe(404)
+      const text = await res.text()
+      expect(text).not.toContain("sqlite-bytes")
+      expect(text).not.toContain("chapter: ch01")
+    }
+
+    for (const nonMd of ["notes/data.json", "assets/p01.jpg", "notes/plain.txt"]) {
+      const listRes = await fetch(
+        `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(nonMd)}`
+      )
+      expect(listRes.status, `GET revisions ${nonMd}`).toBe(400)
+
+      const postRes = await fetch(
+        `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(nonMd)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: "bad", content: "hacked" }),
+        }
+      )
+      expect(postRes.status, `POST revisions ${nonMd}`).toBe(400)
+    }
+
+    // Even if a non-.md revision row exists in SQLite, restore must refuse it.
+    const badRev = instance.db.createRevision({
+      docPath: "notes/planted.txt",
+      message: "seeded",
+      author: "attacker",
+      content: "evil",
+      force: true,
+    })
+    expect(badRev).toBeTruthy()
+    const restoreBad = await fetch(
+      `${baseUrl}/api/documents/revisions/${badRev!.id}/restore`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ author: "attacker" }),
+      }
+    )
+    expect(restoreBad.status).toBe(400)
+    expect(existsSync(path.join(tmpVault, "notes", "planted.txt"))).toBe(false)
+  })
+
+  test("enforces origin allowlist on CORS, HTTP mutations, and WebSocket upgrades", async () => {
+    const { baseUrl, port } = await boot()
+
+    for (const allowed of [
+      "http://localhost:5173",
+      "https://imazise.tail3be15.ts.net",
+      baseUrl,
+    ]) {
+      const res = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: allowed },
+      })
+      expect(res.status).toBe(200)
+      expect(res.headers.get("access-control-allow-origin")).toBe(allowed)
+    }
+
+    const evilGet = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://evil.example" },
+    })
+    expect(evilGet.status).toBe(200)
+    expect(evilGet.headers.get("access-control-allow-origin")).toBeNull()
+
+    const evilPreflight = await fetch(`${baseUrl}/api/documents`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://evil.example",
+        "Access-Control-Request-Method": "PUT",
+      },
+    })
+    expect(evilPreflight.headers.get("access-control-allow-origin")).toBeNull()
+
+    for (const method of ["POST", "PUT", "DELETE"] as const) {
+      const blocked = await fetch(
+        `${baseUrl}/api/documents?path=${encodeURIComponent("notes/origin-test.md")}`,
+        {
+          method,
+          headers: {
+            Origin: "https://evil.example",
+            "Content-Type": "application/json",
+          },
+          body:
+            method === "DELETE"
+              ? undefined
+              : JSON.stringify({ path: "notes/origin-test.md", content: "# hi" }),
+        }
+      )
+      expect(blocked.status, `${method} with evil origin`).toBe(403)
+    }
+
+    const allowedPut = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/origin-ok.md")}`,
+      {
+        method: "PUT",
+        headers: {
+          Origin: "http://localhost:5173",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ content: "# allowed" }),
+      }
+    )
+    expect(allowedPut.status).toBe(200)
+    expect(allowedPut.headers.get("access-control-allow-origin")).toBe(
+      "http://localhost:5173"
+    )
+
+    // Missing or untrusted Origin on WebSocket upgrades must be rejected with 403.
+    const wsTarget = `/collab/${encodeURIComponent("chapters/ch01.md")}`
+    expect(await rawUpgradeHandshake(port, wsTarget, null)).toContain(
+      "403 Forbidden"
+    )
+    expect(
+      await rawUpgradeHandshake(port, wsTarget, "https://evil.example")
+    ).toContain("403 Forbidden")
+
+    const wsStatus = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}${wsTarget}`, {
+        headers: { Origin: "https://evil.example" },
+      })
+      ws.on("unexpected-response", (_req, res) => {
+        res.resume()
+        ws.terminate()
+        resolve(res.statusCode ?? 0)
+      })
+      ws.on("open", () => {
+        ws.close()
+        reject(new Error("Expected 403 rejection"))
+      })
+      ws.on("error", () => {
+        // Closed after unexpected-response.
+      })
+    })
+    expect(wsStatus).toBe(403)
+  })
+
+  test("backfills revision bytes/lines and serves listRevisions from stored metadata", async () => {
+    const legacyVault = tempDir("havoc-legacy-db-")
+    mkdirSync(path.join(legacyVault, ".havoc"), { recursive: true })
+    const dbFile = path.join(legacyVault, ".havoc", "havoc.db")
+
+    const rawDb = new DatabaseSync(dbFile)
+    rawDb.exec(`
+      CREATE TABLE revisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        doc_path TEXT NOT NULL,
+        message TEXT NOT NULL,
+        author TEXT NOT NULL,
+        content TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `)
+    const legacyContent = "alpha\nケイ「テスト」\ngamma"
+    rawDb
+      .prepare(
+        `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run("notes/legacy.md", "legacy snap", "tester", legacyContent, "hash1", 1000)
+    rawDb.close()
+
+    const db = new HavocDatabase(legacyVault)
+    cleanups.push(async () => {
+      db.close()
+    })
+
+    const cols = (
+      db.db.prepare(`PRAGMA table_info(revisions)`).all() as Array<{ name: string }>
+    ).map((c) => c.name)
+    expect(cols).toContain("bytes")
+    expect(cols).toContain("lines")
+
+    const indexes = (
+      db.db.prepare(`PRAGMA index_list(revisions)`).all() as Array<{ name: string }>
+    ).map((idx) => idx.name)
+    expect(indexes).toContain("idx_revisions_doc_summary")
+
+    const listed = db.listRevisions("notes/legacy.md")
+    expect(listed).toHaveLength(1)
+    expect(listed[0]).toEqual({
+      id: 1,
+      doc_path: "notes/legacy.md",
+      message: "legacy snap",
+      author: "tester",
+      created_at: 1000,
+      bytes: Buffer.byteLength(legacyContent, "utf8"),
+      lines: 3,
+    })
+    expect("content" in listed[0]).toBe(false)
+
+    // Mutating `content` directly in SQLite without changing `bytes`/`lines`
+    // proves `listRevisions` reads stored metadata instead of scanning `content`.
+    db.db
+      .prepare(`UPDATE revisions SET content = ? WHERE id = 1`)
+      .run("changed-body")
+    const afterContentEdit = db.listRevisions("notes/legacy.md")
+    expect(afterContentEdit[0].bytes).toBe(
+      Buffer.byteLength(legacyContent, "utf8")
+    )
+    expect(afterContentEdit[0].lines).toBe(3)
   })
 })
 

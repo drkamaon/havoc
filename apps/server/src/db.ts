@@ -20,6 +20,8 @@ export interface RevisionRow {
   content: string
   content_hash: string
   created_at: number
+  bytes: number
+  lines: number
 }
 
 export interface RevisionSummaryRow {
@@ -27,7 +29,6 @@ export interface RevisionSummaryRow {
   doc_path: string
   message: string
   author: string
-  content_hash: string
   created_at: number
   bytes: number
   lines: number
@@ -49,6 +50,16 @@ export interface PluginConfigRow {
 
 function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex")
+}
+
+function computeRevisionMetrics(content: string): {
+  bytes: number
+  lines: number
+} {
+  return {
+    bytes: Buffer.byteLength(content, "utf8"),
+    lines: content.split("\n").length,
+  }
 }
 
 export class HavocDatabase {
@@ -80,7 +91,9 @@ export class HavocDatabase {
         author TEXT NOT NULL,
         content TEXT NOT NULL,
         content_hash TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        bytes INTEGER,
+        lines INTEGER
       );
 
       CREATE INDEX IF NOT EXISTS idx_revisions_doc_path
@@ -106,6 +119,47 @@ export class HavocDatabase {
         settings_json TEXT NOT NULL DEFAULT '{}'
       );
     `)
+
+    const revisionColumns = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(revisions)`).all() as Array<{
+          name: string
+        }>
+      ).map((col) => col.name)
+    )
+    if (!revisionColumns.has("bytes")) {
+      this.db.exec(`ALTER TABLE revisions ADD COLUMN bytes INTEGER;`)
+    }
+    if (!revisionColumns.has("lines")) {
+      this.db.exec(`ALTER TABLE revisions ADD COLUMN lines INTEGER;`)
+    }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_revisions_doc_summary
+        ON revisions (doc_path, created_at DESC, id, author, message, bytes, lines);
+    `)
+
+    const pendingBackfill = this.db
+      .prepare(
+        `SELECT id, content FROM revisions WHERE bytes IS NULL OR lines IS NULL`
+      )
+      .all() as Array<{ id: number; content: string }>
+    if (pendingBackfill.length > 0) {
+      const updateStmt = this.db.prepare(
+        `UPDATE revisions SET bytes = ?, lines = ? WHERE id = ?`
+      )
+      this.db.exec("BEGIN")
+      try {
+        for (const row of pendingBackfill) {
+          const metrics = computeRevisionMetrics(row.content)
+          updateStmt.run(metrics.bytes, metrics.lines, row.id)
+        }
+        this.db.exec("COMMIT")
+      } catch (err) {
+        this.db.exec("ROLLBACK")
+        throw err
+      }
+    }
   }
 
   close(): void {
@@ -170,10 +224,11 @@ export class HavocDatabase {
     }
 
     const now = Date.now()
+    const metrics = computeRevisionMetrics(input.content)
     const res = this.db
       .prepare(
-        `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at, bytes, lines)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.docPath,
@@ -181,26 +236,30 @@ export class HavocDatabase {
         input.author,
         input.content,
         hash,
-        now
+        now,
+        metrics.bytes,
+        metrics.lines
       )
 
     return this.getRevision(Number(res.lastInsertRowid)) ?? null
   }
 
   listRevisions(docPath: string, limit = 50): RevisionSummaryRow[] {
-    // Sizes and line counts are computed in SQL so full revision bodies are
-    // never materialised in memory just to be discarded.
+    // Select precomputed metadata only so SQLite satisfies the query from
+    // `idx_revisions_doc_summary` without touching the `content` column.
     const rows = this.db
       .prepare(
         `SELECT id,
                 doc_path,
-                message,
                 author,
-                content_hash,
+                message,
                 created_at,
-                length(CAST(content AS BLOB)) AS bytes,
-                length(content) - length(replace(content, char(10), '')) + 1 AS lines
-         FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT ?`
+                bytes,
+                lines
+         FROM revisions
+         WHERE doc_path = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`
       )
       .all(docPath, limit) as unknown as RevisionSummaryRow[]
 
@@ -209,7 +268,6 @@ export class HavocDatabase {
       doc_path: row.doc_path,
       message: row.message,
       author: row.author,
-      content_hash: row.content_hash,
       created_at: row.created_at,
       bytes: Number(row.bytes),
       lines: Number(row.lines),

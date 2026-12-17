@@ -36,11 +36,23 @@ const ASSET_EXTENSIONS = new Set([
   ".svg",
 ])
 
-function invalidPath(inputPath: string, reason?: string): Error {
-  return new Error(
-    reason
-      ? `Invalid vault path (${reason}): ${inputPath}`
-      : `Invalid vault path: ${inputPath}`
+export class VaultError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = "VaultError"
+    this.status = status
+    this.code = code
+  }
+}
+
+function invalidPath(reason?: string): VaultError {
+  return new VaultError(
+    400,
+    "INVALID_PATH",
+    reason ? `Invalid vault path (${reason})` : "Invalid vault path"
   )
 }
 
@@ -51,21 +63,21 @@ function invalidPath(inputPath: string, reason?: string): Error {
  */
 export function normalizeRelPath(inputPath: string): string {
   if (typeof inputPath !== "string" || inputPath.length === 0) {
-    throw invalidPath(String(inputPath), "empty")
+    throw invalidPath("empty")
   }
   if (inputPath.includes("\0")) {
-    throw invalidPath(inputPath, "null byte")
+    throw invalidPath("null byte")
   }
   const forward = inputPath.replace(/\\/g, "/").replace(/^\/+/, "")
   if (/^[a-zA-Z]:/.test(forward)) {
-    throw invalidPath(inputPath, "absolute drive path")
+    throw invalidPath("absolute drive path")
   }
 
   // Check the raw segments before `posix.normalize` collapses `.`/`..`, so
   // hidden files cannot hide behind a redundant traversal segment.
   const rawSegments = forward.split("/")
   if (rawSegments.some((segment) => segment.startsWith("."))) {
-    throw invalidPath(inputPath, "hidden or relative segment")
+    throw invalidPath("hidden or relative segment")
   }
 
   const normalized = path.posix.normalize(forward)
@@ -75,14 +87,35 @@ export function normalizeRelPath(inputPath: string): string {
     normalized.startsWith("..") ||
     normalized.split("/").includes("..")
   ) {
-    throw invalidPath(inputPath, "escapes vault root")
+    throw invalidPath("escapes vault root")
   }
   return normalized
+}
+
+export function requireMarkdownPath(rawPath: string): string {
+  const clean = normalizeRelPath(rawPath)
+  if (!clean.toLowerCase().endsWith(".md")) {
+    throw new VaultError(
+      400,
+      "INVALID_MARKDOWN_PATH",
+      "Invalid document path (expected .md)"
+    )
+  }
+  return clean
 }
 
 function isPathInside(root: string, target: string): boolean {
   const rel = path.relative(root, target)
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
+}
+
+function hasDotSegmentRelativeTo(root: string, target: string): boolean {
+  const rel = path.relative(root, target)
+  if (!rel) return false
+  return rel
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .some((segment) => segment.startsWith("."))
 }
 
 function canonicalizeIfExists(target: string): string | null {
@@ -102,70 +135,101 @@ function canonicalVaultRoot(vaultDir: string): string {
   return canonicalizeIfExists(resolved) ?? resolved
 }
 
-function lstatOrNull(target: string): { exists: boolean; inaccessible: boolean } {
+function lstatSafe(target: string) {
   try {
-    lstatSync(target)
-    return { exists: true, inaccessible: false }
+    return { stat: lstatSync(target), missing: false, inaccessible: false }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code
     if (code === "ENOENT" || code === "ENOTDIR") {
-      return { exists: false, inaccessible: false }
+      return { stat: null, missing: true, inaccessible: false }
     }
-    return { exists: false, inaccessible: true }
+    return { stat: null, missing: false, inaccessible: true }
   }
 }
 
 /**
- * Canonicalises `targetAbs` (which is lexically inside `root`) and verifies the
- * real location is still inside `root`. For creates, the nearest existing
- * ancestor is canonicalised instead. Symlinks that point outside the vault and
- * dangling symlinks are rejected.
+ * Walks every path segment inside `root` with `lstatSync`, rejecting every
+ * symbolic link (even in-vault symlinks to `.env` or `.havoc/havoc.db`).
+ * Then canonicalises the deepest existing ancestor, verifies containment inside
+ * `root`, and rejects any canonical dot-prefixed relative segment.
  */
 function canonicalizeContainedPath(
   root: string,
-  targetAbs: string,
-  relPath: string
+  cleanRel: string
 ): string {
-  let probe = targetAbs
-  const pending: string[] = []
-
-  for (;;) {
-    const { exists, inaccessible } = lstatOrNull(probe)
-    if (inaccessible) {
-      throw new Error(`Vault path is not accessible: ${relPath}`)
-    }
-
-    if (exists) {
-      const canonical = canonicalizeIfExists(probe)
-      if (!canonical) {
-        // `lstat` succeeded but `realpath` failed: dangling symlink (or a
-        // cycle). Never let a later write follow it.
-        throw new Error(`Vault path contains a broken symlink: ${relPath}`)
-      }
-      if (!isPathInside(root, canonical)) {
-        throw new Error(`Path escapes vault directory: ${relPath}`)
-      }
-      const resolvedTarget =
-        pending.length > 0 ? path.resolve(canonical, ...pending) : canonical
-      if (!isPathInside(root, resolvedTarget)) {
-        throw new Error(`Path escapes vault directory: ${relPath}`)
-      }
-      return resolvedTarget
-    }
-
-    if (probe === root) {
-      // Vault root does not exist yet: keep the lexical path, it is created on
-      // the first write.
-      return path.resolve(root, ...pending)
-    }
-
-    const parent = path.dirname(probe)
-    if (parent === probe) {
-      throw new Error(`Path escapes vault directory: ${relPath}`)
-    }
-    pending.unshift(path.basename(probe))
-    probe = parent
+  const segments = cleanRel.split("/")
+  const rootLstat = lstatSafe(root)
+  if (rootLstat.inaccessible) {
+    throw new VaultError(403, "PATH_NOT_ACCESSIBLE", "Vault path is not accessible")
   }
+  if (rootLstat.missing) {
+    // Vault root does not exist yet: keep the lexical path, it is created on
+    // the first write.
+    const target = path.resolve(root, ...segments)
+    if (!isPathInside(root, target) || hasDotSegmentRelativeTo(root, target)) {
+      throw new VaultError(403, "PATH_ESCAPES_VAULT", "Path escapes vault directory")
+    }
+    return target
+  }
+  if (rootLstat.stat?.isSymbolicLink()) {
+    throw new VaultError(
+      403,
+      "SYMLINK_FORBIDDEN",
+      "Path escapes vault directory: symbolic links are not allowed"
+    )
+  }
+
+  let current = root
+  let deepestExisting = root
+  let pending: string[] = []
+
+  for (let i = 0; i < segments.length; i++) {
+    current = path.join(current, segments[i])
+    const { stat, missing, inaccessible } = lstatSafe(current)
+    if (inaccessible) {
+      throw new VaultError(403, "PATH_NOT_ACCESSIBLE", "Vault path is not accessible")
+    }
+    if (missing) {
+      pending = segments.slice(i)
+      break
+    }
+    if (stat!.isSymbolicLink()) {
+      throw new VaultError(
+        403,
+        "SYMLINK_FORBIDDEN",
+        "Path escapes vault directory: symbolic links are not allowed"
+      )
+    }
+    if (i < segments.length - 1 && !stat!.isDirectory()) {
+      throw invalidPath("parent is not a directory")
+    }
+    deepestExisting = current
+  }
+
+  const canonical = canonicalizeIfExists(deepestExisting)
+  if (!canonical) {
+    throw new VaultError(
+      403,
+      "SYMLINK_FORBIDDEN",
+      "Path escapes vault directory: broken symlink"
+    )
+  }
+  if (!isPathInside(root, canonical)) {
+    throw new VaultError(403, "PATH_ESCAPES_VAULT", "Path escapes vault directory")
+  }
+  if (hasDotSegmentRelativeTo(root, canonical)) {
+    throw new VaultError(403, "HIDDEN_PATH", "Hidden vault paths are not allowed")
+  }
+
+  const resolvedTarget =
+    pending.length > 0 ? path.resolve(canonical, ...pending) : canonical
+  if (!isPathInside(root, resolvedTarget) || resolvedTarget === root) {
+    throw new VaultError(403, "PATH_ESCAPES_VAULT", "Path escapes vault directory")
+  }
+  if (hasDotSegmentRelativeTo(root, resolvedTarget)) {
+    throw new VaultError(403, "HIDDEN_PATH", "Hidden vault paths are not allowed")
+  }
+  return resolvedTarget
 }
 
 export function resolveVaultPath(vaultDir: string, relPath: string): {
@@ -176,18 +240,26 @@ export function resolveVaultPath(vaultDir: string, relPath: string): {
   const rootAbs = canonicalVaultRoot(vaultDir)
   const targetAbs = path.resolve(rootAbs, cleanRel)
   if (targetAbs === rootAbs || !isPathInside(rootAbs, targetAbs)) {
-    throw new Error(`Path escapes vault directory: ${relPath}`)
+    throw new VaultError(403, "PATH_ESCAPES_VAULT", "Path escapes vault directory")
   }
-  const absPath = canonicalizeContainedPath(rootAbs, targetAbs, relPath)
+  const absPath = canonicalizeContainedPath(rootAbs, cleanRel)
   return { relPath: cleanRel, absPath }
 }
 
-function isRegularFile(absPath: string): boolean {
+function isRegularNonSymlinkFile(absPath: string): boolean {
   try {
-    return statSync(absPath).isFile()
+    const st = lstatSync(absPath)
+    return !st.isSymbolicLink() && st.isFile()
   } catch {
     return false
   }
+}
+
+function isSymlinkOrMissing(absPath: string, isEntrySymlink: boolean): boolean {
+  if (isEntrySymlink) return true
+  const { stat, missing, inaccessible } = lstatSafe(absPath)
+  if (missing || inaccessible || !stat) return true
+  return stat.isSymbolicLink()
 }
 
 export function ensureVaultDir(vaultDir: string): void {
@@ -220,12 +292,22 @@ export function readVaultDocument(
   relPath: string
 ): { path: string; content: string; kind: "script" | "note" } {
   const resolved = resolveVaultPath(vaultDir, relPath)
-  if (!isRegularFile(resolved.absPath)) {
-    throw new Error(
-      existsSync(resolved.absPath)
-        ? `Not a file: ${resolved.relPath}`
-        : `Document not found: ${resolved.relPath}`
+  const { stat, missing, inaccessible } = lstatSafe(resolved.absPath)
+  if (inaccessible) {
+    throw new VaultError(403, "PATH_NOT_ACCESSIBLE", "Vault path is not accessible")
+  }
+  if (missing) {
+    throw new VaultError(404, "DOCUMENT_NOT_FOUND", "Document not found")
+  }
+  if (stat!.isSymbolicLink()) {
+    throw new VaultError(
+      403,
+      "SYMLINK_FORBIDDEN",
+      "Path escapes vault directory: symbolic links are not allowed"
     )
+  }
+  if (!stat!.isFile()) {
+    throw new VaultError(400, "NOT_A_FILE", "Not a file")
   }
   const content = normalizeNewlines(readFileSync(resolved.absPath, "utf8"))
   const meta = detectDocMeta(content, resolved.relPath)
@@ -244,6 +326,22 @@ export function writeVaultDocument(
   options?: { author?: string; snapshotMessage?: string }
 ): { path: string; content: string; kind: "script" | "note" } {
   const resolved = resolveVaultPath(vaultDir, relPath)
+  const existing = lstatSafe(resolved.absPath)
+  if (existing.inaccessible) {
+    throw new VaultError(403, "PATH_NOT_ACCESSIBLE", "Vault path is not accessible")
+  }
+  if (!existing.missing) {
+    if (existing.stat!.isSymbolicLink()) {
+      throw new VaultError(
+        403,
+        "SYMLINK_FORBIDDEN",
+        "Path escapes vault directory: symbolic links are not allowed"
+      )
+    }
+    if (!existing.stat!.isFile()) {
+      throw new VaultError(400, "NOT_A_FILE", "Not a file")
+    }
+  }
   mkdirSync(path.dirname(resolved.absPath), { recursive: true })
   const normalized = normalizeNewlines(content)
   writeFileSync(resolved.absPath, normalized, "utf8")
@@ -279,9 +377,20 @@ export function deleteVaultDocument(
   relPath: string
 ): void {
   const resolved = resolveVaultPath(vaultDir, relPath)
-  if (existsSync(resolved.absPath)) {
-    if (!isRegularFile(resolved.absPath)) {
-      throw new Error(`Not a file: ${resolved.relPath}`)
+  const { stat, missing, inaccessible } = lstatSafe(resolved.absPath)
+  if (inaccessible) {
+    throw new VaultError(403, "PATH_NOT_ACCESSIBLE", "Vault path is not accessible")
+  }
+  if (!missing) {
+    if (stat!.isSymbolicLink()) {
+      throw new VaultError(
+        403,
+        "SYMLINK_FORBIDDEN",
+        "Path escapes vault directory: symbolic links are not allowed"
+      )
+    }
+    if (!stat!.isFile()) {
+      throw new VaultError(400, "NOT_A_FILE", "Not a file")
     }
     rmSync(resolved.absPath)
   }
@@ -293,6 +402,7 @@ export function buildVaultTree(
   db: HavocDatabase
 ): VaultTreeNode[] {
   ensureVaultDir(vaultDir)
+  const rootAbs = canonicalVaultRoot(vaultDir)
 
   const walk = (absDir: string, relPrefix: string): VaultTreeNode[] => {
     const entries = readdirSync(absDir, { withFileTypes: true })
@@ -301,11 +411,14 @@ export function buildVaultTree(
 
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue
-      if (entry.isSymbolicLink()) continue
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
       const absEntry = path.join(absDir, entry.name)
+      if (isSymlinkOrMissing(absEntry, entry.isSymbolicLink())) continue
 
-      if (entry.isDirectory()) {
+      const st = lstatSafe(absEntry).stat
+      if (!st) continue
+
+      if (st.isDirectory()) {
         folders.push({
           name: entry.name,
           path: relPath,
@@ -315,7 +428,7 @@ export function buildVaultTree(
         continue
       }
 
-      if (!entry.isFile()) continue
+      if (!st.isFile()) continue
 
       const ext = path.extname(entry.name).toLowerCase()
       if (ext === ".md") {
@@ -352,7 +465,7 @@ export function buildVaultTree(
     return [...folders, ...files]
   }
 
-  return walk(vaultDir, "")
+  return walk(rootAbs, "")
 }
 
 export function findAssetPath(
@@ -360,9 +473,11 @@ export function findAssetPath(
   requested: string
 ): string | null {
   const base = path.posix.basename(requested.replace(/\\/g, "/"))
-  // Hidden basenames are never served, even when the request fell back to a
-  // basename lookup.
+  // Hidden basenames and non-asset extensions are never served, even when the
+  // request falls back to a basename lookup.
   if (!base || base.startsWith(".")) return null
+  const requestedExt = path.extname(base).toLowerCase()
+  if (!ASSET_EXTENSIONS.has(requestedExt)) return null
 
   const candidates: string[] = []
   try {
@@ -377,7 +492,10 @@ export function findAssetPath(
     // Confinement rejected the fallback; the recursive scan decides.
   }
   for (const candidate of candidates) {
-    if (isRegularFile(candidate)) return candidate
+    const ext = path.extname(candidate).toLowerCase()
+    if (ASSET_EXTENSIONS.has(ext) && isRegularNonSymlinkFile(candidate)) {
+      return candidate
+    }
   }
 
   const visited = new Set<string>()
@@ -394,13 +512,21 @@ export function findAssetPath(
     }
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue
-      if (entry.isSymbolicLink()) continue
       const full = path.join(dir, entry.name)
-      if (entry.isDirectory()) {
+      if (isSymlinkOrMissing(full, entry.isSymbolicLink())) continue
+      const st = lstatSafe(full).stat
+      if (!st) continue
+      if (st.isDirectory()) {
         stack.push(full)
         continue
       }
-      if (entry.isFile() && entry.name === base) return full
+      if (
+        st.isFile() &&
+        entry.name === base &&
+        ASSET_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+      ) {
+        return full
+      }
     }
   }
   return null
@@ -430,22 +556,24 @@ export function searchVaultDocuments(
   let totalMatches = 0
 
   const stack: Array<{ abs: string; rel: string }> = [
-    { abs: vaultDir, rel: "" },
+    { abs: canonicalVaultRoot(vaultDir), rel: "" },
   ]
 
   while (stack.length > 0 && totalMatches < maxResults) {
     const { abs, rel } = stack.pop()!
     for (const entry of readdirSync(abs, { withFileTypes: true })) {
       if (entry.name.startsWith(".")) continue
-      if (entry.isSymbolicLink()) continue
       const nextRel = rel ? `${rel}/${entry.name}` : entry.name
       const nextAbs = path.join(abs, entry.name)
-      if (entry.isDirectory()) {
+      if (isSymlinkOrMissing(nextAbs, entry.isSymbolicLink())) continue
+      const st = lstatSafe(nextAbs).stat
+      if (!st) continue
+      if (st.isDirectory()) {
         stack.push({ abs: nextAbs, rel: nextRel })
         continue
       }
-      if (!entry.isFile()) continue
-      if (!entry.name.endsWith(".md")) continue
+      if (!st.isFile()) continue
+      if (!entry.name.toLowerCase().endsWith(".md")) continue
       const content = normalizeNewlines(readFileSync(nextAbs, "utf8"))
       const lines = content.split("\n")
       const matches: VaultSearchMatch[] = []
@@ -470,16 +598,18 @@ export function searchVaultDocuments(
 
 function hasAnyMarkdown(dir: string): boolean {
   if (!existsSync(dir)) return false
-  const stack = [dir]
+  const stack = [canonicalVaultRoot(dir)]
   while (stack.length > 0) {
     const current = stack.pop()!
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       if (entry.name.startsWith(".")) continue
-      if (entry.isSymbolicLink()) continue
       const full = path.join(current, entry.name)
-      if (entry.isDirectory()) {
+      if (isSymlinkOrMissing(full, entry.isSymbolicLink())) continue
+      const st = lstatSafe(full).stat
+      if (!st) continue
+      if (st.isDirectory()) {
         stack.push(full)
-      } else if (entry.name.endsWith(".md")) {
+      } else if (st.isFile() && entry.name.toLowerCase().endsWith(".md")) {
         return true
       }
     }
