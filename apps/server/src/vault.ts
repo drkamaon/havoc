@@ -71,6 +71,7 @@ const ASSET_EXTENSIONS = new Set([
 
 const DEFAULT_FS_CONCURRENCY = 8
 const DEFAULT_SEARCH_SYNC_TTL_MS = 30_000
+const DEFAULT_SEARCH_FULL_STAT_INTERVAL_MS = 5 * 60_000
 const DEFAULT_SEARCH_MAX_MATCHES = 200
 export const ASSET_INDEX_WALK_COOLDOWN_MS = 15_000
 export const MAX_VAULT_PATH_DEPTH = 12
@@ -104,10 +105,23 @@ interface VaultAssetIndex {
   inFlightWalk: Promise<void> | null
 }
 
+interface CachedSearchDirEntry {
+  relPath: string
+  absPath: string
+  mtimeMs: number
+  childDirs: string[]
+  mdFiles: Array<{ rel: string; abs: string }>
+}
+
 interface SearchSyncState {
   lastSyncedAt: number | null
+  lastFullStatAt: number | null
   syncCount: number
   inFlightSync: Promise<void> | null
+  inFlightForced: boolean
+  lastWriteGen: number
+  dirCache: Map<string, CachedSearchDirEntry>
+  dirCacheSkippedAssets: boolean
 }
 
 interface VaultWriteEvent {
@@ -423,7 +437,16 @@ function getOrCreateSearchSyncState(
   }
   let state = byVault.get(rootAbs)
   if (!state) {
-    state = { lastSyncedAt: null, syncCount: 0, inFlightSync: null }
+    state = {
+      lastSyncedAt: null,
+      lastFullStatAt: null,
+      syncCount: 0,
+      inFlightSync: null,
+      inFlightForced: false,
+      lastWriteGen: -1,
+      dirCache: new Map(),
+      dirCacheSkippedAssets: true,
+    }
     byVault.set(rootAbs, state)
   }
   return state
@@ -3047,17 +3070,245 @@ async function collectMarkdownFilesAsync(
   return mdFiles
 }
 
+function hasIndexedAssetsMarkdown(indexedMeta: Map<string, number>): boolean {
+  for (const indexedPath of indexedMeta.keys()) {
+    if (indexedPath.startsWith("assets/")) {
+      return true
+    }
+  }
+  return false
+}
+
+function pruneSearchDirSubtree(
+  dirCache: Map<string, CachedSearchDirEntry>,
+  dirRel: string
+): void {
+  if (dirRel === "") {
+    dirCache.clear()
+    return
+  }
+  const prefix = `${dirRel}/`
+  for (const key of Array.from(dirCache.keys())) {
+    if (key === dirRel || key.startsWith(prefix)) {
+      dirCache.delete(key)
+    }
+  }
+}
+
+function markDirtySearchDirsFromWriteLog(
+  rootAbs: string,
+  syncState: SearchSyncState,
+  startedWriteGen: number,
+  dirtyDirs: Set<string>
+): void {
+  if (syncState.lastWriteGen === startedWriteGen) return
+  const log = vaultWriteLogByRoot.get(rootAbs)
+  if (!log || log.length === 0 || log[0]!.gen > syncState.lastWriteGen + 1) {
+    for (const key of syncState.dirCache.keys()) {
+      dirtyDirs.add(key)
+    }
+    if (dirtyDirs.size === 0) dirtyDirs.add("")
+    return
+  }
+  for (const ev of log) {
+    if (ev.gen <= syncState.lastWriteGen || ev.gen > startedWriteGen) continue
+    if (ev.parentDir === null) {
+      for (const key of syncState.dirCache.keys()) {
+        dirtyDirs.add(key)
+      }
+      if (dirtyDirs.size === 0) dirtyDirs.add("")
+      return
+    }
+    let cur = ev.parentDir
+    for (;;) {
+      if (syncState.dirCache.has(cur)) {
+        dirtyDirs.add(cur)
+        break
+      }
+      if (cur === "") {
+        dirtyDirs.add("")
+        break
+      }
+      cur = parentDirRelPath(cur)
+    }
+  }
+}
+
 async function syncSearchIndexWithVaultAsync(
   rootAbs: string,
   db: HavocDatabase,
-  concurrency: number
-): Promise<void> {
-  const mdFiles = await collectMarkdownFilesAsync(rootAbs, concurrency)
-  const indexedMeta = db.listSearchIndexMeta()
+  concurrency: number,
+  syncState: SearchSyncState,
+  options?: { forceSync?: boolean }
+): Promise<boolean> {
+  if (db.isClosed()) return false
 
+  let indexedMeta: Map<string, number>
+  try {
+    indexedMeta = db.listSearchIndexMeta()
+  } catch {
+    if (db.isClosed()) return false
+    throw new Error("Failed to read search index metadata")
+  }
+  if (db.isClosed()) return false
+
+  const forceSync = options?.forceSync === true
+  const skipAssetsDir = !hasIndexedAssetsMarkdown(indexedMeta)
+  const startedWriteGen = getVaultWriteGen(rootAbs)
+  const isColdDirCache = syncState.dirCache.size === 0
+  const now = Date.now()
+  const fullStatDue =
+    forceSync ||
+    isColdDirCache ||
+    syncState.lastFullStatAt === null ||
+    now - syncState.lastFullStatAt >= DEFAULT_SEARCH_FULL_STAT_INTERVAL_MS
+
+  const dirtyDirs = new Set<string>()
+  const removedDirs = new Set<string>()
+  const dirtyDirFiles = new Set<string>()
+
+  if (isColdDirCache || forceSync) {
+    syncState.dirCache.clear()
+    dirtyDirs.add("")
+  } else {
+    if (syncState.dirCacheSkippedAssets && !skipAssetsDir) {
+      dirtyDirs.add("")
+    } else if (!syncState.dirCacheSkippedAssets && skipAssetsDir) {
+      pruneSearchDirSubtree(syncState.dirCache, "assets")
+    }
+
+    markDirtySearchDirsFromWriteLog(
+      rootAbs,
+      syncState,
+      startedWriteGen,
+      dirtyDirs
+    )
+
+    const trackedDirs = Array.from(syncState.dirCache.values())
+    await runWithConcurrency(trackedDirs, concurrency, async (dirEntry) => {
+      if (db.isClosed()) return
+      let dirStat: Stats | null = null
+      try {
+        dirStat = await stat(dirEntry.absPath)
+      } catch {
+        dirStat = null
+      }
+      if (!dirStat || !dirStat.isDirectory()) {
+        removedDirs.add(dirEntry.relPath)
+        if (dirEntry.relPath !== "") {
+          dirtyDirs.add(parentDirRelPath(dirEntry.relPath))
+        }
+        return
+      }
+      if (dirStat.mtimeMs !== dirEntry.mtimeMs) {
+        dirtyDirs.add(dirEntry.relPath)
+      }
+    })
+    if (db.isClosed()) return false
+
+    for (const rem of removedDirs) {
+      pruneSearchDirSubtree(syncState.dirCache, rem)
+      dirtyDirs.delete(rem)
+    }
+  }
+
+  const runLimited = createConcurrencyLimiter(concurrency)
+  const scannedDirs = new Set<string>()
+  let frontier = Array.from(dirtyDirs)
+
+  while (frontier.length > 0) {
+    if (db.isClosed()) return false
+    const currentBatch = frontier.filter((dirRel) => {
+      if (scannedDirs.has(dirRel)) return false
+      if (skipAssetsDir && (dirRel === "assets" || dirRel.startsWith("assets/"))) {
+        return false
+      }
+      scannedDirs.add(dirRel)
+      return true
+    })
+    if (currentBatch.length === 0) break
+    const nextFrontier: string[] = []
+
+    await runWithConcurrency(currentBatch, concurrency, async (dirRel) => {
+      if (db.isClosed()) return
+      const absDir = dirRel
+        ? path.join(rootAbs, ...dirRel.split("/"))
+        : rootAbs
+      let dirStat: Stats
+      try {
+        dirStat = await runLimited(() => stat(absDir))
+      } catch {
+        pruneSearchDirSubtree(syncState.dirCache, dirRel)
+        return
+      }
+      if (!dirStat.isDirectory()) {
+        pruneSearchDirSubtree(syncState.dirCache, dirRel)
+        return
+      }
+      let entries: Dirent[]
+      try {
+        entries = await runLimited(() => readdir(absDir, { withFileTypes: true }))
+      } catch {
+        return
+      }
+
+      const childDirs: string[] = []
+      const mdFiles: Array<{ rel: string; abs: string }> = []
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
+        const nextRel = dirRel ? `${dirRel}/${entry.name}` : entry.name
+        if (skipAssetsDir && nextRel === "assets") continue
+        const nextAbs = path.join(absDir, entry.name)
+        const kind = await classifyDirentAsync(entry, nextAbs)
+        if (kind === "dir") {
+          childDirs.push(nextRel)
+        } else if (kind === "file" && entry.name.toLowerCase().endsWith(".md")) {
+          mdFiles.push({ rel: nextRel, abs: nextAbs })
+          dirtyDirFiles.add(nextRel)
+        }
+      }
+
+      const prevEntry = syncState.dirCache.get(dirRel)
+      if (prevEntry) {
+        const nextChildSet = new Set(childDirs)
+        for (const prevChild of prevEntry.childDirs) {
+          if (!nextChildSet.has(prevChild)) {
+            pruneSearchDirSubtree(syncState.dirCache, prevChild)
+          }
+        }
+      }
+      for (const childRel of childDirs) {
+        if (!syncState.dirCache.has(childRel) && !scannedDirs.has(childRel)) {
+          nextFrontier.push(childRel)
+        }
+      }
+
+      syncState.dirCache.set(dirRel, {
+        relPath: dirRel,
+        absPath: absDir,
+        mtimeMs: dirStat.mtimeMs,
+        childDirs,
+        mdFiles,
+      })
+    })
+
+    frontier = nextFrontier
+  }
+
+  if (db.isClosed()) return false
+
+  syncState.dirCacheSkippedAssets = skipAssetsDir
+  if (getVaultWriteGen(rootAbs) === startedWriteGen) {
+    syncState.lastWriteGen = startedWriteGen
+  }
+
+  const allMdFiles: Array<{ rel: string; abs: string }> = []
   const currentPaths = new Set<string>()
-  for (const file of mdFiles) {
-    currentPaths.add(file.rel)
+  for (const dirEntry of syncState.dirCache.values()) {
+    for (const file of dirEntry.mdFiles) {
+      allMdFiles.push(file)
+      currentPaths.add(file.rel)
+    }
   }
 
   const deletedPaths: string[] = []
@@ -3067,11 +3318,24 @@ async function syncSearchIndexWithVaultAsync(
     }
   }
   if (deletedPaths.length > 0) {
-    db.deleteSearchContentsBatch(deletedPaths)
+    if (db.isClosed()) return false
+    try {
+      db.deleteSearchContentsBatch(deletedPaths)
+    } catch (err) {
+      if (db.isClosed()) return false
+      throw err
+    }
   }
 
+  const filesToStat = fullStatDue
+    ? allMdFiles
+    : allMdFiles.filter(
+        (file) => dirtyDirFiles.has(file.rel) || !indexedMeta.has(file.rel)
+      )
+
   const staleEntries: SearchContentEntry[] = []
-  await runWithConcurrency(mdFiles, concurrency, async (file) => {
+  await runWithConcurrency(filesToStat, concurrency, async (file) => {
+    if (db.isClosed()) return
     let fileStat: Stats
     try {
       fileStat = await stat(file.abs)
@@ -3095,9 +3359,23 @@ async function syncSearchIndexWithVaultAsync(
     }
   })
 
+  if (db.isClosed()) return false
+
   if (staleEntries.length > 0) {
-    await db.upsertSearchContentsChunkedAsync(staleEntries)
+    try {
+      await db.upsertSearchContentsChunkedAsync(staleEntries)
+    } catch (err) {
+      if (db.isClosed()) return false
+      throw err
+    }
   }
+
+  if (db.isClosed()) return false
+
+  if (fullStatDue) {
+    syncState.lastFullStatAt = Date.now()
+  }
+  return true
 }
 
 export async function searchVaultDocumentsAsync(
@@ -3149,30 +3427,62 @@ export async function searchVaultDocumentsAsync(
   const concurrency = Math.max(1, options?.concurrency ?? DEFAULT_FS_CONCURRENCY)
 
   if (db) {
+    if (db.isClosed()) return []
     const rootAbs = await canonicalVaultRootAsync(vaultDir)
-    if (options?.signal?.aborted) return []
+    if (options?.signal?.aborted || db.isClosed()) return []
     const syncTtlMs = options?.syncTtlMs ?? DEFAULT_SEARCH_SYNC_TTL_MS
     const syncState = getOrCreateSearchSyncState(db, rootAbs)
-    if (syncState.inFlightSync) {
-      await syncState.inFlightSync
-    } else if (
-      options?.forceSync === true ||
+    const forceSync = options?.forceSync === true
+    const needsBlockingSync =
+      forceSync ||
       syncState.lastSyncedAt === null ||
-      Date.now() - syncState.lastSyncedAt >= syncTtlMs ||
       db.countSearchIndexRows() === 0
-    ) {
-      syncState.inFlightSync = syncSearchIndexWithVaultAsync(rootAbs, db, concurrency)
-        .then(() => {
-          syncState.lastSyncedAt = Date.now()
-          syncState.syncCount++
+
+    const startSync = (forced: boolean): Promise<void> => {
+      syncState.inFlightForced = forced
+      const run = syncSearchIndexWithVaultAsync(
+        rootAbs,
+        db,
+        concurrency,
+        syncState,
+        { forceSync: forced }
+      )
+        .then((completed) => {
+          if (completed && !db.isClosed()) {
+            syncState.lastSyncedAt = Date.now()
+            syncState.syncCount++
+          }
         })
+        .catch(() => undefined)
         .finally(() => {
-          syncState.inFlightSync = null
+          if (syncState.inFlightSync === run) {
+            syncState.inFlightSync = null
+            syncState.inFlightForced = false
+          }
         })
-      await syncState.inFlightSync
+      syncState.inFlightSync = run
+      return run
     }
 
-    if (options?.signal?.aborted) return []
+    if (needsBlockingSync) {
+      if (syncState.inFlightSync) {
+        const wasForced = syncState.inFlightForced
+        await syncState.inFlightSync
+        if (forceSync && !wasForced && !db.isClosed() && !options?.signal?.aborted) {
+          await (syncState.inFlightSync ?? startSync(true))
+        }
+      } else {
+        await startSync(forceSync)
+      }
+    } else if (
+      !syncState.inFlightSync &&
+      syncState.lastSyncedAt !== null &&
+      Date.now() - syncState.lastSyncedAt >= syncTtlMs
+    ) {
+      void startSync(false)
+    }
+
+    if (options?.signal?.aborted || db.isClosed()) return []
 
     const results: VaultSearchResult[] = []
     let totalMatches = 0

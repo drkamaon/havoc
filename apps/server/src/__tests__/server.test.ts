@@ -71,6 +71,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   }
 })
 
+vi.mock("y-protocols/awareness", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("y-protocols/awareness")>()
+  return {
+    ...actual,
+    encodeAwarenessUpdate: vi.fn(actual.encodeAwarenessUpdate),
+  }
+})
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
 
@@ -1647,15 +1655,17 @@ describe("havoc server hardening", () => {
       return { ws, doc, awareness }
     }
 
-    // Peer A sets legitimate presence under clientID 101.
+    // Peer A sets legitimate presence under clientID 101; observer receives it while sender gets zero echo.
     const peerA = await connectWithAwareness()
+    const peerObserver = await connectWithAwareness()
     peerA.ws.send(
       encodeRawAwarenessMessage([
         { clientID: 101, clock: 1, state: { user: "Alice", pad: "x".repeat(120) } },
       ])
     )
     await new Promise((r) => setTimeout(r, 80))
-    expect(peerA.awareness.getStates().get(101)).toEqual({
+    expect(peerA.awareness.getStates().has(101)).toBe(false)
+    expect(peerObserver.awareness.getStates().get(101)).toEqual({
       user: "Alice",
       pad: "x".repeat(120),
     })
@@ -1672,7 +1682,7 @@ describe("havoc server hardening", () => {
     )
     expect(await withTimeout(oversizedClosed, 4000)).toBe(1009)
     await new Promise((r) => setTimeout(r, 60))
-    expect(peerA.awareness.getStates().has(201)).toBe(false)
+    expect(peerObserver.awareness.getStates().has(201)).toBe(false)
 
     // (b) Exceeding maxAwarenessClientsPerConn (2) closes with 1008.
     const peerMany = await connectWithAwareness()
@@ -1693,7 +1703,7 @@ describe("havoc server hardening", () => {
     )
     expect(await withTimeout(manyClosed, 4000)).toBe(1008)
     await new Promise((r) => setTimeout(r, 60))
-    expect(peerA.awareness.getStates().has(303)).toBe(false)
+    expect(peerObserver.awareness.getStates().has(303)).toBe(false)
 
     // (c) Forging peer A's clientID (101) closes offending socket with 1008 and preserves Alice's state.
     const peerSpoof = await connectWithAwareness()
@@ -1707,7 +1717,7 @@ describe("havoc server hardening", () => {
     )
     expect(await withTimeout(spoofClosed, 4000)).toBe(1008)
     await new Promise((r) => setTimeout(r, 60))
-    expect(peerA.awareness.getStates().get(101)).toEqual({
+    expect(peerObserver.awareness.getStates().get(101)).toEqual({
       user: "Alice",
       pad: "x".repeat(120),
     })
@@ -2370,17 +2380,24 @@ describe("havoc server hardening", () => {
     cleanups.push(async () => db.close())
     writeFileSync(path.join(root, "one.md"), "CoalescedToken first")
     await searchVaultDocumentsAsync(root, db, "CoalescedToken")
+    await new Promise((r) => setTimeout(r, 25))
     writeFileSync(path.join(root, "two.md"), "CoalescedToken second")
     const walks = vi.mocked(readdir)
     walks.mockClear()
     const hydrate = vi.spyOn(db, "upsertSearchContentsChunkedAsync")
-    const results = await Promise.all(Array.from({ length: 6 }, () =>
+    const staleResults = await Promise.all(Array.from({ length: 6 }, () =>
       searchVaultDocumentsAsync(root, db, "CoalescedToken", { syncTtlMs: 0 })
     ))
+    for (const hits of staleResults) expect(hits.map(({ path }) => path)).toEqual(["one.md"])
+    const deadline = Date.now() + 3000
+    while (getSearchSyncStats(root, db).syncCount < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
     expect(walks).toHaveBeenCalledTimes(1)
     expect(hydrate).toHaveBeenCalledTimes(1)
     expect(getSearchSyncStats(root, db).syncCount).toBe(2)
-    for (const hits of results) expect(hits.map(({ path }) => path)).toEqual(["one.md", "two.md"])
+    const freshResults = await searchVaultDocumentsAsync(root, db, "CoalescedToken")
+    expect(freshResults.map(({ path }) => path)).toEqual(["one.md", "two.md"])
   })
 
   test("steady-state search avoids disk re-walks and querySearchIndex bounds 1-2 char non-ASCII rows", async () => {
@@ -5452,6 +5469,505 @@ describe("havoc server hardening", () => {
       await readdir(path.join(quotaServer.tmpVault, "assets"))
     ).filter((name) => name.startsWith(".havoc-upload-"))
     expect(leftoverTemps).toEqual([])
+  })
+
+  test("stale-while-revalidate search sync returns immediately on warm TTL expiry, caches dir mtimes, skips assets/, and handles DB closure safely", async () => {
+    const root = tempDir("havoc-swr-search-")
+    mkdirSync(path.join(root, "chapters"), { recursive: true })
+    mkdirSync(path.join(root, "notes"), { recursive: true })
+    mkdirSync(path.join(root, "assets", "nested"), { recursive: true })
+    writeFileSync(path.join(root, "chapters", "ch1.md"), "SwrToken initial chapter\n")
+    writeFileSync(path.join(root, "notes", "n1.md"), "SwrToken initial note\n")
+    writeFileSync(path.join(root, "assets", "img.png"), Buffer.from([137, 80, 78, 71]))
+    writeFileSync(path.join(root, "assets", "nested", "img2.png"), Buffer.from([137, 80, 78, 71]))
+
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.close())
+
+    const readdirMock = vi.mocked(readdir)
+    const actualFs = await vi.importActual<typeof import("node:fs/promises")>(
+      "node:fs/promises"
+    )
+    readdirMock.mockClear()
+
+    // 1. Cold start blocks and returns fresh indexed results while skipping assets/.
+    const coldHits = await searchVaultDocumentsAsync(root, db, "SwrToken")
+    expect(coldHits.map((r) => r.path)).toEqual(["chapters/ch1.md", "notes/n1.md"])
+    expect(getSearchSyncStats(root, db).syncCount).toBe(1)
+    const coldDirs = readdirMock.mock.calls.map((c) => String(c[0]))
+    expect(coldDirs.some((p) => p.includes(`${path.sep}assets`) || p.endsWith("assets"))).toBe(false)
+
+    // 2. Warm expired-TTL returns immediately from SQLite without blocking on background disk walk.
+    await new Promise((r) => setTimeout(r, 25))
+    const addedNotePath = path.join(root, "notes", "ext-added.md")
+    writeFileSync(addedNotePath, "SwrToken external addition\n")
+
+    let releaseWalk!: () => void
+    const walkGate = new Promise<void>((resolve) => {
+      releaseWalk = resolve
+    })
+    let walkStartedCount = 0
+    readdirMock.mockClear()
+    readdirMock.mockImplementation(((...args: Parameters<typeof actualFs.readdir>) => {
+      walkStartedCount++
+      return walkGate.then(() => actualFs.readdir(...args))
+    }) as typeof actualFs.readdir)
+
+    try {
+      const concurrentWarm = await Promise.all(
+        Array.from({ length: 4 }, () =>
+          searchVaultDocumentsAsync(root, db, "SwrToken", { syncTtlMs: 0 })
+        )
+      )
+      // All 4 warm requests resolved immediately BEFORE walkGate was released.
+      for (const hits of concurrentWarm) {
+        expect(hits.map((r) => r.path)).toEqual(["chapters/ch1.md", "notes/n1.md"])
+      }
+      expect(getSearchSyncStats(root, db).syncCount).toBe(1)
+
+      // Allow the single coalesced background sync to finish.
+      releaseWalk()
+      const deadline = Date.now() + 3000
+      while (getSearchSyncStats(root, db).syncCount < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      expect(getSearchSyncStats(root, db).syncCount).toBe(2)
+      expect(walkStartedCount).toBe(1)
+
+      // Directory mtime cache skipped unchanged chapters/ and skipped assets/.
+      const warmDirs = readdirMock.mock.calls.map((c) => String(c[0]))
+      expect(warmDirs.some((p) => p.endsWith(`${path.sep}notes`))).toBe(true)
+      expect(warmDirs.some((p) => p.endsWith(`${path.sep}chapters`))).toBe(false)
+      expect(warmDirs.some((p) => p.includes(`${path.sep}assets`))).toBe(false)
+    } finally {
+      releaseWalk()
+      readdirMock.mockImplementation(actualFs.readdir)
+    }
+
+    // Subsequent search sees the newly indexed out-of-band file.
+    const afterBgAdd = await searchVaultDocumentsAsync(root, db, "SwrToken")
+    expect(afterBgAdd.map((r) => r.path)).toEqual([
+      "chapters/ch1.md",
+      "notes/ext-added.md",
+      "notes/n1.md",
+    ])
+
+    // 3. Out-of-band deletion is picked up on subsequent background sync.
+    await new Promise((r) => setTimeout(r, 25))
+    rmSync(addedNotePath)
+    await searchVaultDocumentsAsync(root, db, "SwrToken", { syncTtlMs: 0 })
+    const delDeadline = Date.now() + 3000
+    while (getSearchSyncStats(root, db).syncCount < 3 && Date.now() < delDeadline) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(getSearchSyncStats(root, db).syncCount).toBe(3)
+    const afterBgDel = await searchVaultDocumentsAsync(root, db, "SwrToken")
+    expect(afterBgDel.map((r) => r.path)).toEqual(["chapters/ch1.md", "notes/n1.md"])
+
+    // 4. forceSync: true still blocks and returns fresh files on the very first call.
+    writeFileSync(path.join(root, "chapters", "forced.md"), "SwrToken forced fresh\n")
+    const forcedHits = await searchVaultDocumentsAsync(root, db, "SwrToken", {
+      forceSync: true,
+    })
+    expect(forcedHits.map((r) => r.path)).toEqual([
+      "chapters/ch1.md",
+      "chapters/forced.md",
+      "notes/n1.md",
+    ])
+    expect(getSearchSyncStats(root, db).syncCount).toBe(4)
+
+    // 5. Closing DB during an active background sync stops cleanly with zero errors.
+    await new Promise((r) => setTimeout(r, 25))
+    writeFileSync(path.join(root, "notes", "close-race.md"), "SwrToken closing\n")
+    let releaseCloseGate!: () => void
+    const closeGate = new Promise<void>((resolve) => {
+      releaseCloseGate = resolve
+    })
+    readdirMock.mockImplementation(((...args: Parameters<typeof actualFs.readdir>) =>
+      closeGate.then(() => actualFs.readdir(...args))) as typeof actualFs.readdir)
+    try {
+      const beforeClose = await searchVaultDocumentsAsync(root, db, "SwrToken", {
+        syncTtlMs: 0,
+      })
+      expect(beforeClose.length).toBeGreaterThan(0)
+      db.close()
+      expect(db.isClosed()).toBe(true)
+      releaseCloseGate()
+      await new Promise((r) => setTimeout(r, 40))
+      expect(await searchVaultDocumentsAsync(root, db, "SwrToken")).toEqual([])
+    } finally {
+      releaseCloseGate()
+      readdirMock.mockImplementation(actualFs.readdir)
+    }
+  })
+
+  test("two-phase FTS5 search sorts rowids before lazy body fetch across CI, CS, and pending-FTS paths", async () => {
+    const root = tempDir("havoc-two-phase-fts-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.close())
+
+    const pad = "x".repeat(1800)
+    const entries = Array.from({ length: 12 }, (_, idx) => {
+      const num = String(idx + 1).padStart(2, "0")
+      // Only docs 09..12 contain exact-case "TwoPhaseToken"; docs 01..08 contain lowercase.
+      const token = idx >= 8 ? "TwoPhaseToken" : "twophasetoken"
+      return {
+        path: `notes/doc-${num}.md`,
+        mtimeMs: 1000 + idx,
+        content: `Header ${num} ${token} ${pad}\n`,
+      }
+    })
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    // Spy on internal stmt() to inspect exact SQL strings and count Phase 2 body fetches.
+    const seenSql: string[] = []
+    let bodyFetchCount = 0
+    const dbInternal = db as unknown as {
+      stmt: (sql: string) => {
+        get: (...args: unknown[]) => unknown
+        iterate: (...args: unknown[]) => IterableIterator<unknown>
+      }
+      db: DatabaseSync
+    }
+    const origStmt = dbInternal.stmt.bind(db)
+    const stmtSpy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
+      seenSql.push(sql)
+      const prepared = origStmt(sql)
+      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+        return {
+          ...prepared,
+          get: (...args: unknown[]) => {
+            bodyFetchCount++
+            return prepared.get(...args)
+          },
+          iterate: (...args: unknown[]) => prepared.iterate(...args),
+        }
+      }
+      return prepared
+    })
+
+    try {
+      // 1. Case-insensitive, pendingCount === 0: tight maxScanBytes stops early before fetching remaining bodies.
+      seenSql.length = 0
+      bodyFetchCount = 0
+      const ciCollected: string[] = []
+      const ciRes = db.forEachSearchCandidate(
+        "TwoPhaseToken",
+        { maxScanBytes: 4200, limit: 12 },
+        (row) => {
+          ciCollected.push(row.path)
+        }
+      )
+      expect(ciRes.budgetExhausted).toBe(true)
+      expect(ciCollected).toEqual(["notes/doc-01.md", "notes/doc-02.md"])
+      // Fetched doc-01, doc-02, and checked doc-03 (exceeded budget) -> never fetched docs 04..12.
+      expect(bodyFetchCount).toBe(3)
+
+      const phase1CiSql = seenSql.find((s) => /FROM document_search_fts/i.test(s))
+      expect(phase1CiSql).toBeTruthy()
+      expect(phase1CiSql).not.toMatch(/c\.content/i)
+      expect(phase1CiSql).not.toMatch(/OCTET_LENGTH/i)
+
+      const ciPlan = dbInternal.db
+        .prepare(`EXPLAIN QUERY PLAN ${phase1CiSql}`)
+        .all(`"TwoPhaseToken"`, 12) as Array<{ detail: string }>
+      const ciPlanText = ciPlan.map((r) => r.detail).join(" | ")
+      expect(ciPlanText).toMatch(/document_search_fts/i)
+      expect(ciPlanText).toMatch(/INTEGER PRIMARY KEY/i)
+
+      // 2. Visitor early-stop fetches only 1 document body.
+      bodyFetchCount = 0
+      const stoppedCollected: string[] = []
+      db.forEachSearchCandidate("TwoPhaseToken", { limit: 12 }, (row) => {
+        stoppedCollected.push(row.path)
+        return false
+      })
+      expect(stoppedCollected).toEqual(["notes/doc-01.md"])
+      expect(bodyFetchCount).toBe(1)
+
+      // 3. Case-sensitive, pendingCount === 0: finds exact-case docs past safeLimit=2 without premature LIMIT.
+      seenSql.length = 0
+      bodyFetchCount = 0
+      const csCollected: string[] = []
+      const csRes = db.forEachSearchCandidate(
+        "TwoPhaseToken",
+        { caseSensitive: true, limit: 2 },
+        (row) => {
+          csCollected.push(row.path)
+        }
+      )
+      expect(csRes.budgetExhausted).toBe(false)
+      expect(csCollected).toEqual(["notes/doc-09.md", "notes/doc-10.md"])
+      // Stopped after emitting doc-10 -> never fetched doc-11 or doc-12.
+      expect(bodyFetchCount).toBe(10)
+
+      const phase1CsSql = seenSql.find((s) => /FROM document_search_fts/i.test(s))
+      expect(phase1CsSql).toBeTruthy()
+      expect(phase1CsSql).not.toMatch(/c\.content/i)
+      expect(phase1CsSql).not.toMatch(/INSTR\(/i)
+      expect(phase1CsSql).not.toMatch(/\bLIMIT\b/i)
+
+      // Case-sensitive with tight maxScanBytes stops immediately on budget exhaustion.
+      bodyFetchCount = 0
+      const csBudgetCollected: string[] = []
+      const csBudgetRes = db.forEachSearchCandidate(
+        "TwoPhaseToken",
+        { caseSensitive: true, maxScanBytes: 2200, limit: 10 },
+        (row) => {
+          csBudgetCollected.push(row.path)
+        }
+      )
+      expect(csBudgetRes.budgetExhausted).toBe(true)
+      expect(csBudgetCollected).toEqual(["notes/doc-09.md"])
+      // Checked docs 01..08 (non-match), emitted doc-09, doc-10 exceeded budget -> never fetched doc-11/12.
+      expect(bodyFetchCount).toBe(10)
+
+      // 4. pendingCount > 0 (both CI and CS): merges pending dirty paths in path ASC order and stops early.
+      db.upsertSearchContent(
+        "notes/doc-00.md",
+        2000,
+        `Dirty first TwoPhaseToken ${pad}\n`,
+        { ftsQuietDebounceMs: 60_000 }
+      )
+      db.upsertSearchContent(
+        "notes/doc-09b.md",
+        2001,
+        `Dirty mid TwoPhaseToken ${pad}\n`,
+        { ftsQuietDebounceMs: 60_000 }
+      )
+
+      seenSql.length = 0
+      bodyFetchCount = 0
+      const pendingCiCollected: string[] = []
+      const pendingCiRes = db.forEachSearchCandidate(
+        "TwoPhaseToken",
+        { maxScanBytes: 4200, limit: 12 },
+        (row) => {
+          pendingCiCollected.push(row.path)
+        }
+      )
+      expect(pendingCiRes.budgetExhausted).toBe(true)
+      expect(pendingCiCollected).toEqual(["notes/doc-00.md", "notes/doc-01.md"])
+      // Dirty doc-00 consumed 1st slot, FTS doc-01 2nd slot, FTS doc-02 exceeded budget -> only 2 FTS body fetches!
+      expect(bodyFetchCount).toBe(2)
+      const phase1PendingCiSql = seenSql.find((s) => /FROM document_search_fts/i.test(s))
+      expect(phase1PendingCiSql).toBeTruthy()
+      expect(phase1PendingCiSql).not.toMatch(/c\.content/i)
+
+      seenSql.length = 0
+      bodyFetchCount = 0
+      const pendingCsCollected: string[] = []
+      const pendingCsRes = db.forEachSearchCandidate(
+        "TwoPhaseToken",
+        { caseSensitive: true, limit: 3 },
+        (row) => {
+          pendingCsCollected.push(row.path)
+        }
+      )
+      expect(pendingCsRes.budgetExhausted).toBe(false)
+      expect(pendingCsCollected).toEqual([
+        "notes/doc-00.md",
+        "notes/doc-09.md",
+        "notes/doc-09b.md",
+      ])
+      // Never fetched doc-10, doc-11, doc-12 after limit=3 was satisfied!
+      expect(bodyFetchCount).toBe(9)
+      const phase1PendingCsSql = seenSql.find((s) => /FROM document_search_fts/i.test(s))
+      expect(phase1PendingCsSql).toBeTruthy()
+      expect(phase1PendingCsSql).not.toMatch(/c\.content/i)
+      expect(phase1PendingCsSql).not.toMatch(/\bLIMIT\b/i)
+    } finally {
+      stmtSpy.mockRestore()
+    }
+  })
+
+  test("CollabHub skips awareness sender echo, short-circuits single-client encoding, and maintains O(1) quotas across updates, removals, and disconnects", async () => {
+    const { port } = await boot({
+      maxAwarenessClientsPerConn: 2,
+      maxAwarenessStateBytes: 256,
+      maxRoomAwarenessBytes: 300,
+    })
+    const wsUrl = `ws://127.0.0.1:${port}/collab/${encodeURIComponent("chapters/ch01.md")}`
+
+    function encodeAwarenessFrame(
+      entries: Array<{ clientID: number; clock: number; state: unknown }>
+    ): Uint8Array {
+      const inner = encoding.createEncoder()
+      encoding.writeVarUint(inner, entries.length)
+      for (const entry of entries) {
+        encoding.writeVarUint(inner, entry.clientID)
+        encoding.writeVarUint(inner, entry.clock)
+        encoding.writeVarString(inner, JSON.stringify(entry.state))
+      }
+      const outer = encoding.createEncoder()
+      encoding.writeVarUint(outer, 1)
+      encoding.writeVarUint8Array(outer, encoding.toUint8Array(inner))
+      return encoding.toUint8Array(outer)
+    }
+
+    async function connectPeer(): Promise<{
+      ws: WebSocket
+      doc: Y.Doc
+      awareness: awarenessProtocol.Awareness
+      receivedAwarenessFrames: number[]
+    }> {
+      const doc = new Y.Doc()
+      const awareness = new awarenessProtocol.Awareness(doc)
+      const receivedAwarenessFrames: number[] = []
+      const ws = await new Promise<WebSocket>((resolve, reject) => {
+        const socket = new WebSocket(wsUrl, {
+          headers: { Origin: "http://127.0.0.1:3001" },
+        })
+        socket.on("open", () => resolve(socket))
+        socket.on("error", reject)
+        socket.on("message", (raw: Buffer) => {
+          const dec = decoding.createDecoder(new Uint8Array(raw))
+          const msgType = decoding.readVarUint(dec)
+          if (msgType === 1) {
+            const payload = decoding.readVarUint8Array(dec)
+            receivedAwarenessFrames.push(payload.byteLength)
+            awarenessProtocol.applyAwarenessUpdate(awareness, payload, "remote")
+          }
+        })
+      })
+      cleanups.push(async () => {
+        if (ws.readyState === WebSocket.OPEN) ws.close()
+        awareness.destroy()
+        doc.destroy()
+      })
+      return { ws, doc, awareness, receivedAwarenessFrames }
+    }
+
+    // (a) Single-client room: 0% sender echo and 0 encodeAwarenessUpdate calls on updates/removals.
+    const peer1 = await connectPeer()
+    await new Promise((r) => setTimeout(r, 50))
+    const initialFramesPeer1 = peer1.receivedAwarenessFrames.length
+    const encodeSpy = vi.mocked(awarenessProtocol.encodeAwarenessUpdate)
+    encodeSpy.mockClear()
+
+    peer1.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 1001, clock: 1, state: { user: "Solo", pad: "a".repeat(120) } },
+      ])
+    )
+    peer1.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 1001, clock: 2, state: { user: "Solo", pad: "b".repeat(120) } },
+      ])
+    )
+    peer1.ws.send(
+      encodeAwarenessFrame([{ clientID: 1001, clock: 3, state: null }])
+    )
+    await new Promise((r) => setTimeout(r, 80))
+
+    expect(peer1.receivedAwarenessFrames.length).toBe(initialFramesPeer1)
+    expect(encodeSpy).not.toHaveBeenCalled()
+
+    // (b) Multi-client room: 0% echo to sender, 100% delivery to peer.
+    const peer2 = await connectPeer()
+    await new Promise((r) => setTimeout(r, 50))
+    const p1Before = peer1.receivedAwarenessFrames.length
+    const p2Before = peer2.receivedAwarenessFrames.length
+
+    peer1.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 1001, clock: 4, state: { user: "Peer1", pad: "c".repeat(120) } },
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 80))
+    expect(peer1.receivedAwarenessFrames.length).toBe(p1Before)
+    expect(peer2.receivedAwarenessFrames.length).toBeGreaterThan(p2Before)
+    expect(peer2.awareness.getStates().get(1001)).toEqual({
+      user: "Peer1",
+      pad: "c".repeat(120),
+    })
+
+    const p1BeforeP2 = peer1.receivedAwarenessFrames.length
+    const p2BeforeP2 = peer2.receivedAwarenessFrames.length
+    peer2.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 2001, clock: 1, state: { user: "Peer2", pad: "d".repeat(80) } },
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 80))
+    expect(peer2.receivedAwarenessFrames.length).toBe(p2BeforeP2)
+    expect(peer1.receivedAwarenessFrames.length).toBeGreaterThan(p1BeforeP2)
+    expect(peer1.awareness.getStates().get(2001)).toEqual({
+      user: "Peer2",
+      pad: "d".repeat(80),
+    })
+
+    // (c) Stale clock from peer1 does not corrupt byte quota; peer3 exceeding 300B cap closes with 1009.
+    peer1.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 1001, clock: 1, state: { u: "stale" } },
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 50))
+
+    const peer3 = await connectPeer()
+    const peer3Closed = new Promise<number>((resolve) =>
+      peer3.ws.on("close", (code) => resolve(code))
+    )
+    peer3.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 3001, clock: 1, state: { user: "Peer3", pad: "e".repeat(120) } },
+      ])
+    )
+    expect(await withTimeout(peer3Closed, 4000)).toBe(1009)
+
+    // Spoofing peer1's clientID 1001 closes offender with 1008.
+    const peerSpoof = await connectPeer()
+    const spoofClosed = new Promise<number>((resolve) =>
+      peerSpoof.ws.on("close", (code) => resolve(code))
+    )
+    peerSpoof.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 1001, clock: 99, state: { user: "Mallory" } },
+      ])
+    )
+    expect(await withTimeout(spoofClosed, 4000)).toBe(1008)
+
+    // Removing clientID 1001 frees both ownership and byte quota.
+    peer1.ws.send(
+      encodeAwarenessFrame([{ clientID: 1001, clock: 5, state: null }])
+    )
+    await new Promise((r) => setTimeout(r, 60))
+
+    const peer4 = await connectPeer()
+    peer4.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 1001, clock: 6, state: { user: "Reclaimed", pad: "f".repeat(120) } },
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 80))
+    expect(peer4.ws.readyState).toBe(WebSocket.OPEN)
+    expect(peer1.awareness.getStates().get(1001)).toEqual({
+      user: "Reclaimed",
+      pad: "f".repeat(120),
+    })
+
+    // Disconnecting peer2 and peer4 releases their ownership & room byte quota cleanly.
+    const peer2Gone = new Promise<void>((resolve) => peer2.ws.on("close", () => resolve()))
+    const peer4Gone = new Promise<void>((resolve) => peer4.ws.on("close", () => resolve()))
+    peer2.ws.close()
+    peer4.ws.close()
+    await Promise.all([withTimeout(peer2Gone, 4000), withTimeout(peer4Gone, 4000)])
+    await new Promise((r) => setTimeout(r, 60))
+
+    const peer5 = await connectPeer()
+    peer5.ws.send(
+      encodeAwarenessFrame([
+        { clientID: 1001, clock: 7, state: { user: "AfterDisconnect", pad: "g".repeat(200) } },
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 80))
+    expect(peer5.ws.readyState).toBe(WebSocket.OPEN)
+    expect(peer1.awareness.getStates().get(1001)).toEqual({
+      user: "AfterDisconnect",
+      pad: "g".repeat(200),
+    })
   })
 })
 

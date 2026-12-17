@@ -87,6 +87,8 @@ interface RoomState {
   connReleasers: Map<WebSocket, () => void>
   connProbeWindows: Map<WebSocket, { windowStart: number; count: number }>
   awarenessStateBytes: Map<number, number>
+  awarenessOwners: Map<number, WebSocket>
+  awarenessTotalBytes: number
   saveTimer: NodeJS.Timeout | null
   snapshotTimer: NodeJS.Timeout | null
   snapshotDirty: boolean
@@ -922,6 +924,8 @@ export class CollabHub {
       connReleasers: new Map(),
       connProbeWindows: new Map(),
       awarenessStateBytes: new Map(),
+      awarenessOwners: new Map(),
+      awarenessTotalBytes: 0,
       saveTimer: null,
       snapshotTimer: null,
       snapshotDirty: false,
@@ -994,13 +998,26 @@ export class CollabHub {
         if (origin instanceof WebSocket) {
           const controlled = room.conns.get(origin)
           if (controlled) {
-            for (const id of added) controlled.add(id)
-            for (const id of removed) controlled.delete(id)
+            for (const id of added) {
+              controlled.add(id)
+              room.awarenessOwners.set(id, origin)
+            }
           }
         }
         for (const id of removed) {
-          room.awarenessStateBytes.delete(id)
+          this.clearAwarenessClientAccounting(room, id)
         }
+        if (changedClients.length === 0) return
+
+        let hasRecipient = false
+        for (const conn of room.conns.keys()) {
+          if (conn !== origin && conn.readyState === WebSocket.OPEN) {
+            hasRecipient = true
+            break
+          }
+        }
+        if (!hasRecipient) return
+
         const encoder = encoding.createEncoder()
         encoding.writeVarUint(encoder, MESSAGE_AWARENESS)
         encoding.writeVarUint8Array(
@@ -1010,7 +1027,7 @@ export class CollabHub {
         const payload = encoding.toUint8Array(encoder)
 
         for (const conn of room.conns.keys()) {
-          if (conn.readyState === WebSocket.OPEN) {
+          if (conn !== origin && conn.readyState === WebSocket.OPEN) {
             this.safeSend(conn, payload)
           }
         }
@@ -1154,6 +1171,53 @@ export class CollabHub {
     return { ok: true }
   }
 
+  private clearAwarenessClientAccounting(
+    room: RoomState,
+    clientID: number
+  ): void {
+    const prevBytes = room.awarenessStateBytes.get(clientID)
+    if (prevBytes !== undefined) {
+      room.awarenessStateBytes.delete(clientID)
+      room.awarenessTotalBytes = Math.max(0, room.awarenessTotalBytes - prevBytes)
+    }
+    const owner = room.awarenessOwners.get(clientID)
+    if (owner) {
+      room.awarenessOwners.delete(clientID)
+      room.conns.get(owner)?.delete(clientID)
+    }
+  }
+
+  private setAwarenessClientAccounting(
+    room: RoomState,
+    clientID: number,
+    ws: WebSocket,
+    stateBytes: number
+  ): void {
+    const controlled = room.conns.get(ws)
+    if (!controlled) {
+      this.clearAwarenessClientAccounting(room, clientID)
+      return
+    }
+    const prevBytes = room.awarenessStateBytes.get(clientID) ?? 0
+    room.awarenessStateBytes.set(clientID, stateBytes)
+    room.awarenessTotalBytes = Math.max(
+      0,
+      room.awarenessTotalBytes - prevBytes + stateBytes
+    )
+    const prevOwner = room.awarenessOwners.get(clientID)
+    if (prevOwner && prevOwner !== ws) {
+      room.conns.get(prevOwner)?.delete(clientID)
+    }
+    room.awarenessOwners.set(clientID, ws)
+    controlled.add(clientID)
+  }
+
+  private resetRoomAwarenessAccounting(room: RoomState): void {
+    room.awarenessStateBytes.clear()
+    room.awarenessOwners.clear()
+    room.awarenessTotalBytes = 0
+  }
+
   private applyIncomingAwarenessUpdate(
     room: RoomState,
     update: Uint8Array,
@@ -1231,42 +1295,55 @@ export class CollabHub {
     }
 
     for (const entry of entries) {
-      for (const [otherWs, otherControlled] of room.conns.entries()) {
-        if (otherWs !== ws && otherControlled.has(entry.clientID)) {
-          return {
-            ok: false,
-            closeCode: 1008,
-            reason: "Awareness client ID owned by another connection",
-          }
+      const owner = room.awarenessOwners.get(entry.clientID)
+      if (owner !== undefined && owner !== ws) {
+        return {
+          ok: false,
+          closeCode: 1008,
+          reason: "Awareness client ID owned by another connection",
         }
       }
     }
 
-    const projectedOwned = new Set<number>(room.conns.get(ws) ?? [])
-    const projectedBytes = new Map<number, number>(room.awarenessStateBytes)
+    const ownedClients = room.conns.get(ws)
+    let projectedOwnedCount = ownedClients ? ownedClients.size : 0
+    let projectedTotalBytes = room.awarenessTotalBytes
+    const frameOwned = new Map<number, boolean>()
+    const frameBytes = new Map<number, number>()
 
     for (const entry of entries) {
+      const wasOwned =
+        frameOwned.get(entry.clientID) ??
+        (ownedClients?.has(entry.clientID) ?? false)
+      const prevBytes =
+        frameBytes.get(entry.clientID) ??
+        (room.awarenessStateBytes.get(entry.clientID) ?? 0)
+
       if (entry.isNull) {
-        projectedOwned.delete(entry.clientID)
-        projectedBytes.delete(entry.clientID)
+        if (wasOwned) {
+          projectedOwnedCount--
+        }
+        projectedTotalBytes -= prevBytes
+        frameOwned.set(entry.clientID, false)
+        frameBytes.set(entry.clientID, 0)
       } else {
-        projectedOwned.add(entry.clientID)
-        if (projectedOwned.size > this.maxAwarenessClientsPerConn) {
-          return {
-            ok: false,
-            closeCode: 1008,
-            reason: "Too many awareness clients",
+        if (!wasOwned) {
+          projectedOwnedCount++
+          if (projectedOwnedCount > this.maxAwarenessClientsPerConn) {
+            return {
+              ok: false,
+              closeCode: 1008,
+              reason: "Too many awareness clients",
+            }
           }
         }
-        projectedBytes.set(entry.clientID, entry.stateBytes)
+        projectedTotalBytes = projectedTotalBytes - prevBytes + entry.stateBytes
+        frameOwned.set(entry.clientID, true)
+        frameBytes.set(entry.clientID, entry.stateBytes)
       }
     }
 
-    let totalRoomBytes = 0
-    for (const bytes of projectedBytes.values()) {
-      totalRoomBytes += bytes
-    }
-    if (totalRoomBytes > this.maxRoomAwarenessBytes) {
+    if (projectedTotalBytes > this.maxRoomAwarenessBytes) {
       return {
         ok: false,
         closeCode: 1009,
@@ -1274,18 +1351,38 @@ export class CollabHub {
       }
     }
 
+    const liveStatesBefore = room.awareness.getStates()
+    const simulatedClocks = new Map<number, number>()
+    const simulatedLive = new Map<number, boolean>()
+    const acceptedStateBytes = new Map<number, number | null>()
+
+    for (const entry of entries) {
+      const currClock =
+        simulatedClocks.get(entry.clientID) ??
+        (room.awareness.meta.get(entry.clientID)?.clock ?? 0)
+      const currLive =
+        simulatedLive.get(entry.clientID) ?? liveStatesBefore.has(entry.clientID)
+      if (
+        currClock < entry.clock ||
+        (currClock === entry.clock && entry.isNull && currLive)
+      ) {
+        simulatedClocks.set(entry.clientID, entry.clock)
+        simulatedLive.set(entry.clientID, !entry.isNull)
+        acceptedStateBytes.set(
+          entry.clientID,
+          entry.isNull ? null : entry.stateBytes
+        )
+      }
+    }
+
     awarenessProtocol.applyAwarenessUpdate(room.awareness, update, ws)
 
-    const liveStates = room.awareness.getStates()
-    for (const entry of entries) {
-      const liveState = liveStates.get(entry.clientID)
-      if (liveState === undefined || liveState === null) {
-        room.awarenessStateBytes.delete(entry.clientID)
+    const liveStatesAfter = room.awareness.getStates()
+    for (const [clientID, acceptedBytes] of acceptedStateBytes) {
+      if (!liveStatesAfter.has(clientID) || acceptedBytes === null) {
+        this.clearAwarenessClientAccounting(room, clientID)
       } else {
-        room.awarenessStateBytes.set(
-          entry.clientID,
-          Buffer.byteLength(JSON.stringify(liveState), "utf8")
-        )
+        this.setAwarenessClientAccounting(room, clientID, ws, acceptedBytes)
       }
     }
 
@@ -1536,6 +1633,7 @@ export class CollabHub {
     }).finally(() => {
       if (!room.destroyed) {
         room.destroyed = true
+        this.resetRoomAwarenessAccounting(room)
         room.awareness.destroy()
         room.doc.destroy()
       }
@@ -1579,6 +1677,7 @@ export class CollabHub {
       const sockets = Array.from(room.conns.keys())
       room.conns.clear()
       room.connProbeWindows.clear()
+      this.resetRoomAwarenessAccounting(room)
       for (const ws of sockets) {
         const release = room.connReleasers.get(ws)
         if (release) {
@@ -1609,6 +1708,7 @@ export class CollabHub {
 
       if (!room.destroyed) {
         room.destroyed = true
+        this.resetRoomAwarenessAccounting(room)
         room.awareness.destroy()
         room.doc.destroy()
       }
@@ -1840,18 +1940,27 @@ export class CollabHub {
       } else {
         releaseSlot()
       }
-      if (room.discarded) return
-      try {
-        if (controlled && controlled.size > 0 && !room.destroyed) {
-          awarenessProtocol.removeAwarenessStates(
-            room.awareness,
-            Array.from(controlled),
-            null
-          )
-          for (const id of controlled) {
-            room.awarenessStateBytes.delete(id)
+      if (controlled && controlled.size > 0) {
+        const clientIds = Array.from(controlled)
+        if (!room.discarded && !room.destroyed) {
+          try {
+            awarenessProtocol.removeAwarenessStates(
+              room.awareness,
+              clientIds,
+              null
+            )
+          } catch (err) {
+            console.error(
+              `[collab] Error removing awareness state on ${docPath}: ${err instanceof Error ? err.message : String(err)}`
+            )
           }
         }
+        for (const id of clientIds) {
+          this.clearAwarenessClientAccounting(room, id)
+        }
+      }
+      if (room.discarded) return
+      try {
         this.maybeReleaseEmptyRoom(room)
       } catch (err) {
         console.error(
@@ -1888,6 +1997,7 @@ export class CollabHub {
       room.conns.clear()
       room.connReleasers.clear()
       room.connProbeWindows.clear()
+      this.resetRoomAwarenessAccounting(room)
       if (!room.destroyed && !room.discarded) {
         flushPromises.push(
           this.persistRoomAsync(room, {
@@ -1896,6 +2006,7 @@ export class CollabHub {
           }).finally(() => {
             if (!room.destroyed) {
               room.destroyed = true
+              this.resetRoomAwarenessAccounting(room)
               room.awareness.destroy()
               room.doc.destroy()
             }
@@ -1903,6 +2014,7 @@ export class CollabHub {
         )
       } else if (!room.destroyed) {
         room.destroyed = true
+        this.resetRoomAwarenessAccounting(room)
         room.awareness.destroy()
         room.doc.destroy()
       }

@@ -953,6 +953,10 @@ export class HavocDatabase {
     }
   }
 
+  isClosed(): boolean {
+    return this.closed
+  }
+
   close(): void {
     if (this.closed) return
     if (this.ftsDrainTimer) {
@@ -1143,7 +1147,7 @@ export class HavocDatabase {
   }
 
   upsertSearchContentsBatch(entries: readonly SearchContentEntry[]): void {
-    if (entries.length === 0) return
+    if (entries.length === 0 || this.closed) return
     const now = Date.now()
     this.db.exec("BEGIN")
     try {
@@ -1177,6 +1181,7 @@ export class HavocDatabase {
   }
 
   deleteSearchContent(docPath: string): void {
+    if (this.closed) return
     this.db.exec("BEGIN")
     try {
       this.deleteSearchContentRow(docPath)
@@ -1188,7 +1193,7 @@ export class HavocDatabase {
   }
 
   deleteSearchContentsBatch(docPaths: readonly string[]): void {
-    if (docPaths.length === 0) return
+    if (docPaths.length === 0 || this.closed) return
     this.db.exec("BEGIN")
     try {
       for (const docPath of docPaths) {
@@ -1202,6 +1207,7 @@ export class HavocDatabase {
   }
 
   listSearchIndexMeta(): Map<string, number> {
+    if (this.closed) return new Map()
     const rows = this.stmt(
       `SELECT path, mtime_ms FROM document_search_content`
     ).all() as Array<{ path: string; mtime_ms: number }>
@@ -1213,6 +1219,7 @@ export class HavocDatabase {
   }
 
   countSearchIndexRows(): number {
+    if (this.closed) return 0
     const row = this.stmt(
       `SELECT COUNT(*) AS total FROM document_search_content`
     ).get() as { total: number } | undefined
@@ -1345,27 +1352,43 @@ export class HavocDatabase {
       const ftsQuery = `"${trimmed.replace(/"/g, '""')}"`
       const pendingCount = this.pendingFtsPaths.size
       let ftsIter: IterableIterator<{
+        doc_rowid: number
         path: string
-        content: string
-        byte_len: number
       }> | null = null
+      const fetchBodyStmt = caseSensitive
+        ? this.stmt(
+            `SELECT content, OCTET_LENGTH(content) AS byte_len
+             FROM document_search_content
+             WHERE rowid = ? AND INSTR(content, ?) > 0`
+          )
+        : this.stmt(
+            `SELECT content, OCTET_LENGTH(content) AS byte_len
+             FROM document_search_content
+             WHERE rowid = ?`
+          )
+      const fetchBody = (
+        docRowid: number
+      ): { content: string; byte_len: number } | undefined =>
+        (caseSensitive
+          ? fetchBodyStmt.get(docRowid, trimmed)
+          : fetchBodyStmt.get(docRowid)) as
+          | { content: string; byte_len: number }
+          | undefined
       try {
         if (pendingCount === 0) {
           ftsIter = (caseSensitive
             ? this.stmt(`
-                SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
+                SELECT c.rowid AS doc_rowid, c.path
                 FROM (
                   SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
                   FROM document_search_fts
                   WHERE document_search_fts MATCH ?
                 ) matched
                 JOIN document_search_content c ON c.rowid = matched.doc_rowid
-                WHERE INSTR(c.content, ?) > 0
                 ORDER BY c.path ASC
-                LIMIT ?
-              `).iterate(ftsQuery, trimmed, safeLimit)
+              `).iterate(ftsQuery)
             : this.stmt(`
-                SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
+                SELECT c.rowid AS doc_rowid, c.path
                 FROM (
                   SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
                   FROM document_search_fts
@@ -1375,20 +1398,21 @@ export class HavocDatabase {
                 ORDER BY c.path ASC
                 LIMIT ?
               `).iterate(ftsQuery, safeLimit)) as IterableIterator<{
+            doc_rowid: number
             path: string
-            content: string
-            byte_len: number
           }>
 
-          for (const row of ftsIter) {
-            const rowBytes = Number(row.byte_len)
+          for (const candidate of ftsIter) {
+            const body = fetchBody(Number(candidate.doc_rowid))
+            if (!body) continue
+            const rowBytes = Number(body.byte_len)
             if (scannedBytes + rowBytes > maxScanBytes) {
               budgetExhausted = true
               break
             }
             scannedBytes += rowBytes
             emitted++
-            if (visitor({ path: row.path, content: row.content }) === false) {
+            if (visitor({ path: candidate.path, content: body.content }) === false) {
               break
             }
             if (emitted >= safeLimit) break
@@ -1402,20 +1426,18 @@ export class HavocDatabase {
 
         ftsIter = (caseSensitive
           ? this.stmt(`
-              SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
+              SELECT c.rowid AS doc_rowid, c.path
               FROM (
                 SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
                 FROM document_search_fts
                 WHERE document_search_fts MATCH ?
               ) matched
               JOIN document_search_content c ON c.rowid = matched.doc_rowid
-              WHERE INSTR(c.content, ?) > 0
-                AND c.path NOT IN (SELECT value FROM json_each(?))
+              WHERE c.path NOT IN (SELECT value FROM json_each(?))
               ORDER BY c.path ASC
-              LIMIT ?
-            `).iterate(ftsQuery, trimmed, pendingJson, safeLimit)
+            `).iterate(ftsQuery, pendingJson)
           : this.stmt(`
-              SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
+              SELECT c.rowid AS doc_rowid, c.path
               FROM (
                 SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
                 FROM document_search_fts
@@ -1426,54 +1448,38 @@ export class HavocDatabase {
               ORDER BY c.path ASC
               LIMIT ?
             `).iterate(ftsQuery, pendingJson, safeLimit)) as IterableIterator<{
+          doc_rowid: number
           path: string
-          content: string
-          byte_len: number
         }>
 
-        type BufferedSearchRow = {
+        type FtsCandidateRef = {
+          docRowid: number
+          path: string
+        }
+        type DirtyCandidateItem = {
           path: string
           content: string
           byteLen: number
-        }
-        type DirtyCandidateItem = BufferedSearchRow & {
           matched: boolean
         }
 
-        const ftsRows: BufferedSearchRow[] = []
-        let ftsBytesAccum = 0
-        let ftsCutoffPath: string | null = null
-        let ftsHitBudget = false
-        for (const row of ftsIter) {
-          if (this.pendingFtsPaths.has(row.path)) continue
-          const byteLen = Number(row.byte_len)
-          if (ftsBytesAccum + byteLen > maxScanBytes) {
-            ftsCutoffPath = row.path
-            ftsHitBudget = true
-            break
-          }
-          ftsBytesAccum += byteLen
-          ftsRows.push({
-            path: row.path,
-            content: row.content,
-            byteLen,
-          })
-          if (ftsRows.length >= safeLimit) {
-            ftsCutoffPath = row.path
-            break
+        const pullNextFts = (): FtsCandidateRef | null => {
+          for (;;) {
+            const step = ftsIter!.next()
+            if (step.done) return null
+            const row = step.value
+            if (this.pendingFtsPaths.has(row.path)) continue
+            return {
+              docRowid: Number(row.doc_rowid),
+              path: row.path,
+            }
           }
         }
-
-        const seenPaths = new Set<string>()
-        const eligibleDirtyPaths =
-          ftsCutoffPath !== null
-            ? dirtyPaths.filter((p) => p < ftsCutoffPath)
-            : dirtyPaths
 
         const iterateDirtyCandidates = function* (
           db: HavocDatabase
         ): Generator<DirtyCandidateItem, void, unknown> {
-          if (eligibleDirtyPaths.length === 0) return
+          if (dirtyPaths.length === 0) return
 
           if (sqlFilterMode === "exact") {
             const iter = db
@@ -1486,7 +1492,7 @@ export class HavocDatabase {
                  LIMIT ?`
               )
               .iterate(
-                JSON.stringify(eligibleDirtyPaths),
+                pendingJson,
                 trimmed,
                 safeLimit
               ) as IterableIterator<{
@@ -1520,7 +1526,7 @@ export class HavocDatabase {
                  LIMIT ?`
               )
               .iterate(
-                JSON.stringify(eligibleDirtyPaths),
+                pendingJson,
                 trimmed,
                 safeLimit
               ) as IterableIterator<{
@@ -1551,10 +1557,10 @@ export class HavocDatabase {
           )
           for (
             let i = 0;
-            i < eligibleDirtyPaths.length;
+            i < dirtyPaths.length;
             i += PENDING_SEARCH_FALLBACK_CHUNK_SIZE
           ) {
-            const chunk = eligibleDirtyPaths.slice(
+            const chunk = dirtyPaths.slice(
               i,
               i + PENDING_SEARCH_FALLBACK_CHUNK_SIZE
             )
@@ -1580,18 +1586,15 @@ export class HavocDatabase {
           }
         }
 
-        let ftsIdx = 0
-        const pullNextFts = (): BufferedSearchRow | null =>
-          ftsIdx < ftsRows.length ? ftsRows[ftsIdx++] : null
+        const seenPaths = new Set<string>()
+        let nextFts = pullNextFts()
         const dirtyGen = iterateDirtyCandidates(this)
         const pullNextDirty = (): DirtyCandidateItem | null => {
           const step = dirtyGen.next()
           return step.done ? null : step.value
         }
 
-        let stoppedByVisitor = false
         try {
-          let nextFts = pullNextFts()
           let nextDirty = pullNextDirty()
 
           while ((nextFts || nextDirty) && emitted < safeLimit) {
@@ -1599,17 +1602,19 @@ export class HavocDatabase {
               const chosen = nextFts
               nextFts = pullNextFts()
               if (seenPaths.has(chosen.path)) continue
-              if (scannedBytes + chosen.byteLen > maxScanBytes) {
+              const body = fetchBody(chosen.docRowid)
+              if (!body) continue
+              const rowBytes = Number(body.byte_len)
+              if (scannedBytes + rowBytes > maxScanBytes) {
                 budgetExhausted = true
                 break
               }
-              scannedBytes += chosen.byteLen
+              scannedBytes += rowBytes
               seenPaths.add(chosen.path)
               emitted++
               if (
-                visitor({ path: chosen.path, content: chosen.content }) === false
+                visitor({ path: chosen.path, content: body.content }) === false
               ) {
-                stoppedByVisitor = true
                 break
               }
             } else {
@@ -1627,20 +1632,9 @@ export class HavocDatabase {
               if (
                 visitor({ path: chosen.path, content: chosen.content }) === false
               ) {
-                stoppedByVisitor = true
                 break
               }
             }
-          }
-
-          if (
-            !stoppedByVisitor &&
-            !budgetExhausted &&
-            ftsHitBudget &&
-            emitted < safeLimit &&
-            ftsIdx === ftsRows.length
-          ) {
-            budgetExhausted = true
           }
         } finally {
           dirtyGen.return?.(undefined)
