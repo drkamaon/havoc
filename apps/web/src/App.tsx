@@ -11,6 +11,7 @@ import {
   type ComicScriptDocument,
   type ScriptBlock,
   type TextDeltaRange,
+  type ValidationIssue,
 } from "@havoc/shared"
 import {
   AlertDialog,
@@ -71,7 +72,9 @@ import {
 } from "./components/PrimarySideBar"
 import { TitleBar } from "./components/TitleBar"
 import type {
+  EditorFocusRequest,
   EditorMode,
+  FrontmatterFocusField,
   MarkdownChangeMeta,
   NotificationEntry,
   OutlineSymbol,
@@ -305,6 +308,95 @@ function useIsWide(minWidth = 900): boolean {
   return wide
 }
 
+function inferFrontmatterField(message?: string): FrontmatterFocusField | null {
+  if (!message) return null
+  if (/\bstatus\b/i.test(message)) return "status"
+  if (/\bsrc\b|source\s+lang/i.test(message)) return "src"
+  if (/\btgt\b|target\s+lang/i.test(message)) return "tgt"
+  if (/\bchapter\b|frontmatter/i.test(message)) return "chapter"
+  return null
+}
+
+function resolveJumpTarget(
+  doc: ComicScriptDocument,
+  target: { blockId?: string; line?: number; message?: string }
+): Omit<EditorFocusRequest, "seq"> {
+  if (target.blockId) {
+    for (let pageIdx = 0; pageIdx < doc.pages.length; pageIdx++) {
+      const block = doc.pages[pageIdx].blocks.find(
+        (b) => b.id === target.blockId
+      )
+      if (block) {
+        return {
+          blockId: block.id,
+          pageIndex: pageIdx,
+          line: target.line ?? block.line,
+        }
+      }
+    }
+    const orphan = doc.orphanBlocks.find((b) => b.id === target.blockId)
+    return {
+      blockId: target.blockId,
+      line: target.line ?? orphan?.line ?? 1,
+    }
+  }
+
+  const targetLine = target.line ?? 1
+  const hintedFrontmatter = inferFrontmatterField(target.message)
+  const bodyStartLine = doc.bodyStartLine ?? 1
+  if (
+    hintedFrontmatter ||
+    (doc.hasFrontmatter && targetLine < bodyStartLine) ||
+    (Boolean(doc.frontmatterError) && targetLine <= bodyStartLine)
+  ) {
+    return {
+      line: targetLine,
+      frontmatterField: hintedFrontmatter ?? "chapter",
+    }
+  }
+
+  const firstPageLine = doc.pages[0]?.line ?? Number.POSITIVE_INFINITY
+  if (targetLine < firstPageLine) {
+    let matchedOrphan: ScriptBlock | null = null
+    for (const block of doc.orphanBlocks) {
+      if (block.line <= targetLine) matchedOrphan = block
+    }
+    if (matchedOrphan) {
+      return { blockId: matchedOrphan.id, line: targetLine }
+    }
+  }
+
+  let matchedPageIdx = -1
+  for (let i = 0; i < doc.pages.length; i++) {
+    if (doc.pages[i].line <= targetLine) {
+      matchedPageIdx = i
+    } else {
+      break
+    }
+  }
+
+  if (matchedPageIdx >= 0) {
+    const page = doc.pages[matchedPageIdx]
+    if (page.line === targetLine) {
+      return { pageIndex: matchedPageIdx, line: targetLine }
+    }
+    let matchedBlock: ScriptBlock | null = null
+    for (const block of page.blocks) {
+      if (block.line <= targetLine) matchedBlock = block
+    }
+    if (matchedBlock) {
+      return {
+        blockId: matchedBlock.id,
+        pageIndex: matchedPageIdx,
+        line: targetLine,
+      }
+    }
+    return { pageIndex: matchedPageIdx, line: targetLine }
+  }
+
+  return { line: targetLine }
+}
+
 function HavocWorkbench({
   api,
   collabEnabled,
@@ -332,6 +424,9 @@ function HavocWorkbench({
   const [revisions, setRevisions] = React.useState<RevisionSummary[]>([])
   const [profiles, setProfiles] = React.useState<StoredTyperProfile[]>([])
   const [activeBlockId, setActiveBlockId] = React.useState<string | null>(null)
+  const [focusRequest, setFocusRequest] =
+    React.useState<EditorFocusRequest | null>(null)
+  const focusSeqRef = React.useRef(0)
   const [cursorLine, setCursorLine] = React.useState(1)
   const [cursorCol, setCursorCol] = React.useState(1)
   const [userName, setUserName] = React.useState("Translator")
@@ -484,7 +579,11 @@ function HavocWorkbench({
     (
       targetPath: string,
       content: string,
-      opts?: { recordHistory?: boolean; modeOverride?: EditorMode }
+      opts?: {
+        recordHistory?: boolean
+        modeOverride?: EditorMode
+        onApplied?: (doc: ComicScriptDocument) => void
+      }
     ) => {
       const prevPath = activePathRef.current
       if (opts?.recordHistory !== false && prevPath && prevPath !== targetPath) {
@@ -504,6 +603,7 @@ function HavocWorkbench({
       setMode(
         opts?.modeOverride ?? (isComicScript(nextDoc) ? "split" : "rich")
       )
+      opts?.onApplied?.(nextDoc)
     },
     [syncDocumentState]
   )
@@ -511,7 +611,11 @@ function HavocWorkbench({
   const openDocument = React.useCallback(
     async (
       docPath: string,
-      opts?: { recordHistory?: boolean; modeOverride?: EditorMode }
+      opts?: {
+        recordHistory?: boolean
+        modeOverride?: EditorMode
+        onApplied?: (doc: ComicScriptDocument) => void
+      }
     ) => {
       const requestId = ++openRequestIdRef.current
       const cached = openTabCacheRef.current.get(docPath)
@@ -723,12 +827,79 @@ function HavocWorkbench({
     [openDocument, syncDocumentState]
   )
 
+  const requestEditorFocus = React.useCallback(
+    (partial: Omit<EditorFocusRequest, "seq">) => {
+      setFocusRequest({ ...partial, seq: ++focusSeqRef.current })
+    },
+    []
+  )
+
+  const applyJumpToDoc = React.useCallback(
+    (
+      doc: ComicScriptDocument,
+      target: {
+        blockId?: string
+        line?: number
+        message?: string
+        modeOverride?: EditorMode
+      }
+    ) => {
+      const resolved = resolveJumpTarget(doc, target)
+      if (resolved.line) {
+        setCursorLine(resolved.line)
+        setCursorCol(1)
+      }
+      if (resolved.blockId) {
+        setActiveBlockId(resolved.blockId)
+      }
+      if (resolved.pageIndex !== undefined && resolved.pageIndex !== null) {
+        setSplitPageIndex(resolved.pageIndex)
+      }
+      if (target.modeOverride) {
+        setMode(target.modeOverride)
+      }
+      requestEditorFocus(resolved)
+    },
+    [requestEditorFocus]
+  )
+
   const handleSelectDocWithLine = React.useCallback(
     (path: string, line?: number) => {
-      if (line) setCursorLine(line)
-      if (path) void openDocument(path)
+      if (line === undefined) {
+        if (path) void openDocument(path)
+        return
+      }
+      if (!path || path === activePathRef.current) {
+        applyJumpToDoc(parsedDocRef.current, { line })
+        return
+      }
+      void openDocument(path, {
+        onApplied: (loadedDoc) => {
+          applyJumpToDoc(loadedDoc, { line })
+        },
+      })
     },
-    [openDocument]
+    [applyJumpToDoc, openDocument]
+  )
+
+  const handleJumpToIssue = React.useCallback(
+    (issue: ValidationIssue) => {
+      const jumpPayload = {
+        blockId: issue.blockId,
+        line: issue.line,
+        message: issue.message,
+      }
+      if (issue.filePath && issue.filePath !== activePathRef.current) {
+        void openDocument(issue.filePath, {
+          onApplied: (loadedDoc) => {
+            applyJumpToDoc(loadedDoc, jumpPayload)
+          },
+        })
+        return
+      }
+      applyJumpToDoc(parsedDocRef.current, jumpPayload)
+    },
+    [applyJumpToDoc, openDocument]
   )
 
   const handleDeleteDoc = React.useCallback(
@@ -1479,15 +1650,30 @@ function HavocWorkbench({
     if (id) handleMovePanel(id, "right")
   }, [handleMovePanel])
 
-  const handleJumpToOutline = React.useCallback((symbol: OutlineSymbol) => {
-    setCursorLine(symbol.line)
-    if (symbol.blockId) {
-      setActiveBlockId(symbol.blockId)
-      setMode("split")
-    } else {
-      setMode("markdown")
-    }
-  }, [])
+  const handleJumpToOutline = React.useCallback(
+    (symbol: OutlineSymbol) => {
+      const doc = parsedDocRef.current
+      const currentMode = modeRef.current
+      if (currentMode === "markdown" || currentMode === "rich") {
+        applyJumpToDoc(doc, { blockId: symbol.blockId, line: symbol.line })
+        return
+      }
+      const resolved = resolveJumpTarget(doc, {
+        blockId: symbol.blockId,
+        line: symbol.line,
+      })
+      const needsMarkdown =
+        !resolved.blockId &&
+        resolved.pageIndex === undefined &&
+        !resolved.frontmatterField
+      applyJumpToDoc(doc, {
+        blockId: symbol.blockId,
+        line: symbol.line,
+        modeOverride: needsMarkdown ? "markdown" : undefined,
+      })
+    },
+    [applyJumpToDoc]
+  )
 
   const explorerOpen = leftActive === "explorer" || rightActive === "explorer"
   const searchOpen = leftActive === "search" || rightActive === "search"
@@ -1576,6 +1762,7 @@ function HavocWorkbench({
           issues={issues}
           inspectorContext={inspectorContext}
           onSelectDoc={handleSelectDocWithLine}
+          onJumpToIssue={handleJumpToIssue}
           activeBlockId={activeBlockId}
         />
       ) : null,
@@ -1584,6 +1771,7 @@ function HavocWorkbench({
       issues,
       inspectorContext,
       handleSelectDocWithLine,
+      handleJumpToIssue,
       activeBlockId,
     ]
   )
@@ -1663,6 +1851,8 @@ function HavocWorkbench({
     }
   }
 
+  const hasOpenTabs = openDocPaths.length > 0
+
   const renderPanel = (id: PanelId, side: "left" | "right") => {
     const pinned = side === "left" ? panelLayout.left.pinned : panelLayout.right.pinned
     const docked = pinned && isWide
@@ -1677,6 +1867,7 @@ function HavocWorkbench({
         side={side}
         pinned={pinned}
         floating={!docked}
+        hasOpenTabs={hasOpenTabs}
         onResizeStep={onResizeStep}
         onClose={side === "left" ? handleCloseLeftPanel : handleCloseRightPanel}
         onTogglePin={side === "left" ? handlePinLeftPanel : handlePinRightPanel}
@@ -1838,6 +2029,7 @@ function HavocWorkbench({
 
         <div className="relative min-w-0 flex-1">
           <Resizable
+            role="group"
             aria-label="Workbench Layout"
             controller={workbenchResize}
             className="havoc-workbench h-full w-full"
@@ -1874,6 +2066,7 @@ function HavocWorkbench({
                 wordWrap={wordWrap}
                 activeProfile={isEnabled("typer-studio") ? activeProfile : null}
                 activeBlockId={activeBlockId}
+                focusRequest={focusRequest}
                 enableObsidian={isEnabled("obsidian-markdown")}
                 extraActions={pluginToolbarActions}
                 splitPageIndex={splitPageIndex}

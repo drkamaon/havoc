@@ -61,6 +61,7 @@ import {
   StrikethroughIcon,
 } from "lucide-react"
 import * as React from "react"
+import type { EditorFocusRequest } from "../components/types"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import { ObsidianEditorProvider } from "./ObsidianContext"
 import {
@@ -320,6 +321,9 @@ function ShellBridge({
           const selection = $getSelection()
           if ($isRangeSelection(selection)) selection.insertText(text)
         }),
+      focus: () => {
+        editor.getRootElement()?.focus()
+      },
     }
     return () => {
       handleRef.current = null
@@ -422,11 +426,51 @@ function QuoteLangPlugin({ srcLang }: { srcLang?: string }) {
   return null
 }
 
+function FocusRequestPlugin({
+  focusRequest,
+}: {
+  focusRequest?: EditorFocusRequest | null
+}) {
+  const [editor] = useLexicalComposerContext()
+  const lastHandledSeqRef = React.useRef<number>(0)
+
+  React.useEffect(() => {
+    if (
+      !focusRequest ||
+      focusRequest.consumed ||
+      focusRequest.seq === lastHandledSeqRef.current
+    ) {
+      return
+    }
+    lastHandledSeqRef.current = focusRequest.seq
+    const run = () => {
+      const root = editor.getRootElement()
+      if (root) {
+        focusRequest.consumed = true
+        root.focus()
+      }
+    }
+    const rafId =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(run)
+        : null
+    if (rafId === null) run()
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [editor, focusRequest])
+
+  return null
+}
+
 export function LexicalObsidianEditor({
   docKey,
   markdown,
   srcLang,
   tlLang,
+  focusRequest,
   onChange,
   onOpenWikilink,
   resolveAssetUrl,
@@ -440,6 +484,7 @@ export function LexicalObsidianEditor({
   markdown: string
   srcLang?: string
   tlLang?: string
+  focusRequest?: EditorFocusRequest | null
   onChange: (nextMarkdown: string) => void
   onOpenWikilink: (target: string) => void
   resolveAssetUrl: (ref: string) => string
@@ -685,6 +730,7 @@ export function LexicalObsidianEditor({
               <OnChangePlugin ignoreSelectionChange onChange={handleChange} />
               <HistoryPlugin />
               <QuoteLangPlugin srcLang={resolvedSrcLang} />
+              <FocusRequestPlugin focusRequest={focusRequest} />
               <MarkdownSyncPlugin
                 bodyMarkdown={bodyMarkdown}
                 transformers={transformers}

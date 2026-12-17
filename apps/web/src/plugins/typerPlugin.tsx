@@ -19,6 +19,7 @@ import {
 import { ChevronDownIcon, DownloadIcon, SparklesIcon, UploadIcon } from "lucide-react"
 import * as React from "react"
 import { InlineFormError } from "../components/InlineFormError"
+import { TypeRPrefixBadge } from "../components/TypeRPrefixBadge"
 import { normalizeBcp47Lang } from "../lib/a11y"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
 
@@ -187,6 +188,7 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
 
           <Accordion
             multiple
+            role="region"
             aria-label="TypeR Style Folders"
             defaultValue={groupedFolders.slice(0, 2).map((g) => g.id)}
             className="flex flex-col gap-1"
@@ -216,13 +218,12 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             {primaryPrefix ? (
-                              <span
+                              <TypeRPrefixBadge
+                                prefix={primaryPrefix}
+                                prefixColor={style.prefixColor}
                                 lang={scriptLang}
-                                className="rounded px-1.5 py-0.5 font-mono text-[0.6875rem] font-semibold text-neutral-950"
-                                style={{ backgroundColor: style.prefixColor }}
-                              >
-                                {primaryPrefix}
-                              </span>
+                                className="text-[0.6875rem]"
+                              />
                             ) : null}
                             <span lang={scriptLang} className="truncate text-xs font-medium">
                               {style.name}

@@ -48,3 +48,14 @@ export interface OutlineSymbol {
   line: number
   blockId?: string
 }
+
+export type FrontmatterFocusField = "chapter" | "src" | "tgt" | "status"
+
+export interface EditorFocusRequest {
+  seq: number
+  blockId?: string | null
+  line?: number | null
+  pageIndex?: number | null
+  frontmatterField?: FrontmatterFocusField | null
+  consumed?: boolean
+}

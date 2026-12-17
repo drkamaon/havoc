@@ -35,6 +35,7 @@ export interface RichEditorHandle {
   undo: () => void
   redo: () => void
   insertText: (text: string) => void
+  focus?: () => void
 }
 
 export const BLOCK_TYPE_ITEMS: Array<{ value: BlockType; label: string }> = [

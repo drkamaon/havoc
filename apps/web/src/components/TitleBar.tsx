@@ -410,12 +410,12 @@ export const TitleBar = React.memo(function TitleBar({
           </span>
         </Button>
         {readout ? (
-          <span
+          <output
             aria-label="Cursor Readout"
             className="havoc-stamp havoc-stamp-readout tabular-nums"
           >
             {readout}
-          </span>
+          </output>
         ) : null}
         <Button
           aria-label={formatLabelInName(flagsLabel, "open Proof Validator")}

@@ -10,8 +10,9 @@ import {
   type ScriptPage,
   type TyperProfile,
 } from "@havoc/shared"
-import type { MarkdownChangeMeta } from "./types"
+import type { EditorFocusRequest, MarkdownChangeMeta } from "./types"
 import { InlineFormError } from "./InlineFormError"
+import { TypeRPrefixBadge } from "./TypeRPrefixBadge"
 import { Button } from "@ui-sdk/react/button"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
@@ -266,6 +267,7 @@ function getFirstLineMatch(
 
 export const DraftTextareaField = React.memo(function DraftTextareaField({
   label,
+  fieldKind,
   value,
   revision,
   lang,
@@ -276,6 +278,7 @@ export const DraftTextareaField = React.memo(function DraftTextareaField({
   onPrefixMatchChange,
 }: {
   label: string
+  fieldKind?: "src" | "tl"
   value: string
   revision: number
   lang?: string
@@ -334,6 +337,7 @@ export const DraftTextareaField = React.memo(function DraftTextareaField({
       </FieldLabel>
       <Textarea
         autoResize
+        data-script-field={fieldKind}
         lang={lang}
         value={draft}
         onValueChange={change}
@@ -468,18 +472,13 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
         </label>
 
         {matched ? (
-          <span
-            className="inline-flex max-w-44 items-center gap-1.5 rounded px-2 py-0.5 text-xs font-medium text-neutral-950"
-            style={{
-              backgroundColor: matched.style.prefixColor,
-            }}
+          <TypeRPrefixBadge
+            prefix={matched.prefix}
+            prefixColor={matched.style.prefixColor}
+            detail={`${matched.style.fontName} (${matched.style.fontSize}px)`}
             title={`${matched.prefix} ${matched.style.fontName} (${matched.style.fontSize}px)`}
-          >
-            <span className="shrink-0 font-mono font-bold">{matched.prefix}</span>
-            <span className="truncate">
-              {matched.style.fontName} ({matched.style.fontSize}px)
-            </span>
-          </span>
+            className="max-w-44 px-2"
+          />
         ) : null}
 
         <div className="ms-auto flex shrink-0 items-center gap-1.5">
@@ -527,6 +526,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <DraftTextareaField
           label={`SRC for ${blockId}`}
+          fieldKind="src"
           value={src}
           revision={revision}
           lang={srcLang}
@@ -537,6 +537,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
 
         <DraftTextareaField
           label={`TL for ${blockId}`}
+          fieldKind="tl"
           value={tl}
           revision={revision}
           lang={tgtLang}
@@ -559,6 +560,7 @@ export function SplitScriptEditor({
   resolveAssetUrl,
   onUploadAsset,
   activeBlockId,
+  focusRequest,
   onFocusBlock,
   embeddedInShell = false,
   pageIndex,
@@ -573,6 +575,7 @@ export function SplitScriptEditor({
   resolveAssetUrl: (ref: string) => string
   onUploadAsset: (file: File) => Promise<{ path: string; name: string }>
   activeBlockId: string | null
+  focusRequest?: EditorFocusRequest | null
   onFocusBlock: (blockId: string) => void
   embeddedInShell?: boolean
   pageIndex?: number
@@ -648,6 +651,9 @@ export function SplitScriptEditor({
 
   const docRef = React.useRef(doc)
   const markdownRef = React.useRef(markdown)
+  const scriptPaneRef = React.useRef<HTMLDivElement | null>(null)
+  const lastFocusSeqRef = React.useRef<number>(0)
+  const pendingJumpRef = React.useRef<EditorFocusRequest | null>(null)
   // Block delete: remember the surviving neighbour before the commit, then
   // focus it after the new DOM lands so focus never falls to <body>.
   const pendingBlockFocusRef = React.useRef<string | null>(null)
@@ -892,6 +898,140 @@ export function SplitScriptEditor({
     const field = card?.querySelector<HTMLElement>("textarea, input, button")
     ;(field ?? card ?? document.getElementById("main-editor"))?.focus()
   }, [doc])
+
+  React.useEffect(() => {
+    if (
+      !focusRequest ||
+      focusRequest.consumed ||
+      focusRequest.seq === lastFocusSeqRef.current
+    ) {
+      return
+    }
+    lastFocusSeqRef.current = focusRequest.seq
+    pendingJumpRef.current = focusRequest
+
+    if (isCompact && compactPane !== "script") {
+      setCompactPane("script")
+    }
+    if (focusRequest.frontmatterField && isCompact && !compactMetaOpen) {
+      setCompactMetaOpen(true)
+    }
+
+    let targetPageIdx: number | null =
+      focusRequest.pageIndex !== undefined && focusRequest.pageIndex !== null
+        ? focusRequest.pageIndex
+        : null
+    if (focusRequest.blockId) {
+      const loc = findBlockLocation(docRef.current, focusRequest.blockId)
+      if (loc && loc.pageIndex >= 0) {
+        targetPageIdx = loc.pageIndex
+      }
+    }
+    if (
+      targetPageIdx !== null &&
+      targetPageIdx >= 0 &&
+      targetPageIdx < docRef.current.pages.length &&
+      targetPageIdx !== clampedPageIdx
+    ) {
+      setSelectedPageIdx(targetPageIdx)
+    }
+  }, [
+    focusRequest,
+    isCompact,
+    compactPane,
+    compactMetaOpen,
+    clampedPageIdx,
+    setSelectedPageIdx,
+  ])
+
+  React.useEffect(() => {
+    const req = pendingJumpRef.current
+    if (!req) return
+    if (isCompact && compactPane !== "script") return
+    if (req.frontmatterField && isCompact && !compactMetaOpen) return
+
+    let expectedPageIdx: number | null =
+      req.pageIndex !== undefined && req.pageIndex !== null
+        ? req.pageIndex
+        : null
+    if (req.blockId) {
+      const loc = findBlockLocation(docRef.current, req.blockId)
+      if (loc && loc.pageIndex >= 0) {
+        expectedPageIdx = loc.pageIndex
+      }
+    }
+    if (
+      expectedPageIdx !== null &&
+      expectedPageIdx >= 0 &&
+      expectedPageIdx < docRef.current.pages.length &&
+      expectedPageIdx !== clampedPageIdx
+    ) {
+      return
+    }
+
+    pendingJumpRef.current = null
+    const focusTarget = () => {
+      const root = scriptPaneRef.current ?? document.getElementById("main-editor")
+      if (!root) return
+      let targetEl: HTMLElement | null = null
+
+      if (req.blockId) {
+        const escaped = req.blockId.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+        const card = root.querySelector<HTMLElement>(
+          `[data-block-id="${escaped}"]`
+        )
+        if (card) {
+          targetEl =
+            card.querySelector<HTMLElement>(
+              'textarea[data-script-field="tl"]'
+            ) ??
+            card.querySelector<HTMLElement>("textarea") ??
+            card
+        }
+      }
+
+      if (!targetEl && req.frontmatterField) {
+        targetEl =
+          root.querySelector<HTMLElement>(
+            `[data-frontmatter-field="${req.frontmatterField}"]`
+          ) ??
+          root.querySelector<HTMLElement>(
+            '[data-frontmatter-field="chapter"]'
+          )
+      }
+
+      if (!targetEl) {
+        targetEl =
+          root.querySelector<HTMLElement>('textarea[data-script-field="tl"]') ??
+          root.querySelector<HTMLElement>("textarea") ??
+          root.querySelector<HTMLElement>("[data-add-block]") ??
+          root.querySelector<HTMLElement>(
+            '[data-frontmatter-field="chapter"]'
+          ) ??
+          root.querySelector<HTMLElement>("input, button") ??
+          document.getElementById("main-editor")
+      }
+
+      if (targetEl) {
+        req.consumed = true
+        targetEl.focus()
+        if (typeof targetEl.scrollIntoView === "function") {
+          targetEl.scrollIntoView({ block: "nearest" })
+        }
+      }
+    }
+
+    const rafId =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(focusTarget)
+        : null
+    if (rafId === null) focusTarget()
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [focusRequest, clampedPageIdx, compactPane, compactMetaOpen, isCompact, doc])
 
   const handleAddNote = React.useCallback(
     (blockId: string) => {
@@ -1263,7 +1403,7 @@ export function SplitScriptEditor({
   )
 
   const scriptPaneContent = (
-    <>
+    <div ref={scriptPaneRef} className="flex min-h-0 flex-1 flex-col">
         {isCompact ? (
           <div className="border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -1290,6 +1430,7 @@ export function SplitScriptEditor({
                 <Field invalid={Boolean(chapterError)}>
                   <FieldLabel className="text-[0.6875rem]">Chapter ID</FieldLabel>
                   <Input
+                    data-frontmatter-field="chapter"
                     value={doc.frontmatter.chapter ?? ""}
                     required
                     aria-invalid={Boolean(chapterError)}
@@ -1311,6 +1452,7 @@ export function SplitScriptEditor({
                     }}
                   >
                     <SelectTrigger
+                      data-frontmatter-field="status"
                       aria-label="Script Status"
                       aria-invalid={Boolean(statusError)}
                       aria-describedby={statusError ? statusErrorId : undefined}
@@ -1330,6 +1472,7 @@ export function SplitScriptEditor({
                 <Field invalid={Boolean(srcLangError)}>
                   <FieldLabel className="text-[0.6875rem]">Source Lang</FieldLabel>
                   <Input
+                    data-frontmatter-field="src"
                     value={doc.frontmatter.src ?? ""}
                     required
                     aria-invalid={Boolean(srcLangError)}
@@ -1343,6 +1486,7 @@ export function SplitScriptEditor({
                 <Field invalid={Boolean(tgtLangError)}>
                   <FieldLabel className="text-[0.6875rem]">Target Lang</FieldLabel>
                   <Input
+                    data-frontmatter-field="tgt"
                     value={doc.frontmatter.tgt ?? ""}
                     required
                     aria-invalid={Boolean(tgtLangError)}
@@ -1361,6 +1505,7 @@ export function SplitScriptEditor({
           <Field className="w-28" invalid={Boolean(chapterError)}>
             <FieldLabel className="whitespace-nowrap text-xs">Chapter ID</FieldLabel>
             <Input
+              data-frontmatter-field="chapter"
               value={doc.frontmatter.chapter ?? ""}
               required
               aria-invalid={Boolean(chapterError)}
@@ -1374,6 +1519,7 @@ export function SplitScriptEditor({
           <Field className="w-24" invalid={Boolean(srcLangError)}>
             <FieldLabel className="whitespace-nowrap text-xs">Source Lang</FieldLabel>
             <Input
+              data-frontmatter-field="src"
               value={doc.frontmatter.src ?? ""}
               required
               aria-invalid={Boolean(srcLangError)}
@@ -1387,6 +1533,7 @@ export function SplitScriptEditor({
           <Field className="w-24" invalid={Boolean(tgtLangError)}>
             <FieldLabel className="whitespace-nowrap text-xs">Target Lang</FieldLabel>
             <Input
+              data-frontmatter-field="tgt"
               value={doc.frontmatter.tgt ?? ""}
               required
               aria-invalid={Boolean(tgtLangError)}
@@ -1408,6 +1555,7 @@ export function SplitScriptEditor({
               }}
             >
               <SelectTrigger
+                data-frontmatter-field="status"
                 aria-label="Script Status"
                 aria-invalid={Boolean(statusError)}
                 aria-describedby={statusError ? statusErrorId : undefined}
@@ -1472,7 +1620,10 @@ export function SplitScriptEditor({
                   ) : null}
                 </h2>
                 <div className="flex items-center gap-1.5">
-                  <Button onClick={() => handleAddBlock(clampedPageIdx)}>
+                  <Button
+                    data-add-block=""
+                    onClick={() => handleAddBlock(clampedPageIdx)}
+                  >
                     <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
                     Add Block
                   </Button>
@@ -1490,7 +1641,7 @@ export function SplitScriptEditor({
             </section>
           ) : null}
         </div>
-    </>
+    </div>
   )
 
   if (isCompact) {
@@ -1531,7 +1682,12 @@ export function SplitScriptEditor({
   }
 
   return (
-    <Resizable controller={splitResize} aria-label="Script Split View" className="h-full min-h-0 w-full">
+    <Resizable
+      role="region"
+      aria-label="Script Split View"
+      controller={splitResize}
+      className="h-full min-h-0 w-full"
+    >
       <ResizablePanel
         defaultSize={44}
         minSize={25}

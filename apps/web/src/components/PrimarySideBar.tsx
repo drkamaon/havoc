@@ -88,6 +88,7 @@ export interface ValidatorPanelProps {
   issues: ValidationIssue[]
   inspectorContext: PluginInspectorContext
   onSelectDoc: (path: string, line?: number) => void
+  onJumpToIssue?: (issue: ValidationIssue) => void
   activeBlockId: string | null
 }
 
@@ -143,6 +144,7 @@ export interface PanelBodyProps {
   onCommitSnapshot: (message: string) => Promise<void>
   onRestoreRevision: (id: number) => Promise<void>
   onJumpToOutline: (symbol: OutlineSymbol) => void
+  onJumpToIssue?: (issue: ValidationIssue) => void
   onNotify: (title: string, description?: string) => void
 }
 
@@ -784,6 +786,7 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
   issues,
   inspectorContext,
   onSelectDoc,
+  onJumpToIssue,
   activeBlockId,
 }: ValidatorPanelProps) {
   const { plugins, isEnabled } = usePlugins()
@@ -810,7 +813,11 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
                 <Button
                   className="h-auto w-full justify-start gap-2 border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
                   onClick={() => {
-                    if (issue.blockId) onSelectDoc("", issue.line)
+                    if (onJumpToIssue) {
+                      onJumpToIssue(issue)
+                    } else {
+                      onSelectDoc(issue.filePath ?? "", issue.line)
+                    }
                   }}
                 >
                   <AlertTriangleIcon
@@ -1168,6 +1175,7 @@ export const PanelBody = React.memo(function PanelBody(props: PanelBodyProps) {
           issues={props.issues}
           inspectorContext={props.inspectorContext}
           onSelectDoc={props.onSelectDoc}
+          onJumpToIssue={props.onJumpToIssue}
           activeBlockId={props.activeBlockId}
         />
       )

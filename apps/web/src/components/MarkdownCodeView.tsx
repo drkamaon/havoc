@@ -2,6 +2,7 @@ import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { Textarea } from "@ui-sdk/react/textarea"
 import * as React from "react"
 import { normalizeBcp47Lang } from "../lib/a11y"
+import type { EditorFocusRequest } from "./types"
 
 const ROW_HEIGHT = 24
 const OVERSCAN = 10
@@ -13,6 +14,19 @@ function countLines(text: string): number {
     if (text.charCodeAt(i) === 10) count++
   }
   return count
+}
+
+function lineStartOffset(text: string, targetLine: number): number {
+  const clamped = Math.max(1, targetLine)
+  if (clamped === 1) return 0
+  let currentLine = 1
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      currentLine++
+      if (currentLine === clamped) return i + 1
+    }
+  }
+  return text.length
 }
 
 function cursorPositionAt(text: string, pos: number): [number, number] {
@@ -33,6 +47,7 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   wordWrap,
   srcLang,
   tlLang,
+  focusRequest,
   onChange,
   onCursorChange,
 }: {
@@ -40,16 +55,65 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   wordWrap: boolean
   srcLang?: string
   tlLang?: string
+  focusRequest?: EditorFocusRequest | null
   onChange: (next: string) => void
   onCursorChange?: (line: number, col: number) => void
 }) {
   const contentLang = normalizeBcp47Lang(tlLang) || normalizeBcp47Lang(srcLang)
   const lineCount = React.useMemo(() => countLines(markdown), [markdown])
+  const containerRef = React.useRef<HTMLDivElement>(null)
   const gutterRef = React.useRef<HTMLDivElement>(null)
+  const markdownRef = React.useRef(markdown)
+  markdownRef.current = markdown
+  const onCursorChangeRef = React.useRef(onCursorChange)
+  onCursorChangeRef.current = onCursorChange
+  const lastHandledFocusSeqRef = React.useRef<number>(0)
   const [scrollTop, setScrollTop] = React.useState(0)
   const [viewportHeight, setViewportHeight] = React.useState(
     FALLBACK_VIEWPORT_HEIGHT
   )
+
+  React.useEffect(() => {
+    if (
+      !focusRequest ||
+      focusRequest.consumed ||
+      focusRequest.seq === lastHandledFocusSeqRef.current
+    ) {
+      return
+    }
+    lastHandledFocusSeqRef.current = focusRequest.seq
+    const targetLine = Math.max(1, focusRequest.line ?? 1)
+    const run = () => {
+      const textarea = containerRef.current?.querySelector<HTMLTextAreaElement>(
+        "textarea"
+      )
+      if (!textarea) return
+      focusRequest.consumed = true
+      const text = textarea.value || markdownRef.current
+      const offset = lineStartOffset(text, targetLine)
+      textarea.focus()
+      if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(offset, offset)
+      }
+      const nextScrollTop = Math.max(0, (targetLine - 3) * ROW_HEIGHT)
+      textarea.scrollTop = nextScrollTop
+      if (gutterRef.current) {
+        gutterRef.current.scrollTop = nextScrollTop
+      }
+      setScrollTop(nextScrollTop)
+      onCursorChangeRef.current?.(targetLine, 1)
+    }
+    const rafId =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(run)
+        : null
+    if (rafId === null) run()
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [focusRequest])
 
   React.useEffect(() => {
     const el = gutterRef.current
@@ -90,7 +154,10 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   )
 
   return (
-    <div className="flex h-full min-h-0 bg-[var(--havoc-sheet-bg)] font-mono text-[0.8125rem] leading-6">
+    <div
+      ref={containerRef}
+      className="flex h-full min-h-0 bg-[var(--havoc-sheet-bg)] font-mono text-[0.8125rem] leading-6"
+    >
       <div
         ref={gutterRef}
         aria-hidden="true"

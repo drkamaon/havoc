@@ -9,7 +9,11 @@ import type {
 } from "../editor/richTypes"
 import type { StoredTyperProfile } from "../lib/api"
 import { normalizeBcp47Lang } from "../lib/a11y"
-import type { EditorMode, MarkdownChangeMeta } from "./types"
+import type {
+  EditorFocusRequest,
+  EditorMode,
+  MarkdownChangeMeta,
+} from "./types"
 
 const SplitScriptEditor = React.lazy(() =>
   import("./SplitScriptEditor").then((m) => ({
@@ -116,6 +120,7 @@ export const EditorArea = React.memo(function EditorArea({
   wordWrap,
   activeProfile,
   activeBlockId,
+  focusRequest,
   enableObsidian,
   extraActions,
   splitPageIndex,
@@ -146,6 +151,7 @@ export const EditorArea = React.memo(function EditorArea({
   wordWrap: boolean
   activeProfile: StoredTyperProfile | null
   activeBlockId: string | null
+  focusRequest?: EditorFocusRequest | null
   enableObsidian: boolean
   extraActions: EditorToolbarAction[]
   splitPageIndex: number
@@ -224,6 +230,7 @@ export const EditorArea = React.memo(function EditorArea({
           resolveAssetUrl={resolveAssetUrl}
           onUploadAsset={onUploadAsset}
           activeBlockId={activeBlockId}
+          focusRequest={focusRequest}
           onFocusBlock={onFocusBlock}
           embeddedInShell
           pageIndex={splitPageIndex}
@@ -239,6 +246,7 @@ export const EditorArea = React.memo(function EditorArea({
           markdown={markdown}
           srcLang={srcLang}
           tlLang={tlLang}
+          focusRequest={focusRequest}
           onChange={handlePlainMarkdownChange}
           onOpenWikilink={onOpenWikilink}
           resolveAssetUrl={resolveAssetUrl}
@@ -256,6 +264,7 @@ export const EditorArea = React.memo(function EditorArea({
           srcLang={srcLang}
           tlLang={tlLang}
           wordWrap={wordWrap}
+          focusRequest={focusRequest}
           onChange={handlePlainMarkdownChange}
           onCursorChange={onCursorChange}
         />

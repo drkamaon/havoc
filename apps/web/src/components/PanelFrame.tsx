@@ -58,6 +58,7 @@ export const PanelFrame = React.memo(function PanelFrame({
   side,
   pinned,
   floating,
+  hasOpenTabs = false,
   onClose,
   onTogglePin,
   onMove,
@@ -68,6 +69,7 @@ export const PanelFrame = React.memo(function PanelFrame({
   side: PanelSide
   pinned: boolean
   floating: boolean
+  hasOpenTabs?: boolean
   onClose: () => void
   onTogglePin: (pinned: boolean) => void
   onMove: () => void
@@ -162,6 +164,7 @@ export const PanelFrame = React.memo(function PanelFrame({
       aria-label={`${meta.title} Panel`}
       data-panel-frame={panelId}
       data-mode={floating ? "floating" : "docked"}
+      data-has-open-tabs={hasOpenTabs ? "true" : "false"}
       className={
         floating
           ? "havoc-panel-float absolute z-30 flex min-h-0 flex-col rounded-[6px] border border-[var(--ui-border)] bg-[var(--ui-popover)] shadow-[var(--havoc-panel-shadow)]"
@@ -170,7 +173,9 @@ export const PanelFrame = React.memo(function PanelFrame({
       style={
         floating
           ? {
-              top: "20px",
+              top: hasOpenTabs
+                ? "var(--havoc-panel-float-tabs-top, 4.25rem)"
+                : "var(--havoc-panel-float-top, 1.25rem)",
               bottom: "8px",
               ...(side === "left" ? { left: "8px" } : { right: "8px" }),
               width: "min(clamp(228px, 18vw, 248px), calc(100% - 16px))",
