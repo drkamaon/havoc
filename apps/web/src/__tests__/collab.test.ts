@@ -37,9 +37,97 @@ test("typing transmits only changed text and preserves concurrent edits elsewher
   Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer))
   const merged = edited.slice(0, 5) + "peer" + edited.slice(5)
   expect(peer.getText("markdown").toString() === merged).toBe(true)
-  expect(remote).toHaveBeenCalledWith(merged, "chapter.md")
+  expect(remote).toHaveBeenCalledWith(merged, "chapter.md", {
+    start: 5,
+    oldEnd: 5,
+    newEnd: 9,
+  })
   setRemoteMarkdown("", "server-sync")
   expect(doc.getText("markdown").length).toBe(0)
   peer.destroy()
+  unmount()
+})
+
+test("applyTextPatch edits yText directly without yText.toString and emits deltaRange to peers", () => {
+  const remoteA = vi.fn()
+  const remoteB = vi.fn()
+  const hookA = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "chapter.md",
+      userName: "A",
+      onRemoteMarkdown: remoteA,
+    })
+  )
+  const hookB = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "chapter.md",
+      userName: "B",
+      onRemoteMarkdown: remoteB,
+    })
+  )
+
+  const docA = hookA.result.current.yDoc!
+  const docB = hookB.result.current.yDoc!
+  const initial = "## Page 01\n\n### p01_001 `bubble`\n> hello 😀\n\nworld\n"
+  hookA.result.current.setRemoteMarkdown(initial)
+  Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA))
+  remoteB.mockClear()
+
+  const toStringSpy = vi.spyOn(
+    Y.Text.prototype as unknown as { toString: () => string },
+    "toString"
+  )
+  try {
+    const target = "world"
+    const idx = initial.indexOf(target)
+    const updates: Uint8Array[] = []
+    docA.on("update", (u: Uint8Array) => updates.push(u))
+
+    hookA.result.current.applyTextPatch({
+      index: idx,
+      remove: target.length,
+      insert: "updated 🚀",
+    })
+
+    // Direct patch path must not materialize full string via yText.toString().
+    expect(toStringSpy).not.toHaveBeenCalled()
+    expect(remoteA).not.toHaveBeenCalled()
+    expect(updates).toHaveLength(1)
+
+    // Remote peer receives incremental deltaRange without yText.toString().
+    Y.applyUpdate(docB, updates[0])
+    expect(toStringSpy).not.toHaveBeenCalled()
+    const expected = initial.replace("world", "updated 🚀")
+    expect(remoteB).toHaveBeenCalledWith(expected, "chapter.md", {
+      start: idx,
+      oldEnd: idx + target.length,
+      newEnd: idx + "updated 🚀".length,
+    })
+  } finally {
+    toStringSpy.mockRestore()
+    hookA.unmount()
+    hookB.unmount()
+  }
+})
+
+test("applyTextPatch falls back cleanly to fallbackMarkdown when yText is not yet seeded", () => {
+  const remote = vi.fn()
+  const { result, unmount } = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "chapter.md",
+      userName: "A",
+      onRemoteMarkdown: remote,
+    })
+  )
+  const full = "## Page 01\n\n### p01_001 `bubble`\n> src\n\nseeded\n"
+  result.current.applyTextPatch(
+    { index: 30, remove: 5, insert: "seeded" },
+    "local-ui",
+    full
+  )
+  expect(result.current.yDoc!.getText("markdown").toString()).toBe(full)
   unmount()
 })

@@ -2,6 +2,7 @@ import {
   applyStylePrefix,
   createPrefixMatcher,
   parseComicScript,
+  patchComicScriptBlock,
   serializeComicScript,
   type ComicScriptDocument,
   type PrefixMatchResult,
@@ -9,6 +10,7 @@ import {
   type ScriptPage,
   type TyperProfile,
 } from "@havoc/shared"
+import type { MarkdownChangeMeta } from "./types"
 import { Button } from "@ui-sdk/react/button"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
@@ -88,6 +90,21 @@ function applyPendingDrafts(
   const orphanBlocks = doc.orphanBlocks.map(patchBlock)
   if (!changed) return doc
   return { ...doc, pages, orphanBlocks }
+}
+
+function findBlockLocation(
+  doc: ComicScriptDocument,
+  blockId: string
+): { pageIndex: number; blockIndex: number } | null {
+  for (let p = 0; p < doc.pages.length; p++) {
+    const blocks = doc.pages[p].blocks
+    for (let b = 0; b < blocks.length; b++) {
+      if (blocks[b].id === blockId) {
+        return { pageIndex: p, blockIndex: b }
+      }
+    }
+  }
+  return null
 }
 
 function transformBlock(
@@ -451,6 +468,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
 
 export function SplitScriptEditor({
   markdown,
+  parsedDoc,
   onChange,
   activeProfile,
   resolveAssetUrl,
@@ -464,7 +482,8 @@ export function SplitScriptEditor({
   onZoomChange,
 }: {
   markdown: string
-  onChange: (nextMarkdown: string) => void
+  parsedDoc?: ComicScriptDocument
+  onChange: (nextMarkdown: string, meta?: MarkdownChangeMeta) => void
   activeProfile: TyperProfile | null
   resolveAssetUrl: (ref: string) => string
   onUploadAsset: (file: File) => Promise<{ path: string; name: string }>
@@ -476,19 +495,23 @@ export function SplitScriptEditor({
   zoom?: number
   onZoomChange?: (zoom: number) => void
 }) {
-  // Self-echo cache: `commitDoc` records the exact string it emitted alongside
-  // the parsed document it came from, so the re-render triggered by replaying
-  // our own serialization skips re-parsing YAML we just wrote. External markdown
-  // (collab, restore, tab switch) never matches, so it always re-parses.
+  // Standalone fallback cache: only used when `parsedDoc` is not lifted by
+  // `HavocWorkbench` (e.g. direct component tests). When `parsedDoc` is
+  // supplied, SplitScriptEditor performs zero `parseComicScript` calls.
   const lastEmittedDocRef = React.useRef<
     { markdown: string; doc: ComicScriptDocument } | null
   >(null)
-  const doc = React.useMemo(() => {
+  const hasExternalParsedDocRef = React.useRef(parsedDoc !== undefined)
+  hasExternalParsedDocRef.current = parsedDoc !== undefined
+
+  const fallbackDoc = React.useMemo(() => {
+    if (parsedDoc !== undefined) return null
     if (lastEmittedDocRef.current?.markdown === markdown) {
       return lastEmittedDocRef.current.doc
     }
     return parseComicScript(markdown)
-  }, [markdown])
+  }, [markdown, parsedDoc])
+  const doc = parsedDoc ?? fallbackDoc!
   const srcLang = normalizeBcp47Lang(doc.frontmatter.src)
   const tgtLang = normalizeBcp47Lang(doc.frontmatter.tgt)
   const [splitResize] = React.useState(createResizableController)
@@ -539,6 +562,7 @@ export function SplitScriptEditor({
   const activePage: ScriptPage | undefined = doc.pages[clampedPageIdx]
 
   const docRef = React.useRef(doc)
+  const markdownRef = React.useRef(markdown)
   // Block delete: remember the surviving neighbour before the commit, then
   // focus it after the new DOM lands so focus never falls to <body>.
   const pendingBlockFocusRef = React.useRef<string | null>(null)
@@ -550,6 +574,7 @@ export function SplitScriptEditor({
   const lastEmittedRef = React.useRef<string | null>(null)
 
   docRef.current = doc
+  markdownRef.current = markdown
   onChangeRef.current = onChange
   activeProfileRef.current = activeProfile
   onFocusBlockRef.current = onFocusBlock
@@ -570,9 +595,98 @@ export function SplitScriptEditor({
       const next = transform ? transform(base) : base
       docRef.current = next
       const serialized = serializeComicScript(next)
+      markdownRef.current = serialized
       lastEmittedRef.current = serialized
-      lastEmittedDocRef.current = { markdown: serialized, doc: next }
+      if (!hasExternalParsedDocRef.current) {
+        lastEmittedDocRef.current = { markdown: serialized, doc: next }
+      }
       if (transform) setRevision((value) => value + 1)
+      onChangeRef.current(serialized)
+      return next
+    },
+    []
+  )
+
+  const commitBlockEdit = React.useCallback(
+    (
+      targetBlockId: string | null,
+      updater?: (block: ScriptBlock) => ScriptBlock,
+      options?: { bumpRevision?: boolean }
+    ) => {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+      }
+      const pending = pendingDraftsRef.current
+      pendingDraftsRef.current = new Map()
+
+      const touchedBlockIds = new Set<string>()
+      if (targetBlockId !== null) touchedBlockIds.add(targetBlockId)
+      for (const key of pending.keys()) {
+        const sep = key.indexOf("\u0000")
+        if (sep !== -1) touchedBlockIds.add(key.slice(0, sep))
+      }
+
+      if (touchedBlockIds.size === 0) {
+        return docRef.current
+      }
+
+      if (touchedBlockIds.size === 1) {
+        const singleBlockId = touchedBlockIds.values().next().value!
+        const location = findBlockLocation(docRef.current, singleBlockId)
+        if (location !== null) {
+          const nextSrc = pending.get(draftKey(singleBlockId, "src"))
+          const nextTl = pending.get(draftKey(singleBlockId, "tl"))
+          const patched = patchComicScriptBlock(
+            markdownRef.current,
+            docRef.current,
+            location.pageIndex,
+            location.blockIndex,
+            (block) => {
+              const withDraft =
+                nextSrc !== undefined || nextTl !== undefined
+                  ? {
+                      ...block,
+                      src: nextSrc === undefined ? block.src : nextSrc,
+                      tl: nextTl === undefined ? block.tl : nextTl,
+                    }
+                  : block
+              return updater ? updater(withDraft) : withDraft
+            }
+          )
+          if (patched) {
+            docRef.current = patched.doc
+            markdownRef.current = patched.markdown
+            lastEmittedRef.current = patched.markdown
+            if (!hasExternalParsedDocRef.current) {
+              lastEmittedDocRef.current = {
+                markdown: patched.markdown,
+                doc: patched.doc,
+              }
+            }
+            if (options?.bumpRevision) setRevision((value) => value + 1)
+            onChangeRef.current(patched.markdown, {
+              parsedDoc: patched.doc,
+              patch: patched.patch,
+            })
+            return patched.doc
+          }
+        }
+      }
+
+      const base = applyPendingDrafts(docRef.current, pending)
+      const next =
+        targetBlockId !== null && updater
+          ? transformBlock(base, targetBlockId, updater)
+          : base
+      docRef.current = next
+      const serialized = serializeComicScript(next)
+      markdownRef.current = serialized
+      lastEmittedRef.current = serialized
+      if (!hasExternalParsedDocRef.current) {
+        lastEmittedDocRef.current = { markdown: serialized, doc: next }
+      }
+      if (options?.bumpRevision) setRevision((value) => value + 1)
       onChangeRef.current(serialized)
       return next
     },
@@ -585,8 +699,8 @@ export function SplitScriptEditor({
       flushTimerRef.current = null
     }
     if (pendingDraftsRef.current.size === 0) return
-    commitDoc()
-  }, [commitDoc])
+    commitBlockEdit(null)
+  }, [commitBlockEdit])
 
   const queueDraft = React.useCallback(
     (blockId: string, field: ScriptBlockField, text: string) => {
@@ -633,8 +747,8 @@ export function SplitScriptEditor({
       return
     }
     if (pendingDraftsRef.current.size === 0) return
-    commitDoc()
-  }, [commitDoc, doc.frontmatter.chapter, markdown])
+    commitBlockEdit(null)
+  }, [commitBlockEdit, doc.frontmatter.chapter, markdown])
 
   const handleFocusBlock = React.useCallback((blockId: string) => {
     onFocusBlockRef.current(blockId)
@@ -649,18 +763,18 @@ export function SplitScriptEditor({
 
   const handleTypeChange = React.useCallback(
     (blockId: string, type: RegionType) => {
-      commitDoc((base) => transformBlock(base, blockId, (b) => ({ ...b, type })))
+      commitBlockEdit(blockId, (b) => ({ ...b, type }), { bumpRevision: true })
     },
-    [commitDoc]
+    [commitBlockEdit]
   )
 
   const handleToggleSkip = React.useCallback(
     (blockId: string, checked: boolean) => {
-      commitDoc((base) =>
-        transformBlock(base, blockId, (b) => ({ ...b, skip: checked }))
-      )
+      commitBlockEdit(blockId, (b) => ({ ...b, skip: checked }), {
+        bumpRevision: true,
+      })
     },
-    [commitDoc]
+    [commitBlockEdit]
   )
 
   const handleDeleteBlock = React.useCallback(
@@ -696,20 +810,23 @@ export function SplitScriptEditor({
 
   const handleAddNote = React.useCallback(
     (blockId: string) => {
-      commitDoc((base) =>
-        transformBlock(base, blockId, (b) => ({
+      commitBlockEdit(
+        blockId,
+        (b) => ({
           ...b,
           tl: b.tl ? `${b.tl}\n%% TN:  %%` : "%% TN:  %%",
-        }))
+        }),
+        { bumpRevision: true }
       )
     },
-    [commitDoc]
+    [commitBlockEdit]
   )
 
   const handleApplyPrefix = React.useCallback(
     (blockId: string, prefix: string) => {
-      commitDoc((base) =>
-        transformBlock(base, blockId, (b) => {
+      commitBlockEdit(
+        blockId,
+        (b) => {
           const lines = b.tl.split("\n")
           lines[0] = applyStylePrefix(
             lines[0] ?? "",
@@ -717,10 +834,11 @@ export function SplitScriptEditor({
             activeProfileRef.current
           )
           return { ...b, tl: lines.join("\n") }
-        })
+        },
+        { bumpRevision: true }
       )
     },
-    [commitDoc]
+    [commitBlockEdit]
   )
 
   const handleAddBlock = React.useCallback(

@@ -1,4 +1,8 @@
-import { simpleDiffString } from "lib0/diff"
+import {
+  computeSurrogateSafeDiff,
+  type TextDeltaRange,
+  type TextRangePatch,
+} from "@havoc/shared"
 import * as React from "react"
 import { WebsocketProvider } from "y-websocket"
 import * as Y from "yjs"
@@ -19,7 +23,58 @@ export interface CollabSession {
   status: SyncStatus
   peers: CollabPeer[]
   setRemoteMarkdown: (nextMarkdown: string, origin?: string) => void
+  applyTextPatch: (
+    patch: TextRangePatch,
+    origin?: string,
+    fallbackMarkdown?: string
+  ) => void
   setActiveBlockAwareness: (blockId?: string) => void
+}
+
+function applyYTextDelta(
+  prevText: string,
+  delta: Y.YTextEvent["delta"]
+): { text: string; deltaRange?: TextDeltaRange } | null {
+  let oldPos = 0
+  let newPos = 0
+  let changeStart = -1
+  let changeOldEnd = -1
+  let changeNewEnd = -1
+  const chunks: string[] = []
+
+  for (const op of delta) {
+    if (typeof op.retain === "number") {
+      if (oldPos + op.retain > prevText.length) return null
+      chunks.push(prevText.slice(oldPos, oldPos + op.retain))
+      oldPos += op.retain
+      newPos += op.retain
+    } else if (typeof op.delete === "number") {
+      if (oldPos + op.delete > prevText.length) return null
+      if (changeStart === -1) changeStart = oldPos
+      oldPos += op.delete
+      changeOldEnd = oldPos
+      changeNewEnd = newPos
+    } else if (typeof op.insert === "string") {
+      if (changeStart === -1) changeStart = oldPos
+      chunks.push(op.insert)
+      newPos += op.insert.length
+      changeOldEnd = oldPos
+      changeNewEnd = newPos
+    } else {
+      return null
+    }
+  }
+
+  if (oldPos < prevText.length) {
+    chunks.push(prevText.slice(oldPos))
+  }
+
+  const text = chunks.join("")
+  const deltaRange =
+    changeStart !== -1
+      ? { start: changeStart, oldEnd: changeOldEnd, newEnd: changeNewEnd }
+      : undefined
+  return { text, deltaRange }
 }
 
 const PEER_COLORS = [
@@ -43,7 +98,11 @@ export function useCollabSession(options: {
   enabled: boolean
   docPath: string | null
   userName: string
-  onRemoteMarkdown: (markdown: string, docPath: string) => void
+  onRemoteMarkdown: (
+    markdown: string,
+    docPath: string,
+    deltaRange?: TextDeltaRange
+  ) => void
 }): CollabSession {
   const { enabled, docPath, userName, onRemoteMarkdown } = options
   const [status, setStatus] = React.useState<SyncStatus>(
@@ -55,11 +114,13 @@ export function useCollabSession(options: {
     yDoc: Y.Doc
     provider: WebsocketProvider
   } | null>(null)
+  const lastSyncedTextRef = React.useRef("")
   const onRemoteRef = React.useRef(onRemoteMarkdown)
   onRemoteRef.current = onRemoteMarkdown
 
   React.useEffect(() => {
     if (!enabled || !docPath || typeof WebSocket === "undefined") {
+      lastSyncedTextRef.current = ""
       setStatus("offline")
       setPeers([])
       return
@@ -76,6 +137,7 @@ export function useCollabSession(options: {
     )
 
     sessionRef.current = { docPath, yDoc, provider }
+    lastSyncedTextRef.current = ""
     setStatus("connecting")
 
     const color = pickPeerColor(userName)
@@ -116,15 +178,25 @@ export function useCollabSession(options: {
       if (synced) {
         setStatus("synced")
         const text = yText.toString()
+        lastSyncedTextRef.current = text
         if (text.length > 0) {
           onRemoteRef.current(text, docPath)
         }
       }
     }
 
-    const onTextChange = (_event: Y.YTextEvent, transaction: Y.Transaction) => {
+    const onTextChange = (event: Y.YTextEvent, transaction: Y.Transaction) => {
       if (transaction.origin === "local-ui") return
+      const applied = applyYTextDelta(lastSyncedTextRef.current, event.delta)
+      if (applied && applied.text.length === yText.length) {
+        lastSyncedTextRef.current = applied.text
+        if (applied.text.length > 0) {
+          onRemoteRef.current(applied.text, docPath, applied.deltaRange)
+        }
+        return
+      }
       const text = yText.toString()
+      lastSyncedTextRef.current = text
       if (text.length > 0) {
         onRemoteRef.current(text, docPath)
       }
@@ -144,6 +216,7 @@ export function useCollabSession(options: {
       provider.destroy()
       yDoc.destroy()
       sessionRef.current = null
+      lastSyncedTextRef.current = ""
     }
   }, [enabled, docPath])
 
@@ -161,15 +234,65 @@ export function useCollabSession(options: {
       const active = sessionRef.current
       if (!active) return
       const yText = active.yDoc.getText("markdown")
-      const current = yText.toString()
+      let current = lastSyncedTextRef.current
+      if (current.length !== yText.length) {
+        current = yText.toString()
+        lastSyncedTextRef.current = current
+      }
       if (current === nextMarkdown) return
-      const { index, remove, insert } = simpleDiffString(current, nextMarkdown)
+      const patch = computeSurrogateSafeDiff(current, nextMarkdown)
+      if (!patch) return
+      if (origin === "local-ui") {
+        lastSyncedTextRef.current = nextMarkdown
+      }
       active.yDoc.transact(() => {
-        if (remove) yText.delete(index, remove)
-        if (insert) yText.insert(index, insert)
+        if (patch.remove > 0) yText.delete(patch.index, patch.remove)
+        if (patch.insert.length > 0) yText.insert(patch.index, patch.insert)
       }, origin)
+      lastSyncedTextRef.current = nextMarkdown
     },
     []
+  )
+
+  const applyTextPatch = React.useCallback(
+    (patch: TextRangePatch, origin = "local-ui", fallbackMarkdown?: string) => {
+      const active = sessionRef.current
+      if (!active) return
+      if (patch.remove === 0 && patch.insert.length === 0) return
+      const yText = active.yDoc.getText("markdown")
+      let prevText = lastSyncedTextRef.current
+      if (prevText.length !== yText.length) {
+        prevText = yText.toString()
+        lastSyncedTextRef.current = prevText
+      }
+      const expectedNextLength =
+        prevText.length - patch.remove + patch.insert.length
+      if (
+        patch.index < 0 ||
+        patch.remove < 0 ||
+        patch.index + patch.remove > prevText.length ||
+        (fallbackMarkdown !== undefined &&
+          expectedNextLength !== fallbackMarkdown.length)
+      ) {
+        if (fallbackMarkdown !== undefined) {
+          setRemoteMarkdown(fallbackMarkdown, origin)
+        }
+        return
+      }
+      const nextText =
+        prevText.slice(0, patch.index) +
+        patch.insert +
+        prevText.slice(patch.index + patch.remove)
+      if (origin === "local-ui") {
+        lastSyncedTextRef.current = nextText
+      }
+      active.yDoc.transact(() => {
+        if (patch.remove > 0) yText.delete(patch.index, patch.remove)
+        if (patch.insert.length > 0) yText.insert(patch.index, patch.insert)
+      }, origin)
+      lastSyncedTextRef.current = nextText
+    },
+    [setRemoteMarkdown]
   )
 
   const setActiveBlockAwareness = React.useCallback(
@@ -191,6 +314,7 @@ export function useCollabSession(options: {
     status,
     peers,
     setRemoteMarkdown,
+    applyTextPatch,
     setActiveBlockAwareness,
   }
 }

@@ -1,4 +1,11 @@
+import type { ComicScriptDocument, TextRangePatch } from "@havoc/shared"
+
 export type WorkbenchTheme = "cutting-mat" | "dark" | "light"
+
+export interface MarkdownChangeMeta {
+  parsedDoc?: ComicScriptDocument
+  patch?: TextRangePatch
+}
 
 export type PanelId =
   | "explorer"

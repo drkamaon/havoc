@@ -1,3 +1,4 @@
+import type { ComicScriptDocument } from "@havoc/shared"
 import { Button } from "@ui-sdk/react/button"
 import { XIcon } from "lucide-react"
 import * as React from "react"
@@ -7,6 +8,8 @@ import type {
   RichFormatState,
 } from "../editor/richTypes"
 import type { StoredTyperProfile } from "../lib/api"
+import { SplitScriptEditor } from "./SplitScriptEditor"
+import type { EditorMode, MarkdownChangeMeta } from "./types"
 
 const LexicalObsidianEditor = React.lazy(() =>
   import("../editor/LexicalObsidianEditor").then((m) => ({
@@ -25,8 +28,6 @@ const EDITOR_FALLBACK = (
     Loading editor…
   </div>
 )
-import { SplitScriptEditor } from "./SplitScriptEditor"
-import type { EditorMode } from "./types"
 
 const RULER_MARKS = [0, 120, 240, 360, 480, 600, 720, 840, 960, 1080, 1200]
 
@@ -104,6 +105,7 @@ export const EditorArea = React.memo(function EditorArea({
   dirtyPaths,
   activeDocPath,
   markdown,
+  parsedDoc,
   mode,
   wordWrap,
   activeProfile,
@@ -133,6 +135,7 @@ export const EditorArea = React.memo(function EditorArea({
   dirtyPaths: ReadonlySet<string>
   activeDocPath: string | null
   markdown: string
+  parsedDoc: ComicScriptDocument
   mode: EditorMode
   wordWrap: boolean
   activeProfile: StoredTyperProfile | null
@@ -147,7 +150,7 @@ export const EditorArea = React.memo(function EditorArea({
   onRichFormatState: (state: RichFormatState) => void
   onSelectDoc: (path: string) => void
   onCloseDoc: (path: string) => void
-  onChangeMarkdown: (next: string) => void
+  onChangeMarkdown: (next: string, meta?: MarkdownChangeMeta) => void
   onCursorChange: (line: number, col: number) => void
   onOpenWikilink: (target: string) => void
   resolveAssetUrl: (ref: string) => string
@@ -161,6 +164,13 @@ export const EditorArea = React.memo(function EditorArea({
   // Which document tab to focus once `openDocPaths` settles after a close.
   const pendingTabFocusRef = React.useRef<string | null>(null)
   const tabRefs = React.useRef(new Map<string, HTMLButtonElement | null>())
+
+  const handlePlainMarkdownChange = React.useCallback(
+    (next: string) => {
+      onChangeMarkdown(next)
+    },
+    [onChangeMarkdown]
+  )
 
   React.useLayoutEffect(() => {
     const target = pendingTabFocusRef.current
@@ -192,6 +202,7 @@ export const EditorArea = React.memo(function EditorArea({
     mode === "split" ? (
       <SplitScriptEditor
         markdown={markdown}
+        parsedDoc={parsedDoc}
         onChange={onChangeMarkdown}
         activeProfile={activeProfile}
         resolveAssetUrl={resolveAssetUrl}
@@ -209,7 +220,7 @@ export const EditorArea = React.memo(function EditorArea({
         <LexicalObsidianEditor
           docKey={activeDocPath}
           markdown={markdown}
-          onChange={onChangeMarkdown}
+          onChange={handlePlainMarkdownChange}
           onOpenWikilink={onOpenWikilink}
           resolveAssetUrl={resolveAssetUrl}
           enableObsidian={enableObsidian}
@@ -224,7 +235,7 @@ export const EditorArea = React.memo(function EditorArea({
         <MarkdownCodeView
           markdown={markdown}
           wordWrap={wordWrap}
-          onChange={onChangeMarkdown}
+          onChange={handlePlainMarkdownChange}
           onCursorChange={onCursorChange}
         />
       </React.Suspense>

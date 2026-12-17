@@ -9,6 +9,23 @@ export interface ScriptFrontmatter {
   [key: string]: unknown
 }
 
+export interface TextSpan {
+  start: number
+  end: number
+}
+
+export interface TextRangePatch {
+  index: number
+  remove: number
+  insert: string
+}
+
+export interface TextDeltaRange {
+  start: number
+  oldEnd: number
+  newEnd: number
+}
+
 export interface ScriptBlock {
   id: string
   type?: "bubble" | "free"
@@ -16,6 +33,7 @@ export interface ScriptBlock {
   src: string
   tl: string
   line: number
+  span?: TextSpan
 }
 
 export interface ScriptPage {
@@ -24,12 +42,14 @@ export interface ScriptPage {
   imageEmbed?: string
   blocks: ScriptBlock[]
   line: number
+  span?: TextSpan
 }
 
 export interface ComicScriptDocument {
   hasFrontmatter: boolean
   frontmatter: ScriptFrontmatter
   rawFrontmatter: string
+  frontmatterSpan?: TextSpan
   preamble: string
   pages: ScriptPage[]
   orphanBlocks: ScriptBlock[]
@@ -80,16 +100,83 @@ export interface ParsedFrontmatter {
   error?: string
 }
 
-export function parseFrontmatter(markdown: string): ParsedFrontmatter {
-  const normalized = normalizeNewlines(markdown)
-  const lines = normalized.split("\n")
+interface ScannedLines {
+  lines: string[]
+  starts: number[]
+  ends: number[]
+}
+
+function scanRawLines(text: string): ScannedLines {
+  const hasBom = text.charCodeAt(0) === 0xfeff
+  const hasCr = text.includes("\r")
+  if (!hasBom && !hasCr) {
+    const lines = text.split("\n")
+    const starts = new Array<number>(lines.length)
+    const ends = new Array<number>(lines.length)
+    let offset = 0
+    for (let i = 0; i < lines.length; i++) {
+      starts[i] = offset
+      const end = offset + lines[i].length
+      ends[i] = end
+      offset = end + 1
+    }
+    return { lines, starts, ends }
+  }
+
+  const lines: string[] = []
+  const starts: number[] = []
+  const ends: number[] = []
+  let pos = hasBom ? 1 : 0
+  let lineStart = pos
+  const len = text.length
+  while (pos < len) {
+    const ch = text.charCodeAt(pos)
+    if (ch === 10) {
+      lines.push(text.slice(lineStart, pos))
+      starts.push(lineStart)
+      ends.push(pos)
+      pos++
+      lineStart = pos
+    } else if (ch === 13) {
+      lines.push(text.slice(lineStart, pos))
+      starts.push(lineStart)
+      ends.push(pos)
+      pos += pos + 1 < len && text.charCodeAt(pos + 1) === 10 ? 2 : 1
+      lineStart = pos
+    } else {
+      pos++
+    }
+  }
+  lines.push(text.slice(lineStart, len))
+  starts.push(lineStart)
+  ends.push(len)
+  return { lines, starts, ends }
+}
+
+interface DetailedFrontmatter {
+  fm: ParsedFrontmatter
+  frontmatterSpan?: TextSpan
+  bodyLines: string[]
+  bodyStarts: number[]
+  bodyEnds: number[]
+}
+
+function parseFrontmatterDetailed(markdown: string): DetailedFrontmatter {
+  const scanned = scanRawLines(markdown)
+  const { lines, starts, ends } = scanned
   if (lines[0]?.trimEnd() !== "---") {
+    const body = lines.join("\n")
     return {
-      hasFrontmatter: false,
-      frontmatter: {},
-      rawFrontmatter: "",
-      body: normalized,
-      bodyStartLine: 1,
+      fm: {
+        hasFrontmatter: false,
+        frontmatter: {},
+        rawFrontmatter: "",
+        body,
+        bodyStartLine: 1,
+      },
+      bodyLines: lines,
+      bodyStarts: starts,
+      bodyEnds: ends,
     }
   }
 
@@ -102,58 +189,100 @@ export function parseFrontmatter(markdown: string): ParsedFrontmatter {
   }
 
   if (endIdx === -1) {
+    const body = lines.join("\n")
     return {
-      hasFrontmatter: true,
-      frontmatter: {},
-      rawFrontmatter: lines.slice(1).join("\n"),
-      body: normalized,
-      bodyStartLine: 1,
-      error: "Unterminated YAML frontmatter block (missing closing '---').",
+      fm: {
+        hasFrontmatter: true,
+        frontmatter: {},
+        rawFrontmatter: lines.slice(1).join("\n"),
+        body,
+        bodyStartLine: 1,
+        error: "Unterminated YAML frontmatter block (missing closing '---').",
+      },
+      bodyLines: lines,
+      bodyStarts: starts,
+      bodyEnds: ends,
     }
   }
 
+  const frontmatterSpan: TextSpan = { start: starts[0], end: ends[endIdx] }
   const rawFrontmatter = lines.slice(1, endIdx).join("\n")
-  const body = lines.slice(endIdx + 1).join("\n")
+  const bodyLines = lines.slice(endIdx + 1)
+  const bodyStarts = starts.slice(endIdx + 1)
+  const bodyEnds = ends.slice(endIdx + 1)
+  const body = bodyLines.join("\n")
   const bodyStartLine = endIdx + 2
+  const normalizedBodyLines = bodyLines.length > 0 ? bodyLines : [""]
+  const normalizedBodyStarts =
+    bodyStarts.length > 0 ? bodyStarts : [ends[endIdx]]
+  const normalizedBodyEnds = bodyEnds.length > 0 ? bodyEnds : [ends[endIdx]]
 
   try {
     const parsed = parseYaml(rawFrontmatter)
     if (parsed === null || parsed === undefined) {
       return {
-        hasFrontmatter: true,
-        frontmatter: {},
-        rawFrontmatter,
-        body,
-        bodyStartLine,
+        fm: {
+          hasFrontmatter: true,
+          frontmatter: {},
+          rawFrontmatter,
+          body,
+          bodyStartLine,
+        },
+        frontmatterSpan,
+        bodyLines: normalizedBodyLines,
+        bodyStarts: normalizedBodyStarts,
+        bodyEnds: normalizedBodyEnds,
       }
     }
     if (typeof parsed !== "object" || Array.isArray(parsed)) {
       return {
+        fm: {
+          hasFrontmatter: true,
+          frontmatter: {},
+          rawFrontmatter,
+          body,
+          bodyStartLine,
+          error: "YAML frontmatter must be a mapping of key-value pairs.",
+        },
+        frontmatterSpan,
+        bodyLines: normalizedBodyLines,
+        bodyStarts: normalizedBodyStarts,
+        bodyEnds: normalizedBodyEnds,
+      }
+    }
+    return {
+      fm: {
+        hasFrontmatter: true,
+        frontmatter: parsed as ScriptFrontmatter,
+        rawFrontmatter,
+        body,
+        bodyStartLine,
+      },
+      frontmatterSpan,
+      bodyLines: normalizedBodyLines,
+      bodyStarts: normalizedBodyStarts,
+      bodyEnds: normalizedBodyEnds,
+    }
+  } catch (err) {
+    return {
+      fm: {
         hasFrontmatter: true,
         frontmatter: {},
         rawFrontmatter,
         body,
         bodyStartLine,
-        error: "YAML frontmatter must be a mapping of key-value pairs.",
-      }
-    }
-    return {
-      hasFrontmatter: true,
-      frontmatter: parsed as ScriptFrontmatter,
-      rawFrontmatter,
-      body,
-      bodyStartLine,
-    }
-  } catch (err) {
-    return {
-      hasFrontmatter: true,
-      frontmatter: {},
-      rawFrontmatter,
-      body,
-      bodyStartLine,
-      error: `Malformed YAML frontmatter: ${err instanceof Error ? err.message : String(err)}`,
+        error: `Malformed YAML frontmatter: ${err instanceof Error ? err.message : String(err)}`,
+      },
+      frontmatterSpan,
+      bodyLines: normalizedBodyLines,
+      bodyStarts: normalizedBodyStarts,
+      bodyEnds: normalizedBodyEnds,
     }
   }
+}
+
+export function parseFrontmatter(markdown: string): ParsedFrontmatter {
+  return parseFrontmatterDetailed(markdown).fm
 }
 
 export function isComicScript(input: string | ComicScriptDocument): boolean {
@@ -217,19 +346,28 @@ function parseBlockLines(lines: string[]): { src: string; tl: string } {
 }
 
 export function parseComicScript(markdown: string): ComicScriptDocument {
-  const fm = parseFrontmatter(markdown)
-  const lines = fm.body.split("\n")
+  const {
+    fm,
+    frontmatterSpan,
+    bodyLines: lines,
+    bodyStarts,
+    bodyEnds,
+  } = parseFrontmatterDetailed(markdown)
 
   const pages: ScriptPage[] = []
   const orphanBlocks: ScriptBlock[] = []
   const preambleLines: string[] = []
 
   let currentPage: ScriptPage | null = null
+  let currentPageStart = 0
+  let currentPageLastNonBlankEnd = 0
   let currentBlock: {
     id: string
     type?: "bubble" | "free"
     skip: boolean
     line: number
+    startOffset: number
+    lastNonBlankEnd: number
     contentLines: string[]
   } | null = null
   let inNonPageH2 = false
@@ -245,6 +383,10 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
       src,
       tl,
       line: currentBlock.line,
+      span: {
+        start: currentBlock.startOffset,
+        end: currentBlock.lastNonBlankEnd,
+      },
     }
     if (currentPage) {
       currentPage.blocks.push(block)
@@ -254,13 +396,25 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
     currentBlock = null
   }
 
+  const flushPage = () => {
+    if (!currentPage) return
+    currentPage.span = {
+      start: currentPageStart,
+      end: currentPageLastNonBlankEnd,
+    }
+    currentPage = null
+  }
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     const lineNum = fm.bodyStartLine + i
+    const lineStart = bodyStarts[i]
+    const lineEnd = bodyEnds[i]
 
     const pageMatch = PAGE_HEADING_RE.exec(line)
     if (pageMatch) {
       flushBlock()
+      flushPage()
       inNonPageH2 = false
       currentPage = {
         heading: line.replace(/^##\s+/, "").trim(),
@@ -268,6 +422,8 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
         blocks: [],
         line: lineNum,
       }
+      currentPageStart = lineStart
+      currentPageLastNonBlankEnd = lineEnd
       pages.push(currentPage)
       expectingEmbed = true
       continue
@@ -275,7 +431,7 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
 
     if (ANY_H2_RE.test(line)) {
       flushBlock()
-      currentPage = null
+      flushPage()
       inNonPageH2 = true
       expectingEmbed = false
       continue
@@ -291,7 +447,12 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
         type: blockMatch[2] as "bubble" | "free" | undefined,
         skip: Boolean(blockMatch[3]),
         line: lineNum,
+        startOffset: lineStart,
+        lastNonBlankEnd: lineEnd,
         contentLines: [],
+      }
+      if (currentPage) {
+        currentPageLastNonBlankEnd = lineEnd
       }
       continue
     }
@@ -303,6 +464,7 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
       const embedMatch = EMBED_LINE_RE.exec(line.trim())
       if (embedMatch && !currentPage.imageEmbed) {
         currentPage.imageEmbed = embedMatch[1].trim()
+        currentPageLastNonBlankEnd = lineEnd
         expectingEmbed = false
         continue
       }
@@ -311,14 +473,23 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
 
     if (currentBlock) {
       currentBlock.contentLines.push(line)
+      if (line.trim() !== "") {
+        currentBlock.lastNonBlankEnd = lineEnd
+        if (currentPage) {
+          currentPageLastNonBlankEnd = lineEnd
+        }
+      }
     } else if (!currentPage && !inNonPageH2) {
       preambleLines.push(line)
+    } else if (currentPage && line.trim() !== "") {
+      currentPageLastNonBlankEnd = lineEnd
     }
   }
 
   flushBlock()
+  flushPage()
 
-  return {
+  const doc: ComicScriptDocument = {
     hasFrontmatter: fm.hasFrontmatter,
     frontmatter: fm.frontmatter,
     rawFrontmatter: fm.rawFrontmatter,
@@ -329,6 +500,10 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
     bodyStartLine: fm.bodyStartLine,
     frontmatterError: fm.error,
   }
+  if (frontmatterSpan !== undefined) {
+    doc.frontmatterSpan = frontmatterSpan
+  }
+  return doc
 }
 
 function serializeBlock(block: ScriptBlock): string {
@@ -394,6 +569,600 @@ export function serializeComicScript(doc: ComicScriptDocument): string {
   }
 
   return `${sections.join("\n\n")}\n`
+}
+
+const VALID_BLOCK_ID_RE = /^[A-Za-z0-9_-]+$/
+const ANY_H1_RE = /^#\s+/
+
+function hasStructuralHeadingOrFence(text: string): boolean {
+  if (text === "") return false
+  const lines = text.split("\n")
+  for (const line of lines) {
+    if (
+      ANY_H1_RE.test(line) ||
+      ANY_H2_RE.test(line) ||
+      ANY_H3_RE.test(line) ||
+      line.trimEnd() === "---"
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function shiftSpan(span: TextSpan | undefined, delta: number): TextSpan | undefined {
+  if (!span) return undefined
+  return delta === 0 ? span : { start: span.start + delta, end: span.end + delta }
+}
+
+function shiftBlock(
+  block: ScriptBlock,
+  delta: number,
+  lineDelta: number
+): ScriptBlock {
+  if (delta === 0 && lineDelta === 0) return block
+  return {
+    ...block,
+    line: block.line + lineDelta,
+    span: shiftSpan(block.span, delta),
+  }
+}
+
+function shiftPage(
+  page: ScriptPage,
+  delta: number,
+  lineDelta: number
+): ScriptPage {
+  if (delta === 0 && lineDelta === 0) return page
+  return {
+    ...page,
+    line: page.line + lineDelta,
+    span: shiftSpan(page.span, delta),
+    blocks: page.blocks.map((block) => shiftBlock(block, delta, lineDelta)),
+  }
+}
+
+function findPageIndexForSpan(
+  pages: ScriptPage[],
+  start: number,
+  oldEnd: number
+): number {
+  let lo = 0
+  let hi = pages.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const span = pages[mid].span
+    if (!span) return -1
+    if (start < span.start) {
+      hi = mid - 1
+    } else if (start > span.end) {
+      lo = mid + 1
+    } else {
+      return oldEnd <= span.end ? mid : -1
+    }
+  }
+  return -1
+}
+
+function findBlockIndexForSpan(
+  blocks: ScriptBlock[],
+  start: number,
+  oldEnd: number
+): number {
+  let lo = 0
+  let hi = blocks.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const span = blocks[mid].span
+    if (!span) return -1
+    if (start < span.start) {
+      hi = mid - 1
+    } else if (start > span.end) {
+      lo = mid + 1
+    } else {
+      return oldEnd <= span.end ? mid : -1
+    }
+  }
+  return -1
+}
+
+/**
+ * Computes a minimal single-range patch from `prev` to `next` using a
+ * common-prefix / common-suffix scan with UTF-16 surrogate-pair boundary guards
+ * matching `apps/server/src/collab.ts`'s `applyMinimalYTextDiff`.
+ */
+export function computeSurrogateSafeDiff(
+  prev: string,
+  next: string
+): TextRangePatch | null {
+  if (prev === next) return null
+
+  const prevLen = prev.length
+  const nextLen = next.length
+  const minLen = Math.min(prevLen, nextLen)
+
+  let prefix = 0
+  while (
+    prefix < minLen &&
+    prev.charCodeAt(prefix) === next.charCodeAt(prefix)
+  ) {
+    prefix++
+  }
+  if (
+    prefix > 0 &&
+    prev.charCodeAt(prefix - 1) >= 0xd800 &&
+    prev.charCodeAt(prefix - 1) <= 0xdbff
+  ) {
+    prefix--
+  }
+
+  let suffix = 0
+  const maxSuffix = minLen - prefix
+  while (
+    suffix < maxSuffix &&
+    prev.charCodeAt(prevLen - 1 - suffix) ===
+      next.charCodeAt(nextLen - 1 - suffix)
+  ) {
+    suffix++
+  }
+  if (
+    suffix > 0 &&
+    prev.charCodeAt(prevLen - suffix) >= 0xdc00 &&
+    prev.charCodeAt(prevLen - suffix) <= 0xdfff
+  ) {
+    suffix--
+  }
+
+  const remove = prevLen - prefix - suffix
+  const insert = next.slice(prefix, nextLen - suffix)
+  if (remove === 0 && insert.length === 0) return null
+
+  return { index: prefix, remove, insert }
+}
+
+export interface PatchBlockResult {
+  markdown: string
+  doc: ComicScriptDocument
+  patch: TextRangePatch
+}
+
+/**
+ * Applies a targeted single-block update directly into `markdown` and shifts
+ * downstream block/page spans in O(blocks) arithmetic without re-serializing
+ * the full document or re-parsing YAML frontmatter. Returns `null` whenever
+ * span verification fails or structural lines are introduced so callers can
+ * safely fall back to full `serializeComicScript` + `parseComicScript`.
+ */
+export function patchComicScriptBlock(
+  markdown: string,
+  doc: ComicScriptDocument,
+  pageIndex: number,
+  blockIndex: number,
+  updater: (block: ScriptBlock) => ScriptBlock
+): PatchBlockResult | null {
+  if (pageIndex < 0 || pageIndex >= doc.pages.length) return null
+  const page = doc.pages[pageIndex]
+  if (blockIndex < 0 || blockIndex >= page.blocks.length) return null
+
+  const targetBlock = page.blocks[blockIndex]
+  const span = targetBlock.span
+  if (
+    !span ||
+    span.start < 0 ||
+    span.end < span.start ||
+    span.end > markdown.length
+  ) {
+    return null
+  }
+  if (span.start > 0 && markdown.charCodeAt(span.start - 1) !== 10) return null
+  if (span.end < markdown.length && markdown.charCodeAt(span.end) !== 10) {
+    return null
+  }
+
+  const currentSerialized = serializeBlock(targetBlock)
+  if (markdown.slice(span.start, span.end) !== currentSerialized) {
+    return null
+  }
+
+  const rawNextBlock = updater(targetBlock)
+  if (!VALID_BLOCK_ID_RE.test(rawNextBlock.id)) return null
+  if (rawNextBlock.src.includes("\r") || rawNextBlock.tl.includes("\r")) {
+    return null
+  }
+  if (hasStructuralHeadingOrFence(rawNextBlock.tl)) return null
+
+  const normalizedTl =
+    rawNextBlock.tl.trim() === ""
+      ? ""
+      : trimBlankEdges(rawNextBlock.tl.split("\n")).join("\n")
+  if (rawNextBlock.tl.trim() !== "" && normalizedTl !== rawNextBlock.tl) {
+    return null
+  }
+
+  const nextBlockCandidate: ScriptBlock = {
+    ...rawNextBlock,
+    tl: normalizedTl,
+  }
+  const serializedNextBlock = serializeBlock(nextBlockCandidate)
+  const start = span.start
+  const end = span.end
+  const remove = end - start
+  const delta = serializedNextBlock.length - remove
+
+  const oldLines = currentSerialized.split("\n")
+  const newLines = serializedNextBlock.split("\n")
+  const lineDelta = newLines.length - oldLines.length
+
+  let nextBodyLines = doc.bodyLines
+  if (doc.bodyLines !== undefined) {
+    const bodyStartLine = doc.bodyStartLine ?? 1
+    const bodyLineStart = targetBlock.line - bodyStartLine
+    if (
+      bodyLineStart < 0 ||
+      bodyLineStart + oldLines.length > doc.bodyLines.length ||
+      doc.bodyLines[bodyLineStart] !== oldLines[0]
+    ) {
+      return null
+    }
+    if (lineDelta === 0) {
+      nextBodyLines = doc.bodyLines.slice()
+      for (let k = 0; k < newLines.length; k++) {
+        nextBodyLines[bodyLineStart + k] = newLines[k]
+      }
+    } else {
+      nextBodyLines = doc.bodyLines
+        .slice(0, bodyLineStart)
+        .concat(newLines, doc.bodyLines.slice(bodyLineStart + oldLines.length))
+    }
+  }
+
+  const nextBlock: ScriptBlock = {
+    ...nextBlockCandidate,
+    line: targetBlock.line,
+    span: { start, end: start + serializedNextBlock.length },
+  }
+
+  const nextBlocks = new Array<ScriptBlock>(page.blocks.length)
+  for (let j = 0; j < page.blocks.length; j++) {
+    if (j < blockIndex) nextBlocks[j] = page.blocks[j]
+    else if (j === blockIndex) nextBlocks[j] = nextBlock
+    else nextBlocks[j] = shiftBlock(page.blocks[j], delta, lineDelta)
+  }
+
+  const nextPage: ScriptPage = {
+    ...page,
+    span: page.span
+      ? delta === 0
+        ? page.span
+        : { start: page.span.start, end: page.span.end + delta }
+      : undefined,
+    blocks: nextBlocks,
+  }
+
+  const nextPages = new Array<ScriptPage>(doc.pages.length)
+  for (let p = 0; p < doc.pages.length; p++) {
+    if (p < pageIndex) nextPages[p] = doc.pages[p]
+    else if (p === pageIndex) nextPages[p] = nextPage
+    else nextPages[p] = shiftPage(doc.pages[p], delta, lineDelta)
+  }
+
+  let nextOrphanBlocks = doc.orphanBlocks
+  if ((delta !== 0 || lineDelta !== 0) && doc.orphanBlocks.length > 0) {
+    let orphanChanged = false
+    const shifted = doc.orphanBlocks.map((block) => {
+      if (block.span && block.span.start >= end) {
+        orphanChanged = true
+        return shiftBlock(block, delta, lineDelta)
+      }
+      return block
+    })
+    if (orphanChanged) nextOrphanBlocks = shifted
+  }
+
+  const innerDiff = computeSurrogateSafeDiff(
+    currentSerialized,
+    serializedNextBlock
+  )
+  const patch: TextRangePatch = innerDiff
+    ? {
+        index: start + innerDiff.index,
+        remove: innerDiff.remove,
+        insert: innerDiff.insert,
+      }
+    : {
+        index: start,
+        remove: 0,
+        insert: "",
+      }
+
+  const nextMarkdown =
+    markdown.slice(0, start) + serializedNextBlock + markdown.slice(end)
+  const nextDoc: ComicScriptDocument = {
+    ...doc,
+    pages: nextPages,
+    orphanBlocks: nextOrphanBlocks,
+    bodyLines: nextBodyLines,
+  }
+
+  return {
+    markdown: nextMarkdown,
+    doc: nextDoc,
+    patch,
+  }
+}
+
+/**
+ * Incrementally re-parses `nextMarkdown` when `deltaRange` falls strictly
+ * inside a single `ScriptBlock`'s body (not touching frontmatter, page or block
+ * headings, and introducing no structural delimiters). Falls back cleanly to
+ * full `parseComicScript(nextMarkdown)` whenever structural boundaries are
+ * touched or verification fails.
+ */
+export function reparseComicScriptIncremental(
+  prevMarkdown: string,
+  prevDoc: ComicScriptDocument,
+  nextMarkdown: string,
+  deltaRange?: TextDeltaRange
+): ComicScriptDocument {
+  if (prevMarkdown === nextMarkdown) return prevDoc
+
+  let range = deltaRange
+  if (!range) {
+    const diff = computeSurrogateSafeDiff(prevMarkdown, nextMarkdown)
+    if (!diff) return prevDoc
+    range = {
+      start: diff.index,
+      oldEnd: diff.index + diff.remove,
+      newEnd: diff.index + diff.insert.length,
+    }
+  }
+
+  const { start, oldEnd, newEnd } = range
+  const delta = newEnd - oldEnd
+  if (
+    start < 0 ||
+    oldEnd < start ||
+    newEnd < start ||
+    oldEnd > prevMarkdown.length ||
+    newEnd > nextMarkdown.length ||
+    nextMarkdown.length - prevMarkdown.length !== delta ||
+    prevMarkdown.charCodeAt(0) === 0xfeff ||
+    nextMarkdown.charCodeAt(0) === 0xfeff
+  ) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  if (prevDoc.frontmatterSpan && start <= prevDoc.frontmatterSpan.end) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  const removed = prevMarkdown.slice(start, oldEnd)
+  const inserted = nextMarkdown.slice(start, newEnd)
+  if (
+    removed.includes("\r") ||
+    inserted.includes("\r") ||
+    removed.includes("\n## ") ||
+    removed.includes("\n### ") ||
+    removed.includes("---") ||
+    inserted.includes("\n## ") ||
+    inserted.includes("\n### ") ||
+    inserted.includes("---")
+  ) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  let pageIndex = findPageIndexForSpan(prevDoc.pages, start, oldEnd)
+  let blockIndex = -1
+  let isOrphan = false
+
+  if (pageIndex !== -1) {
+    blockIndex = findBlockIndexForSpan(
+      prevDoc.pages[pageIndex].blocks,
+      start,
+      oldEnd
+    )
+  } else {
+    blockIndex = findBlockIndexForSpan(prevDoc.orphanBlocks, start, oldEnd)
+    if (blockIndex !== -1) {
+      isOrphan = true
+    }
+  }
+
+  if (blockIndex === -1) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  const targetBlock = isOrphan
+    ? prevDoc.orphanBlocks[blockIndex]
+    : prevDoc.pages[pageIndex].blocks[blockIndex]
+  const span = targetBlock.span
+  if (
+    !span ||
+    span.start < 0 ||
+    span.end < span.start ||
+    span.end > prevMarkdown.length
+  ) {
+    return parseComicScript(nextMarkdown)
+  }
+  if (span.start > 0 && prevMarkdown.charCodeAt(span.start - 1) !== 10) {
+    return parseComicScript(nextMarkdown)
+  }
+  if (span.end < prevMarkdown.length && prevMarkdown.charCodeAt(span.end) !== 10) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  const headingLineEnd = prevMarkdown.indexOf("\n", span.start)
+  if (headingLineEnd === -1 || headingLineEnd > span.end) {
+    return parseComicScript(nextMarkdown)
+  }
+  // Never incrementally re-parse edits touching the `### ...` heading line.
+  if (start <= headingLineEnd) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  const prevBlockSlice = prevMarkdown.slice(span.start, span.end)
+  if (prevBlockSlice.includes("\r")) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  const nextBlockRawEnd = span.end + delta
+  if (
+    nextBlockRawEnd < headingLineEnd + 1 ||
+    nextBlockRawEnd > nextMarkdown.length
+  ) {
+    return parseComicScript(nextMarkdown)
+  }
+  if (
+    nextBlockRawEnd < nextMarkdown.length &&
+    nextMarkdown.charCodeAt(nextBlockRawEnd) !== 10
+  ) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  const prevHeading = prevMarkdown.slice(span.start, headingLineEnd)
+  const nextBlockRawSlice = nextMarkdown.slice(span.start, nextBlockRawEnd)
+  const nextBlockLines = nextBlockRawSlice.split("\n")
+  if (nextBlockLines[0] !== prevHeading) {
+    return parseComicScript(nextMarkdown)
+  }
+
+  for (let k = 1; k < nextBlockLines.length; k++) {
+    const line = nextBlockLines[k]
+    if (
+      ANY_H1_RE.test(line) ||
+      ANY_H2_RE.test(line) ||
+      ANY_H3_RE.test(line) ||
+      line.trimEnd() === "---"
+    ) {
+      return parseComicScript(nextMarkdown)
+    }
+  }
+
+  const oldBlockLinesCount = prevBlockSlice.split("\n").length
+  const lineDelta = nextBlockLines.length - oldBlockLinesCount
+
+  let nextBodyLines = prevDoc.bodyLines
+  if (prevDoc.bodyLines !== undefined) {
+    const bodyStartLine = prevDoc.bodyStartLine ?? 1
+    const bodyLineStart = targetBlock.line - bodyStartLine
+    if (
+      bodyLineStart < 0 ||
+      bodyLineStart + oldBlockLinesCount > prevDoc.bodyLines.length ||
+      prevDoc.bodyLines[bodyLineStart] !== prevHeading
+    ) {
+      return parseComicScript(nextMarkdown)
+    }
+    if (lineDelta === 0) {
+      nextBodyLines = prevDoc.bodyLines.slice()
+      for (let k = 0; k < nextBlockLines.length; k++) {
+        nextBodyLines[bodyLineStart + k] = nextBlockLines[k]
+      }
+    } else {
+      nextBodyLines = prevDoc.bodyLines
+        .slice(0, bodyLineStart)
+        .concat(
+          nextBlockLines,
+          prevDoc.bodyLines.slice(bodyLineStart + oldBlockLinesCount)
+        )
+    }
+  }
+
+  const { src, tl } = parseBlockLines(nextBlockLines.slice(1))
+  let lastNonBlankIdx = 0
+  for (let k = nextBlockLines.length - 1; k >= 1; k--) {
+    if (nextBlockLines[k].trim() !== "") {
+      lastNonBlankIdx = k
+      break
+    }
+  }
+  let actualBlockSpanEnd = span.start
+  for (let k = 0; k <= lastNonBlankIdx; k++) {
+    actualBlockSpanEnd += nextBlockLines[k].length
+    if (k < lastNonBlankIdx) actualBlockSpanEnd += 1
+  }
+
+  const nextBlock: ScriptBlock = {
+    ...targetBlock,
+    src,
+    tl,
+    span: { start: span.start, end: actualBlockSpanEnd },
+  }
+
+  if (isOrphan) {
+    const nextOrphanBlocks = new Array<ScriptBlock>(prevDoc.orphanBlocks.length)
+    for (let j = 0; j < prevDoc.orphanBlocks.length; j++) {
+      if (j < blockIndex) nextOrphanBlocks[j] = prevDoc.orphanBlocks[j]
+      else if (j === blockIndex) nextOrphanBlocks[j] = nextBlock
+      else nextOrphanBlocks[j] = shiftBlock(prevDoc.orphanBlocks[j], delta, lineDelta)
+    }
+    let nextPages = prevDoc.pages
+    if ((delta !== 0 || lineDelta !== 0) && prevDoc.pages.length > 0) {
+      let pageChanged = false
+      const shifted = prevDoc.pages.map((page) => {
+        if (page.span && page.span.start >= span.end) {
+          pageChanged = true
+          return shiftPage(page, delta, lineDelta)
+        }
+        return page
+      })
+      if (pageChanged) nextPages = shifted
+    }
+    return {
+      ...prevDoc,
+      pages: nextPages,
+      orphanBlocks: nextOrphanBlocks,
+      bodyLines: nextBodyLines,
+    }
+  }
+
+  const page = prevDoc.pages[pageIndex]
+  const nextBlocks = new Array<ScriptBlock>(page.blocks.length)
+  for (let j = 0; j < page.blocks.length; j++) {
+    if (j < blockIndex) nextBlocks[j] = page.blocks[j]
+    else if (j === blockIndex) nextBlocks[j] = nextBlock
+    else nextBlocks[j] = shiftBlock(page.blocks[j], delta, lineDelta)
+  }
+
+  const nextPageSpanEnd =
+    blockIndex === page.blocks.length - 1
+      ? actualBlockSpanEnd
+      : page.span
+        ? page.span.end + delta
+        : actualBlockSpanEnd
+  const nextPage: ScriptPage = {
+    ...page,
+    span: page.span
+      ? { start: page.span.start, end: nextPageSpanEnd }
+      : undefined,
+    blocks: nextBlocks,
+  }
+
+  const nextPages = new Array<ScriptPage>(prevDoc.pages.length)
+  for (let p = 0; p < prevDoc.pages.length; p++) {
+    if (p < pageIndex) nextPages[p] = prevDoc.pages[p]
+    else if (p === pageIndex) nextPages[p] = nextPage
+    else nextPages[p] = shiftPage(prevDoc.pages[p], delta, lineDelta)
+  }
+
+  let nextOrphanBlocks = prevDoc.orphanBlocks
+  if ((delta !== 0 || lineDelta !== 0) && prevDoc.orphanBlocks.length > 0) {
+    let orphanChanged = false
+    const shifted = prevDoc.orphanBlocks.map((block) => {
+      if (block.span && block.span.start >= span.end) {
+        orphanChanged = true
+        return shiftBlock(block, delta, lineDelta)
+      }
+      return block
+    })
+    if (orphanChanged) nextOrphanBlocks = shifted
+  }
+
+  return {
+    ...prevDoc,
+    pages: nextPages,
+    orphanBlocks: nextOrphanBlocks,
+    bodyLines: nextBodyLines,
+  }
 }
 
 export function validateComicScript(

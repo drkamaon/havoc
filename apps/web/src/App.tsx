@@ -3,9 +3,13 @@ import {
   extractComicScriptOutline,
   isComicScript,
   parseComicScript,
+  patchComicScriptBlock,
+  reparseComicScriptIncremental,
   serializeComicScript,
   validateComicScript,
+  type ComicScriptDocument,
   type ScriptBlock,
+  type TextDeltaRange,
 } from "@havoc/shared"
 import {
   AlertDialog,
@@ -59,6 +63,7 @@ import { SettingsDialog } from "./components/SettingsDialog"
 import { TitleBar } from "./components/TitleBar"
 import type {
   EditorMode,
+  MarkdownChangeMeta,
   NotificationEntry,
   OutlineSymbol,
   PanelId,
@@ -190,6 +195,9 @@ function HavocWorkbench({
   const [openDocPaths, setOpenDocPaths] = React.useState<string[]>([])
   const [activeDocPath, setActiveDocPath] = React.useState<string | null>(null)
   const [markdown, setMarkdown] = React.useState("")
+  const [parsedDoc, setParsedDoc] = React.useState<ComicScriptDocument>(() =>
+    parseComicScript("")
+  )
   const [mode, setMode] = React.useState<EditorMode>("split")
   const [dirtyPaths, setDirtyPaths] = React.useState<Set<string>>(() => new Set())
   const [revisions, setRevisions] = React.useState<RevisionSummary[]>([])
@@ -233,6 +241,8 @@ function HavocWorkbench({
   activePathRef.current = activeDocPath
   const latestMarkdownRef = React.useRef(markdown)
   latestMarkdownRef.current = markdown
+  const parsedDocRef = React.useRef(parsedDoc)
+  parsedDocRef.current = parsedDoc
   const userNameRef = React.useRef(userName)
   userNameRef.current = userName
   const openDocPathsRef = React.useRef(openDocPaths)
@@ -325,6 +335,16 @@ function HavocWorkbench({
     [api]
   )
 
+  const syncDocumentState = React.useCallback(
+    (nextMarkdown: string, nextDoc: ComicScriptDocument) => {
+      latestMarkdownRef.current = nextMarkdown
+      parsedDocRef.current = nextDoc
+      setMarkdown(nextMarkdown)
+      setParsedDoc(nextDoc)
+    },
+    []
+  )
+
   const applyLoadedDocument = React.useCallback(
     (
       targetPath: string,
@@ -336,20 +356,21 @@ function HavocWorkbench({
         setHistoryBack((prev) => [...prev.slice(-24), prevPath])
         setHistoryForward([])
       }
+      const nextDoc = parseComicScript(content)
       setActiveDocPath(targetPath)
       setOpenDocPaths((prev) =>
         prev.includes(targetPath) ? prev : [...prev, targetPath]
       )
-      setMarkdown(content)
+      syncDocumentState(content, nextDoc)
       setActiveBlockId(null)
       setCursorLine(1)
       setCursorCol(1)
       setSplitPageIndex(0)
       setMode(
-        opts?.modeOverride ?? (isComicScript(content) ? "split" : "rich")
+        opts?.modeOverride ?? (isComicScript(nextDoc) ? "split" : "rich")
       )
     },
-    []
+    [syncDocumentState]
   )
 
   const openDocument = React.useCallback(
@@ -370,7 +391,7 @@ function HavocWorkbench({
         if (doc && !dirtyPathsRef.current.has(doc.path)) {
           openTabCacheRef.current.set(doc.path, doc.content)
           if (doc.content !== latestMarkdownRef.current) {
-            setMarkdown(doc.content)
+            syncDocumentState(doc.content, parseComicScript(doc.content))
           }
         }
         return
@@ -392,7 +413,7 @@ function HavocWorkbench({
         )
       }
     },
-    [api, applyLoadedDocument, notify]
+    [api, applyLoadedDocument, notify, syncDocumentState]
   )
 
   const refreshTree = React.useCallback(async () => {
@@ -409,13 +430,24 @@ function HavocWorkbench({
     enabled: collabEnabled,
     docPath: activeDocPath,
     userName,
-    onRemoteMarkdown: React.useCallback((nextMd: string, docPath: string) => {
-      if (openTabCacheRef.current.has(docPath)) {
-        openTabCacheRef.current.set(docPath, nextMd)
-      }
-      if (docPath !== activePathRef.current) return
-      setMarkdown(nextMd)
-    }, []),
+    onRemoteMarkdown: React.useCallback(
+      (nextMd: string, docPath: string, deltaRange?: TextDeltaRange) => {
+        if (openTabCacheRef.current.has(docPath)) {
+          openTabCacheRef.current.set(docPath, nextMd)
+        }
+        if (docPath !== activePathRef.current) return
+        const nextDoc = deltaRange
+          ? reparseComicScriptIncremental(
+              latestMarkdownRef.current,
+              parsedDocRef.current,
+              nextMd,
+              deltaRange
+            )
+          : parseComicScript(nextMd)
+        syncDocumentState(nextMd, nextDoc)
+      },
+      [syncDocumentState]
+    ),
   })
   const collabRef = React.useRef(collab)
   collabRef.current = collab
@@ -459,8 +491,22 @@ function HavocWorkbench({
   )
 
   const handleMarkdownChange = React.useCallback(
-    (nextMarkdown: string) => {
-      setMarkdown(nextMarkdown)
+    (nextMarkdown: string, meta?: MarkdownChangeMeta) => {
+      const nextDoc =
+        meta?.parsedDoc ??
+        (meta?.patch
+          ? reparseComicScriptIncremental(
+              latestMarkdownRef.current,
+              parsedDocRef.current,
+              nextMarkdown,
+              {
+                start: meta.patch.index,
+                oldEnd: meta.patch.index + meta.patch.remove,
+                newEnd: meta.patch.index + meta.patch.insert.length,
+              }
+            )
+          : parseComicScript(nextMarkdown))
+      syncDocumentState(nextMarkdown, nextDoc)
       const currentPath = activePathRef.current
       if (!currentPath) return
       openTabCacheRef.current.set(currentPath, nextMarkdown)
@@ -470,12 +516,23 @@ function HavocWorkbench({
         next.add(currentPath)
         return next
       })
-      collabRef.current.setRemoteMarkdown(nextMarkdown, "local-ui")
+      if (meta?.patch) {
+        collabRef.current.applyTextPatch(meta.patch, "local-ui", nextMarkdown)
+      } else {
+        collabRef.current.setRemoteMarkdown(nextMarkdown, "local-ui")
+      }
       if (!collabEnabled || collabRef.current.status !== "synced") {
         schedulePersist(currentPath, nextMarkdown)
       }
     },
-    [collabEnabled, schedulePersist]
+    [collabEnabled, schedulePersist, syncDocumentState]
+  )
+
+  const handlePlainMarkdownChange = React.useCallback(
+    (nextMarkdown: string) => {
+      handleMarkdownChange(nextMarkdown)
+    },
+    [handleMarkdownChange]
   )
 
   const handleCreateDoc = React.useCallback(
@@ -521,14 +578,14 @@ function HavocWorkbench({
         } else {
           openRequestIdRef.current++
           setActiveDocPath(null)
-          setMarkdown("")
+          syncDocumentState("", parseComicScript(""))
           setRevisions([])
           // Keep keyboard focus deterministic instead of dropping to <body>.
           document.getElementById("main-editor")?.focus()
         }
       }
     },
-    [openDocument]
+    [openDocument, syncDocumentState]
   )
 
   const handleSelectDocWithLine = React.useCallback(
@@ -554,14 +611,14 @@ function HavocWorkbench({
         } else {
           openRequestIdRef.current++
           setActiveDocPath(null)
-          setMarkdown("")
+          syncDocumentState("", parseComicScript(""))
           setRevisions([])
           document.getElementById("main-editor")?.focus()
         }
       }
       notify("Deleted document", docPath)
     },
-    [api, notify, openDocument]
+    [api, notify, openDocument, syncDocumentState]
   )
 
   const handleCommitSnapshot = React.useCallback(
@@ -596,12 +653,12 @@ function HavocWorkbench({
         userNameRef.current
       )
       openTabCacheRef.current.set(currentPath, restored.content)
-      setMarkdown(restored.content)
+      syncDocumentState(restored.content, parseComicScript(restored.content))
       collabRef.current.setRemoteMarkdown(restored.content, "server-sync")
       await loadRevisions(currentPath)
       notify("Restored revision", `#${revisionId}`)
     },
-    [api, loadRevisions, notify]
+    [api, loadRevisions, notify, syncDocumentState]
   )
 
   const handleGoBack = React.useCallback(() => {
@@ -670,18 +727,13 @@ function HavocWorkbench({
   activeProfileRef.current = activeProfile
 
   const deferredMarkdown = React.useDeferredValue(markdown)
-  const parsedDoc = React.useMemo(
-    () => parseComicScript(deferredMarkdown),
-    [deferredMarkdown]
-  )
-  const parsedDocRef = React.useRef(parsedDoc)
-  parsedDocRef.current = parsedDoc
+  const deferredParsedDoc = React.useDeferredValue(parsedDoc)
 
   const scriptStatus = String(parsedDoc.frontmatter.status ?? "draft")
 
   const handleSetStatus = React.useCallback(
     (status: string) => {
-      const doc = parseComicScript(latestMarkdownRef.current)
+      const doc = parsedDocRef.current
       handleMarkdownChange(
         serializeComicScript({
           ...doc,
@@ -694,10 +746,10 @@ function HavocWorkbench({
 
   const issues = React.useMemo(
     () =>
-      activeDocPath && isComicScript(parsedDoc)
-        ? validateComicScript(parsedDoc, activeDocPath)
+      activeDocPath && isComicScript(deferredParsedDoc)
+        ? validateComicScript(deferredParsedDoc, activeDocPath)
         : [],
-    [activeDocPath, parsedDoc]
+    [activeDocPath, deferredParsedDoc]
   )
 
   const outlineActive =
@@ -705,8 +757,10 @@ function HavocWorkbench({
     panelLayout.right.activeId === "outline"
   const outline = React.useMemo(
     () =>
-      activeDocPath && outlineActive ? extractComicScriptOutline(parsedDoc) : [],
-    [activeDocPath, outlineActive, parsedDoc]
+      activeDocPath && outlineActive
+        ? extractComicScriptOutline(deferredParsedDoc)
+        : [],
+    [activeDocPath, deferredParsedDoc, outlineActive]
   )
 
   const activeBlock = React.useMemo<ScriptBlock | null>(() => {
@@ -726,7 +780,24 @@ function HavocWorkbench({
         notify("Select a script block first", "Focus any block in Split mode")
         return
       }
-      const doc = parseComicScript(latestMarkdownRef.current)
+      const doc = parsedDocRef.current
+      const currentMd = latestMarkdownRef.current
+      for (let p = 0; p < doc.pages.length; p++) {
+        const bIdx = doc.pages[p].blocks.findIndex(
+          (block) => block.id === currentBlockId
+        )
+        if (bIdx !== -1) {
+          const patched = patchComicScriptBlock(currentMd, doc, p, bIdx, updater)
+          if (patched) {
+            handleMarkdownChange(patched.markdown, {
+              parsedDoc: patched.doc,
+              patch: patched.patch,
+            })
+            return
+          }
+          break
+        }
+      }
       let changed = false
       const mapBlocks = (blocks: ScriptBlock[]) =>
         blocks.map((block) => {
@@ -935,13 +1006,14 @@ function HavocWorkbench({
           }
           break
         case "add-block":
-          if (currentPath && isComicScript(currentMarkdown)) {
-            const doc = parseComicScript(currentMarkdown)
+          if (currentPath && isComicScript(parsedDocRef.current)) {
+            const doc = parsedDocRef.current
             const pageIdx = Math.min(
               splitPageIndexRef.current,
               Math.max(0, doc.pages.length - 1)
             )
-            let page = doc.pages[pageIdx]
+            const pages = doc.pages.map((p) => ({ ...p, blocks: [...p.blocks] }))
+            let page = pages[pageIdx]
             if (!page) {
               page = {
                 heading: "Page 01",
@@ -949,7 +1021,7 @@ function HavocWorkbench({
                 blocks: [],
                 line: 1,
               }
-              doc.pages.push(page)
+              pages.push(page)
             }
             const pNum = String(page.pageNumber ?? pageIdx + 1).padStart(2, "0")
             let seq = page.blocks.length + 1
@@ -964,25 +1036,28 @@ function HavocWorkbench({
               tl: "",
               line: 1,
             })
-            handleMarkdownChange(serializeComicScript(doc))
+            handleMarkdownChange(serializeComicScript({ ...doc, pages }))
             setActiveBlockId(newId)
-            setSplitPageIndex(doc.pages.indexOf(page))
+            setSplitPageIndex(pages.indexOf(page))
           }
           break
         case "add-page":
           if (currentPath) {
-            const doc = parseComicScript(currentMarkdown)
+            const doc = parsedDocRef.current
             const nextNum =
               doc.pages.reduce((max, p) => Math.max(max, p.pageNumber ?? 0), 0) + 1
             const pLabel = String(nextNum).padStart(2, "0")
-            doc.pages.push({
-              heading: `Page ${pLabel}`,
-              pageNumber: nextNum,
-              blocks: [],
-              line: 1,
-            })
-            handleMarkdownChange(serializeComicScript(doc))
-            setSplitPageIndex(doc.pages.length - 1)
+            const pages = [
+              ...doc.pages,
+              {
+                heading: `Page ${pLabel}`,
+                pageNumber: nextNum,
+                blocks: [],
+                line: 1,
+              },
+            ]
+            handleMarkdownChange(serializeComicScript({ ...doc, pages }))
+            setSplitPageIndex(pages.length - 1)
           }
           break
         case "toggle-skip":
@@ -1130,9 +1205,9 @@ function HavocWorkbench({
     () => ({
       docPath: activeDocPath,
       markdown: deferredMarkdown,
-      parsedDoc,
+      parsedDoc: deferredParsedDoc,
       issues,
-      onChangeMarkdown: handleMarkdownChange,
+      onChangeMarkdown: handlePlainMarkdownChange,
       activeBlockId,
       activeProfile,
       profiles,
@@ -1148,13 +1223,13 @@ function HavocWorkbench({
       activeProfile,
       applyPrefixToActiveBlock,
       deferredMarkdown,
+      deferredParsedDoc,
       handleCreateDocumentFromImport,
       handleImportProfile,
-      handleMarkdownChange,
+      handlePlainMarkdownChange,
       handleSelectProfile,
       issues,
       notify,
-      parsedDoc,
       profiles,
     ]
   )
@@ -1487,6 +1562,7 @@ function HavocWorkbench({
                 dirtyPaths={dirtyPaths}
                 activeDocPath={activeDocPath}
                 markdown={markdown}
+                parsedDoc={parsedDoc}
                 mode={mode}
                 wordWrap={wordWrap}
                 activeProfile={isEnabled("typer-studio") ? activeProfile : null}
