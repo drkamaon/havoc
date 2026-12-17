@@ -160,11 +160,11 @@ export const EditorToolbar = React.memo(function EditorToolbar({
   return (
     <Toolbar
       aria-label="Editor Toolbar"
-      className="havoc-toolbar flex shrink-0 items-center gap-1"
+      className="havoc-toolbar flex shrink-0 flex-wrap items-center gap-1 gap-y-1"
     >
       <ToolbarGroup
         aria-label="File and Edit"
-        className="havoc-tb-wide flex items-center gap-1"
+        className="havoc-tb-wide flex min-w-0 flex-wrap items-center gap-1 gap-y-1"
       >
         <ToolbarButton aria-label="Open File" onClick={() => onAction("quick-open")}>
           <FolderOpenIcon className="size-3.5" aria-hidden="true" />
@@ -224,8 +224,6 @@ export const EditorToolbar = React.memo(function EditorToolbar({
         </ToolbarButton>
       </ToolbarGroup>
 
-      <ToolbarSeparator className="havoc-tb-wide" />
-
       <ToggleGroup
         aria-label="Editor Mode"
         value={[MODE_VALUE[mode]]}
@@ -243,12 +241,10 @@ export const EditorToolbar = React.memo(function EditorToolbar({
         <Toggle value="code">Code</Toggle>
       </ToggleGroup>
 
-      {hasDoc ? <ToolbarSeparator className="havoc-tb-wide" /> : null}
-
       {hasDoc && mode === "split" ? (
         <ToolbarGroup
           aria-label="Split Script Formatting"
-          className="havoc-tb-wide flex min-w-0 items-center gap-1"
+          className="havoc-tb-wide flex min-w-0 flex-wrap items-center gap-1 gap-y-1"
         >
           <ToolbarButton
             aria-label="Add Block"
@@ -322,7 +318,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
       {hasDoc && mode === "rich" ? (
         <ToolbarGroup
           aria-label="Rich Text Formatting"
-          className="havoc-tb-wide flex min-w-0 items-center gap-1"
+          className="havoc-tb-wide flex min-w-0 flex-wrap items-center gap-1 gap-y-1"
         >
           <Select
             items={RICH_BLOCK_ITEMS}
@@ -404,7 +400,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
       {hasDoc && mode === "markdown" ? (
         <ToolbarGroup
           aria-label="Markdown Formatting"
-          className="havoc-tb-wide flex min-w-0 items-center gap-1"
+          className="havoc-tb-wide flex min-w-0 flex-wrap items-center gap-1 gap-y-1"
         >
           <Toggle
             aria-label="Word Wrap"
@@ -440,7 +436,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
       {mode === "split" && hasDoc ? (
         <ToolbarGroup
           aria-label="Page Navigation"
-          className="havoc-tb-wide ms-auto flex shrink-0 items-center gap-1"
+          className="havoc-tb-wide ms-auto flex min-w-0 flex-wrap items-center gap-1 gap-y-1"
         >
           <ToolbarButton
             aria-label="Previous Page"
@@ -518,7 +514,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
         <ToolbarButton
           aria-label="Toggle Vault Drawer"
           aria-expanded={vaultOpen}
-          data-panel-toggle=""
+          data-panel-toggle="explorer"
           onClick={() => onAction("panel:explorer")}
         >
           <FilesIcon className="size-3.5" aria-hidden="true" />
@@ -526,7 +522,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
         <ToolbarButton
           aria-label="Toggle Proof Drawer"
           aria-expanded={proofOpen}
-          data-panel-toggle=""
+          data-panel-toggle="validator"
           onClick={() => onAction("panel:validator")}
         >
           <ShieldCheckIcon className="size-3.5" aria-hidden="true" />

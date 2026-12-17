@@ -298,20 +298,15 @@ body,
 }
 
 .havoc-toolbar {
-  min-height: 2.125rem;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: auto;
-  scrollbar-color: auto;
+  height: auto;
+  min-height: 2.375rem;
+  flex-wrap: wrap;
+  overflow-x: visible;
   background: var(--havoc-toolbar-bg);
 }
 
-.havoc-toolbar::-webkit-scrollbar {
-  height: 4px;
-}
-
 .havoc-rail {
-  width: 42px;
+  width: 2.625rem;
   background: var(--havoc-rail-bg);
 }
 
@@ -345,16 +340,17 @@ body,
 .havoc-toolbar[data-slot="toolbar"],
 .havoc-toolbar [data-slot="toolbar"] {
   gap: 4px;
+  row-gap: 0.25rem;
   border: 0;
   border-bottom: 1px solid var(--havoc-hairline);
   border-radius: 0;
   background: var(--havoc-toolbar-bg);
-  padding: 0 8px;
+  padding: 0.25rem 0.5rem;
 }
 
 .havoc-toolbar > [data-slot="toolbar-group"] {
-  flex-shrink: 0;
-  min-width: max-content;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .havoc-toolbar :is([data-slot="toolbar-button"], [data-slot="toggle"], [data-slot="menu-trigger"], [data-slot="select-trigger"]) {
@@ -418,8 +414,8 @@ body,
 .havoc-rail-btn {
   position: relative;
   display: inline-flex;
-  height: 34px;
-  width: 34px;
+  height: 2.125rem;
+  width: 2.125rem;
   min-width: 0;
   align-items: center;
   justify-content: center;
@@ -431,13 +427,13 @@ body,
 }
 
 .havoc-rail-btn > svg {
-  width: 18px;
-  height: 18px;
+  width: 1.125rem;
+  height: 1.125rem;
 }
 
 .havoc-rail-btn > [data-slot="avatar"] {
-  width: 24px;
-  height: 24px;
+  width: 1.5rem;
+  height: 1.5rem;
 }
 
 .havoc-rail-btn:hover {
@@ -456,33 +452,35 @@ body,
 .havoc-rail[data-side="right"] .havoc-rail-btn:is([data-pressed], [aria-pressed="true"])::before {
   content: "";
   position: absolute;
-  top: 5px;
-  bottom: 5px;
+  top: 0.3125rem;
+  bottom: 0.3125rem;
   width: 2px;
   border-radius: 2px;
   background: var(--ui-primary);
 }
 
 .havoc-rail[data-side="left"] .havoc-rail-btn:is([data-pressed], [aria-pressed="true"])::before {
-  left: -4px;
+  left: -0.25rem;
 }
 
 .havoc-rail[data-side="right"] .havoc-rail-btn:is([data-pressed], [aria-pressed="true"])::before {
-  right: -4px;
+  right: -0.25rem;
 }
 
 .havoc-rail-badge {
   position: absolute;
-  inset-block-end: 3px;
-  inset-inline-end: 3px;
+  inset-block-end: 0.125rem;
+  inset-inline-end: 0.125rem;
   display: flex;
   min-height: 0.875rem;
   min-width: 0.875rem;
+  max-width: calc(100% - 0.25rem);
+  pointer-events: none;
   align-items: center;
   justify-content: center;
   border-radius: 999px;
   background: var(--ui-primary);
-  padding: 0 3px;
+  padding: 0 0.1875rem;
   font-family: var(--havoc-font-mono);
   font-size: 0.5625rem;
   line-height: 1;

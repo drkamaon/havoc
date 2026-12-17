@@ -95,6 +95,38 @@ function cursorPositionAt(text: string, pos: number): [number, number] {
   return [line, limit - lastNewline]
 }
 
+function measureTextareaLineHeight(
+  textarea: HTMLTextAreaElement | null,
+  fallbackPx: number
+): number {
+  if (!textarea || typeof window === "undefined") return fallbackPx
+  const computed = window.getComputedStyle(textarea)
+  const rawLineHeight = computed.lineHeight.trim()
+  if (!rawLineHeight || rawLineHeight === "normal") return fallbackPx
+  if (rawLineHeight.endsWith("px")) {
+    const px = Number.parseFloat(rawLineHeight)
+    return Number.isFinite(px) && px > 0 ? px : fallbackPx
+  }
+  const numeric = Number.parseFloat(rawLineHeight)
+  if (!Number.isFinite(numeric) || numeric <= 0) return fallbackPx
+  if (rawLineHeight.endsWith("rem")) {
+    const rootFontSize = Number.parseFloat(
+      window.getComputedStyle(document.documentElement).fontSize
+    )
+    const base = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16
+    const px = numeric * base
+    return Number.isFinite(px) && px > 0 ? px : fallbackPx
+  }
+  const fontSize = Number.parseFloat(computed.fontSize)
+  if (Number.isFinite(fontSize) && fontSize > 0) {
+    const px = rawLineHeight.endsWith("%")
+      ? (numeric / 100) * fontSize
+      : numeric * fontSize
+    if (Number.isFinite(px) && px > 0) return px
+  }
+  return fallbackPx
+}
+
 export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   docKey,
   markdown,
@@ -115,7 +147,8 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   onCursorChange?: (line: number, col: number) => void
 }) {
   const contentLang = normalizeBcp47Lang(tlLang) || normalizeBcp47Lang(srcLang)
-  const rowHeight = useScaledRowHeight(ROW_HEIGHT_REM, FALLBACK_ROW_HEIGHT)
+  const scaledRowHeight = useScaledRowHeight(ROW_HEIGHT_REM, FALLBACK_ROW_HEIGHT)
+  const [rowHeight, setRowHeight] = React.useState(scaledRowHeight)
   const rowHeightRef = React.useRef(rowHeight)
   rowHeightRef.current = rowHeight
   const [draft, setDraft] = React.useState(markdown)
@@ -211,6 +244,65 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
     }
   }, [flushDraft, cancelCursorRaf])
 
+  React.useLayoutEffect(() => {
+    const textarea =
+      containerRef.current?.querySelector<HTMLTextAreaElement>("textarea") ??
+      null
+    const syncRowHeight = () => {
+      const next = measureTextareaLineHeight(textarea, scaledRowHeight)
+      rowHeightRef.current = next
+      setRowHeight((prev) => (Math.abs(prev - next) < 0.01 ? prev : next))
+    }
+
+    syncRowHeight()
+
+    const observers: Array<{ disconnect: () => void }> = []
+    if (typeof MutationObserver !== "undefined") {
+      if (document.head) {
+        const headObserver = new MutationObserver(syncRowHeight)
+        headObserver.observe(document.head, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+        })
+        observers.push(headObserver)
+      }
+      const attrObserver = new MutationObserver(syncRowHeight)
+      attrObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["style", "class"],
+      })
+      if (textarea) {
+        attrObserver.observe(textarea, {
+          attributes: true,
+          attributeFilter: ["style", "class"],
+        })
+      }
+      observers.push(attrObserver)
+    }
+
+    if (textarea && typeof ResizeObserver !== "undefined") {
+      const resizeObserver = new ResizeObserver(syncRowHeight)
+      resizeObserver.observe(textarea)
+      observers.push(resizeObserver)
+    }
+
+    let cancelled = false
+    const fontsReady = document.fonts?.ready
+    if (fontsReady && typeof fontsReady.then === "function") {
+      void fontsReady.then(() => {
+        if (!cancelled) syncRowHeight()
+      })
+    }
+
+    return () => {
+      cancelled = true
+      for (const observer of observers) {
+        observer.disconnect()
+      }
+    }
+  }, [scaledRowHeight])
+
   React.useEffect(() => {
     if (
       !focusRequest ||
@@ -234,7 +326,12 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
         textarea.setSelectionRange(offset, offset)
       }
       prevSelectionRef.current = { start: offset, end: offset }
-      const nextScrollTop = Math.max(0, (targetLine - 3) * rowHeightRef.current)
+      const effectiveRowHeight = measureTextareaLineHeight(
+        textarea,
+        rowHeightRef.current
+      )
+      rowHeightRef.current = effectiveRowHeight
+      const nextScrollTop = Math.max(0, (targetLine - 3) * effectiveRowHeight)
       textarea.scrollTop = nextScrollTop
       if (gutterRef.current) {
         gutterRef.current.scrollTop = nextScrollTop
@@ -277,7 +374,12 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   const gutterLines: React.ReactNode[] = []
   for (let line = startLine + 1; line <= endLine; line++) {
     gutterLines.push(
-      <div key={line} data-gutter-line={line} className="h-6">
+      <div
+        key={line}
+        data-gutter-line={line}
+        className="flex items-center justify-end overflow-hidden"
+        style={{ height: rowHeight, lineHeight: `${rowHeight}px` }}
+      >
         {line}
       </div>
     )

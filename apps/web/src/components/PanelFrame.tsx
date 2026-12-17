@@ -24,6 +24,15 @@ const PORTALED_OVERLAY_SELECTOR =
 const ESCAPE_OVERLAY_SELECTOR =
   '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="menu-content"], [data-slot="popover-content"], [data-slot="select-content"]'
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ")
+
 function isOverlayVisible(el: Element): boolean {
   return (
     !el.hasAttribute("hidden") &&
@@ -35,22 +44,85 @@ function isOverlayVisible(el: Element): boolean {
   )
 }
 
-function restoreFocusAfterClose(panelId: PanelId) {
-  // Rail toggles carry the panel id; menubar/toolbar overflow toggles are
-  // bare `data-panel-toggle=""`, so fall back to any visible toggle.
-  const specific = document.querySelector<HTMLElement>(
-    `[data-panel-toggle="${panelId}"]`
+function isStyleOrAttrHidden(el: HTMLElement): boolean {
+  if (!el.isConnected) return true
+  let current: HTMLElement | null = el
+  while (current) {
+    if (
+      current.hasAttribute("hidden") ||
+      current.hasAttribute("inert") ||
+      current.getAttribute("aria-hidden") === "true"
+    ) {
+      return true
+    }
+    const style = window.getComputedStyle(current)
+    if (style.display === "none" || style.visibility === "hidden") {
+      return true
+    }
+    current = current.parentElement
+  }
+  return false
+}
+
+function isElementDisabled(el: HTMLElement): boolean {
+  if (el.getAttribute("aria-disabled") === "true") return true
+  if ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) {
+    return true
+  }
+  return false
+}
+
+function isFocusableCandidate(el: HTMLElement): boolean {
+  return !isStyleOrAttrHidden(el) && !isElementDisabled(el)
+}
+
+function hasLayoutBox(el: HTMLElement): boolean {
+  return el.getClientRects().length > 0
+}
+
+function hasRealLayoutEngine(): boolean {
+  return (
+    document.documentElement.getClientRects().length > 0 ||
+    (document.body?.getClientRects().length ?? 0) > 0
   )
-  const toggle =
-    specific && specific.getClientRects().length > 0
-      ? specific
-      : Array.from(
-          document.querySelectorAll<HTMLElement>("[data-panel-toggle]")
-        ).find((el) => el.getClientRects().length > 0) ?? specific
-  if (toggle) {
-    toggle.focus()
+}
+
+function findFirstFocusableInFrame(frame: HTMLElement): HTMLElement {
+  const candidates = Array.from(
+    frame.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+  ).filter(isFocusableCandidate)
+  if (hasRealLayoutEngine()) {
+    return candidates.find(hasLayoutBox) ?? frame
+  }
+  return candidates.find(hasLayoutBox) ?? candidates[0] ?? frame
+}
+
+function restoreFocusAfterClose(
+  panelId: PanelId,
+  opener?: HTMLElement | null
+) {
+  const realLayout = hasRealLayoutEngine()
+  const matchingToggles = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      `[data-panel-toggle="${panelId}"]`
+    )
+  ).filter(isFocusableCandidate)
+  const visibleToggle = matchingToggles.find(hasLayoutBox)
+
+  if (opener && isFocusableCandidate(opener)) {
+    if (hasLayoutBox(opener) || (!realLayout && !visibleToggle)) {
+      opener.focus()
+      return
+    }
+  }
+
+  const targetToggle =
+    visibleToggle ?? (!realLayout ? matchingToggles[0] : undefined)
+  if (targetToggle) {
+    targetToggle.focus()
     return
   }
+
   document.getElementById("main-editor")?.focus()
 }
 
@@ -87,6 +159,11 @@ export const PanelFrame = React.memo(function PanelFrame({
   const meta = PANEL_META[panelId]
   const frameRef = React.useRef<HTMLElement | null>(null)
   const restoringFocusRef = React.useRef(false)
+  const openerRef = React.useRef<HTMLElement | null>(null)
+  const prevFloatingStateRef = React.useRef<{
+    floating: boolean
+    panelId: PanelId
+  } | null>(null)
 
   // Latest-callback ref: listeners must not detach/reattach when the parent
   // hands us a fresh `onClose` on every render.
@@ -98,6 +175,40 @@ export const PanelFrame = React.memo(function PanelFrame({
   React.useLayoutEffect(() => {
     panelIdRef.current = panelId
   }, [panelId])
+
+  React.useLayoutEffect(() => {
+    const prev = prevFloatingStateRef.current
+    prevFloatingStateRef.current = { floating, panelId }
+
+    if (!floating) {
+      openerRef.current = null
+      return
+    }
+
+    const frame = frameRef.current
+    if (!frame) return
+
+    const isFreshFloatingMount = prev === null
+    const isFloatingPanelSwitch =
+      prev !== null && prev.floating && prev.panelId !== panelId
+    if (!isFreshFloatingMount && !isFloatingPanelSwitch) return
+
+    const active = document.activeElement
+    if (
+      active instanceof HTMLElement &&
+      active.isConnected &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      !frame.contains(active)
+    ) {
+      openerRef.current = active
+    }
+
+    if (!frame.contains(document.activeElement)) {
+      const target = findFirstFocusableInFrame(frame)
+      target.focus({ preventScroll: true })
+    }
+  }, [floating, panelId])
 
   React.useEffect(() => {
     if (!floating) return
@@ -134,7 +245,7 @@ export const PanelFrame = React.memo(function PanelFrame({
       if (hadFocus) {
         restoringFocusRef.current = true
         try {
-          restoreFocusAfterClose(panelIdRef.current)
+          restoreFocusAfterClose(panelIdRef.current, openerRef.current)
         } finally {
           restoringFocusRef.current = false
         }
@@ -159,7 +270,7 @@ export const PanelFrame = React.memo(function PanelFrame({
     if (hadFocus) {
       restoringFocusRef.current = true
       try {
-        restoreFocusAfterClose(panelId)
+        restoreFocusAfterClose(panelId, openerRef.current)
       } finally {
         restoringFocusRef.current = false
       }
@@ -169,6 +280,7 @@ export const PanelFrame = React.memo(function PanelFrame({
   return (
     <section
       ref={frameRef}
+      tabIndex={floating ? -1 : undefined}
       aria-label={`${meta.title} Panel`}
       data-panel-frame={panelId}
       data-mode={floating ? "floating" : "docked"}

@@ -209,5 +209,214 @@ test("PanelFrame Escape ignores closed/hidden select-content overlays and respec
   openSelect.remove()
 })
 
+test("1c4aa048: opening floating PanelFrame moves focus inside with preventScroll and Escape/Close restore opener", () => {
+  const opener = document.createElement("button")
+  opener.textContent = "Open Vault"
+  opener.setAttribute("data-panel-toggle", "explorer")
+  document.body.appendChild(opener)
+  opener.focus()
+
+  const focusSpy = vi.spyOn(HTMLElement.prototype, "focus")
+  const onClose = vi.fn()
+  const { rerender } = render(<Frame onClose={onClose} floating={true} />)
+
+  const section = document.querySelector<HTMLElement>('[data-panel-frame="explorer"]')
+  expect(section?.getAttribute("tabindex")).toBe("-1")
+  expect(section?.getAttribute("aria-label")).toBe("Explorer Panel")
+  expect(section?.contains(document.activeElement)).toBe(true)
+  expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true })
+  expect(onClose).not.toHaveBeenCalled()
+
+  // Moving focus to another control inside the floating panel must not dismiss it.
+  const pin = screen.getByLabelText("Pin Panel")
+  act(() => {
+    pin.focus()
+  })
+  expect(document.activeElement).toBe(pin)
+  expect(onClose).not.toHaveBeenCalled()
+
+  // Escape restores focus to the captured opener.
+  act(() => {
+    fireEvent.keyDown(document, { key: "Escape" })
+  })
+  expect(onClose).toHaveBeenCalledTimes(1)
+  expect(document.activeElement).toBe(opener)
+
+  // Clicking Close Panel button while focused inside also restores opener.
+  const closeBtn = screen.getByLabelText("Close Panel")
+  act(() => {
+    closeBtn.focus()
+    fireEvent.click(closeBtn)
+  })
+  expect(onClose).toHaveBeenCalledTimes(2)
+  expect(document.activeElement).toBe(opener)
+
+  // Unrelated re-render does not steal focus back into the panel.
+  rerender(<Frame onClose={vi.fn()} floating={true} />)
+  expect(document.activeElement).toBe(opener)
+
+  opener.remove()
+})
+
+test("1c4aa048: transitioning a docked PanelFrame to floating on resize does not steal focus", () => {
+  const editor = document.createElement("textarea")
+  editor.id = "main-editor"
+  document.body.appendChild(editor)
+  editor.focus()
+
+  const { rerender } = render(<Frame onClose={vi.fn()} floating={false} />)
+  expect(document.activeElement).toBe(editor)
+
+  rerender(<Frame onClose={vi.fn()} floating={true} />)
+  expect(document.activeElement).toBe(editor)
+
+  editor.remove()
+})
+
+test("1c4aa048: switching panelId while floating captures new opener and moves focus inside without stealing internal focus", () => {
+  const firstOpener = document.createElement("button")
+  firstOpener.setAttribute("data-panel-toggle", "explorer")
+  document.body.appendChild(firstOpener)
+
+  const secondOpener = document.createElement("button")
+  secondOpener.setAttribute("data-panel-toggle", "search")
+  document.body.appendChild(secondOpener)
+
+  firstOpener.focus()
+  const onClose = vi.fn()
+  const { rerender } = render(
+    <PanelFrame
+      panelId="explorer"
+      side="left"
+      pinned={false}
+      floating={true}
+      onClose={onClose}
+      onTogglePin={() => {}}
+      onMove={() => {}}
+    >
+      <div>explorer body</div>
+    </PanelFrame>
+  )
+
+  const section = document.querySelector<HTMLElement>("[data-panel-frame]")
+  expect(section?.contains(document.activeElement)).toBe(true)
+
+  // Clicking/focusing another rail toggle and switching panelId captures the new opener.
+  act(() => {
+    secondOpener.focus()
+  })
+  rerender(
+    <PanelFrame
+      panelId="search"
+      side="left"
+      pinned={false}
+      floating={true}
+      onClose={onClose}
+      onTogglePin={() => {}}
+      onMove={() => {}}
+    >
+      <div>search body</div>
+    </PanelFrame>
+  )
+  expect(section?.contains(document.activeElement)).toBe(true)
+
+  act(() => {
+    fireEvent.keyDown(document, { key: "Escape" })
+  })
+  expect(document.activeElement).toBe(secondOpener)
+
+  firstOpener.remove()
+  secondOpener.remove()
+})
+
+test("cf309456: narrow-viewport close restores toolbar opener (never unrelated Flags toggle), falls back to visible matching toggle, then #main-editor", () => {
+  const mockRect = {
+    x: 0,
+    y: 0,
+    width: 24,
+    height: 24,
+    top: 0,
+    left: 0,
+    right: 24,
+    bottom: 24,
+    toJSON: () => ({}),
+  } as DOMRect
+  const emptyRects = Object.assign([], { item: () => null }) as unknown as DOMRectList
+  const visibleRects = Object.assign([mockRect], {
+    item: (i: number) => (i === 0 ? mockRect : null),
+  }) as unknown as DOMRectList
+
+  // Simulate real browser layout engine where body has a layout box.
+  vi.spyOn(document.body, "getClientRects").mockReturnValue(visibleRects)
+
+  const main = document.createElement("div")
+  main.id = "main-editor"
+  main.tabIndex = -1
+  document.body.appendChild(main)
+
+  // Unrelated TitleBar Flags button (visible, validator) — must NEVER steal focus when closing explorer.
+  const flagsBtn = document.createElement("button")
+  flagsBtn.setAttribute("data-panel-toggle", "validator")
+  vi.spyOn(flagsBtn, "getClientRects").mockReturnValue(visibleRects)
+  document.body.appendChild(flagsBtn)
+
+  // Hidden rail toggle for explorer (display: none on <900px, zero client rects).
+  const hiddenRailBtn = document.createElement("button")
+  hiddenRailBtn.setAttribute("data-panel-toggle", "explorer")
+  vi.spyOn(hiddenRailBtn, "getClientRects").mockReturnValue(emptyRects)
+  document.body.appendChild(hiddenRailBtn)
+
+  // Visible narrow EditorToolbar opener for explorer.
+  const toolbarExplorerBtn = document.createElement("button")
+  toolbarExplorerBtn.setAttribute("data-panel-toggle", "explorer")
+  vi.spyOn(toolbarExplorerBtn, "getClientRects").mockReturnValue(visibleRects)
+  document.body.appendChild(toolbarExplorerBtn)
+
+  // 1. Opening from toolbarExplorerBtn -> Escape restores toolbarExplorerBtn.
+  toolbarExplorerBtn.focus()
+  const onClose = vi.fn()
+  const { unmount } = render(<Frame onClose={onClose} floating={true} />)
+  const section = document.querySelector<HTMLElement>('[data-panel-frame="explorer"]')
+  expect(section?.contains(document.activeElement)).toBe(true)
+
+  act(() => {
+    fireEvent.keyDown(document, { key: "Escape" })
+  })
+  expect(document.activeElement).toBe(toolbarExplorerBtn)
+  expect(document.activeElement).not.toBe(flagsBtn)
+  unmount()
+
+  // 2. If opener hides/unmounts before close, fall back to another visible [data-panel-toggle="explorer"].
+  const ephemeralOpener = document.createElement("button")
+  vi.spyOn(ephemeralOpener, "getClientRects").mockReturnValue(visibleRects)
+  document.body.appendChild(ephemeralOpener)
+  ephemeralOpener.focus()
+
+  const second = render(<Frame onClose={vi.fn()} floating={true} />)
+  ephemeralOpener.remove()
+  act(() => {
+    fireEvent.keyDown(document, { key: "Escape" })
+  })
+  expect(document.activeElement).toBe(toolbarExplorerBtn)
+  second.unmount()
+
+  // 3. When no visible [data-panel-toggle="explorer"] exists (even though validator Flags is visible), fall back to #main-editor.
+  vi.spyOn(toolbarExplorerBtn, "getClientRects").mockReturnValue(emptyRects)
+  const third = render(<Frame onClose={vi.fn()} floating={true} />)
+  const closeBtn = screen.getByLabelText("Close Panel")
+  act(() => {
+    closeBtn.focus()
+    fireEvent.click(closeBtn)
+  })
+  expect(document.activeElement).toBe(main)
+  expect(document.activeElement).not.toBe(flagsBtn)
+  third.unmount()
+
+  main.remove()
+  flagsBtn.remove()
+  hiddenRailBtn.remove()
+  toolbarExplorerBtn.remove()
+})
+
 // Keep React referenced for JSX transform parity in some runners.
 void React

@@ -429,7 +429,7 @@ export const TitleBar = React.memo(function TitleBar({
           aria-label={formatLabelInName(flagsLabel, "open Proof Validator")}
           aria-pressed={validatorOpen}
           className="havoc-stamp tabular-nums"
-          data-panel-toggle=""
+          data-panel-toggle="validator"
           onClick={() => onMenuAction("panel:validator")}
         >
           <span
@@ -446,7 +446,7 @@ export const TitleBar = React.memo(function TitleBar({
           aria-label={formatLabelInName(syncLabel, "Co-authoring Status")}
           aria-pressed={collabOpen}
           className="havoc-stamp"
-          data-panel-toggle=""
+          data-panel-toggle="collab"
           onClick={() => onMenuAction("panel:collab")}
         >
           {syncStatus === "synced" ? (
