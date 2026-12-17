@@ -43,7 +43,8 @@ import {
   HistoryIcon as TimelineIcon,
 } from "lucide-react"
 import * as React from "react"
-import { formatLabelInName } from "../lib/a11y"
+import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
+import { InlineFormError } from "./InlineFormError"
 import type {
   ApiClient,
   RevisionDetail,
@@ -347,30 +348,42 @@ function SearchPanel({ api, onSelectDoc }: PanelBodyProps) {
   const [searchQuery, setSearchQuery] = React.useState("")
   const [caseSensitive, setCaseSensitive] = React.useState(false)
   const [searchResults, setSearchResults] = React.useState<VaultSearchResult[]>([])
+  const [searchError, setSearchError] = React.useState("")
+  const searchErrorId = React.useId()
 
   React.useEffect(() => {
-    const timer = setTimeout(() => {
-      if (!searchQuery.trim()) {
-        setSearchResults([])
-        return
+    let current = true
+    setSearchError("")
+    setSearchResults([])
+    const query = searchQuery.trim()
+    if (!query) return
+    const timer = setTimeout(async () => {
+      try {
+        const results = await api.searchVault(query, caseSensitive)
+        if (current) setSearchResults(results)
+      } catch (err) {
+        if (current) {
+          setSearchError(err instanceof Error ? err.message : "Could not search the vault. Try again.")
+        }
       }
-      void api
-        .searchVault(searchQuery, caseSensitive)
-        .then(setSearchResults)
-        .catch(() => {})
     }, 150)
-    return () => clearTimeout(timer)
+    return () => {
+      current = false
+      clearTimeout(timer)
+    }
   }, [searchQuery, caseSensitive, api])
 
   return (
     <div className="flex flex-col gap-3 p-3">
       <div className="flex items-end gap-1.5">
-        <Field className="min-w-0 flex-1">
+        <Field className="min-w-0 flex-1" invalid={Boolean(searchError)}>
           <FieldLabel className="text-xs">Search Vault</FieldLabel>
           <Input
             value={searchQuery}
             onValueChange={setSearchQuery}
             placeholder="Search dialogue, IDs, or notes…"
+            aria-invalid={Boolean(searchError)}
+            aria-describedby={searchError ? searchErrorId : undefined}
           />
         </Field>
         <Toggle
@@ -383,7 +396,8 @@ function SearchPanel({ api, onSelectDoc }: PanelBodyProps) {
         </Toggle>
       </div>
 
-      {searchQuery.trim() ? (
+      <InlineFormError id={searchErrorId} message={searchError} />
+      {searchError ? null : searchQuery.trim() ? (
         <div className="space-y-2">
           <div
             role="status"
@@ -437,6 +451,9 @@ function ScmPanel({
   onRestoreRevision,
 }: PanelBodyProps) {
   const [commitMessage, setCommitMessage] = React.useState("")
+  const [commitError, setCommitError] = React.useState("")
+  const commitErrorId = React.useId()
+  const [committing, setCommitting] = React.useState(false)
   const [selectedRevision, setSelectedRevision] =
     React.useState<RevisionDetail | null>(null)
 
@@ -446,26 +463,43 @@ function ScmPanel({
 
   return (
     <div className="flex flex-col gap-3 p-3">
-      <Field>
-        <FieldLabel className="text-xs">Commit Message</FieldLabel>
-        <Input
-          value={commitMessage}
-          onValueChange={setCommitMessage}
-          placeholder="Finished Page 01 translation"
-        />
-      </Field>
-      <Button
-        data-variant="solid"
-        disabled={!activeDocPath}
-        onClick={async () => {
-          const msg = commitMessage.trim() || "Manual checkpoint"
-          await onCommitSnapshot(msg)
-          setCommitMessage("")
+      <form
+        className="flex flex-col gap-3"
+        onSubmit={async (event) => {
+          event.preventDefault()
+          if (!activeDocPath || committing) return
+          setCommitError("")
+          setCommitting(true)
+          try {
+            await onCommitSnapshot(commitMessage.trim() || "Manual checkpoint")
+            setCommitMessage("")
+          } catch (err) {
+            setCommitError(err instanceof Error ? err.message : "Could not save the snapshot. Try again.")
+          } finally {
+            setCommitting(false)
+          }
         }}
       >
-        <BookmarkPlusIcon className="me-1.5 size-3.5" aria-hidden="true" />
-        Commit Snapshot
-      </Button>
+        <Field invalid={Boolean(commitError)}>
+          <FieldLabel className="text-xs">Commit Message</FieldLabel>
+          <Input
+            value={commitMessage}
+            readOnly={committing}
+            onValueChange={(value) => {
+              setCommitMessage(value)
+              setCommitError("")
+            }}
+            placeholder="Finished Page 01 translation"
+            aria-invalid={Boolean(commitError)}
+            aria-describedby={commitError ? commitErrorId : undefined}
+          />
+          <InlineFormError id={commitErrorId} message={commitError} />
+        </Field>
+        <Button type="submit" data-variant="solid" disabled={!activeDocPath || committing}>
+          <BookmarkPlusIcon className="me-1.5 size-3.5" aria-hidden="true" />
+          Commit Snapshot
+        </Button>
+      </form>
 
       <div className="border-t border-[var(--ui-border)] pt-2">
         <h3 className="mb-2 text-xs font-semibold">Revisions ({revisions.length})</h3>
@@ -803,6 +837,8 @@ function DatasetPanel({
     [activeDocPath, parsedDoc]
   )
 
+  const srcLang = normalizeBcp47Lang(parsedDoc.frontmatter.src)
+  const tgtLang = normalizeBcp47Lang(parsedDoc.frontmatter.tgt)
   const downloadJsonl = () => {
     const lines = dataset.pairs.map((p) => JSON.stringify(p)).join("\n")
     const blob = new Blob([`${lines}\n`], {
@@ -839,10 +875,13 @@ function DatasetPanel({
         aria-label="Dataset pairs preview"
         className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap"
       >
-        {dataset.pairs
-          .slice(0, 6)
-          .map((p) => JSON.stringify(p))
-          .join("\n") || "No exportable pairs."}
+        {dataset.pairs.length ? dataset.pairs.slice(0, 6).map((pair, index) => (
+          <React.Fragment key={pair.id}>
+            {index ? "\n" : ""}{`{"id":${JSON.stringify(pair.id)},"src":`}
+            <span lang={srcLang}>{JSON.stringify(pair.src)}</span>
+            {',"tl":'}<span lang={tgtLang}>{JSON.stringify(pair.tl)}</span>{"}"}
+          </React.Fragment>
+        )) : "No exportable pairs."}
       </pre>
       {dataset.pairs.length > 6 ? (
         <p className="mt-2 text-[11px] text-[var(--ui-muted-foreground)]">

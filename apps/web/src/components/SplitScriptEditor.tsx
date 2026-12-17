@@ -10,11 +10,12 @@ import {
   type TyperProfile,
 } from "@havoc/shared"
 import { Button } from "@ui-sdk/react/button"
-import { formatLabelInName } from "../lib/a11y"
+import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { FileInput, FileInputTrigger } from "@ui-sdk/react/file-input"
 import { Input } from "@ui-sdk/react/input"
 import {
+  createResizableController,
   Resizable,
   ResizableHandle,
   ResizablePanel,
@@ -33,7 +34,9 @@ import {
   ChevronRightIcon,
   ImageIcon,
   MessageSquarePlusIcon,
+  MinusIcon,
   PlusIcon,
+  RotateCcwIcon,
   Trash2Icon,
   ZoomInIcon,
   ZoomOutIcon,
@@ -231,6 +234,8 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   skip,
   src,
   tl,
+  srcLang,
+  tgtLang,
   isActive,
   revision,
   prefixItems,
@@ -249,6 +254,8 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   skip: boolean
   src: string
   tl: string
+  srcLang?: string
+  tgtLang?: string
   isActive: boolean
   revision: number
   prefixItems: Array<{ value: string; label: string }>
@@ -405,6 +412,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
           </FieldLabel>
           <Textarea
             autoResize
+            lang={srcLang}
             value={draftSrc}
             onValueChange={changeSrc}
             placeholder="> Source OCR text"
@@ -418,6 +426,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
           </FieldLabel>
           <Textarea
             autoResize
+            lang={tgtLang}
             value={draftTl}
             onValueChange={changeTl}
             placeholder="[n]Translated dialogue"
@@ -480,6 +489,9 @@ export function SplitScriptEditor({
     }
     return parseComicScript(markdown)
   }, [markdown])
+  const srcLang = normalizeBcp47Lang(doc.frontmatter.src)
+  const tgtLang = normalizeBcp47Lang(doc.frontmatter.tgt)
+  const [splitResize] = React.useState(createResizableController)
   const [internalPageIdx, setInternalPageIdx] = React.useState(0)
   const [internalZoom, setInternalZoom] = React.useState(100)
   const [imgFailed, setImgFailed] = React.useState(false)
@@ -824,6 +836,8 @@ export function SplitScriptEditor({
       skip={block.skip}
       src={block.src}
       tl={block.tl}
+      srcLang={srcLang}
+      tgtLang={tgtLang}
       isActive={activeBlockId === block.id}
       revision={revision}
       prefixItems={prefixItems}
@@ -839,11 +853,32 @@ export function SplitScriptEditor({
     />
   )
 
+  const resizeScan = (delta: number) => {
+    const [current] = splitResize.getLayout()
+    if (current === undefined) return
+    const size = Math.min(75, Math.max(25, current + delta))
+    splitResize.setLayout([size, 100 - size])
+  }
+
+  const scanResizeControls = !isCompact ? (
+    <div className="flex items-center gap-0.5">
+      <Button className="havoc-icon-btn" aria-label="Narrow Scan Pane" title="Narrow Scan Pane" onClick={() => resizeScan(-10)}>
+        <MinusIcon className="size-3.5" aria-hidden="true" />
+      </Button>
+      <Button className="havoc-icon-btn" aria-label="Reset Split Layout" title="Reset Split Layout" onClick={() => splitResize.setLayout([44, 56])}>
+        <RotateCcwIcon className="size-3.5" aria-hidden="true" />
+      </Button>
+      <Button className="havoc-icon-btn" aria-label="Widen Scan Pane" title="Widen Scan Pane" onClick={() => resizeScan(10)}>
+        <PlusIcon className="size-3.5" aria-hidden="true" />
+      </Button>
+    </div>
+  ) : null
+
   const imagePaneContent = (
     <>
         {embeddedInShell ? (
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1">
-            <span className="min-w-0 truncate text-[11px] text-[var(--ui-muted-foreground)]">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1">
+            <span className="min-w-0 truncate text-xs text-[var(--ui-muted-foreground)]">
               {activePage?.heading ?? "No pages"}
             </span>
             {activePage ? (
@@ -859,6 +894,7 @@ export function SplitScriptEditor({
                 </FileInputTrigger>
               </FileInput>
             ) : null}
+            {scanResizeControls}
           </div>
         ) : (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
@@ -938,6 +974,7 @@ export function SplitScriptEditor({
               </FileInput>
             ) : null}
           </div>
+          {scanResizeControls}
         </div>
         )}
 
@@ -1206,10 +1243,11 @@ export function SplitScriptEditor({
   }
 
   return (
-    <Resizable aria-label="Script Split View" className="h-full min-h-0 w-full">
+    <Resizable controller={splitResize} aria-label="Script Split View" className="h-full min-h-0 w-full">
       <ResizablePanel
         defaultSize={44}
         minSize={25}
+        maxSize={75}
         className="flex min-h-0 flex-col bg-[var(--ui-card)]"
       >
         {imagePaneContent}
@@ -1219,7 +1257,7 @@ export function SplitScriptEditor({
 
       <ResizablePanel
         defaultSize={56}
-        minSize={30}
+        minSize={25}
         className="flex min-h-0 flex-col bg-[var(--havoc-sheet-bg)]"
       >
         {scriptPaneContent}

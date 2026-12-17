@@ -3,7 +3,9 @@ import { Toggle } from "@ui-sdk/react/toggle"
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
+  MinusIcon,
   PinIcon,
+  PlusIcon,
   XIcon,
 } from "lucide-react"
 import * as React from "react"
@@ -59,6 +61,7 @@ export const PanelFrame = React.memo(function PanelFrame({
   onClose,
   onTogglePin,
   onMove,
+  onResizeStep,
   children,
 }: {
   panelId: PanelId
@@ -68,6 +71,7 @@ export const PanelFrame = React.memo(function PanelFrame({
   onClose: () => void
   onTogglePin: (pinned: boolean) => void
   onMove: () => void
+  onResizeStep?: (deltaPct: number) => void
   children: React.ReactNode
 }) {
   const meta = PANEL_META[panelId]
@@ -174,9 +178,29 @@ export const PanelFrame = React.memo(function PanelFrame({
           : undefined
       }
     >
-      <header className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] px-2">
-        <h2 className="min-w-0 truncate text-xs font-semibold">{meta.title}</h2>
-        <div className="flex shrink-0 items-center gap-0.5">
+      <header className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-[var(--havoc-hairline)] px-2">
+        <h2 className="min-w-0 break-words text-xs font-semibold">{meta.title}</h2>
+        <div className="flex min-w-0 flex-wrap items-center gap-0.5">
+          {!floating && onResizeStep ? (
+            <>
+              <Button
+                className="havoc-icon-btn"
+                aria-label={`Narrow ${meta.title} Panel`}
+                title={`Narrow ${meta.title} Panel`}
+                onClick={() => onResizeStep(-4)}
+              >
+                <MinusIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+              <Button
+                className="havoc-icon-btn"
+                aria-label={`Widen ${meta.title} Panel`}
+                title={`Widen ${meta.title} Panel`}
+                onClick={() => onResizeStep(4)}
+              >
+                <PlusIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+            </>
+          ) : null}
           <Button
             aria-label={`Move ${meta.title} to ${
               side === "left" ? "Right" : "Left"

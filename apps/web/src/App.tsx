@@ -29,6 +29,7 @@ import {
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
 import {
+  createResizableController,
   Resizable,
   ResizableHandle,
   ResizablePanel,
@@ -53,6 +54,7 @@ import { PanelRail } from "./components/ActivityBar"
 import { CommandPalette } from "./components/CommandPalette"
 import { EditorArea } from "./components/EditorArea"
 import { EditorToolbar } from "./components/EditorToolbar"
+import { InlineFormError } from "./components/InlineFormError"
 import { PanelFrame } from "./components/PanelFrame"
 import { PanelBody } from "./components/PrimarySideBar"
 import { SettingsDialog } from "./components/SettingsDialog"
@@ -180,6 +182,7 @@ function HavocWorkbench({
 }) {
   const { plugins, enabledIds, isEnabled } = usePlugins()
   const [toaster] = React.useState(() => createToaster())
+  const [workbenchResize] = React.useState(createResizableController)
   const [theme, setTheme] = React.useState<WorkbenchTheme>(readStoredTheme)
   const [wordWrap, setWordWrap] = React.useState(true)
   const [panelLayout, setPanelLayout] =
@@ -210,8 +213,14 @@ function HavocWorkbench({
   const [settingsOpen, setSettingsOpen] = React.useState(false)
   const [snapshotOpen, setSnapshotOpen] = React.useState(false)
   const [snapshotMsg, setSnapshotMsg] = React.useState("")
+  const [snapshotError, setSnapshotError] = React.useState("")
+  const [snapshotSaving, setSnapshotSaving] = React.useState(false)
+  const snapshotErrorId = React.useId()
   const [newDocOpen, setNewDocOpen] = React.useState(false)
   const [newDocPath, setNewDocPath] = React.useState("chapters/ch02.md")
+  const [newDocError, setNewDocError] = React.useState("")
+  const [newDocSaving, setNewDocSaving] = React.useState(false)
+  const newDocErrorId = React.useId()
   const [newDocTemplate, setNewDocTemplate] = React.useState<"script" | "note">(
     "script"
   )
@@ -476,7 +485,7 @@ function HavocWorkbench({
 
   const handleCommitSnapshot = React.useCallback(
     async (message: string) => {
-      if (!activeDocPath) return
+      if (!activeDocPath) throw new Error("Open a document before saving a snapshot.")
       await api.saveDocument(activeDocPath, {
         content: markdown,
         author: userName,
@@ -1027,6 +1036,19 @@ function HavocWorkbench({
   const leftDocked = leftActive !== null && panelLayout.left.pinned && isWide
   const rightDocked = rightActive !== null && panelLayout.right.pinned && isWide
 
+  const resizeDock = (side: "left" | "right", delta: number) => {
+    const layout = workbenchResize.getLayout()
+    const centerIndex = leftDocked ? 1 : 0
+    const dockIndex = side === "left" ? 0 : centerIndex + 1
+    const current = layout[dockIndex]
+    const center = layout[centerIndex]
+    if (current === undefined || center === undefined) return
+    const step = Math.min(Math.max(16 - current, delta), 38 - current, center - 36)
+    layout[dockIndex] = current + step
+    layout[centerIndex] = center - step
+    workbenchResize.setLayout(layout)
+  }
+
   const renderPanel = (id: PanelId, side: "left" | "right") => {
     const pinned = side === "left" ? panelLayout.left.pinned : panelLayout.right.pinned
     const docked = pinned && isWide
@@ -1036,6 +1058,7 @@ function HavocWorkbench({
         side={side}
         pinned={pinned}
         floating={!docked}
+        onResizeStep={docked ? (delta) => resizeDock(side, delta) : undefined}
         onClose={() => setPanelLayout((prev) => closePanelSide(prev, side))}
         onTogglePin={(next) =>
           setPanelLayout((prev) => setPanelPinned(prev, side, next))
@@ -1244,6 +1267,7 @@ function HavocWorkbench({
         <div className="relative min-w-0 flex-1">
           <Resizable
             aria-label="Workbench Layout"
+            controller={workbenchResize}
             className="havoc-workbench h-full w-full"
           >
             {leftDocked && leftPanel ? (
@@ -1332,7 +1356,11 @@ function HavocWorkbench({
         />
       </div>
 
-      <Dialog open={snapshotOpen} onOpenChange={setSnapshotOpen}>
+      <Dialog open={snapshotOpen} onOpenChange={(open) => {
+        if (snapshotSaving) return
+        setSnapshotOpen(open)
+        if (!open) setSnapshotError("")
+      }}>
         <DialogBackdrop />
         <DialogContent>
           <DialogTitle>Save Revision Snapshot</DialogTitle>
@@ -1340,48 +1368,100 @@ function HavocWorkbench({
             Records an immutable checkpoint of {activeDocPath ?? "active file"} in
             version history.
           </DialogDescription>
-          <div className="mt-3">
-            <Field>
+          <form
+            onSubmit={async (event) => {
+              event.preventDefault()
+              if (snapshotSaving) return
+              setSnapshotError("")
+              setSnapshotSaving(true)
+              try {
+                await handleCommitSnapshot(snapshotMsg.trim() || "Manual checkpoint")
+                setSnapshotMsg("")
+                setSnapshotOpen(false)
+              } catch (err) {
+                setSnapshotError(err instanceof Error ? err.message : "Could not save the snapshot. Try again.")
+              } finally {
+                setSnapshotSaving(false)
+              }
+            }}
+          >
+            <Field className="mt-3" invalid={Boolean(snapshotError)}>
               <FieldLabel>Snapshot Message</FieldLabel>
               <Input
                 value={snapshotMsg}
-                onValueChange={setSnapshotMsg}
+                readOnly={snapshotSaving}
+                onValueChange={(value) => {
+                  setSnapshotMsg(value)
+                  setSnapshotError("")
+                }}
                 placeholder="Finished Page 01 translation"
+                aria-invalid={Boolean(snapshotError)}
+                aria-describedby={snapshotError ? snapshotErrorId : undefined}
               />
+              <InlineFormError id={snapshotErrorId} message={snapshotError} />
             </Field>
-          </div>
-          <div className="mt-4 flex justify-end gap-2">
-            <DialogClose>Cancel</DialogClose>
-            <Button
-              data-variant="solid"
-              onClick={async () => {
-                const msg = snapshotMsg.trim() || "Manual checkpoint"
-                await handleCommitSnapshot(msg)
-                setSnapshotMsg("")
-                setSnapshotOpen(false)
-              }}
-            >
-              Commit Snapshot
-            </Button>
-          </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <DialogClose disabled={snapshotSaving}>Cancel</DialogClose>
+              <Button type="submit" data-variant="solid" disabled={snapshotSaving}>
+                Commit Snapshot
+              </Button>
+            </div>
+          </form>
         </DialogContent>
       </Dialog>
 
-      <Dialog open={newDocOpen} onOpenChange={setNewDocOpen}>
+      <Dialog
+        open={newDocOpen}
+        onOpenChange={(open) => {
+          if (newDocSaving) return
+          setNewDocOpen(open)
+          if (!open) setNewDocError("")
+        }}
+      >
         <DialogBackdrop />
         <DialogContent>
           <DialogTitle>Create New Document</DialogTitle>
           <DialogDescription>
             Choose a vault path and template for the new Markdown file.
           </DialogDescription>
-          <div className="mt-3 flex flex-col gap-3">
-            <Field>
+          <form
+            className="mt-3 flex flex-col gap-3"
+            onSubmit={async (event) => {
+              event.preventDefault()
+              if (newDocSaving) return
+              const path = newDocPath.trim()
+              const invalidPath = /^[\\/]|^[A-Za-z]:/.test(path) ||
+                path.includes("\0") || path.split(/[\\/]/).some((part) => part.startsWith("."))
+              if (!path || invalidPath || !/\.md$/i.test(path)) {
+                setNewDocError("Enter a relative vault path such as chapters/ch02.md, without hidden folders or .. segments.")
+                return
+              }
+              setNewDocError("")
+              setNewDocSaving(true)
+              try {
+                await handleCreateDoc(path, newDocTemplate)
+                setNewDocOpen(false)
+              } catch (err) {
+                setNewDocError(err instanceof Error ? err.message : "Could not create the document. Check the path and try again.")
+              } finally {
+                setNewDocSaving(false)
+              }
+            }}
+          >
+            <Field invalid={Boolean(newDocError)}>
               <FieldLabel>Document Path</FieldLabel>
               <Input
                 value={newDocPath}
-                onValueChange={setNewDocPath}
+                readOnly={newDocSaving}
+                onValueChange={(value) => {
+                  setNewDocPath(value)
+                  setNewDocError("")
+                }}
                 placeholder="chapters/ch02.md"
+                aria-invalid={Boolean(newDocError)}
+                aria-describedby={newDocError ? newDocErrorId : undefined}
               />
+              <InlineFormError id={newDocErrorId} message={newDocError} />
             </Field>
             <Field>
               <FieldLabel>Document Template</FieldLabel>
@@ -1406,20 +1486,13 @@ function HavocWorkbench({
                 </SelectContent>
               </Select>
             </Field>
-          </div>
-          <div className="mt-4 flex justify-end gap-2">
-            <DialogClose>Cancel</DialogClose>
-            <Button
-              data-variant="solid"
-              onClick={async () => {
-                if (!newDocPath.trim()) return
-                await handleCreateDoc(newDocPath.trim(), newDocTemplate)
-                setNewDocOpen(false)
-              }}
-            >
-              Create File
-            </Button>
-          </div>
+            <div className="mt-1 flex justify-end gap-2">
+              <DialogClose disabled={newDocSaving}>Cancel</DialogClose>
+              <Button type="submit" data-variant="solid" disabled={newDocSaving}>
+                Create File
+              </Button>
+            </div>
+          </form>
         </DialogContent>
       </Dialog>
 

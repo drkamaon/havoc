@@ -18,6 +18,7 @@ import {
 } from "@ui-sdk/react/select"
 import { ChevronDownIcon, DownloadIcon, SparklesIcon, UploadIcon } from "lucide-react"
 import * as React from "react"
+import { InlineFormError } from "../components/InlineFormError"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
 
 function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
@@ -53,19 +54,38 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
     return groups
   }, [activeProfile])
 
-  const handleImportFiles = async (files: File[]) => {
-    const file = files[0]
-    if (!file) return
+  const [importError, setImportError] = React.useState("")
+  const importErrorId = React.useId()
+  const [importing, setImporting] = React.useState(false)
+  const [profileError, setProfileError] = React.useState("")
+  const profileErrorId = React.useId()
+
+  const handleImportFile = async (file: File) => {
+    setImportError("")
+    setImporting(true)
     try {
-      const text = await file.text()
-      const parsed = JSON.parse(text)
+      let text: string
+      try {
+        text = await file.text()
+      } catch {
+        setImportError("Could not read the file. Select a readable TypeR JSON export.")
+        return
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        setImportError("This file is not valid JSON. Select a TypeR JSON export.")
+        return
+      }
       await ctx.onImportProfile(file.name.replace(/\.json$/i, ""), parsed)
       ctx.notify("Imported TypeR profile", file.name)
     } catch (err) {
-      ctx.notify(
-        "TypeR import failed",
-        err instanceof Error ? err.message : String(err)
-      )
+      setImportError(err instanceof Error && err.message
+        ? `Could not import the profile: ${err.message}`
+        : "Could not import the profile. Check the TypeR export and try again.")
+    } finally {
+      setImporting(false)
     }
   }
 
@@ -84,18 +104,27 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
   return (
     <div className="flex flex-col gap-4 p-3">
       <div className="flex flex-col gap-2">
-        <Field>
+        <Field invalid={Boolean(profileError)}>
           <FieldLabel>TypeR Profile</FieldLabel>
           <Select
             items={profileItems}
             value={activeProfile?.id ?? null}
-            onValueChange={(val) => {
-              if (typeof val === "string") {
-                void ctx.onSelectProfile(val)
+            onValueChange={async (val) => {
+              if (typeof val !== "string") return
+              setProfileError("")
+              try {
+                await ctx.onSelectProfile(val)
+              } catch (err) {
+                setProfileError(err instanceof Error && err.message
+                  ? err.message : "Could not activate the profile. Try again.")
               }
             }}
           >
-            <SelectTrigger aria-label="TypeR Profile">
+            <SelectTrigger
+              aria-label="TypeR Profile"
+              aria-invalid={Boolean(profileError)}
+              aria-describedby={profileError ? profileErrorId : undefined}
+            >
               <SelectValue placeholder="Choose profile" />
             </SelectTrigger>
             <SelectContent>
@@ -106,14 +135,22 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
               ))}
             </SelectContent>
           </Select>
+          <InlineFormError id={profileErrorId} message={profileError} />
         </Field>
 
         <div className="flex flex-wrap items-center gap-2">
           <FileInput
             accept={[".json"]}
-            onValueChange={(files) => void handleImportFiles(files)}
+            disabled={importing}
+            onValueChange={(_, { added }) => {
+              if (added[0]) void handleImportFile(added[0])
+            }}
+            onReject={() => setImportError("Choose a TypeR export with a .json extension.")}
           >
-            <FileInputTrigger>
+            <FileInputTrigger
+              aria-invalid={Boolean(importError)}
+              aria-describedby={importError ? importErrorId : undefined}
+            >
               <UploadIcon className="mr-1.5 size-3.5" aria-hidden="true" />
               Import TypeR JSON
             </FileInputTrigger>
@@ -124,6 +161,7 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
             Export TypeR .txt
           </Button>
         </div>
+        <InlineFormError id={importErrorId} message={importError} />
       </div>
 
       {activeProfile ? (

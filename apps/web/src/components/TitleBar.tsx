@@ -237,9 +237,7 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
     { name: "Export", content: exportMenu },
   ]
 
-  // Exactly one tree mounts: the wide Menubar above 640px, the single overflow
-  // Menu below it. `index.css` still carries the matching breakpoint classes as
-  // a no-JS/hydration safety net, but only one branch is ever in the DOM.
+  // Mount only one menu tree so duplicate controls stay out of the tab order.
   if (compact) {
     return (
       <div className="havoc-menubar-compact flex items-center">
@@ -350,9 +348,9 @@ export const TitleBar = React.memo(function TitleBar({
       aria-label="Application Header"
       className="havoc-menubar flex shrink-0 items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] px-2 select-none"
     >
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2">
         <span className="flex shrink-0 items-center gap-1.5">
-          <span className="text-[11px] font-semibold tracking-[0.06em] text-[var(--ui-foreground)]">
+          <span className="text-[0.6875rem] font-semibold tracking-[0.06em] text-[var(--ui-foreground)]">
             HAVOC
           </span>
           <span
@@ -383,7 +381,7 @@ export const TitleBar = React.memo(function TitleBar({
       <div
         role="group"
         aria-label="Proof Stamps"
-        className="flex shrink-0 items-center gap-1"
+        className="flex max-w-full flex-wrap items-center gap-1"
       >
         <Button
           aria-label="Go Back"
@@ -407,7 +405,7 @@ export const TitleBar = React.memo(function TitleBar({
           title={activeDocPath ?? "No active document"}
           onClick={onOpenQuickOpen}
         >
-          <span className="max-w-[26ch] truncate font-mono text-[11px]">
+          <span className="max-w-[26ch] truncate font-mono">
             {pathLabel}
           </span>
         </Button>

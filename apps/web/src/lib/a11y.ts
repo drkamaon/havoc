@@ -19,3 +19,14 @@ export function formatLabelInName(visibleLabel: string, context?: string): strin
   // delimiters into the following words.
   return `${label}, ${hint}`
 }
+
+export function normalizeBcp47Lang(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined
+  const tag = raw.trim()
+  if (!/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(tag)) return undefined
+  try {
+    return Intl.getCanonicalLocales(tag)[0]
+  } catch {
+    return undefined
+  }
+}
