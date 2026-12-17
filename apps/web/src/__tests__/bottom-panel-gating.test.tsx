@@ -76,7 +76,7 @@ describe("panel-local derivation gating", () => {
     expect(sharedSpies.extractDatasetPairs).not.toHaveBeenCalled()
     expect(sharedSpies.exportToTyperScript).not.toHaveBeenCalled()
 
-    fireEvent.click(screen.getByLabelText("Panel: Source Control"))
+    fireEvent.click(screen.getByLabelText(/Panel: Source Control/))
     expect(sharedSpies.extractDatasetPairs).not.toHaveBeenCalled()
     expect(sharedSpies.exportToTyperScript).not.toHaveBeenCalled()
   })

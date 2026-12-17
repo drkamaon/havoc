@@ -1,7 +1,11 @@
 import {
   Menu,
+  MenuCheckboxItem,
   MenuContent,
   MenuItem,
+  MenuItemIndicator,
+  MenuRadioGroup,
+  MenuRadioItem,
   MenuSeparator,
   MenuSub,
   MenuSubContent,
@@ -24,6 +28,7 @@ import {
 import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle"
 import {
   BoldIcon,
+  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ClipboardPasteIcon,
@@ -75,6 +80,8 @@ export interface EditorToolbarProps {
   mode: EditorMode
   onModeChange: (mode: EditorMode) => void
   hasDoc: boolean
+  vaultOpen?: boolean
+  proofOpen?: boolean
   wordWrap: boolean
   onToggleWordWrap: (wrap: boolean) => void
   onAction: (action: string) => void
@@ -100,6 +107,8 @@ export const EditorToolbar = React.memo(function EditorToolbar({
   mode,
   onModeChange,
   hasDoc,
+  vaultOpen,
+  proofOpen,
   wordWrap,
   onToggleWordWrap,
   onAction,
@@ -127,14 +136,6 @@ export const EditorToolbar = React.memo(function EditorToolbar({
   // rich-editor handles and pass everything else through to the shell.
   const handleOverflowAction = React.useCallback(
     (value: string) => {
-      if (value.startsWith("rich-block:")) {
-        onRichBlockType(value.slice("rich-block:".length))
-        return
-      }
-      if (value.startsWith("rich-format:")) {
-        onRichFormat(value.slice("rich-format:".length) as InlineFormat)
-        return
-      }
       if (value.startsWith("rich-insert:")) {
         onRichInsert(
           value.slice("rich-insert:".length) as "wikilink" | "embed" | "comment"
@@ -143,7 +144,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
       }
       onAction(value)
     },
-    [onAction, onRichBlockType, onRichFormat, onRichInsert]
+    [onAction, onRichInsert]
   )
 
   return (
@@ -496,6 +497,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
       >
         <ToolbarButton
           aria-label="Toggle Vault Drawer"
+          aria-expanded={vaultOpen}
           data-panel-toggle=""
           onClick={() => onAction("panel:explorer")}
         >
@@ -503,6 +505,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
         </ToolbarButton>
         <ToolbarButton
           aria-label="Toggle Proof Drawer"
+          aria-expanded={proofOpen}
           data-panel-toggle=""
           onClick={() => onAction("panel:validator")}
         >
@@ -528,28 +531,60 @@ export const EditorToolbar = React.memo(function EditorToolbar({
                   <ChevronRightIcon className="ms-auto size-3.5" aria-hidden="true" />
                 </MenuSubTrigger>
                 <MenuSubContent>
-                  {RICH_BLOCK_ITEMS.map((item) => (
-                    <MenuItem
-                      key={item.value}
-                      value={`rich-block:${item.value}`}
-                      disabled={richFormat.blockType === item.value}
-                    >
-                      {item.label}
-                    </MenuItem>
-                  ))}
+                  <MenuRadioGroup
+                    name="rich-block"
+                    value={richFormat.blockType}
+                    onValueChange={(value) => {
+                      if (typeof value === "string") onRichBlockType(value)
+                    }}
+                  >
+                    {RICH_BLOCK_ITEMS.map((item) => (
+                      <MenuRadioItem key={item.value} value={item.value}>
+                        {item.label}
+                      </MenuRadioItem>
+                    ))}
+                  </MenuRadioGroup>
                   <MenuSeparator />
-                  <MenuItem value="rich-format:bold">
-                    {richFormat.bold ? "Bold ✓" : "Bold"}
-                  </MenuItem>
-                  <MenuItem value="rich-format:italic">
-                    {richFormat.italic ? "Italic ✓" : "Italic"}
-                  </MenuItem>
-                  <MenuItem value="rich-format:strikethrough">
-                    {richFormat.strikethrough ? "Strikethrough ✓" : "Strikethrough"}
-                  </MenuItem>
-                  <MenuItem value="rich-format:code">
-                    {richFormat.code ? "Inline Code ✓" : "Inline Code"}
-                  </MenuItem>
+                  <MenuCheckboxItem
+                    value="rich-format:bold"
+                    checked={richFormat.bold}
+                    onCheckedChange={() => onRichFormat("bold")}
+                  >
+                    Bold
+                    <MenuItemIndicator>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                    </MenuItemIndicator>
+                  </MenuCheckboxItem>
+                  <MenuCheckboxItem
+                    value="rich-format:italic"
+                    checked={richFormat.italic}
+                    onCheckedChange={() => onRichFormat("italic")}
+                  >
+                    Italic
+                    <MenuItemIndicator>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                    </MenuItemIndicator>
+                  </MenuCheckboxItem>
+                  <MenuCheckboxItem
+                    value="rich-format:strikethrough"
+                    checked={richFormat.strikethrough}
+                    onCheckedChange={() => onRichFormat("strikethrough")}
+                  >
+                    Strikethrough
+                    <MenuItemIndicator>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                    </MenuItemIndicator>
+                  </MenuCheckboxItem>
+                  <MenuCheckboxItem
+                    value="rich-format:code"
+                    checked={richFormat.code}
+                    onCheckedChange={() => onRichFormat("code")}
+                  >
+                    Inline Code
+                    <MenuItemIndicator>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                    </MenuItemIndicator>
+                  </MenuCheckboxItem>
                   <MenuSeparator />
                   <MenuItem value="rich-insert:wikilink">Insert [[Wikilink]]</MenuItem>
                   <MenuItem value="rich-insert:embed">Insert ![[Embed]]</MenuItem>

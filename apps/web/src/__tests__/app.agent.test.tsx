@@ -60,8 +60,8 @@ test("Cutting-Mat workbench exposes named chrome and agent can drive tabs, panel
   ]) {
     // Toolbar groups are reported as single components by the harness, so fall
     // back to the live DOM for controls nested inside them.
-    const inSnapshot = labels.includes(expected)
-    const inDom = screen.queryAllByLabelText(expected).length > 0
+    const inSnapshot = labels.some((label) => label?.includes(expected))
+    const inDom = screen.queryAllByLabelText(new RegExp(expected)).length > 0
     expect(
       inSnapshot || inDom,
       `${expected} missing from snapshot and DOM`

@@ -50,8 +50,10 @@ test("PanelFrame attaches document listeners once while floating across parent r
   }
 
   expect(listenerCount(add, "pointerdown")).toBe(1)
+  expect(listenerCount(add, "focusin")).toBe(1)
   expect(listenerCount(add, "keydown")).toBe(1)
   expect(listenerCount(remove, "pointerdown")).toBe(0)
+  expect(listenerCount(remove, "focusin")).toBe(0)
   expect(listenerCount(remove, "keydown")).toBe(0)
 
   // Latest callback is invoked (via onCloseRef), never a stale one.
@@ -63,6 +65,7 @@ test("PanelFrame attaches document listeners once while floating across parent r
 
   unmount()
   expect(listenerCount(remove, "pointerdown")).toBe(1)
+  expect(listenerCount(remove, "focusin")).toBe(1)
   expect(listenerCount(remove, "keydown")).toBe(1)
 })
 
@@ -127,7 +130,83 @@ test("PanelFrame does not attach listeners when docked", () => {
   const add = vi.spyOn(document, "addEventListener")
   render(<Frame onClose={() => {}} floating={false} />)
   expect(listenerCount(add, "pointerdown")).toBe(0)
+  expect(listenerCount(add, "focusin")).toBe(0)
   expect(listenerCount(add, "keydown")).toBe(0)
+})
+
+test("PanelFrame closes on outside focusin without stealing focus, and ignores focusin inside frame, toggle, or dialog", () => {
+  const onClose = vi.fn()
+  render(<Frame onClose={onClose} />)
+
+  const pin = screen.getByLabelText("Pin Panel")
+  act(() => {
+    pin.focus()
+  })
+  expect(onClose).not.toHaveBeenCalled()
+
+  const toggle = document.createElement("button")
+  toggle.setAttribute("data-panel-toggle", "explorer")
+  document.body.appendChild(toggle)
+  act(() => {
+    toggle.focus()
+  })
+  expect(onClose).not.toHaveBeenCalled()
+
+  const dialog = document.createElement("div")
+  dialog.setAttribute("data-slot", "dialog-content")
+  const dialogBtn = document.createElement("button")
+  dialog.appendChild(dialogBtn)
+  document.body.appendChild(dialog)
+  act(() => {
+    dialogBtn.focus()
+  })
+  expect(onClose).not.toHaveBeenCalled()
+
+  const outside = document.createElement("button")
+  document.body.appendChild(outside)
+  act(() => {
+    outside.focus()
+  })
+  expect(onClose).toHaveBeenCalledTimes(1)
+  expect(document.activeElement).toBe(outside)
+
+  toggle.remove()
+  dialog.remove()
+  outside.remove()
+})
+
+test("PanelFrame Escape ignores closed/hidden select-content overlays and respects open ones", () => {
+  const onClose = vi.fn()
+  render(<Frame onClose={onClose} />)
+
+  const closedSelect = document.createElement("div")
+  closedSelect.setAttribute("data-slot", "select-content")
+  closedSelect.setAttribute("data-closed", "")
+  document.body.appendChild(closedSelect)
+
+  const hiddenSelect = document.createElement("div")
+  hiddenSelect.setAttribute("data-slot", "select-content")
+  hiddenSelect.setAttribute("hidden", "")
+  document.body.appendChild(hiddenSelect)
+
+  act(() => {
+    fireEvent.keyDown(document, { key: "Escape" })
+  })
+  expect(onClose).toHaveBeenCalledTimes(1)
+
+  const openSelect = document.createElement("div")
+  openSelect.setAttribute("data-slot", "select-content")
+  openSelect.setAttribute("data-open", "")
+  document.body.appendChild(openSelect)
+
+  act(() => {
+    fireEvent.keyDown(document, { key: "Escape" })
+  })
+  expect(onClose).toHaveBeenCalledTimes(1)
+
+  closedSelect.remove()
+  hiddenSelect.remove()
+  openSelect.remove()
 })
 
 // Keep React referenced for JSX transform parity in some runners.

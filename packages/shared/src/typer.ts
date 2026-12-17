@@ -35,7 +35,6 @@ export interface TyperProfile {
   styles: TyperStyleSummary[]
   ignoreLinePrefixes: string[]
   ignoreTags: string[]
-  raw: unknown
 }
 
 export interface PrefixMatchResult {
@@ -145,7 +144,6 @@ export function parseTyperExport(
       styles,
       ignoreLinePrefixes: ["##"],
       ignoreTags: [],
-      raw: data,
     }
   }
 
@@ -183,7 +181,6 @@ export function parseTyperExport(
     ignoreTags: Array.isArray(data.ignoreTags)
       ? data.ignoreTags.filter((t): t is string => typeof t === "string")
       : [],
-    raw: data,
   }
 }
 

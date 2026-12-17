@@ -7,7 +7,7 @@ import { WebSocket, WebSocketServer } from "ws"
 import * as awarenessProtocol from "y-protocols/awareness"
 import * as syncProtocol from "y-protocols/sync"
 import * as Y from "yjs"
-import type { HavocDatabase } from "./db.js"
+import type { HavocDatabase, YjsSnapshotRow } from "./db.js"
 import { DEFAULT_ALLOWED_ORIGINS, isOriginAllowed } from "./config.js"
 import {
   readVaultDocument,
@@ -22,10 +22,13 @@ const MESSAGE_AWARENESS = 1
 
 const DEFAULT_MAX_COLLAB_ROOMS = 64
 const DEFAULT_MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024
+const DEFAULT_MAX_YJS_DOC_BYTES = 4 * 1024 * 1024
+const YJS_CAP_PROBE_MARGIN_BYTES = 256
 
 export interface CollabHubOptions {
   maxCollabRooms?: number
   maxWsPayloadBytes?: number
+  maxYjsDocBytes?: number
   allowedOrigins?: readonly string[]
 }
 
@@ -36,12 +39,72 @@ interface RoomState {
   conns: Map<WebSocket, Set<number>>
   saveTimer: NodeJS.Timeout | null
   lastAutoRevisionAt: number
+  lastEncodedStateBytes: number
+  pendingUpdateBytes: number
+}
+
+/**
+ * Applies only the changed middle slice between `yText` and `nextText` using a
+ * common-prefix / common-suffix scan, avoiding full-document delete+insert
+ * tombstones on external REST updates or lazy disk reconciliation.
+ */
+export function applyMinimalYTextDiff(yText: Y.Text, nextText: string): boolean {
+  const prevText = yText.toString()
+  if (prevText === nextText) return false
+
+  const prevLen = prevText.length
+  const nextLen = nextText.length
+  const minLen = Math.min(prevLen, nextLen)
+
+  let prefix = 0
+  while (
+    prefix < minLen &&
+    prevText.charCodeAt(prefix) === nextText.charCodeAt(prefix)
+  ) {
+    prefix++
+  }
+  if (
+    prefix > 0 &&
+    prevText.charCodeAt(prefix - 1) >= 0xd800 &&
+    prevText.charCodeAt(prefix - 1) <= 0xdbff
+  ) {
+    prefix--
+  }
+
+  let suffix = 0
+  const maxSuffix = minLen - prefix
+  while (
+    suffix < maxSuffix &&
+    prevText.charCodeAt(prevLen - 1 - suffix) ===
+      nextText.charCodeAt(nextLen - 1 - suffix)
+  ) {
+    suffix++
+  }
+  if (
+    suffix > 0 &&
+    prevText.charCodeAt(prevLen - suffix) >= 0xdc00 &&
+    prevText.charCodeAt(prevLen - suffix) <= 0xdfff
+  ) {
+    suffix--
+  }
+
+  const deleteCount = prevLen - prefix - suffix
+  const insertText = nextText.slice(prefix, nextLen - suffix)
+
+  if (deleteCount > 0) {
+    yText.delete(prefix, deleteCount)
+  }
+  if (insertText.length > 0) {
+    yText.insert(prefix, insertText)
+  }
+  return true
 }
 
 export class CollabHub {
   private readonly wss: WebSocketServer
   private readonly rooms = new Map<string, RoomState>()
   private readonly maxCollabRooms: number
+  private readonly maxYjsDocBytes: number
   private readonly allowedOrigins: readonly string[]
   private closed = false
 
@@ -54,6 +117,10 @@ export class CollabHub {
       options.maxCollabRooms !== undefined && options.maxCollabRooms > 0
         ? options.maxCollabRooms
         : DEFAULT_MAX_COLLAB_ROOMS
+    this.maxYjsDocBytes =
+      options.maxYjsDocBytes !== undefined && options.maxYjsDocBytes > 0
+        ? options.maxYjsDocBytes
+        : DEFAULT_MAX_YJS_DOC_BYTES
     this.allowedOrigins = options.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS
     const maxPayload =
       options.maxWsPayloadBytes !== undefined && options.maxWsPayloadBytes > 0
@@ -154,6 +221,10 @@ export class CollabHub {
       this.rejectUpgrade(socket, "403 Forbidden")
       return true
     }
+    if (kind === "missing" && !this.rooms.has(docPath)) {
+      this.rejectUpgrade(socket, "404 Not Found")
+      return true
+    }
     if (!this.rooms.has(docPath) && this.rooms.size >= this.maxCollabRooms) {
       this.rejectUpgrade(socket, "503 Service Unavailable")
       return true
@@ -188,31 +259,44 @@ export class CollabHub {
     if (existing) return existing
 
     const doc = new Y.Doc()
+    let snapshotMeta: YjsSnapshotRow | undefined
     try {
-      const snapshot = this.db.getYjsSnapshot(docPath)
-      if (snapshot) {
-        Y.applyUpdate(doc, snapshot, "bootstrap")
+      snapshotMeta = this.db.getYjsSnapshotWithMeta(docPath)
+      if (snapshotMeta) {
+        Y.applyUpdate(doc, snapshotMeta.state, "bootstrap")
       }
     } catch (err) {
       console.error(
         `[collab] Failed to load Yjs snapshot for ${docPath}: ${err instanceof Error ? err.message : String(err)}`
       )
+      snapshotMeta = undefined
     }
 
     const yText = doc.getText("markdown")
-    if (yText.length === 0) {
-      try {
-        const diskDoc = readVaultDocument(this.vaultDir, docPath)
-        if (diskDoc.content) {
-          doc.transact(() => {
-            yText.insert(0, diskDoc.content)
-          }, "bootstrap")
+    try {
+      const resolved = resolveVaultPath(this.vaultDir, docPath)
+      const st = lstatSync(resolved.absPath)
+      if (!st.isSymbolicLink() && st.isFile()) {
+        const docRow = this.db.getDocument(docPath)
+        const diskIsNewer =
+          !snapshotMeta ||
+          st.mtimeMs > snapshotMeta.updated_at ||
+          (docRow !== undefined && docRow.updated_at > snapshotMeta.updated_at)
+        if (diskIsNewer) {
+          const diskDoc = readVaultDocument(this.vaultDir, docPath)
+          if (diskDoc.content !== yText.toString()) {
+            doc.transact(() => {
+              applyMinimalYTextDiff(yText, diskDoc.content)
+            }, "bootstrap")
+            this.db.saveYjsSnapshot(docPath, Y.encodeStateAsUpdate(doc))
+          }
         }
-      } catch {
-        // New room before initial REST file creation stays empty until synced.
       }
+    } catch {
+      // Keep snapshot state if disk file cannot be read.
     }
 
+    const initialEncodedBytes = Y.encodeStateAsUpdate(doc).byteLength
     const awareness = new awarenessProtocol.Awareness(doc)
     const room: RoomState = {
       docPath,
@@ -221,6 +305,8 @@ export class CollabHub {
       conns: new Map(),
       saveTimer: null,
       lastAutoRevisionAt: Date.now(),
+      lastEncodedStateBytes: initialEncodedBytes,
+      pendingUpdateBytes: 0,
     }
 
     doc.on("update", (update: Uint8Array, origin: unknown) => {
@@ -278,6 +364,60 @@ export class CollabHub {
     return room
   }
 
+  private applyIncomingSyncUpdate(
+    room: RoomState,
+    update: Uint8Array,
+    origin: WebSocket
+  ): boolean {
+    if (update.byteLength > this.maxYjsDocBytes) {
+      return false
+    }
+
+    const yText = room.doc.getText("markdown")
+    const needsProbe =
+      room.lastEncodedStateBytes +
+        room.pendingUpdateBytes +
+        update.byteLength +
+        YJS_CAP_PROBE_MARGIN_BYTES >
+        this.maxYjsDocBytes ||
+      yText.length * 3 + update.byteLength > this.maxYjsDocBytes
+
+    if (needsProbe) {
+      const currentState = Y.encodeStateAsUpdate(room.doc)
+      room.lastEncodedStateBytes = currentState.byteLength
+      room.pendingUpdateBytes = 0
+
+      const probe = new Y.Doc()
+      let nextStateBytes: number
+      try {
+        Y.applyUpdate(probe, currentState)
+        Y.applyUpdate(probe, update)
+        nextStateBytes = Y.encodeStateAsUpdate(probe).byteLength
+        const nextTextBytes = Buffer.byteLength(
+          probe.getText("markdown").toString(),
+          "utf8"
+        )
+        if (
+          nextStateBytes > this.maxYjsDocBytes ||
+          nextTextBytes > this.maxYjsDocBytes
+        ) {
+          return false
+        }
+      } finally {
+        probe.destroy()
+      }
+
+      Y.applyUpdate(room.doc, update, origin)
+      room.lastEncodedStateBytes = nextStateBytes
+      room.pendingUpdateBytes = 0
+      return true
+    }
+
+    Y.applyUpdate(room.doc, update, origin)
+    room.pendingUpdateBytes += update.byteLength
+    return true
+  }
+
   private schedulePersist(room: RoomState): void {
     if (room.saveTimer) clearTimeout(room.saveTimer)
     room.saveTimer = setTimeout(() => {
@@ -290,9 +430,6 @@ export class CollabHub {
     if (this.closed) return
     try {
       const markdown = room.doc.getText("markdown").toString()
-      const state = Y.encodeStateAsUpdate(room.doc)
-      this.db.saveYjsSnapshot(room.docPath, state)
-
       if (markdown.length > 0) {
         const now = Date.now()
         const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
@@ -304,6 +441,11 @@ export class CollabHub {
           room.lastAutoRevisionAt = now
         }
       }
+
+      const state = Y.encodeStateAsUpdate(room.doc)
+      room.lastEncodedStateBytes = state.byteLength
+      room.pendingUpdateBytes = 0
+      this.db.saveYjsSnapshot(room.docPath, state)
     } catch (err) {
       console.error(
         `[collab] Failed to persist room ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
@@ -314,25 +456,9 @@ export class CollabHub {
   pushExternalContent(docPath: string, markdown: string): void {
     const room = this.rooms.get(docPath)
     if (!room) {
-      const tempDoc = new Y.Doc()
-      try {
-        const existing = this.db.getYjsSnapshot(docPath)
-        if (existing) Y.applyUpdate(tempDoc, existing)
-        const yText = tempDoc.getText("markdown")
-        if (yText.toString() !== markdown) {
-          tempDoc.transact(() => {
-            yText.delete(0, yText.length)
-            yText.insert(0, markdown)
-          })
-          this.db.saveYjsSnapshot(docPath, Y.encodeStateAsUpdate(tempDoc))
-        }
-      } catch (err) {
-        console.error(
-          `[collab] Failed to sync external content for ${docPath}: ${err instanceof Error ? err.message : String(err)}`
-        )
-      } finally {
-        tempDoc.destroy()
-      }
+      // Lazy disk reconciliation: avoid allocating a temporary Y.Doc or writing
+      // SQLite when no collaborative room is open. The next getOrCreateRoom()
+      // reconciles against disk mtime/content.
       return
     }
 
@@ -340,10 +466,12 @@ export class CollabHub {
       const yText = room.doc.getText("markdown")
       if (yText.toString() !== markdown) {
         room.doc.transact(() => {
-          yText.delete(0, yText.length)
-          yText.insert(0, markdown)
+          applyMinimalYTextDiff(yText, markdown)
         }, "server-sync")
-        this.db.saveYjsSnapshot(docPath, Y.encodeStateAsUpdate(room.doc))
+        const state = Y.encodeStateAsUpdate(room.doc)
+        room.lastEncodedStateBytes = state.byteLength
+        room.pendingUpdateBytes = 0
+        this.db.saveYjsSnapshot(docPath, state)
       }
     } catch (err) {
       console.error(
@@ -406,7 +534,26 @@ export class CollabHub {
         if (messageType === MESSAGE_SYNC) {
           const encoder = encoding.createEncoder()
           encoding.writeVarUint(encoder, MESSAGE_SYNC)
-          syncProtocol.readSyncMessage(decoder, encoder, room.doc, ws)
+          const syncMessageType = decoding.readVarUint(decoder)
+          if (syncMessageType === syncProtocol.messageYjsSyncStep1) {
+            syncProtocol.readSyncStep1(decoder, encoder, room.doc)
+          } else if (
+            syncMessageType === syncProtocol.messageYjsSyncStep2 ||
+            syncMessageType === syncProtocol.messageYjsUpdate
+          ) {
+            const update = decoding.readVarUint8Array(decoder)
+            const accepted = this.applyIncomingSyncUpdate(room, update, ws)
+            if (!accepted) {
+              try {
+                ws.close(1009, "Document size limit exceeded")
+              } catch {
+                ws.terminate()
+              }
+              return
+            }
+          } else {
+            throw new Error(`Unknown sync message type: ${syncMessageType}`)
+          }
           if (encoding.length(encoder) > 1) {
             this.safeSend(ws, encoding.toUint8Array(encoder))
           }

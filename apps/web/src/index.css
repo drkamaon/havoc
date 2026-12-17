@@ -44,6 +44,7 @@
   --havoc-toolbar-bg: #1f2623;
   --havoc-sheet-bg: #252c29;
   --havoc-hairline: #343f3b;
+  --havoc-control-border: #788680;
   --havoc-vermilion-ink: #f28568;
   --havoc-teal: #5aa897;
   --havoc-teal-foreground: #121715;
@@ -91,6 +92,7 @@
   --havoc-toolbar-bg: #1a1a1d;
   --havoc-sheet-bg: #222226;
   --havoc-hairline: #313138;
+  --havoc-control-border: #767682;
   --havoc-vermilion-ink: #f87171;
   --havoc-teal: #5eead4;
   --havoc-teal-foreground: #0c1322;
@@ -129,6 +131,7 @@
   --havoc-toolbar-bg: #ece8df;
   --havoc-sheet-bg: #fbf9f4;
   --havoc-hairline: #d0cabd;
+  --havoc-control-border: #686c66;
   --havoc-vermilion-ink: #b53217;
   --havoc-teal: #1f6e5f;
   --havoc-teal-foreground: #ffffff;
@@ -537,7 +540,7 @@ body,
   position: absolute;
   inset: 0;
   margin: auto;
-  background: var(--havoc-hairline);
+  background: var(--havoc-control-border);
   transition: background-color 120ms ease;
 }
 
@@ -691,7 +694,7 @@ body,
   align-items: center;
   justify-content: center;
   gap: 4px;
-  border: 1px solid var(--havoc-hairline);
+  border: 1px solid var(--havoc-control-border);
   border-radius: 3px;
   background: var(--ui-card);
   padding: 0 6px;

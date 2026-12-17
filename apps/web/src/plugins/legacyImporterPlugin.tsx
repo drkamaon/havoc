@@ -99,7 +99,12 @@ function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
           </div>
 
           {preview ? (
-            <pre className="mt-3 max-h-40 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] p-2 font-mono text-xs">
+            <pre
+              tabIndex={0}
+              role="region"
+              aria-label="Imported chapter preview"
+              className="mt-3 max-h-40 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] p-2 font-mono text-xs"
+            >
               {preview}
             </pre>
           ) : null}

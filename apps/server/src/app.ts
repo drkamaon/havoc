@@ -1,7 +1,9 @@
 import type { Stats } from "node:fs"
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { createReadStream, existsSync } from "node:fs"
+import { lstat, mkdir, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { parseTyperExport } from "@havoc/shared"
+import { Readable } from "node:stream"
+import { parseTyperExport, type TyperProfile } from "@havoc/shared"
 import { Hono, type Context } from "hono"
 import { bodyLimit } from "hono/body-limit"
 import { compress } from "hono/compress"
@@ -11,15 +13,15 @@ import type { CollabHub } from "./collab.js"
 import { isOriginAllowed, resolveAllowedOrigin, type ServerConfig } from "./config.js"
 import type { HavocDatabase } from "./db.js"
 import {
-  buildVaultTree,
-  deleteVaultDocument,
-  findAssetPath,
-  readVaultDocument,
+  buildVaultTreeAsync,
+  deleteVaultDocumentAsync,
+  findAssetPathAsync,
+  readVaultDocumentAsync,
   requireMarkdownPath,
-  resolveVaultPath,
-  searchVaultDocuments,
+  resolveVaultPathAsync,
+  searchVaultDocumentsAsync,
   VaultError,
-  writeVaultDocument,
+  writeVaultDocumentAsync,
 } from "./vault.js"
 
 const MIME_MAP: Record<string, string> = {
@@ -105,23 +107,23 @@ function respondWithSafeError(c: Context, err: unknown): Response {
   return c.json({ error: safe.message, code: safe.code }, safe.status)
 }
 
-function weakEtag(stat: Stats): string {
-  return `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`
+function weakEtag(fileStat: Stats): string {
+  return `W/"${fileStat.size.toString(16)}-${Math.trunc(fileStat.mtimeMs).toString(16)}"`
 }
 
-function statFile(absPath: string): Stats | null {
+async function statFileAsync(absPath: string): Promise<Stats | null> {
   try {
-    const stat = statSync(absPath)
-    return stat.isFile() ? stat : null
+    const fileStat = await stat(absPath)
+    return fileStat.isFile() ? fileStat : null
   } catch {
     return null
   }
 }
 
-function lstatRegularFile(absPath: string): Stats | null {
+async function lstatRegularFileAsync(absPath: string): Promise<Stats | null> {
   try {
-    const stat = lstatSync(absPath)
-    return !stat.isSymbolicLink() && stat.isFile() ? stat : null
+    const fileStat = await lstat(absPath)
+    return !fileStat.isSymbolicLink() && fileStat.isFile() ? fileStat : null
   } catch {
     return null
   }
@@ -161,18 +163,33 @@ function isNotModified(
 }
 
 function fileHeaders(
-  stat: Stats,
+  fileStat: Stats,
   contentType: string | null,
   cacheControl: string
 ): FileValidatorHeaders {
   const headers: FileValidatorHeaders = {
     "Cache-Control": cacheControl,
-    ETag: weakEtag(stat),
-    "Last-Modified": stat.mtime.toUTCString(),
+    ETag: weakEtag(fileStat),
+    "Last-Modified": fileStat.mtime.toUTCString(),
     Vary: "Accept-Encoding",
   }
   if (contentType) headers["Content-Type"] = contentType
   return headers
+}
+
+function streamFileResponse(
+  absPath: string,
+  fileStat: Stats,
+  headers: FileValidatorHeaders
+): Response {
+  const streamHeaders: FileValidatorHeaders = {
+    ...headers,
+    "Content-Length": String(fileStat.size),
+  }
+  const body = Readable.toWeb(
+    createReadStream(absPath)
+  ) as unknown as ReadableStream
+  return new Response(body, { status: 200, headers: streamHeaders })
 }
 
 export function createApp(deps: {
@@ -244,32 +261,34 @@ export function createApp(deps: {
     return c.json({ ok: true, timestamp: Date.now() })
   })
 
-  app.get("/api/vault/tree", (c) => {
+  app.get("/api/vault/tree", async (c) => {
     try {
-      const tree = buildVaultTree(config.vaultDir, db)
+      const tree = await buildVaultTreeAsync(config.vaultDir, db)
       return c.json({ tree })
     } catch (err) {
       return respondWithSafeError(c, err)
     }
   })
 
-  app.get("/api/vault/search", (c) => {
+  app.get("/api/vault/search", async (c) => {
     try {
       const q = c.req.query("q") ?? ""
       const caseSensitive = c.req.query("caseSensitive") === "1"
-      const results = searchVaultDocuments(config.vaultDir, q, { caseSensitive })
+      const results = await searchVaultDocumentsAsync(config.vaultDir, q, {
+        caseSensitive,
+      })
       return c.json({ results })
     } catch (err) {
       return respondWithSafeError(c, err)
     }
   })
 
-  app.get("/api/documents", (c) => {
+  app.get("/api/documents", async (c) => {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
     try {
       const clean = requireMarkdownPath(rawPath)
-      const doc = readVaultDocument(config.vaultDir, clean)
+      const doc = await readVaultDocumentAsync(config.vaultDir, clean)
       const row = db.getDocument(doc.path)
       return c.json({
         ...doc,
@@ -298,7 +317,7 @@ export function createApp(deps: {
       : `${body.path}.md`
     try {
       const targetPath = requireMarkdownPath(rawTarget)
-      const saved = writeVaultDocument(
+      const saved = await writeVaultDocumentAsync(
         config.vaultDir,
         db,
         targetPath,
@@ -335,7 +354,7 @@ export function createApp(deps: {
       return c.json({ error: "Missing string content" }, 400)
     }
     try {
-      const saved = writeVaultDocument(
+      const saved = await writeVaultDocumentAsync(
         config.vaultDir,
         db,
         targetPath,
@@ -352,12 +371,12 @@ export function createApp(deps: {
     }
   })
 
-  app.delete("/api/documents", (c) => {
+  app.delete("/api/documents", async (c) => {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
     try {
       const clean = requireMarkdownPath(rawPath)
-      deleteVaultDocument(config.vaultDir, db, clean)
+      await deleteVaultDocumentAsync(config.vaultDir, db, clean)
       return c.json({ ok: true })
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -398,7 +417,7 @@ export function createApp(deps: {
       const content =
         typeof body?.content === "string"
           ? body.content
-          : readVaultDocument(config.vaultDir, clean).content
+          : (await readVaultDocumentAsync(config.vaultDir, clean)).content
       const rev = db.createRevision({
         docPath: clean,
         message: body?.message?.trim() || "Manual snapshot",
@@ -428,7 +447,7 @@ export function createApp(deps: {
       const body = await c.req
         .json<{ author?: string }>()
         .catch(() => ({} as { author?: string }))
-      const saved = writeVaultDocument(
+      const saved = await writeVaultDocumentAsync(
         config.vaultDir,
         db,
         revDocPath,
@@ -445,7 +464,7 @@ export function createApp(deps: {
     }
   })
 
-  app.get("/api/assets/*", (c) => {
+  app.get("/api/assets/*", async (c) => {
     let requested: string
     try {
       requested = decodeURIComponent(c.req.path.slice("/api/assets/".length))
@@ -455,13 +474,13 @@ export function createApp(deps: {
     if (!requested) return c.json({ error: "Missing asset path" }, 400)
 
     try {
-      const found = findAssetPath(config.vaultDir, requested)
-      const stat = found ? lstatRegularFile(found) : null
-      if (!found || !stat) return c.json({ error: "Asset not found" }, 404)
+      const found = await findAssetPathAsync(config.vaultDir, requested)
+      const fileStat = found ? await lstatRegularFileAsync(found) : null
+      if (!found || !fileStat) return c.json({ error: "Asset not found" }, 404)
 
       const ext = path.extname(found).toLowerCase()
       const mime = MIME_MAP[ext] ?? "application/octet-stream"
-      const headers = fileHeaders(stat, mime, ASSET_CACHE_CONTROL)
+      const headers = fileHeaders(fileStat, mime, ASSET_CACHE_CONTROL)
       if (ext === ".svg") {
         // Uploads never accept SVG, but pre-existing files still must not run
         // script when opened directly.
@@ -470,11 +489,11 @@ export function createApp(deps: {
         headers["Content-Disposition"] = "attachment"
       }
 
-      if (isNotModified(c, headers.ETag, stat.mtimeMs)) {
+      if (isNotModified(c, headers.ETag, fileStat.mtimeMs)) {
         delete headers["Content-Type"]
         return new Response(null, { status: 304, headers })
       }
-      return new Response(readFileSync(found), { status: 200, headers })
+      return streamFileResponse(found, fileStat, headers)
     } catch (err) {
       return respondWithSafeError(c, err)
     }
@@ -509,10 +528,10 @@ export function createApp(deps: {
     }
     try {
       const relPath = `assets/${targetName}`
-      const resolved = resolveVaultPath(config.vaultDir, relPath)
-      mkdirSync(path.dirname(resolved.absPath), { recursive: true })
+      const resolved = await resolveVaultPathAsync(config.vaultDir, relPath)
+      await mkdir(path.dirname(resolved.absPath), { recursive: true })
       const bytes = new Uint8Array(await file.arrayBuffer())
-      writeFileSync(resolved.absPath, bytes)
+      await writeFile(resolved.absPath, bytes)
       return c.json({ path: resolved.relPath, name: targetName }, 201)
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -520,14 +539,17 @@ export function createApp(deps: {
   })
 
   app.get("/api/typer/profiles", (c) => {
-    const rows = db.listTyperProfiles()
-    const profiles = rows.map((row) => ({
-      ...parseTyperExport(row.json_data, row.name),
-      id: row.id,
-      name: row.name,
-      active: row.active === 1,
-      updatedAt: row.updated_at,
-    }))
+    const rows = db.listTyperProfileSummaries()
+    const profiles = rows.map((row) => {
+      const summary = JSON.parse(row.summary_json!) as TyperProfile
+      return {
+        ...summary,
+        id: row.id,
+        name: row.name,
+        active: row.active === 1,
+        updatedAt: row.updated_at,
+      }
+    })
     return c.json({ profiles })
   })
 
@@ -547,10 +569,12 @@ export function createApp(deps: {
       const id =
         parsed.id ||
         `profile_${Math.random().toString(36).slice(2, 8)}`
+      const name = body.name?.trim() || parsed.name
       db.upsertTyperProfile({
         id,
-        name: body.name?.trim() || parsed.name,
+        name,
         jsonData: jsonStr,
+        summaryJson: JSON.stringify({ ...parsed, id, name }),
         active: body.activate ?? true,
       })
       return c.json({ ok: true, id, profile: parsed }, 201)
@@ -608,7 +632,7 @@ export function createApp(deps: {
     const assetsRoot = path.join(distRoot, "assets")
     const indexHtml = path.join(distRoot, "index.html")
 
-    app.on(["GET", "HEAD"], "*", (c) => {
+    app.on(["GET", "HEAD"], "*", async (c) => {
       const reqPath = c.req.path === "/" ? "/index.html" : c.req.path
       const candidate = path.resolve(distRoot, `.${reqPath}`)
       const relative = path.relative(distRoot, candidate)
@@ -616,30 +640,33 @@ export function createApp(deps: {
         relative === "" ||
         (!relative.startsWith("..") && !path.isAbsolute(relative))
       const candidateStat =
-        insideDist && candidate !== indexHtml ? statFile(candidate) : null
+        insideDist && candidate !== indexHtml
+          ? await statFileAsync(candidate)
+          : null
       const target = candidateStat ? candidate : indexHtml
 
-      const stat = candidateStat ?? statFile(indexHtml)
-      if (!stat) return c.text("Not Found", 404)
+      const fileStat = candidateStat ?? (await statFileAsync(indexHtml))
+      if (!fileStat) return c.text("Not Found", 404)
 
       const ext = path.extname(target).toLowerCase()
       const isHashedAsset =
         Boolean(candidateStat) &&
         (target === assetsRoot || target.startsWith(`${assetsRoot}${path.sep}`))
       const headers = fileHeaders(
-        stat,
+        fileStat,
         STATIC_CONTENT_TYPES[ext] ?? "application/octet-stream",
         isHashedAsset ? IMMUTABLE_CACHE_CONTROL : HTML_CACHE_CONTROL
       )
 
-      if (isNotModified(c, headers.ETag, stat.mtimeMs)) {
+      if (isNotModified(c, headers.ETag, fileStat.mtimeMs)) {
         delete headers["Content-Type"]
         return new Response(null, { status: 304, headers })
       }
       if (c.req.method === "HEAD") {
+        headers["Content-Length"] = String(fileStat.size)
         return new Response(null, { status: 200, headers })
       }
-      return new Response(readFileSync(target), { status: 200, headers })
+      return streamFileResponse(target, fileStat, headers)
     })
   }
 

@@ -11,7 +11,6 @@ export const DEFAULT_ALLOWED_ORIGINS = [
   "http://127.0.0.1:5173",
   "http://localhost:3001",
   "http://127.0.0.1:3001",
-  "https://imazise.tail3be15.ts.net",
 ] as const
 
 function normalizeOrigin(raw: string): string | null {
@@ -42,13 +41,14 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
 }
 
 /**
- * Validates a request `Origin` against the configured allowlist or runtime
- * same-origin derived from the request `Host` header. Returns the matched
- * origin string (suitable for reflection in CORS headers) or `null`.
+ * Validates a request `Origin` strictly against the configured allowlist.
+ * Never trusts the client-supplied `Host` header (which would allow DNS
+ * rebinding bypasses). Returns the matched origin string (suitable for
+ * reflection in CORS headers) or `null`.
  */
 export function resolveAllowedOrigin(
   originHeader: string | undefined,
-  hostHeader: string | undefined,
+  _hostHeader: string | undefined,
   allowedOrigins: readonly string[]
 ): string | null {
   if (!originHeader) return null
@@ -56,30 +56,9 @@ export function resolveAllowedOrigin(
   if (!normalized) return null
 
   for (const allowed of allowedOrigins) {
-    if (allowed.toLowerCase() === normalized) {
+    const normalizedAllowed = normalizeOrigin(allowed)
+    if (normalizedAllowed && normalizedAllowed === normalized) {
       return originHeader.trim()
-    }
-  }
-
-  if (hostHeader) {
-    const trimmedHost = hostHeader.trim()
-    if (trimmedHost && !/[\s/@\\?#]/.test(trimmedHost)) {
-      try {
-        const originUrl = new URL(normalized)
-        const hostUrl = new URL(`${originUrl.protocol}//${trimmedHost}`)
-        if (
-          hostUrl.username === "" &&
-          hostUrl.password === "" &&
-          hostUrl.pathname === "/" &&
-          hostUrl.search === "" &&
-          hostUrl.hash === "" &&
-          hostUrl.origin.toLowerCase() === normalized
-        ) {
-          return originHeader.trim()
-        }
-      } catch {
-        // Malformed Host header cannot establish same-origin.
-      }
     }
   }
 
@@ -113,6 +92,8 @@ export interface ServerConfig {
   maxCollabRooms: number
   /** WebSocket frame/payload ceiling enforced by `ws`. */
   maxWsPayloadBytes: number
+  /** Cumulative Yjs document byte cap per collaborative room. */
+  maxYjsDocBytes: number
   /** Body limit for document/JSON routes. */
   maxJsonBodyBytes: number
   /** Upload cap for `POST /api/assets`. */
@@ -144,6 +125,9 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxWsPayloadBytes:
       overrides.maxWsPayloadBytes ??
       envPositiveInt("HAVOC_MAX_WS_PAYLOAD_BYTES", 2 * MIB),
+    maxYjsDocBytes:
+      overrides.maxYjsDocBytes ??
+      envPositiveInt("HAVOC_MAX_YJS_DOC_BYTES", 4 * MIB),
     maxJsonBodyBytes:
       overrides.maxJsonBodyBytes ??
       envPositiveInt("HAVOC_MAX_JSON_BODY_BYTES", 5 * MIB),

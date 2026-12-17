@@ -25,9 +25,10 @@ import * as syncProtocol from "y-protocols/sync"
 import * as decoding from "lib0/decoding"
 import * as encoding from "lib0/encoding"
 import * as Y from "yjs"
-import type { CollabHub } from "../collab.js"
+import { applyMinimalYTextDiff, type CollabHub } from "../collab.js"
 import { HavocDatabase } from "../db.js"
 import { startServer } from "../index.js"
+import { buildVaultTreeAsync, searchVaultDocumentsAsync } from "../vault.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
@@ -83,11 +84,45 @@ function rawGet(
   })
 }
 
+/** Raw HTTP request allowing custom Host/Origin headers (e.g. DNS rebinding tests). */
+function rawHttpRequest(
+  port: number,
+  method: string,
+  requestPath: string,
+  headers: Record<string, string> = {},
+  body?: string
+): Promise<RawResponse> {
+  return new Promise((resolve, reject) => {
+    const reqHeaders: Record<string, string> = { ...headers }
+    if (body !== undefined && !reqHeaders["content-length"] && !reqHeaders["Content-Length"]) {
+      reqHeaders["Content-Length"] = String(Buffer.byteLength(body, "utf8"))
+    }
+    const req = httpRequest(
+      { host: "127.0.0.1", port, path: requestPath, method, headers: reqHeaders },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on("data", (chunk) => chunks.push(Buffer.from(chunk)))
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          })
+        )
+      }
+    )
+    req.on("error", reject)
+    if (body !== undefined) req.write(body)
+    req.end()
+  })
+}
+
 /** Sends a raw HTTP upgrade request and returns whatever the server wrote. */
 function rawUpgradeHandshake(
   port: number,
   target: string,
-  origin: string | null = `http://127.0.0.1:${port}`
+  origin: string | null = "http://127.0.0.1:3001",
+  hostHeader = `127.0.0.1:${port}`
 ): Promise<string> {
   return new Promise((resolve) => {
     const socket = connect(port, "127.0.0.1")
@@ -102,7 +137,7 @@ function rawUpgradeHandshake(
       const originLine = origin !== null ? `Origin: ${origin}\r\n` : ""
       socket.write(
         `GET ${target} HTTP/1.1\r\n` +
-          `Host: 127.0.0.1:${port}\r\n` +
+          `Host: ${hostHeader}\r\n` +
           originLine +
           `Connection: Upgrade\r\n` +
           `Upgrade: websocket\r\n` +
@@ -151,11 +186,10 @@ function connectYjsClient(
   options?: { origin?: string | null }
 ): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(url)
     const origin =
       options && "origin" in options
         ? options.origin
-        : `http://${parsed.host}`
+        : "http://127.0.0.1:3001"
     const ws = new WebSocket(
       url,
       origin ? { headers: { Origin: origin } } : undefined
@@ -600,7 +634,8 @@ describe("havoc server hardening", () => {
   })
 
   test("malformed WebSocket upgrades are rejected without crashing the server", async () => {
-    const { instance, port, baseUrl } = await boot()
+    const { instance, tmpVault, port, baseUrl } = await boot()
+    mkdirSync(path.join(tmpVault, "notes", "folder.md"), { recursive: true })
 
     // Malformed absolute URL: `new URL` itself throws.
     const badUrl = await callHandleUpgrade(instance.collab, "//[::1")
@@ -877,12 +912,13 @@ describe("havoc server hardening", () => {
   })
 
   test("enforces origin allowlist on CORS, HTTP mutations, and WebSocket upgrades", async () => {
-    const { baseUrl, port } = await boot()
+    const { baseUrl, port, instance } = await boot()
 
     for (const allowed of [
       "http://localhost:5173",
-      "https://imazise.tail3be15.ts.net",
-      baseUrl,
+      "http://127.0.0.1:5173",
+      "http://localhost:3001",
+      "http://127.0.0.1:3001",
     ]) {
       const res = await fetch(`${baseUrl}/api/health`, {
         headers: { Origin: allowed },
@@ -890,6 +926,92 @@ describe("havoc server hardening", () => {
       expect(res.status).toBe(200)
       expect(res.headers.get("access-control-allow-origin")).toBe(allowed)
     }
+
+    // Previously hardcoded Tailscale Funnel origin must be rejected by default.
+    const tailscaleGet = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://imazise.tail3be15.ts.net" },
+    })
+    expect(tailscaleGet.status).toBe(200)
+    expect(tailscaleGet.headers.get("access-control-allow-origin")).toBeNull()
+
+    const tailscalePut = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/tailscale-blocked.md")}`,
+      {
+        method: "PUT",
+        headers: {
+          Origin: "https://imazise.tail3be15.ts.net",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ content: "# blocked" }),
+      }
+    )
+    expect(tailscalePut.status).toBe(403)
+    expect(
+      await rawUpgradeHandshake(
+        port,
+        `/collab/${encodeURIComponent("chapters/ch01.md")}`,
+        "https://imazise.tail3be15.ts.net"
+      )
+    ).toContain("403 Forbidden")
+
+    // Opting in via allowedOrigins permits the remote origin.
+    const optedIn = await boot({
+      allowedOrigins: ["https://imazise.tail3be15.ts.net"],
+    })
+    const tailscaleOptInGet = await fetch(`${optedIn.baseUrl}/api/health`, {
+      headers: { Origin: "https://imazise.tail3be15.ts.net" },
+    })
+    expect(tailscaleOptInGet.headers.get("access-control-allow-origin")).toBe(
+      "https://imazise.tail3be15.ts.net"
+    )
+    const tailscaleOptInPut = await fetch(
+      `${optedIn.baseUrl}/api/documents?path=${encodeURIComponent("notes/tailscale-ok.md")}`,
+      {
+        method: "PUT",
+        headers: {
+          Origin: "https://imazise.tail3be15.ts.net",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ content: "# allowed" }),
+      }
+    )
+    expect(tailscaleOptInPut.status).toBe(200)
+
+    // DNS rebinding defense: Origin matching Host must still be rejected with 403.
+    const rebindHttp = await rawHttpRequest(
+      port,
+      "PUT",
+      `/api/documents?path=${encodeURIComponent("notes/rebind.md")}`,
+      {
+        Host: "evil.example",
+        Origin: "http://evil.example",
+        "Content-Type": "application/json",
+      },
+      JSON.stringify({ content: "# pwned" })
+    )
+    expect(rebindHttp.status).toBe(403)
+
+    const rebindGet = await rawHttpRequest(port, "GET", "/api/health", {
+      Host: "evil.example",
+      Origin: "http://evil.example",
+    })
+    expect(rebindGet.headers["access-control-allow-origin"]).toBeUndefined()
+
+    const rebindWsRaw = await rawUpgradeHandshake(
+      port,
+      `/collab/${encodeURIComponent("chapters/ch01.md")}`,
+      "http://evil.example",
+      "evil.example"
+    )
+    expect(rebindWsRaw).toContain("403 Forbidden")
+
+    const rebindWsStub = await callHandleUpgrade(
+      instance.collab,
+      `/collab/${encodeURIComponent("chapters/ch01.md")}`,
+      { host: "evil.example", origin: "http://evil.example" }
+    )
+    expect(rebindWsStub.handled).toBe(true)
+    expect(rebindWsStub.response).toContain("403 Forbidden")
 
     const evilGet = await fetch(`${baseUrl}/api/health`, {
       headers: { Origin: "https://evil.example" },
@@ -1034,6 +1156,259 @@ describe("havoc server hardening", () => {
       Buffer.byteLength(legacyContent, "utf8")
     )
     expect(afterContentEdit[0].lines).toBe(3)
+  })
+
+  test("rejects missing-file collab rooms with 404 and caps cumulative Yjs doc growth", async () => {
+    const { tmpVault, port, baseUrl, instance } = await boot({
+      maxYjsDocBytes: 1500,
+    })
+
+    // Missing document must return 404 and never create a file or room.
+    const missingStub = await callHandleUpgrade(
+      instance.collab,
+      "/collab/does-not-exist.md"
+    )
+    expect(missingStub.handled).toBe(true)
+    expect(missingStub.response).toContain("404 Not Found")
+
+    const missingWsStatus = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/collab/does-not-exist.md`,
+        { headers: { Origin: "http://127.0.0.1:3001" } }
+      )
+      ws.on("unexpected-response", (_req, res) => {
+        res.resume()
+        ws.terminate()
+        resolve(res.statusCode ?? 0)
+      })
+      ws.on("open", () => {
+        ws.close()
+        reject(new Error("Expected 404 rejection for missing document"))
+      })
+      ws.on("error", () => {
+        // Expected after unexpected-response.
+      })
+    })
+    expect(missingWsStatus).toBe(404)
+    expect(existsSync(path.join(tmpVault, "does-not-exist.md"))).toBe(false)
+    expect(instance.db.getYjsSnapshot("does-not-exist.md")).toBeNull()
+
+    // Create a small existing document and connect two clients.
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "notes/bounded.md", content: "start\n" }),
+    })
+    expect(createRes.status).toBe(201)
+
+    const wsUrl = `ws://127.0.0.1:${port}/collab/${encodeURIComponent("notes/bounded.md")}`
+    const docA = new Y.Doc()
+    const docB = new Y.Doc()
+    const wsA = await connectYjsClient(wsUrl, docA)
+    const wsB = await connectYjsClient(wsUrl, docB)
+    cleanups.push(async () => {
+      if (wsA.readyState === WebSocket.OPEN) wsA.close()
+      if (wsB.readyState === WebSocket.OPEN) wsB.close()
+    })
+
+    await new Promise((r) => setTimeout(r, 120))
+    expect(docB.getText("markdown").toString()).toBe("start\n")
+
+    const closedCode = new Promise<number>((resolve) => {
+      wsA.on("close", (code) => resolve(code))
+    })
+
+    // Send cumulative 400-byte chunks until the 1500-byte cap is tripped.
+    for (let i = 0; i < 6; i++) {
+      if (wsA.readyState !== WebSocket.OPEN) break
+      const yText = docA.getText("markdown")
+      yText.insert(yText.length, `chunk-${i}-${"a".repeat(390)}\n`)
+      await new Promise((r) => setTimeout(r, 40))
+    }
+
+    expect(await withTimeout(closedCode, 4000)).toBe(1009)
+    expect(wsB.readyState).toBe(WebSocket.OPEN)
+    expect(Y.encodeStateAsUpdate(docB).byteLength).toBeLessThanOrEqual(1500)
+    expect(
+      Buffer.byteLength(docB.getText("markdown").toString(), "utf8")
+    ).toBeLessThanOrEqual(1500)
+  })
+
+  test("applyMinimalYTextDiff edits only the changed slice and lazy disk reconciliation avoids cold Yjs writes", async () => {
+    const unitDoc = new Y.Doc()
+    const yText = unitDoc.getText("markdown")
+    yText.insert(0, "hello 😀 world")
+    expect(applyMinimalYTextDiff(yText, "hello 😀 world")).toBe(false)
+
+    let deltaOps: unknown[] = []
+    yText.observe((event) => {
+      deltaOps = event.delta
+    })
+    let changed = false
+    unitDoc.transact(() => {
+      changed = applyMinimalYTextDiff(yText, "hello 😁 world")
+    })
+    expect(changed).toBe(true)
+    expect(yText.toString()).toBe("hello 😁 world")
+    expect(deltaOps).toEqual([
+      { retain: 6 },
+      { delete: 2 },
+      { insert: "😁" },
+    ])
+    unitDoc.destroy()
+
+    const { baseUrl, port, instance } = await boot()
+
+    // REST write when no room is open must NOT create a yjs_snapshots row.
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "notes/lazy.md", content: "v1 text" }),
+    })
+    expect(createRes.status).toBe(201)
+    expect(instance.db.getYjsSnapshotWithMeta("notes/lazy.md")).toBeUndefined()
+
+    // Open and close room so an initial snapshot is persisted.
+    const wsUrl = `ws://127.0.0.1:${port}/collab/${encodeURIComponent("notes/lazy.md")}`
+    const doc1 = new Y.Doc()
+    const ws1 = await connectYjsClient(wsUrl, doc1)
+    await new Promise((r) => setTimeout(r, 120))
+    expect(doc1.getText("markdown").toString()).toBe("v1 text")
+    const ws1Closed = new Promise<void>((resolve) => ws1.on("close", () => resolve()))
+    ws1.close()
+    await withTimeout(ws1Closed, 2000)
+    await new Promise((r) => setTimeout(r, 80))
+
+    const snapBefore = instance.db.getYjsSnapshotWithMeta("notes/lazy.md")
+    expect(snapBefore).toBeDefined()
+
+    // Wait a tick and update via REST while no room is open.
+    await new Promise((r) => setTimeout(r, 25))
+    const putRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/lazy.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "v2 text from REST" }),
+      }
+    )
+    expect(putRes.status).toBe(200)
+
+    // Snapshot timestamp should remain untouched until a room actually opens.
+    const snapAfterColdPut = instance.db.getYjsSnapshotWithMeta("notes/lazy.md")
+    expect(snapAfterColdPut?.updated_at).toBe(snapBefore?.updated_at)
+
+    // Next client opening the room lazily reconciles against newer disk content.
+    const doc2 = new Y.Doc()
+    const ws2 = await connectYjsClient(wsUrl, doc2)
+    cleanups.push(async () => {
+      if (ws2.readyState === WebSocket.OPEN) ws2.close()
+    })
+    await new Promise((r) => setTimeout(r, 150))
+    expect(doc2.getText("markdown").toString()).toBe("v2 text from REST")
+  })
+
+  test("pre-parses and lazily backfills TypeR profile summaries without re-parsing json_data", async () => {
+    const legacyVault = tempDir("havoc-legacy-typer-")
+    mkdirSync(path.join(legacyVault, ".havoc"), { recursive: true })
+    const dbFile = path.join(legacyVault, ".havoc", "havoc.db")
+
+    const samplePayload = JSON.stringify({
+      version: "3.0",
+      profileName: "Legacy Studio",
+      folders: [{ id: "f1", name: "Main", parentId: null }],
+      styles: [
+        {
+          id: "s1",
+          name: "Normal",
+          folder: "f1",
+          prefixes: ["[n]"],
+          prefixColor: "#ffffff",
+          textProps: {
+            layerText: {
+              textStyleRange: [{ textStyle: { fontName: "AnimeAce", size: 22 } }],
+            },
+          },
+        },
+      ],
+    })
+
+    const rawDb = new DatabaseSync(dbFile)
+    rawDb.exec(`
+      CREATE TABLE typer_profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        json_data TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+    `)
+    rawDb
+      .prepare(
+        `INSERT INTO typer_profiles (id, name, json_data, active, updated_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run("legacy-studio", "Legacy Studio", samplePayload, 1, 2000)
+    rawDb.close()
+
+    const booted = await boot({ vaultDir: legacyVault })
+    const cols = (
+      booted.instance.db.db
+        .prepare(`PRAGMA table_info(typer_profiles)`)
+        .all() as Array<{ name: string }>
+    ).map((col) => col.name)
+    expect(cols).toContain("summary_json")
+
+    const first = (await fetch(`${booted.baseUrl}/api/typer/profiles`).then((r) =>
+      r.json()
+    )) as { profiles: Array<Record<string, unknown>> }
+    const legacyProfile = first.profiles.find((p) => p.id === "legacy-studio")
+    expect(legacyProfile).toBeTruthy()
+    expect(legacyProfile!.name).toBe("Legacy Studio")
+    expect("raw" in legacyProfile!).toBe(false)
+
+    // Corrupt json_data directly in SQLite to prove subsequent GETs read cached summary_json.
+    booted.instance.db.db
+      .prepare(`UPDATE typer_profiles SET json_data = ? WHERE id = ?`)
+      .run("{not-valid-json", "legacy-studio")
+
+    const second = (await fetch(`${booted.baseUrl}/api/typer/profiles`).then((r) =>
+      r.json()
+    )) as { profiles: Array<Record<string, unknown>> }
+    const cachedProfile = second.profiles.find((p) => p.id === "legacy-studio")
+    expect(cachedProfile).toBeTruthy()
+    expect(cachedProfile!.name).toBe("Legacy Studio")
+  })
+
+  test("streams assets with Content-Length, batch-indexes vault tree, and caps async search results", async () => {
+    const { tmpVault, baseUrl, instance } = await boot()
+
+    // Streaming asset returns exact Content-Length matching on-disk size.
+    const diskBytes = readFileSync(path.join(tmpVault, "assets", "p01.jpg"))
+    const assetRes = await fetch(`${baseUrl}/api/assets/p01.jpg`)
+    expect(assetRes.status).toBe(200)
+    expect(assetRes.headers.get("content-length")).toBe(String(diskBytes.byteLength))
+    const bodyBytes = Buffer.from(await assetRes.arrayBuffer())
+    expect(bodyBytes.equals(diskBytes)).toBe(true)
+
+    // Drop unindexed markdown files directly onto disk and build tree asynchronously.
+    for (let i = 1; i <= 5; i++) {
+      writeFileSync(
+        path.join(tmpVault, "notes", `batch-${i}.md`),
+        `# Batch ${i}\nneedle line A\nneedle line B\n`
+      )
+    }
+    const tree = await buildVaultTreeAsync(tmpVault, instance.db)
+    expect(JSON.stringify(tree)).toContain("notes/batch-5.md")
+    expect(instance.db.getDocument("notes/batch-5.md")?.kind).toBe("note")
+
+    // Async search respects maxResults early stop across multiple files.
+    const limited = await searchVaultDocumentsAsync(tmpVault, "needle", {
+      maxResults: 3,
+      concurrency: 2,
+    })
+    const totalFound = limited.reduce((acc, item) => acc + item.matches.length, 0)
+    expect(totalFound).toBe(3)
   })
 })
 

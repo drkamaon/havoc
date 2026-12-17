@@ -240,6 +240,20 @@ function HavocWorkbench({
     writePanelLayout(panelLayout)
   }, [panelLayout])
 
+  const isActiveDocDirty =
+    activeDocPath !== null && dirtyPaths.has(activeDocPath)
+
+  React.useEffect(() => {
+    if (!activeDocPath) {
+      document.title = "Havoc — Proof Table"
+      return
+    }
+    const fileName = activeDocPath.split("/").pop() || activeDocPath
+    const modeLabel =
+      mode === "split" ? "Split" : mode === "rich" ? "Rich" : "Code"
+    document.title = `${isActiveDocDirty ? "• " : ""}${fileName} — ${modeLabel} — Havoc`
+  }, [activeDocPath, isActiveDocDirty, mode])
+
   const notify = React.useCallback(
     (title: string, description?: string) => {
       toaster(title, description ? { description } : undefined)
@@ -1189,6 +1203,8 @@ function HavocWorkbench({
         mode={mode}
         onModeChange={setMode}
         hasDoc={activeDocPath !== null}
+        vaultOpen={leftActive === "explorer" || rightActive === "explorer"}
+        proofOpen={leftActive === "validator" || rightActive === "validator"}
         wordWrap={wordWrap}
         onToggleWordWrap={setWordWrap}
         onAction={handleAction}

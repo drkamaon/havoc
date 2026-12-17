@@ -326,7 +326,6 @@ tags:
       ],
       ignoreLinePrefixes: ["##"],
       ignoreTags: [],
-      raw: {},
       active: true,
     })
   }

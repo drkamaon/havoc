@@ -43,6 +43,7 @@ import {
   HistoryIcon as TimelineIcon,
 } from "lucide-react"
 import * as React from "react"
+import { formatLabelInName } from "../lib/a11y"
 import type {
   ApiClient,
   RevisionDetail,
@@ -200,7 +201,8 @@ function ExplorerPanel(props: PanelBodyProps) {
           />
           <span>Havoc Vault</span>
         </CollapsibleTrigger>
-      <div aria-label="Vault Explorer" role="group" className="havoc-tree flex flex-col gap-0.5 px-1 py-1">
+        <CollapsiblePanel>
+          <div aria-label="Vault Explorer" role="group" className="havoc-tree flex flex-col gap-0.5 px-1 py-1">
         {tree.map((node) =>
           node.kind === "folder" ? (
             <Collapsible key={node.path} defaultOpen>
@@ -261,7 +263,8 @@ function ExplorerPanel(props: PanelBodyProps) {
             </Button>
           )
         )}
-      </div>
+          </div>
+        </CollapsiblePanel>
       </Collapsible>
 
       <Collapsible defaultOpen>
@@ -279,7 +282,7 @@ function ExplorerPanel(props: PanelBodyProps) {
             </p>
           ) : (
             <ul className="space-y-0.5">
-              {openDocPaths.map((tabPath) => {
+              {openDocPaths.map((tabPath, idx) => {
                 const active = tabPath === activeDocPath
                 const isDirty = dirtyPaths.has(tabPath)
                 const name = tabPath.split("/").pop() ?? tabPath
@@ -293,6 +296,7 @@ function ExplorerPanel(props: PanelBodyProps) {
                     }`}
                   >
                     <Button
+                      data-open-editor-focus={tabPath}
                       aria-label={`Focus open editor ${tabPath}`}
                       aria-current={active ? "page" : undefined}
                       onClick={() => onSelectDoc(tabPath)}
@@ -310,7 +314,21 @@ function ExplorerPanel(props: PanelBodyProps) {
                     <Button
                       aria-label={`Close open editor ${tabPath}`}
                       className="havoc-icon-btn h-6 min-w-6 px-0"
-                      onClick={() => onCloseDoc(tabPath)}
+                      onClick={() => {
+                        const remaining = openDocPaths.filter((_, i) => i !== idx)
+                        const nextPath = remaining[idx] ?? remaining[idx - 1] ?? null
+                        onCloseDoc(tabPath)
+                        if (nextPath) {
+                          const target = Array.from(
+                            document.querySelectorAll<HTMLElement>("[data-open-editor-focus]")
+                          ).find(
+                            (el) => el.getAttribute("data-open-editor-focus") === nextPath
+                          )
+                          target?.focus()
+                        } else {
+                          document.getElementById("main-editor")?.focus()
+                        }
+                      }}
                     >
                       <XIcon className="size-3" aria-hidden="true" />
                     </Button>
@@ -466,7 +484,7 @@ function ScmPanel({
                   #{rev.id} · {rev.message}
                 </span>
                 <Button
-                  aria-label={`Inspect revision #${rev.id}`}
+                  aria-label={formatLabelInName("Diff", `Inspect revision #${rev.id}`)}
                   className="h-6 px-2 text-[11px]"
                   onClick={async () => {
                     const detail = await api.getRevision(rev.id)
@@ -679,6 +697,7 @@ function TyperPanel({ parsedDoc, activeDocPath, inspectorContext, onNotify }: Pa
         </div>
         <pre
           tabIndex={0}
+          role="region"
           aria-label="TypeR export preview"
           className="max-h-64 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap"
         >
@@ -710,7 +729,7 @@ function OutlinePanel({ outline, onJumpToOutline, activeBlockId }: PanelBodyProp
       {outline.map((sym) => (
         <Button
           key={sym.id}
-          aria-label={`Jump to ${sym.label}`}
+          aria-label={formatLabelInName(`${sym.label} :${sym.line}`, "Jump to outline")}
           aria-current={
             sym.blockId && sym.blockId === activeBlockId ? "location" : undefined
           }
@@ -816,6 +835,7 @@ function DatasetPanel({
       </div>
       <pre
         tabIndex={0}
+        role="region"
         aria-label="Dataset pairs preview"
         className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap"
       >

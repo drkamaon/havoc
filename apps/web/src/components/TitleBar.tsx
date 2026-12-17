@@ -26,10 +26,13 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   BellIcon,
+  CheckCircle2Icon,
   CheckIcon,
   ChevronRightIcon,
   MenuIcon,
+  RefreshCwIcon,
   SearchIcon,
+  WifiOffIcon,
 } from "lucide-react"
 import * as React from "react"
 import { formatLabelInName } from "../lib/a11y"
@@ -440,18 +443,22 @@ export const TitleBar = React.memo(function TitleBar({
           data-panel-toggle=""
           onClick={() => onMenuAction("panel:collab")}
         >
-          <span
-            aria-hidden="true"
-            className="size-1.5 rounded-full"
-            style={{
-              backgroundColor:
-                syncStatus === "synced"
-                  ? "var(--havoc-teal)"
-                  : syncStatus === "connected"
-                    ? "var(--havoc-amber)"
-                    : "var(--ui-muted-foreground)",
-            }}
-          />
+          {syncStatus === "synced" ? (
+            <CheckCircle2Icon
+              aria-hidden="true"
+              className="size-3 shrink-0 text-[var(--havoc-teal)]"
+            />
+          ) : syncStatus === "connected" ? (
+            <RefreshCwIcon
+              aria-hidden="true"
+              className="size-3 shrink-0 text-[var(--havoc-amber)]"
+            />
+          ) : (
+            <WifiOffIcon
+              aria-hidden="true"
+              className="size-3 shrink-0 text-[var(--ui-muted-foreground)]"
+            />
+          )}
           <span className="hidden sm:inline">{syncLabel}</span>
         </Button>
 
@@ -482,7 +489,12 @@ export const TitleBar = React.memo(function TitleBar({
             <PopoverDescription>
               Recent workspace events and export confirmations.
             </PopoverDescription>
-            <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto">
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label="Notification history"
+              className="mt-2 max-h-48 space-y-1.5 overflow-y-auto"
+            >
               {notifications.length === 0 ? (
                 <p className="text-xs text-[var(--ui-muted-foreground)]">
                   No new notifications.

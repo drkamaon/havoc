@@ -61,6 +61,7 @@ import {
   StrikethroughIcon,
 } from "lucide-react"
 import * as React from "react"
+import { formatLabelInName } from "../lib/a11y"
 import { ObsidianEditorProvider } from "./ObsidianContext"
 import {
   $createObsidianCommentNode,
@@ -237,6 +238,9 @@ function EditorToolbar({
     })
   }, [editor])
 
+  const blockLabel =
+    BLOCK_TYPE_ITEMS.find((item) => item.value === blockType)?.label ?? blockType
+
   return (
     <div className="flex flex-wrap items-center gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-3 py-1">
       <Toolbar
@@ -244,10 +248,10 @@ function EditorToolbar({
         className="flex flex-wrap items-center gap-1"
       >
         <ToolbarButton
-          aria-label={`Block format: ${blockType}`}
+          aria-label={formatLabelInName(blockLabel, "Block format")}
           onClick={() => applyBlockTypeToEditor(editor, "paragraph")}
         >
-          {BLOCK_TYPE_ITEMS.find((item) => item.value === blockType)?.label}
+          {blockLabel}
         </ToolbarButton>
 
         <ToolbarSeparator />
@@ -287,21 +291,21 @@ function EditorToolbar({
           <>
             <ToolbarSeparator />
             <ToolbarButton
-              aria-label="Insert Wikilink"
+              aria-label={formatLabelInName("[[Link]]", "Insert Wikilink")}
               onClick={() => insertObsidianNodeInto(editor, "wikilink")}
             >
               <Link2Icon className="size-4" aria-hidden="true" />
               <span className="ml-1 text-xs">[[Link]]</span>
             </ToolbarButton>
             <ToolbarButton
-              aria-label="Insert Image Embed"
+              aria-label={formatLabelInName("![[Embed]]", "Insert Image Embed")}
               onClick={() => insertObsidianNodeInto(editor, "embed")}
             >
               <ImagePlusIcon className="size-4" aria-hidden="true" />
               <span className="ml-1 text-xs">![[Embed]]</span>
             </ToolbarButton>
             <ToolbarButton
-              aria-label="Insert Obsidian Comment"
+              aria-label={formatLabelInName("%% Note %%", "Insert Obsidian Comment")}
               onClick={() => insertObsidianNodeInto(editor, "comment")}
             >
               <MessageSquareTextIcon className="size-4" aria-hidden="true" />
@@ -560,7 +564,12 @@ export function LexicalObsidianEditor({
             handleRef={bridgeRef}
             onFormatStateChange={onFormatStateChange}
           />
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-8">
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Rich text viewport"
+            className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-8"
+          >
             <div className="relative mx-auto max-w-3xl">
               <RichTextPlugin
                 contentEditable={

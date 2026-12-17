@@ -194,7 +194,6 @@ const PROFILE: TyperProfile = {
   ],
   ignoreLinePrefixes: ["##", ""],
   ignoreTags: [],
-  raw: null,
 }
 
 const LINES = [

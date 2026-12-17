@@ -13,6 +13,7 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
   const collab = new CollabHub(config.vaultDir, db, {
     maxCollabRooms: config.maxCollabRooms,
     maxWsPayloadBytes: config.maxWsPayloadBytes,
+    maxYjsDocBytes: config.maxYjsDocBytes,
     allowedOrigins: config.allowedOrigins,
   })
   const app = createApp({ config, db, collab })
@@ -54,6 +55,12 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
           db.close()
           resolve()
         })
+        if (
+          "closeAllConnections" in server &&
+          typeof server.closeAllConnections === "function"
+        ) {
+          server.closeAllConnections()
+        }
       }),
   }
 }

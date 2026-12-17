@@ -99,10 +99,34 @@ function contrast(text, surface) {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
 
+function contrastRatio(fgCss, bgCss) {
+  const bg = rgba(bgCss)
+  if (bg[3] !== 1) throw new Error(`Expected opaque surface, got ${bgCss}`)
+  const fg = over(rgba(fgCss), bg)
+  const a = luminance(fg)
+  const b = luminance(bg)
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+}
+
 // Theme activation: every shipped badge ink/surface must come from the active theme tokens.
 const badgeCases = [
   ['comment badge tokens', 'amber', commentBadge('Translator note')],
   ['wikilink badge tokens', 'teal', wikilinkBadge('Linked page')],
+]
+
+const nonTextChecks = [
+  {
+    name: 'resizable handle separator',
+    markup: '<div class="havoc-workbench"><div data-slot="resizable-handle" data-orientation="horizontal"></div></div>',
+    readColor: (rootEl) => getComputedStyle(rootEl.querySelector('[data-slot="resizable-handle"]'), '::after').backgroundColor,
+    surfaces: ['--havoc-sheet-bg', '--ui-card', '--havoc-toolbar-bg', '--havoc-menubar-bg', '--ui-background'],
+  },
+  {
+    name: 'header stamp border',
+    markup: '<button type="button" class="havoc-stamp">PG 01/12</button>',
+    readColor: (rootEl) => getComputedStyle(rootEl.querySelector('.havoc-stamp')).borderTopColor,
+    surfaces: ['--havoc-menubar-bg', '--ui-card', '--havoc-toolbar-bg', '--ui-background'],
+  },
 ]
 
 export function checkThemeContrast() {
@@ -160,6 +184,20 @@ export function checkThemeContrast() {
           delimiterInk: delimiters.every((node) => getComputedStyle(node).color === expectedInk),
         }
         results.push({ theme: label, name, pass: Object.values(checks).every(Boolean), checks })
+      }
+
+      for (const check of nonTextChecks) {
+        host.innerHTML = check.markup
+        const fgCss = check.readColor(host)
+        for (const surfaceToken of check.surfaces) {
+          const ratio = contrastRatio(fgCss, token(surfaceToken))
+          results.push({
+            theme: label,
+            name: `${check.name} vs ${surfaceToken}`,
+            ratio: Number(ratio.toFixed(2)),
+            pass: ratio >= 3.0,
+          })
+        }
       }
     }
   } finally {

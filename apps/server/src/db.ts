@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
+import { parseTyperExport } from "@havoc/shared"
 
 export interface DocumentRow {
   path: string
@@ -10,6 +11,14 @@ export interface DocumentRow {
   frontmatter_json: string | null
   updated_at: number
   last_author: string | null
+}
+
+export interface UpsertDocumentInput {
+  path: string
+  title: string
+  kind: "script" | "note"
+  frontmatterJson: string | null
+  author?: string | null
 }
 
 export interface RevisionRow {
@@ -38,7 +47,21 @@ export interface TyperProfileRow {
   id: string
   name: string
   json_data: string
+  summary_json: string | null
   active: number
+  updated_at: number
+}
+
+export interface TyperProfileSummaryRow {
+  id: string
+  name: string
+  summary_json: string | null
+  active: number
+  updated_at: number
+}
+
+export interface YjsSnapshotRow {
+  state: Uint8Array
   updated_at: number
 }
 
@@ -60,6 +83,19 @@ function computeRevisionMetrics(content: string): {
     bytes: Buffer.byteLength(content, "utf8"),
     lines: content.split("\n").length,
   }
+}
+
+function buildTyperSummaryJson(
+  id: string,
+  name: string,
+  jsonData: string
+): string {
+  const parsed = parseTyperExport(jsonData, name)
+  return JSON.stringify({
+    ...parsed,
+    id,
+    name,
+  })
 }
 
 export class HavocDatabase {
@@ -109,6 +145,7 @@ export class HavocDatabase {
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         json_data TEXT NOT NULL,
+        summary_json TEXT,
         active INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
@@ -132,6 +169,17 @@ export class HavocDatabase {
     }
     if (!revisionColumns.has("lines")) {
       this.db.exec(`ALTER TABLE revisions ADD COLUMN lines INTEGER;`)
+    }
+
+    const typerColumns = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(typer_profiles)`).all() as Array<{
+          name: string
+        }>
+      ).map((col) => col.name)
+    )
+    if (!typerColumns.has("summary_json")) {
+      this.db.exec(`ALTER TABLE typer_profiles ADD COLUMN summary_json TEXT;`)
     }
 
     this.db.exec(`
@@ -166,13 +214,7 @@ export class HavocDatabase {
     this.db.close()
   }
 
-  upsertDocument(input: {
-    path: string
-    title: string
-    kind: "script" | "note"
-    frontmatterJson: string | null
-    author?: string | null
-  }): void {
+  upsertDocument(input: UpsertDocumentInput): void {
     const stmt = this.db.prepare(`
       INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -191,6 +233,44 @@ export class HavocDatabase {
       Date.now(),
       input.author ?? null
     )
+  }
+
+  upsertDocumentsBatch(items: UpsertDocumentInput[]): void {
+    if (items.length === 0) return
+    const stmt = this.db.prepare(`
+      INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET
+        title = excluded.title,
+        kind = excluded.kind,
+        frontmatter_json = excluded.frontmatter_json,
+        updated_at = excluded.updated_at,
+        last_author = COALESCE(excluded.last_author, documents.last_author)
+    `)
+    const now = Date.now()
+    this.db.exec("BEGIN")
+    try {
+      for (const input of items) {
+        stmt.run(
+          input.path,
+          input.title,
+          input.kind,
+          input.frontmatterJson,
+          now,
+          input.author ?? null
+        )
+      }
+      this.db.exec("COMMIT")
+    } catch (err) {
+      this.db.exec("ROLLBACK")
+      throw err
+    }
+  }
+
+  listDocuments(): DocumentRow[] {
+    return this.db
+      .prepare(`SELECT * FROM documents`)
+      .all() as unknown as DocumentRow[]
   }
 
   getDocument(docPath: string): DocumentRow | undefined {
@@ -280,11 +360,17 @@ export class HavocDatabase {
       .get(id) as RevisionRow | undefined
   }
 
-  getYjsSnapshot(docPath: string): Uint8Array | null {
+  getYjsSnapshotWithMeta(docPath: string): YjsSnapshotRow | undefined {
     const row = this.db
-      .prepare(`SELECT state FROM yjs_snapshots WHERE doc_path = ?`)
-      .get(docPath) as { state: Uint8Array } | undefined
-    return row ? new Uint8Array(row.state) : null
+      .prepare(`SELECT state, updated_at FROM yjs_snapshots WHERE doc_path = ?`)
+      .get(docPath) as { state: Uint8Array; updated_at: number } | undefined
+    return row
+      ? { state: new Uint8Array(row.state), updated_at: Number(row.updated_at) }
+      : undefined
+  }
+
+  getYjsSnapshot(docPath: string): Uint8Array | null {
+    return this.getYjsSnapshotWithMeta(docPath)?.state ?? null
   }
 
   saveYjsSnapshot(docPath: string, state: Uint8Array): void {
@@ -305,22 +391,63 @@ export class HavocDatabase {
       .all() as unknown as TyperProfileRow[]
   }
 
+  listTyperProfileSummaries(): TyperProfileSummaryRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, name, summary_json, active, updated_at
+         FROM typer_profiles
+         ORDER BY active DESC, updated_at DESC`
+      )
+      .all() as unknown as TyperProfileSummaryRow[]
+
+    const missing = rows.filter((row) => !row.summary_json)
+    if (missing.length > 0) {
+      const selectRaw = this.db.prepare(
+        `SELECT json_data FROM typer_profiles WHERE id = ?`
+      )
+      const updateSummary = this.db.prepare(
+        `UPDATE typer_profiles SET summary_json = ? WHERE id = ?`
+      )
+      this.db.exec("BEGIN")
+      try {
+        for (const row of missing) {
+          const raw = selectRaw.get(row.id) as { json_data: string } | undefined
+          if (!raw) continue
+          const summaryJson = buildTyperSummaryJson(row.id, row.name, raw.json_data)
+          updateSummary.run(summaryJson, row.id)
+          row.summary_json = summaryJson
+        }
+        this.db.exec("COMMIT")
+      } catch (err) {
+        this.db.exec("ROLLBACK")
+        throw err
+      }
+    }
+
+    return rows
+  }
+
   upsertTyperProfile(input: {
     id: string
     name: string
     jsonData: string
+    summaryJson?: string
     active?: boolean
   }): void {
+    const summaryJson =
+      input.summaryJson ??
+      buildTyperSummaryJson(input.id, input.name, input.jsonData)
     if (input.active) {
       this.db.exec(`UPDATE typer_profiles SET active = 0`)
     }
     this.db
       .prepare(
-        `INSERT INTO typer_profiles (id, name, json_data, active, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO typer_profiles (id, name, json_data, summary_json, active, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            json_data = excluded.json_data,
+           summary_json = excluded.summary_json,
            active = CASE WHEN excluded.active = 1 THEN 1 ELSE typer_profiles.active END,
            updated_at = excluded.updated_at`
       )
@@ -328,6 +455,7 @@ export class HavocDatabase {
         input.id,
         input.name,
         input.jsonData,
+        summaryJson,
         input.active ? 1 : 0,
         Date.now()
       )

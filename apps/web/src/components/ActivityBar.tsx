@@ -25,6 +25,7 @@ import {
   TypeIcon,
   UsersIcon,
 } from "lucide-react"
+import { formatLabelInName } from "../lib/a11y"
 import type { CollabPeer, SyncStatus } from "../lib/collab"
 import { PANEL_META } from "../lib/panelLayout"
 import type { PanelId, PanelSide } from "./types"
@@ -102,10 +103,15 @@ export const PanelRail = React.memo(function PanelRail({
               : id === "scm" && revisionCount > 0
                 ? revisionCount
                 : 0
+          const panelLabel = `Panel: ${PANEL_META[id].title}`
           return (
             <Toggle
               key={id}
-              aria-label={`Panel: ${PANEL_META[id].title}`}
+              aria-label={
+                badge > 0
+                  ? formatLabelInName(String(badge), panelLabel)
+                  : panelLabel
+              }
               pressed={activeId === id}
               data-panel-toggle={id}
               onPressedChange={() => onTogglePanel(id)}

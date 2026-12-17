@@ -15,6 +15,23 @@ import type { PanelId, PanelSide } from "./types"
  * hidden below 900px (`index.css`), so visibility is probed before falling back
  * to the main editor region.
  */
+const PORTALED_OVERLAY_SELECTOR =
+  '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="menu-content"], [data-slot="popover-content"], [data-slot="select-content"], [popover]'
+
+const ESCAPE_OVERLAY_SELECTOR =
+  '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="menu-content"], [data-slot="popover-content"], [data-slot="select-content"]'
+
+function isOverlayVisible(el: Element): boolean {
+  return (
+    !el.hasAttribute("hidden") &&
+    el.getAttribute("aria-hidden") !== "true" &&
+    el.getAttribute("data-closed") === null &&
+    (el.hasAttribute("data-open") ||
+      (getComputedStyle(el).display !== "none" &&
+        getComputedStyle(el).visibility !== "hidden"))
+  )
+}
+
 function restoreFocusAfterClose(panelId: PanelId) {
   // Rail toggles carry the panel id; menubar/toolbar overflow toggles are
   // bare `data-panel-toggle=""`, so fall back to any visible toggle.
@@ -55,6 +72,7 @@ export const PanelFrame = React.memo(function PanelFrame({
 }) {
   const meta = PANEL_META[panelId]
   const frameRef = React.useRef<HTMLElement | null>(null)
+  const restoringFocusRef = React.useRef(false)
 
   // Latest-callback ref: listeners must not detach/reattach when the parent
   // hands us a fresh `onClose` on every render.
@@ -71,38 +89,49 @@ export const PanelFrame = React.memo(function PanelFrame({
     if (!floating) return
     // Popovers/menus render in the top layer but stay inside the panel subtree,
     // so containment covers them; portaled overlays are excluded explicitly.
+    const isOutsideDismissTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false
+      if (frameRef.current?.contains(target)) return false
+      if (target.closest("[data-panel-toggle]")) return false
+      if (target.closest(PORTALED_OVERLAY_SELECTOR)) return false
+      return true
+    }
     const onPointerDown = (event: PointerEvent) => {
-      const target = event.target
-      if (!(target instanceof Element)) return
-      if (frameRef.current?.contains(target)) return
-      if (target.closest("[data-panel-toggle]")) return
-      if (
-        target.closest(
-          '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [popover]'
-        )
-      ) {
-        return
-      }
+      if (!isOutsideDismissTarget(event.target)) return
+      onCloseRef.current()
+    }
+    const onFocusIn = (event: FocusEvent) => {
+      if (restoringFocusRef.current) return
+      if (!isOutsideDismissTarget(event.target)) return
       onCloseRef.current()
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return
       if (event.isComposing || event.keyCode === 229) return
       if (
-        document.querySelector(
-          '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="menu-content"], [data-slot="popover-content"], [data-slot="select-content"]'
+        Array.from(document.querySelectorAll(ESCAPE_OVERLAY_SELECTOR)).some(
+          isOverlayVisible
         )
       ) {
         return
       }
       const hadFocus = frameRef.current?.contains(document.activeElement) ?? false
       onCloseRef.current()
-      if (hadFocus) restoreFocusAfterClose(panelIdRef.current)
+      if (hadFocus) {
+        restoringFocusRef.current = true
+        try {
+          restoreFocusAfterClose(panelIdRef.current)
+        } finally {
+          restoringFocusRef.current = false
+        }
+      }
     }
     document.addEventListener("pointerdown", onPointerDown)
+    document.addEventListener("focusin", onFocusIn)
     document.addEventListener("keydown", onKeyDown)
     return () => {
       document.removeEventListener("pointerdown", onPointerDown)
+      document.removeEventListener("focusin", onFocusIn)
       document.removeEventListener("keydown", onKeyDown)
     }
     // Intentionally depends only on `floating`: see onCloseRef above.
@@ -113,7 +142,14 @@ export const PanelFrame = React.memo(function PanelFrame({
     onCloseRef.current()
     // Only reclaim focus when it would otherwise drop to <body> because the
     // focused control lived inside this panel.
-    if (hadFocus) restoreFocusAfterClose(panelId)
+    if (hadFocus) {
+      restoringFocusRef.current = true
+      try {
+        restoreFocusAfterClose(panelId)
+      } finally {
+        restoringFocusRef.current = false
+      }
+    }
   }, [panelId])
 
   return (
@@ -172,7 +208,14 @@ export const PanelFrame = React.memo(function PanelFrame({
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+      <div
+        tabIndex={0}
+        role="region"
+        aria-label={`${meta.title} content`}
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+        {children}
+      </div>
     </section>
   )
 })

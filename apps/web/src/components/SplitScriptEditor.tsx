@@ -944,6 +944,7 @@ export function SplitScriptEditor({
         <div
           className="min-h-0 flex-1 overflow-auto p-4"
           tabIndex={0}
+          role="region"
           aria-label="Page scan viewport"
         >
           {activePage?.imageEmbed && !imgFailed ? (
@@ -988,6 +989,8 @@ export function SplitScriptEditor({
               </span>
               <div className="flex shrink-0 items-center gap-1">
                 <Button
+                  aria-expanded={compactMetaOpen}
+                  aria-controls="compact-script-meta"
                   className="havoc-icon-btn h-6 px-2 text-[11px]"
                   onClick={() => setCompactMetaOpen((prev) => !prev)}
                 >
@@ -1000,7 +1003,7 @@ export function SplitScriptEditor({
               </div>
             </div>
             {compactMetaOpen ? (
-              <div className="mt-2 grid grid-cols-2 gap-2">
+              <div id="compact-script-meta" className="mt-2 grid grid-cols-2 gap-2">
                 <Field>
                   <FieldLabel className="text-[11px]">Chapter ID</FieldLabel>
                   <Input
@@ -1168,6 +1171,7 @@ export function SplitScriptEditor({
   if (isCompact) {
     return (
       <div
+        role="region"
         aria-label="Script Split View"
         className="flex h-full min-h-0 w-full flex-col bg-[var(--havoc-sheet-bg)]"
       >
