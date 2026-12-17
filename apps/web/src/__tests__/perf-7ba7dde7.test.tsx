@@ -104,7 +104,9 @@ describe("Perf insight 7ba7dde7: zero full parseComicScript on local Split edits
     expect(tlInput.value).toBe("[n]Mày định làm thật đấy à?")
 
     // Seed Yjs doc from remote peer sync so collab mirror is active
-    expect(latestMockProvider).not.toBeNull()
+    await waitFor(() => {
+      expect(latestMockProvider).not.toBeNull()
+    })
     const clientYDoc = latestMockProvider!.doc
     const peerDoc = new Y.Doc()
     peerDoc.getText("markdown").insert(0, SAMPLE_CHAPTER)

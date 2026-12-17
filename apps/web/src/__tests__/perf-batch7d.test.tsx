@@ -288,6 +288,9 @@ describe("Batch 7D-Web-Perf-1 optimizations", () => {
     fireEvent.click(await screen.findByText("ch01.md"))
     await screen.findByLabelText("TL for p01_001")
 
+    await waitFor(() => {
+      expect(MockWebsocketProvider.instances.length).toBeGreaterThan(0)
+    })
     const provider =
       MockWebsocketProvider.instances[MockWebsocketProvider.instances.length - 1]
     expect(provider).toBeTruthy()
@@ -423,6 +426,9 @@ describe("Batch 7D-Web-Perf-1 optimizations", () => {
     fireEvent.click(await screen.findByText("ch01.md"))
     await screen.findByLabelText("TL for p01_001")
 
+    await waitFor(() => {
+      expect(MockWebsocketProvider.instances.length).toBeGreaterThan(0)
+    })
     const providerA1 = MockWebsocketProvider.instances[0]
     const yDocA = providerA1.doc
     expect(MockWebsocketProvider.activeCount).toBe(1)
@@ -758,6 +764,9 @@ describe("Batch 7D-Web-Perf-1 optimizations", () => {
     fireEvent.click(await screen.findByText("ch01.md"))
     await screen.findByLabelText("TL for p01_001")
 
+    await waitFor(() => {
+      expect(MockWebsocketProvider.instances.length).toBeGreaterThan(0)
+    })
     const provider =
       MockWebsocketProvider.instances[MockWebsocketProvider.instances.length - 1]
     const yDoc = provider.doc

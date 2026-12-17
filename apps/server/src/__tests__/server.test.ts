@@ -5711,12 +5711,27 @@ describe("havoc server hardening", () => {
       expect(phase1CsSql).not.toMatch(/INSTR\(/i)
       expect(phase1CsSql).not.toMatch(/\bLIMIT\b/i)
 
-      // Case-sensitive with tight maxScanBytes stops immediately on budget exhaustion.
+      // Case-sensitive misses count toward maxScanBytes (ef214b57) and stop immediately on budget exhaustion.
+      bodyFetchCount = 0
+      const csTightCollected: string[] = []
+      const csTightRes = db.forEachSearchCandidate(
+        "TwoPhaseToken",
+        { caseSensitive: true, maxScanBytes: 2200, limit: 10 },
+        (row) => {
+          csTightCollected.push(row.path)
+        }
+      )
+      expect(csTightRes.budgetExhausted).toBe(true)
+      expect(csTightCollected).toEqual([])
+      // Doc-01 (miss, ~1825 B) consumed budget; doc-02 exceeded 2200 B -> never fetched docs 03..12.
+      expect(bodyFetchCount).toBe(2)
+
+      // With budget covering docs 01..09 (~16.4 KiB) but not doc-10 (~18.3 KiB), emits doc-09 and stops before 11/12.
       bodyFetchCount = 0
       const csBudgetCollected: string[] = []
       const csBudgetRes = db.forEachSearchCandidate(
         "TwoPhaseToken",
-        { caseSensitive: true, maxScanBytes: 2200, limit: 10 },
+        { caseSensitive: true, maxScanBytes: 17000, limit: 10 },
         (row) => {
           csBudgetCollected.push(row.path)
         }
@@ -6344,6 +6359,269 @@ describe("havoc server hardening", () => {
       code: 1008,
       reason: "Rate limit exceeded",
     })
+  })
+
+  test("case-sensitive FTS5 search enforces scan byte budget across indexed and pending paths and yields/aborts asynchronously (ef214b57)", async () => {
+    const { baseUrl, tmpVault, instance } = await boot()
+    const db = instance.db
+
+    // Build 12 docs of ~512 KiB each (= ~6 MiB > 4 MiB default maxScanBytes) with lowercase "aaa"
+    // plus a trailing sentinel doc containing exact-case "AAA".
+    const filler = "b".repeat(512 * 1024 - 16)
+    const entries: Array<{ path: string; mtimeMs: number; content: string }> = []
+    for (let i = 0; i < 12; i++) {
+      const rel = `notes/bulk-${String(i).padStart(2, "0")}.md`
+      const content = `aaa ${filler}\n`
+      const abs = path.join(tmpVault, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+      entries.push({ path: rel, mtimeMs: 10_000 + i, content })
+    }
+    const sentinelRel = "notes/zz-sentinel.md"
+    const sentinelContent = "AAA sentinel match\n"
+    writeFileSync(path.join(tmpVault, sentinelRel), sentinelContent, "utf8")
+    entries.push({ path: sentinelRel, mtimeMs: 20_000, content: sentinelContent })
+
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    // 1. Sync & async case-sensitive FTS5 ("AAA") stop at 4 MiB default budget and omit zz-sentinel.md,
+    // matching the non-FTS5 2-char baseline ("AA").
+    const ftsSyncHits: string[] = []
+    const ftsSyncRes = db.forEachSearchCandidate(
+      "AAA",
+      { caseSensitive: true },
+      (row) => {
+        ftsSyncHits.push(row.path)
+      }
+    )
+    expect(ftsSyncRes.budgetExhausted).toBe(true)
+    expect(ftsSyncRes.scannedBytes).toBeLessThanOrEqual(4 * 1024 * 1024)
+    expect(ftsSyncRes.scannedBytes).toBeGreaterThan(3 * 1024 * 1024)
+    expect(ftsSyncHits).toEqual([])
+
+    const ftsAsyncHits: string[] = []
+    const ftsAsyncRes = await db.forEachSearchCandidateAsync(
+      "AAA",
+      { caseSensitive: true },
+      (row) => {
+        ftsAsyncHits.push(row.path)
+      }
+    )
+    expect(ftsAsyncRes.budgetExhausted).toBe(true)
+    expect(ftsAsyncRes.aborted).toBe(false)
+    expect(ftsAsyncRes.scannedBytes).toBe(ftsSyncRes.scannedBytes)
+    expect(ftsAsyncHits).toEqual([])
+
+    const nonFtsBaselineHits: string[] = []
+    const nonFtsBaselineRes = await db.forEachSearchCandidateAsync(
+      "AA",
+      { caseSensitive: true },
+      (row) => {
+        nonFtsBaselineHits.push(row.path)
+      }
+    )
+    expect(nonFtsBaselineRes.budgetExhausted).toBe(true)
+    expect(nonFtsBaselineHits).toEqual([])
+
+    // End-to-end HTTP search parity: both q=AAA&caseSensitive=1 and q=AA&caseSensitive=1 omit zz-sentinel.md.
+    const httpFtsResp = await fetch(
+      `${baseUrl}/api/vault/search?q=AAA&caseSensitive=1`
+    )
+    expect(httpFtsResp.status).toBe(200)
+    const httpFtsBody = (await httpFtsResp.json()) as {
+      results: Array<{ path: string }>
+    }
+    expect(httpFtsBody.results).toEqual([])
+
+    const httpNonFtsResp = await fetch(
+      `${baseUrl}/api/vault/search?q=AA&caseSensitive=1`
+    )
+    expect(httpNonFtsResp.status).toBe(200)
+    const httpNonFtsBody = (await httpNonFtsResp.json()) as {
+      results: Array<{ path: string }>
+    }
+    expect(httpNonFtsBody.results).toEqual([])
+
+    // Raising maxScanBytes above total corpus (~6.1 MiB) finds zz-sentinel.md cleanly.
+    const withinBudgetHits: string[] = []
+    const withinBudgetRes = await db.forEachSearchCandidateAsync(
+      "AAA",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        withinBudgetHits.push(row.path)
+      }
+    )
+    expect(withinBudgetRes.budgetExhausted).toBe(false)
+    expect(withinBudgetHits).toEqual([sentinelRel])
+
+    // Case-insensitive FTS5 still returns ordered early matches within the 4 MiB budget.
+    const ciHits: string[] = []
+    const ciRes = await db.forEachSearchCandidateAsync(
+      "AAA",
+      { caseSensitive: false, limit: 3 },
+      (row) => {
+        ciHits.push(row.path)
+      }
+    )
+    expect(ciRes.budgetExhausted).toBe(false)
+    expect(ciHits).toEqual([
+      "notes/bulk-00.md",
+      "notes/bulk-01.md",
+      "notes/bulk-02.md",
+    ])
+
+    // 2. pendingFtsPaths > 0 merge path enforces the exact same case-sensitive scan byte budget
+    // across both dirty and FTS5 candidates and preserves path ASC ordering.
+    db.upsertSearchContent(
+      "notes/00-dirty-hit.md",
+      30_000,
+      "AAA early dirty hit\n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+    db.upsertSearchContent(
+      "notes/bulk-03b-dirty-miss.md",
+      30_001,
+      `aaa ${filler}\n`,
+      { ftsQuietDebounceMs: 60_000 }
+    )
+
+    const pendingSyncHits: string[] = []
+    const pendingSyncRes = db.forEachSearchCandidate(
+      "AAA",
+      { caseSensitive: true },
+      (row) => {
+        pendingSyncHits.push(row.path)
+      }
+    )
+    expect(pendingSyncRes.budgetExhausted).toBe(true)
+    expect(pendingSyncRes.scannedBytes).toBeLessThanOrEqual(4 * 1024 * 1024)
+    expect(pendingSyncHits).toEqual(["notes/00-dirty-hit.md"])
+
+    const pendingAsyncHits: string[] = []
+    const pendingAsyncRes = await db.forEachSearchCandidateAsync(
+      "AAA",
+      { caseSensitive: true },
+      (row) => {
+        pendingAsyncHits.push(row.path)
+      }
+    )
+    expect(pendingAsyncRes.budgetExhausted).toBe(true)
+    expect(pendingAsyncRes.aborted).toBe(false)
+    expect(pendingAsyncRes.scannedBytes).toBe(pendingSyncRes.scannedBytes)
+    expect(pendingAsyncHits).toEqual(["notes/00-dirty-hit.md"])
+
+    // With higher budget, dirty + FTS5 merge produces deterministic path ASC order.
+    const pendingAllHits: string[] = []
+    const pendingAllRes = await db.forEachSearchCandidateAsync(
+      "AAA",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024, scanChunkSize: 4 },
+      (row) => {
+        pendingAllHits.push(row.path)
+      }
+    )
+    expect(pendingAllRes.budgetExhausted).toBe(false)
+    expect(pendingAllHits).toEqual(["notes/00-dirty-hit.md", sentinelRel])
+
+    // Remove early hit before abort-during-misses checks so visitor is never invoked before abort.
+    db.deleteSearchContent("notes/00-dirty-hit.md")
+    db.flushSearchIndex()
+
+    // 3. AbortSignal terminates forEachSearchCandidateAsync promptly during case-sensitive FTS5 misses
+    // without invoking visitor and without scanning the rest of the corpus.
+    const dbInternal = db as unknown as {
+      stmt: (sql: string) => {
+        get: (...args: unknown[]) => unknown
+        all: (...args: unknown[]) => unknown[]
+        iterate: (...args: unknown[]) => IterableIterator<unknown>
+      }
+    }
+    const origStmt = dbInternal.stmt.bind(db)
+
+    // 3a. Event-loop yield allows a queued setImmediate(() => controller.abort()) to stop mid-scan.
+    let bodyFetchesOnYieldAbort = 0
+    const yieldAbortSpy = vi
+      .spyOn(dbInternal, "stmt")
+      .mockImplementation((sql: string) => {
+        const prepared = origStmt(sql)
+        if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+          return {
+            ...prepared,
+            get: (...args: unknown[]) => {
+              bodyFetchesOnYieldAbort++
+              return prepared.get(...args)
+            },
+            all: (...args: unknown[]) => prepared.all(...args),
+            iterate: (...args: unknown[]) => prepared.iterate(...args),
+          }
+        }
+        return prepared
+      })
+    try {
+      const yieldController = new AbortController()
+      const yieldVisitor = vi.fn()
+      const scanPromise = db.forEachSearchCandidateAsync(
+        "AAA",
+        {
+          caseSensitive: true,
+          maxScanBytes: 8 * 1024 * 1024,
+          scanChunkSize: 2,
+          signal: yieldController.signal,
+        },
+        yieldVisitor
+      )
+      setImmediate(() => yieldController.abort())
+      const yieldAbortRes = await scanPromise
+      expect(yieldAbortRes.aborted).toBe(true)
+      expect(yieldVisitor).not.toHaveBeenCalled()
+      expect(bodyFetchesOnYieldAbort).toBeGreaterThan(0)
+      expect(bodyFetchesOnYieldAbort).toBeLessThan(12)
+    } finally {
+      yieldAbortSpy.mockRestore()
+    }
+
+    // 3b. Synchronous abort triggered during a case-sensitive miss stops on the very next candidate
+    // (before fetching remaining bodies and without invoking visitor).
+    const midMissController = new AbortController()
+    let bodyFetchesOnMidMissAbort = 0
+    const midMissSpy = vi
+      .spyOn(dbInternal, "stmt")
+      .mockImplementation((sql: string) => {
+        const prepared = origStmt(sql)
+        if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+          return {
+            ...prepared,
+            get: (...args: unknown[]) => {
+              bodyFetchesOnMidMissAbort++
+              const row = prepared.get(...args)
+              if (bodyFetchesOnMidMissAbort === 3) {
+                midMissController.abort()
+              }
+              return row
+            },
+            all: (...args: unknown[]) => prepared.all(...args),
+            iterate: (...args: unknown[]) => prepared.iterate(...args),
+          }
+        }
+        return prepared
+      })
+    try {
+      const midMissVisitor = vi.fn()
+      const midMissRes = await db.forEachSearchCandidateAsync(
+        "AAA",
+        {
+          caseSensitive: true,
+          maxScanBytes: 8 * 1024 * 1024,
+          signal: midMissController.signal,
+        },
+        midMissVisitor
+      )
+      expect(midMissRes.aborted).toBe(true)
+      expect(midMissVisitor).not.toHaveBeenCalled()
+      expect(bodyFetchesOnMidMissAbort).toBe(3)
+    } finally {
+      midMissSpy.mockRestore()
+    }
   })
 })
 
