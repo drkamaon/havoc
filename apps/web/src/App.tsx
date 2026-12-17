@@ -22,6 +22,10 @@ import * as React from "react"
 import { PanelRail } from "./components/ActivityBar"
 import type { CollabBridgeHandle } from "./components/CollabBridge"
 import { EditorArea, preloadSplitScriptEditor } from "./components/EditorArea"
+import {
+  LoadingAnnouncementProvider,
+  LoadingStatusFallback,
+} from "./components/LoadingStatusFallback"
 import { PanelFrame } from "./components/PanelFrame"
 import { TitleBar } from "./components/TitleBar"
 import type {
@@ -405,9 +409,10 @@ const LazyLegacyImporterInspector = React.lazy(() =>
 )
 
 const INSPECTOR_FALLBACK = (
-  <div className="p-3 text-xs text-[var(--ui-muted-foreground)]">
-    Loading inspector…
-  </div>
+  <LoadingStatusFallback
+    label="Loading inspector…"
+    className="p-3 text-xs text-[var(--ui-muted-foreground)]"
+  />
 )
 
 const BUILTIN_PLUGINS: HavocWebPlugin[] = [
@@ -2937,7 +2942,9 @@ export function App({
 
   return (
     <PluginProvider initialPlugins={BUILTIN_PLUGINS} api={api}>
-      <HavocWorkbench api={api} collabEnabled={collabEnabled} />
+      <LoadingAnnouncementProvider>
+        <HavocWorkbench api={api} collabEnabled={collabEnabled} />
+      </LoadingAnnouncementProvider>
     </PluginProvider>
   )
 }

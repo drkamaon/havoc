@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { PANEL_META } from "../lib/panelLayout"
+import { LoadingStatusFallback } from "./LoadingStatusFallback"
 import type { PanelId, PanelSide } from "./types"
 
 /**
@@ -54,9 +55,10 @@ function restoreFocusAfterClose(panelId: PanelId) {
 }
 
 const PANEL_BODY_FALLBACK = (
-  <div className="p-3 text-xs text-[var(--ui-muted-foreground)]">
-    Loading panel…
-  </div>
+  <LoadingStatusFallback
+    label="Loading panel…"
+    className="p-3 text-xs text-[var(--ui-muted-foreground)]"
+  />
 )
 
 export const PanelFrame = React.memo(function PanelFrame({

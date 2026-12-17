@@ -51,7 +51,7 @@ import type {
   InlineFormat,
   RichFormatState,
 } from "../editor/richTypes"
-import { formatLabelInName } from "../lib/a11y"
+import { formatLabelInName, formatSelectTriggerName } from "../lib/a11y"
 import * as React from "react"
 import type { EditorMode } from "./types"
 
@@ -130,6 +130,16 @@ export const EditorToolbar = React.memo(function EditorToolbar({
   onRichInsert,
 }: EditorToolbarProps) {
   const pageTotal = splitPages.length
+  const activeRichBlockLabel =
+    RICH_BLOCK_ITEMS.find((item) => item.value === richFormat.blockType)
+      ?.label ?? richFormat.blockType
+  const activeSplitPageLabel =
+    pageTotal > 0
+      ? (splitPages.find((item) => item.value === String(splitPageIndex))
+          ?.label ??
+        splitPages[splitPageIndex]?.label ??
+        "")
+      : ""
 
   // The overflow menu carries rich-formatting actions so narrow (< 900px)
   // viewports never lose access to them. Route those prefixed values to the
@@ -321,7 +331,13 @@ export const EditorToolbar = React.memo(function EditorToolbar({
               if (typeof value === "string") onRichBlockType(value)
             }}
           >
-            <ToolbarButton render={<SelectTrigger />} aria-label="Block Format">
+            <ToolbarButton
+              render={<SelectTrigger />}
+              aria-label={formatSelectTriggerName(
+                activeRichBlockLabel,
+                "Block Format"
+              )}
+            >
               <SelectValue />
             </ToolbarButton>
             <SelectContent>
@@ -445,7 +461,11 @@ export const EditorToolbar = React.memo(function EditorToolbar({
           >
             <ToolbarButton
               render={<SelectTrigger />}
-              aria-label="Active Script Page"
+              aria-label={formatSelectTriggerName(
+                activeSplitPageLabel,
+                "Active Script Page",
+                "No pages"
+              )}
               disabled={pageTotal === 0}
             >
               <SelectValue placeholder="No pages" />

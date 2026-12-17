@@ -799,6 +799,10 @@ body,
   margin-block-start: 0;
 }
 
+[data-slot="popover-content"] {
+  max-width: calc(100vw - 1rem);
+}
+
 .havoc-menubar-compact {
   display: flex;
   align-items: center;

@@ -119,7 +119,13 @@ const CollaboratorAccountPopover = React.memo(
             </AvatarFallback>
           </Avatar>
         </PopoverTrigger>
-        <PopoverContent side="right" align="end" sideOffset={8} className="w-72 p-3">
+        <PopoverContent
+          side="right"
+          align="end"
+          sideOffset={8}
+          collisionPadding={8}
+          className="w-[min(18rem,calc(100vw-1rem))] p-3"
+        >
           <PopoverTitle>Collaborator Account</PopoverTitle>
           <PopoverDescription>
             Sync: {syncStatus} · {peerIdentities.length} active peer(s)

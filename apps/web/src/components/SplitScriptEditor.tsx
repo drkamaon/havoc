@@ -14,7 +14,11 @@ import type { EditorFocusRequest, MarkdownChangeMeta } from "./types"
 import { InlineFormError } from "./InlineFormError"
 import { TypeRPrefixBadge } from "./TypeRPrefixBadge"
 import { Button } from "@ui-sdk/react/button"
-import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
+import {
+  formatLabelInName,
+  formatSelectTriggerName,
+  normalizeBcp47Lang,
+} from "../lib/a11y"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { FileInput, FileInputTrigger } from "@ui-sdk/react/file-input"
 import { Input } from "@ui-sdk/react/input"
@@ -408,6 +412,14 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
     []
   )
 
+  const activeRegionTypeLabel =
+    REGION_TYPE_ITEMS.find((item) => item.value === blockType)?.label ??
+    blockType
+  const activePrefixLabel = matched?.prefix
+    ? (prefixItems.find((item) => item.value === matched.prefix)?.label ??
+      matched.prefix)
+    : ""
+
   return (
     <div
       onFocus={() => onFocusBlock(blockId)}
@@ -448,7 +460,13 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
             }
           }}
         >
-          <SelectTrigger aria-label={`Region type ${blockId}`} className="w-24">
+          <SelectTrigger
+            aria-label={formatSelectTriggerName(
+              activeRegionTypeLabel,
+              `Region type ${blockId}`
+            )}
+            className="w-24"
+          >
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -492,7 +510,11 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
               }}
             >
               <SelectTrigger
-                aria-label={`TypeR prefix ${blockId}`}
+                aria-label={formatSelectTriggerName(
+                  activePrefixLabel,
+                  `TypeR prefix ${blockId}`,
+                  "TypeR style…"
+                )}
                 className="w-36"
               >
                 <SelectValue placeholder="TypeR style…" />
@@ -1196,6 +1218,10 @@ export function SplitScriptEditor({
       })),
     [doc.pages]
   )
+  const activePageLabel =
+    doc.pages.length > 0
+      ? (pageItems[clampedPageIdx]?.label ?? activePage?.heading ?? "")
+      : ""
 
   // Follow externally-driven block focus (Outline / Problems clicks) to the page
   // that owns the block, but never fight manual page navigation.
@@ -1302,7 +1328,14 @@ export function SplitScriptEditor({
                 }
               }}
             >
-              <SelectTrigger aria-label="Active Script Page" className="w-32">
+              <SelectTrigger
+                aria-label={formatSelectTriggerName(
+                  activePageLabel,
+                  "Active Script Page",
+                  "No pages"
+                )}
+                className="w-32"
+              >
                 <SelectValue placeholder="No pages" />
               </SelectTrigger>
               <SelectContent>

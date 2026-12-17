@@ -484,7 +484,13 @@ export const TitleBar = React.memo(function TitleBar({
               </span>
             ) : null}
           </PopoverTrigger>
-          <PopoverContent side="bottom" align="end" sideOffset={6} className="w-80 p-3">
+          <PopoverContent
+            side="bottom"
+            align="end"
+            sideOffset={6}
+            collisionPadding={8}
+            className="w-[min(20rem,calc(100vw-1rem))] p-3"
+          >
             <div className="flex items-center justify-between">
               <PopoverTitle>Notifications</PopoverTitle>
               {notifications.length > 0 ? (

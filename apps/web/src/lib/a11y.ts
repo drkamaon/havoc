@@ -20,6 +20,24 @@ export function formatLabelInName(visibleLabel: string, context?: string): strin
   return `${label}, ${hint}`
 }
 
+export function formatSelectTriggerName(
+  visibleText: string,
+  contextLabel: string,
+  fallbackPlaceholder?: string
+): string {
+  const resolvedVisible =
+    visibleText.trim() || fallbackPlaceholder?.trim() || ""
+  const hint = contextLabel.trim()
+  if (
+    resolvedVisible &&
+    hint &&
+    resolvedVisible.toLowerCase() === hint.toLowerCase()
+  ) {
+    return resolvedVisible
+  }
+  return formatLabelInName(resolvedVisible, hint)
+}
+
 export function normalizeBcp47Lang(raw: string | undefined): string | undefined {
   if (typeof raw !== "string") return undefined
   const tag = raw.trim()

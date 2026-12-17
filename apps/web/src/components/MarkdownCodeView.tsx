@@ -3,9 +3,11 @@ import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { Textarea } from "@ui-sdk/react/textarea"
 import * as React from "react"
 import { normalizeBcp47Lang } from "../lib/a11y"
+import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import type { EditorFocusRequest, MarkdownChangeMeta } from "./types"
 
-const ROW_HEIGHT = 24
+const ROW_HEIGHT_REM = 1.5
+const FALLBACK_ROW_HEIGHT = 24
 const OVERSCAN = 10
 const FALLBACK_VIEWPORT_HEIGHT = 600
 const DRAFT_FLUSH_MS = 135
@@ -113,6 +115,9 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   onCursorChange?: (line: number, col: number) => void
 }) {
   const contentLang = normalizeBcp47Lang(tlLang) || normalizeBcp47Lang(srcLang)
+  const rowHeight = useScaledRowHeight(ROW_HEIGHT_REM, FALLBACK_ROW_HEIGHT)
+  const rowHeightRef = React.useRef(rowHeight)
+  rowHeightRef.current = rowHeight
   const [draft, setDraft] = React.useState(markdown)
   const [lineCount, setLineCount] = React.useState(() => countLines(markdown))
   const containerRef = React.useRef<HTMLDivElement>(null)
@@ -229,7 +234,7 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
         textarea.setSelectionRange(offset, offset)
       }
       prevSelectionRef.current = { start: offset, end: offset }
-      const nextScrollTop = Math.max(0, (targetLine - 3) * ROW_HEIGHT)
+      const nextScrollTop = Math.max(0, (targetLine - 3) * rowHeightRef.current)
       textarea.scrollTop = nextScrollTop
       if (gutterRef.current) {
         gutterRef.current.scrollTop = nextScrollTop
@@ -265,8 +270,8 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
     return () => observer.disconnect()
   }, [])
 
-  const startLine = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
-  const visibleCount = Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2
+  const startLine = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN)
+  const visibleCount = Math.ceil(viewportHeight / rowHeight) + OVERSCAN * 2
   const endLine = Math.min(lineCount, startLine + visibleCount)
 
   const gutterLines: React.ReactNode[] = []
@@ -348,8 +353,8 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
         aria-hidden="true"
         className="w-12 shrink-0 overflow-hidden border-r border-[var(--ui-border)] bg-[var(--havoc-sheet-bg)] py-3 pr-3 text-right text-xs leading-6 text-[var(--ui-muted-foreground)] select-none"
       >
-        <div style={{ height: lineCount * ROW_HEIGHT, position: "relative" }}>
-          <div style={{ transform: `translateY(${startLine * ROW_HEIGHT}px)` }}>
+        <div style={{ height: lineCount * rowHeight, position: "relative" }}>
+          <div style={{ transform: `translateY(${startLine * rowHeight}px)` }}>
             {gutterLines}
           </div>
         </div>

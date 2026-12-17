@@ -9,6 +9,7 @@ import type {
 } from "../editor/richTypes"
 import type { StoredTyperProfile } from "../lib/api"
 import { normalizeBcp47Lang } from "../lib/a11y"
+import { LoadingStatusFallback } from "./LoadingStatusFallback"
 import type {
   EditorFocusRequest,
   EditorMode,
@@ -65,9 +66,10 @@ const MarkdownCodeView = React.lazy(() =>
 )
 
 const EDITOR_FALLBACK = (
-  <div className="p-4 text-xs text-[var(--ui-muted-foreground)]">
-    Loading editor…
-  </div>
+  <LoadingStatusFallback
+    label="Loading editor…"
+    className="p-4 text-xs text-[var(--ui-muted-foreground)]"
+  />
 )
 
 const RULER_MARKS = [0, 120, 240, 360, 480, 600, 720, 840, 960, 1080, 1200]

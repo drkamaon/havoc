@@ -19,9 +19,11 @@ import { FileUpIcon } from "lucide-react"
 import * as React from "react"
 import { InlineFormError } from "../components/InlineFormError"
 import { normalizeBcp47Lang } from "../lib/a11y"
+import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
 
-const PREVIEW_ROW_HEIGHT = 18
+const PREVIEW_ROW_HEIGHT_REM = 1.125
+const PREVIEW_FALLBACK_ROW_HEIGHT = 18
 const PREVIEW_DEFAULT_VIEWPORT_HEIGHT = 160
 const PREVIEW_OVERSCAN = 6
 
@@ -90,19 +92,23 @@ export const LegacyImporterPanel = React.memo(
       return () => observer.disconnect()
     }, [hasPreview])
 
+    const previewRowHeight = useScaledRowHeight(
+      PREVIEW_ROW_HEIGHT_REM,
+      PREVIEW_FALLBACK_ROW_HEIGHT
+    )
     const previewLines = previewResult?.lines ?? []
     const previewRoles = previewResult?.lineRoles ?? []
-    const totalHeight = previewLines.length * PREVIEW_ROW_HEIGHT
+    const totalHeight = previewLines.length * previewRowHeight
     const maxScrollTop = Math.max(0, totalHeight - viewportHeight)
     const effectiveScrollTop = Math.min(scrollTop, maxScrollTop)
     const startIndex = Math.max(
       0,
-      Math.floor(effectiveScrollTop / PREVIEW_ROW_HEIGHT) - PREVIEW_OVERSCAN
+      Math.floor(effectiveScrollTop / previewRowHeight) - PREVIEW_OVERSCAN
     )
     const visibleCount =
-      Math.ceil(viewportHeight / PREVIEW_ROW_HEIGHT) + PREVIEW_OVERSCAN * 2
+      Math.ceil(viewportHeight / previewRowHeight) + PREVIEW_OVERSCAN * 2
     const endIndex = Math.min(previewLines.length, startIndex + visibleCount)
-    const offsetY = startIndex * PREVIEW_ROW_HEIGHT
+    const offsetY = startIndex * previewRowHeight
     const previewSrcLang = normalizeBcp47Lang(deferredSrcLang)
     const previewTgtLang = normalizeBcp47Lang(deferredTgtLang)
 
@@ -192,14 +198,14 @@ export const LegacyImporterPanel = React.memo(
             Open Legacy Importer
           </DialogTrigger>
           <DialogBackdrop />
-          <DialogContent className="max-w-2xl">
+          <DialogContent className="w-[min(42rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-2rem)] overflow-y-auto">
             <DialogTitle>Import Legacy Script</DialogTitle>
             <DialogDescription>
               Paste source and optional translation text to generate a chapter
               file.
             </DialogDescription>
 
-            <div className="mt-3 grid grid-cols-3 gap-2">
+            <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
               <Field invalid={Boolean(chapterError)}>
                 <FieldLabel>Import Chapter ID</FieldLabel>
                 <Input
@@ -250,7 +256,7 @@ export const LegacyImporterPanel = React.memo(
               </Field>
             </div>
 
-            <div className="mt-3 grid grid-cols-2 gap-3">
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field invalid={Boolean(sourceError)}>
                 <FieldLabel>Legacy Source Text</FieldLabel>
                 <Textarea

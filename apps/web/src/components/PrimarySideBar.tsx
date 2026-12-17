@@ -45,6 +45,7 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
+import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import {
   useActiveBlockId,
   type ActiveBlockStore,
@@ -756,17 +757,27 @@ export const SearchPanel = React.memo(function SearchPanel({
 export interface ScmRevisionRowProps {
   revision: RevisionSummary
   selected: boolean
+  diffPreviewId: string
   onInspect: (id: number) => void
+  onRegisterDiffButton: (id: number, node: HTMLButtonElement | null) => void
 }
 
 export const ScmRevisionRow = React.memo(function ScmRevisionRow({
   revision,
   selected,
+  diffPreviewId,
   onInspect,
+  onRegisterDiffButton,
 }: ScmRevisionRowProps) {
   const formattedDate = React.useMemo(
     () => formatRevisionTimestamp(revision.created_at),
     [revision.created_at]
+  )
+  const handleButtonRef = React.useCallback(
+    (node: HTMLButtonElement | null) => {
+      onRegisterDiffButton(revision.id, node)
+    },
+    [onRegisterDiffButton, revision.id]
   )
 
   return (
@@ -782,7 +793,10 @@ export const ScmRevisionRow = React.memo(function ScmRevisionRow({
           #{revision.id} · {revision.message}
         </span>
         <Button
+          ref={handleButtonRef}
           aria-label={formatLabelInName("Diff", `Inspect revision #${revision.id}`)}
+          aria-expanded={selected}
+          aria-controls={selected ? diffPreviewId : undefined}
           className="h-6 px-2 text-[0.6875rem]"
           onClick={() => onInspect(revision.id)}
         >
@@ -800,11 +814,15 @@ export const ScmRevisionRow = React.memo(function ScmRevisionRow({
 export const ScmRevisionList = React.memo(function ScmRevisionList({
   revisions,
   selectedRevisionId,
+  diffPreviewId,
   onInspect,
+  onRegisterDiffButton,
 }: {
   revisions: RevisionSummary[]
   selectedRevisionId: number | null
+  diffPreviewId: string
   onInspect: (id: number) => void
+  onRegisterDiffButton: (id: number, node: HTMLButtonElement | null) => void
 }) {
   return (
     <ul className="space-y-1.5">
@@ -813,7 +831,9 @@ export const ScmRevisionList = React.memo(function ScmRevisionList({
           key={rev.id}
           revision={rev}
           selected={selectedRevisionId === rev.id}
+          diffPreviewId={diffPreviewId}
           onInspect={onInspect}
+          onRegisterDiffButton={onRegisterDiffButton}
         />
       ))}
     </ul>
@@ -832,6 +852,9 @@ export const ScmPanel = React.memo(function ScmPanel({
   const [commitMessage, setCommitMessage] = React.useState("")
   const [commitError, setCommitError] = React.useState("")
   const commitErrorId = React.useId()
+  const [diffError, setDiffError] = React.useState("")
+  const diffErrorId = React.useId()
+  const diffPreviewId = React.useId()
   const [committing, setCommitting] = React.useState(false)
   const [selectedRevision, setSelectedRevision] =
     React.useState<RevisionDetail | null>(null)
@@ -840,9 +863,25 @@ export const ScmPanel = React.memo(function ScmPanel({
   const inspectRequestIdRef = React.useRef(0)
   const selectedRevisionRef = React.useRef<RevisionDetail | null>(null)
   selectedRevisionRef.current = selectedRevision
+  const diffButtonRefs = React.useRef<Map<number, HTMLButtonElement>>(new Map())
+  const revisionsHeadingRef = React.useRef<HTMLHeadingElement>(null)
+  const pendingFocusReturnRef = React.useRef<number | null>(null)
+
+  const registerDiffButtonRef = React.useCallback(
+    (id: number, node: HTMLButtonElement | null) => {
+      if (node) {
+        diffButtonRefs.current.set(id, node)
+      } else {
+        diffButtonRefs.current.delete(id)
+      }
+    },
+    []
+  )
 
   React.useEffect(() => {
     inspectRequestIdRef.current += 1
+    pendingFocusReturnRef.current = null
+    setDiffError("")
     setSelectedRevision(null)
     onDiffOpenChangeRef.current?.(false)
   }, [activeDocPath])
@@ -854,16 +893,49 @@ export const ScmPanel = React.memo(function ScmPanel({
     }
   }, [])
 
+  React.useLayoutEffect(() => {
+    if (selectedRevision !== null) return
+    const returnToId = pendingFocusReturnRef.current
+    if (returnToId === null) return
+    pendingFocusReturnRef.current = null
+    const restoreFocus = () => {
+      const btn = diffButtonRefs.current.get(returnToId)
+      if (btn && btn.isConnected) {
+        btn.focus()
+        return
+      }
+      revisionsHeadingRef.current?.focus()
+    }
+    restoreFocus()
+    // Guard against AlertDialog unmount focus cleanup dropping focus to document.body.
+    const frame = requestAnimationFrame(() => {
+      if (
+        !document.activeElement ||
+        document.activeElement === document.body ||
+        document.activeElement === document.documentElement
+      ) {
+        restoreFocus()
+      }
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [selectedRevision])
+
   const handleInspectRevision = React.useCallback(
     async (id: number) => {
       const requestId = ++inspectRequestIdRef.current
+      setDiffError("")
       onDiffOpenChangeRef.current?.(true)
       try {
         const detail = await api.getRevision(id)
         if (requestId !== inspectRequestIdRef.current) return
         setSelectedRevision(detail)
-      } catch {
+      } catch (err) {
         if (requestId !== inspectRequestIdRef.current) return
+        setDiffError(
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : `Could not load revision #${id}. Try again.`
+        )
         if (!selectedRevisionRef.current) {
           onDiffOpenChangeRef.current?.(false)
         }
@@ -874,6 +946,11 @@ export const ScmPanel = React.memo(function ScmPanel({
 
   const handleCloseDiff = React.useCallback(() => {
     inspectRequestIdRef.current += 1
+    const closingId = selectedRevisionRef.current?.id ?? null
+    if (closingId !== null) {
+      pendingFocusReturnRef.current = closingId
+    }
+    setDiffError("")
     setSelectedRevision(null)
     onDiffOpenChangeRef.current?.(false)
   }, [])
@@ -927,16 +1004,40 @@ export const ScmPanel = React.memo(function ScmPanel({
       </form>
 
       <div className="border-t border-[var(--ui-border)] pt-2">
-        <h3 className="mb-2 text-xs font-semibold">Revisions ({revisions.length})</h3>
+        <h3
+          ref={revisionsHeadingRef}
+          tabIndex={-1}
+          className="mb-2 text-xs font-semibold outline-none focus-visible:ring-1 focus-visible:ring-[var(--ui-ring)]"
+        >
+          Revisions ({revisions.length})
+        </h3>
+        {diffError ? (
+          <div className="mb-2">
+            <InlineFormError id={diffErrorId} message={diffError} />
+          </div>
+        ) : null}
         <ScmRevisionList
           revisions={revisions}
           selectedRevisionId={selectedRevision?.id ?? null}
+          diffPreviewId={diffPreviewId}
           onInspect={handleInspectRevision}
+          onRegisterDiffButton={registerDiffButtonRef}
         />
       </div>
 
       {selectedRevision ? (
-        <div className="flex flex-col gap-2 border-t border-[var(--ui-border)] pt-2">
+        <div
+          id={diffPreviewId}
+          className="flex flex-col gap-2 border-t border-[var(--ui-border)] pt-2"
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || event.defaultPrevented) return
+            const target = event.target as HTMLElement | null
+            if (target?.closest('[data-slot="alert-dialog-content"]')) return
+            event.preventDefault()
+            event.stopPropagation()
+            handleCloseDiff()
+          }}
+        >
           <div className="flex items-center justify-between gap-1">
             <span className="truncate font-mono text-xs font-semibold">
               Diff #{selectedRevision.id} vs Current
@@ -961,8 +1062,11 @@ export const ScmPanel = React.memo(function ScmPanel({
                       data-variant="solid"
                       data-agent-confirm={`Replaces ${activeDocPath} with revision #${selectedRevision.id}`}
                       onClick={async () => {
-                        await onRestoreRevision(selectedRevision.id)
+                        const restoredId = selectedRevision.id
+                        await onRestoreRevision(restoredId)
                         inspectRequestIdRef.current += 1
+                        pendingFocusReturnRef.current = restoredId
+                        setDiffError("")
                         setSelectedRevision(null)
                         onDiffOpenChangeRef.current?.(false)
                       }}
@@ -1199,7 +1303,8 @@ export const TyperPanel = React.memo(function TyperPanel({
   )
 })
 
-const OUTLINE_ROW_HEIGHT = 24
+const OUTLINE_ROW_HEIGHT_REM = 1.5
+const OUTLINE_FALLBACK_ROW_HEIGHT = 24
 const OUTLINE_OVERSCAN = 8
 const OUTLINE_FALLBACK_HEIGHT = 480
 
@@ -1212,6 +1317,10 @@ export const OutlinePanel = React.memo(function OutlinePanel({
   const [scrollTop, setScrollTop] = React.useState(0)
   const [viewportHeight, setViewportHeight] = React.useState(
     OUTLINE_FALLBACK_HEIGHT
+  )
+  const rowHeight = useScaledRowHeight(
+    OUTLINE_ROW_HEIGHT_REM,
+    OUTLINE_FALLBACK_ROW_HEIGHT
   )
 
   React.useEffect(() => {
@@ -1241,10 +1350,10 @@ export const OutlinePanel = React.memo(function OutlinePanel({
   const maxStart = Math.max(0, outline.length - 1)
   const startIndex = Math.min(
     maxStart,
-    Math.max(0, Math.floor(scrollTop / OUTLINE_ROW_HEIGHT) - OUTLINE_OVERSCAN)
+    Math.max(0, Math.floor(scrollTop / rowHeight) - OUTLINE_OVERSCAN)
   )
   const visibleCount =
-    Math.ceil(viewportHeight / OUTLINE_ROW_HEIGHT) + OUTLINE_OVERSCAN * 2
+    Math.ceil(viewportHeight / rowHeight) + OUTLINE_OVERSCAN * 2
   const endIndex = Math.min(outline.length, startIndex + visibleCount)
   const visibleRows = outline.slice(startIndex, endIndex)
 
@@ -1256,14 +1365,14 @@ export const OutlinePanel = React.memo(function OutlinePanel({
     >
       <div
         style={{
-          height: outline.length * OUTLINE_ROW_HEIGHT,
+          height: outline.length * rowHeight,
           position: "relative",
         }}
       >
         <div
           className="flex flex-col"
           style={{
-            transform: `translateY(${startIndex * OUTLINE_ROW_HEIGHT}px)`,
+            transform: `translateY(${startIndex * rowHeight}px)`,
           }}
         >
           {visibleRows.map((sym) => (
