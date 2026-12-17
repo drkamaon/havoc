@@ -30,6 +30,7 @@ import {
 } from "@lexical/rich-text"
 import { $setBlocksType } from "@lexical/selection"
 import {
+  computeSurrogateSafeDiff,
   normalizeNewlines,
   parseFrontmatter,
   type ParsedFrontmatter,
@@ -61,7 +62,10 @@ import {
   StrikethroughIcon,
 } from "lucide-react"
 import * as React from "react"
-import type { EditorFocusRequest } from "../components/types"
+import type {
+  EditorFocusRequest,
+  MarkdownChangeMeta,
+} from "../components/types"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import { ObsidianEditorProvider } from "./ObsidianContext"
 import {
@@ -485,7 +489,7 @@ export function LexicalObsidianEditor({
   srcLang?: string
   tlLang?: string
   focusRequest?: EditorFocusRequest | null
-  onChange: (nextMarkdown: string) => void
+  onChange: (nextMarkdown: string, meta?: MarkdownChangeMeta) => void
   onOpenWikilink: (target: string) => void
   resolveAssetUrl: (ref: string) => string
   enableObsidian?: boolean
@@ -553,8 +557,13 @@ export function LexicalObsidianEditor({
     [enableObsidian]
   )
   const lastEmittedBodyRef = React.useRef<string>(bodyMarkdown)
+  const lastCommittedMarkdownRef = React.useRef<string>(markdown)
   const localHandleRef = React.useRef<RichEditorHandle | null>(null)
   const bridgeRef = shellHandleRef ?? localHandleRef
+
+  React.useLayoutEffect(() => {
+    lastCommittedMarkdownRef.current = markdown
+  }, [markdown, docKey])
 
   const initialConfig = React.useMemo(
     () => ({
@@ -639,7 +648,12 @@ export function LexicalObsidianEditor({
         markdown: nextMarkdown,
         fm: { ...ctx.fm, body: emittedBody },
       }
-      ctx.onChange(nextMarkdown)
+      const patch = computeSurrogateSafeDiff(
+        lastCommittedMarkdownRef.current,
+        nextMarkdown
+      )
+      lastCommittedMarkdownRef.current = nextMarkdown
+      ctx.onChange(nextMarkdown, patch ? { patch } : undefined)
     })
   }, [])
 

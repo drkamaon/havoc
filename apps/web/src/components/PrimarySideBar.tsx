@@ -52,7 +52,12 @@ import type {
   VaultSearchResult,
   VaultTreeNode,
 } from "../lib/api"
-import type { CollabPeer, SyncStatus } from "../lib/collab"
+import {
+  useCollabPeers,
+  type AwarenessPeerStore,
+  type CollabPeer,
+  type SyncStatus,
+} from "../lib/collab"
 import { usePlugins, type PluginInspectorContext } from "../plugins/registry"
 import type { OutlineSymbol, PanelId } from "./types"
 
@@ -82,6 +87,7 @@ export interface ScmPanelProps {
   revisions: RevisionSummary[]
   onCommitSnapshot: (message: string) => Promise<void>
   onRestoreRevision: (id: number) => Promise<void>
+  onDiffOpenChange?: (open: boolean) => void
 }
 
 export interface ValidatorPanelProps {
@@ -106,7 +112,8 @@ export interface OutlinePanelProps {
 }
 
 export interface CollabPanelProps {
-  peers: CollabPeer[]
+  awarenessStore?: AwarenessPeerStore
+  peers?: CollabPeer[]
   syncStatus: SyncStatus
   activeDocPath: string | null
 }
@@ -132,7 +139,8 @@ export interface PanelBodyProps {
   revisions: RevisionSummary[]
   api: ApiClient
   inspectorContext: PluginInspectorContext
-  peers: CollabPeer[]
+  awarenessStore?: AwarenessPeerStore
+  peers?: CollabPeer[]
   syncStatus: SyncStatus
   activeBlockId: string | null
   scriptStatus: string
@@ -143,9 +151,31 @@ export interface PanelBodyProps {
   onOpenNewDoc: (template: "script" | "note") => void
   onCommitSnapshot: (message: string) => Promise<void>
   onRestoreRevision: (id: number) => Promise<void>
+  onDiffOpenChange?: (open: boolean) => void
   onJumpToOutline: (symbol: OutlineSymbol) => void
   onJumpToIssue?: (issue: ValidationIssue) => void
   onNotify: (title: string, description?: string) => void
+}
+
+const REVISION_DATE_FORMAT =
+  typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function"
+    ? new Intl.DateTimeFormat(undefined, {
+        dateStyle: "short",
+        timeStyle: "medium",
+      })
+    : null
+
+function formatRevisionTimestamp(createdAt: number | string): string {
+  const date = new Date(createdAt)
+  if (Number.isNaN(date.getTime())) return ""
+  if (REVISION_DATE_FORMAT) {
+    try {
+      return REVISION_DATE_FORMAT.format(date)
+    } catch {
+      // Fall back to Date#toLocaleString if Intl formatting fails.
+    }
+  }
+  return date.toLocaleString()
 }
 
 const STATUS_ITEMS = [
@@ -584,6 +614,73 @@ export const SearchPanel = React.memo(function SearchPanel({
   )
 })
 
+export interface ScmRevisionRowProps {
+  revision: RevisionSummary
+  selected: boolean
+  onInspect: (id: number) => void
+}
+
+export const ScmRevisionRow = React.memo(function ScmRevisionRow({
+  revision,
+  selected,
+  onInspect,
+}: ScmRevisionRowProps) {
+  const formattedDate = React.useMemo(
+    () => formatRevisionTimestamp(revision.created_at),
+    [revision.created_at]
+  )
+
+  return (
+    <li
+      className={`rounded border p-2 text-xs ${
+        selected
+          ? "border-[var(--ui-ring-border)] bg-[var(--ui-secondary)]"
+          : "border-[var(--ui-border)] bg-[var(--ui-card)]"
+      }`}
+    >
+      <div className="flex items-center justify-between gap-1">
+        <span className="truncate font-semibold">
+          #{revision.id} · {revision.message}
+        </span>
+        <Button
+          aria-label={formatLabelInName("Diff", `Inspect revision #${revision.id}`)}
+          className="h-6 px-2 text-[0.6875rem]"
+          onClick={() => onInspect(revision.id)}
+        >
+          Diff
+        </Button>
+      </div>
+      <div className="mt-1 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
+        {revision.author} · {revision.lines} lines
+        {formattedDate ? ` · ${formattedDate}` : ""}
+      </div>
+    </li>
+  )
+})
+
+export const ScmRevisionList = React.memo(function ScmRevisionList({
+  revisions,
+  selectedRevisionId,
+  onInspect,
+}: {
+  revisions: RevisionSummary[]
+  selectedRevisionId: number | null
+  onInspect: (id: number) => void
+}) {
+  return (
+    <ul className="space-y-1.5">
+      {revisions.map((rev) => (
+        <ScmRevisionRow
+          key={rev.id}
+          revision={rev}
+          selected={selectedRevisionId === rev.id}
+          onInspect={onInspect}
+        />
+      ))}
+    </ul>
+  )
+})
+
 export const ScmPanel = React.memo(function ScmPanel({
   api,
   activeDocPath,
@@ -591,6 +688,7 @@ export const ScmPanel = React.memo(function ScmPanel({
   revisions,
   onCommitSnapshot,
   onRestoreRevision,
+  onDiffOpenChange,
 }: ScmPanelProps) {
   const [commitMessage, setCommitMessage] = React.useState("")
   const [commitError, setCommitError] = React.useState("")
@@ -598,10 +696,48 @@ export const ScmPanel = React.memo(function ScmPanel({
   const [committing, setCommitting] = React.useState(false)
   const [selectedRevision, setSelectedRevision] =
     React.useState<RevisionDetail | null>(null)
+  const onDiffOpenChangeRef = React.useRef(onDiffOpenChange)
+  onDiffOpenChangeRef.current = onDiffOpenChange
+  const inspectRequestIdRef = React.useRef(0)
+  const selectedRevisionRef = React.useRef<RevisionDetail | null>(null)
+  selectedRevisionRef.current = selectedRevision
 
   React.useEffect(() => {
+    inspectRequestIdRef.current += 1
     setSelectedRevision(null)
+    onDiffOpenChangeRef.current?.(false)
   }, [activeDocPath])
+
+  React.useEffect(() => {
+    return () => {
+      inspectRequestIdRef.current += 1
+      onDiffOpenChangeRef.current?.(false)
+    }
+  }, [])
+
+  const handleInspectRevision = React.useCallback(
+    async (id: number) => {
+      const requestId = ++inspectRequestIdRef.current
+      onDiffOpenChangeRef.current?.(true)
+      try {
+        const detail = await api.getRevision(id)
+        if (requestId !== inspectRequestIdRef.current) return
+        setSelectedRevision(detail)
+      } catch {
+        if (requestId !== inspectRequestIdRef.current) return
+        if (!selectedRevisionRef.current) {
+          onDiffOpenChangeRef.current?.(false)
+        }
+      }
+    },
+    [api]
+  )
+
+  const handleCloseDiff = React.useCallback(() => {
+    inspectRequestIdRef.current += 1
+    setSelectedRevision(null)
+    onDiffOpenChangeRef.current?.(false)
+  }, [])
 
   const diffRows = React.useMemo(
     () =>
@@ -653,74 +789,58 @@ export const ScmPanel = React.memo(function ScmPanel({
 
       <div className="border-t border-[var(--ui-border)] pt-2">
         <h3 className="mb-2 text-xs font-semibold">Revisions ({revisions.length})</h3>
-        <ul className="space-y-1.5">
-          {revisions.map((rev) => (
-            <li
-              key={rev.id}
-              className={`rounded border p-2 text-xs ${
-                selectedRevision?.id === rev.id
-                  ? "border-[var(--ui-ring-border)] bg-[var(--ui-secondary)]"
-                  : "border-[var(--ui-border)] bg-[var(--ui-card)]"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-1">
-                <span className="truncate font-semibold">
-                  #{rev.id} · {rev.message}
-                </span>
-                <Button
-                  aria-label={formatLabelInName("Diff", `Inspect revision #${rev.id}`)}
-                  className="h-6 px-2 text-[0.6875rem]"
-                  onClick={async () => {
-                    const detail = await api.getRevision(rev.id)
-                    setSelectedRevision(detail)
-                  }}
-                >
-                  Diff
-                </Button>
-              </div>
-              <div className="mt-1 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
-                {rev.author} · {rev.lines} lines ·{" "}
-                {new Date(rev.created_at).toLocaleString()}
-              </div>
-            </li>
-          ))}
-        </ul>
+        <ScmRevisionList
+          revisions={revisions}
+          selectedRevisionId={selectedRevision?.id ?? null}
+          onInspect={handleInspectRevision}
+        />
       </div>
 
       {selectedRevision ? (
         <div className="flex flex-col gap-2 border-t border-[var(--ui-border)] pt-2">
-          <div className="flex items-center justify-between">
-            <span className="font-mono text-xs font-semibold">
+          <div className="flex items-center justify-between gap-1">
+            <span className="truncate font-mono text-xs font-semibold">
               Diff #{selectedRevision.id} vs Current
             </span>
-            <AlertDialog>
-              <AlertDialogTrigger data-variant="solid" className="h-6 px-2 text-xs">
-                <RotateCcwIcon className="me-1 size-3" aria-hidden="true" />
-                Restore Revision
-              </AlertDialogTrigger>
-              <AlertDialogBackdrop />
-              <AlertDialogContent>
-                <AlertDialogTitle>Restore selected revision?</AlertDialogTitle>
-                <AlertDialogDescription>
-                  Replaces {activeDocPath} with revision #{selectedRevision.id} (
-                  {selectedRevision.message}).
-                </AlertDialogDescription>
-                <div className="mt-4 flex justify-end gap-2">
-                  <AlertDialogClose>Cancel</AlertDialogClose>
-                  <AlertDialogClose
-                    value="confirm"
-                    data-variant="solid"
-                    data-agent-confirm={`Replaces ${activeDocPath} with revision #${selectedRevision.id}`}
-                    onClick={async () => {
-                      await onRestoreRevision(selectedRevision.id)
-                      setSelectedRevision(null)
-                    }}
-                  >
-                    Confirm Restore
-                  </AlertDialogClose>
-                </div>
-              </AlertDialogContent>
-            </AlertDialog>
+            <div className="flex shrink-0 items-center gap-1">
+              <AlertDialog>
+                <AlertDialogTrigger data-variant="solid" className="h-6 px-2 text-xs">
+                  <RotateCcwIcon className="me-1 size-3" aria-hidden="true" />
+                  Restore Revision
+                </AlertDialogTrigger>
+                <AlertDialogBackdrop />
+                <AlertDialogContent>
+                  <AlertDialogTitle>Restore selected revision?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    Replaces {activeDocPath} with revision #{selectedRevision.id} (
+                    {selectedRevision.message}).
+                  </AlertDialogDescription>
+                  <div className="mt-4 flex justify-end gap-2">
+                    <AlertDialogClose>Cancel</AlertDialogClose>
+                    <AlertDialogClose
+                      value="confirm"
+                      data-variant="solid"
+                      data-agent-confirm={`Replaces ${activeDocPath} with revision #${selectedRevision.id}`}
+                      onClick={async () => {
+                        await onRestoreRevision(selectedRevision.id)
+                        inspectRequestIdRef.current += 1
+                        setSelectedRevision(null)
+                        onDiffOpenChangeRef.current?.(false)
+                      }}
+                    >
+                      Confirm Restore
+                    </AlertDialogClose>
+                  </div>
+                </AlertDialogContent>
+              </AlertDialog>
+              <Button
+                aria-label="Close diff preview"
+                className="havoc-icon-btn h-6 w-6 px-0"
+                onClick={handleCloseDiff}
+              >
+                <XIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+            </div>
           </div>
           <div
             tabIndex={0}
@@ -1025,24 +1145,27 @@ export const OutlinePanel = React.memo(function OutlinePanel({
 })
 
 export const CollabPanel = React.memo(function CollabPanel({
+  awarenessStore,
   peers,
   syncStatus,
   activeDocPath,
 }: CollabPanelProps) {
+  const resolvedPeers = useCollabPeers(awarenessStore, peers)
+
   return (
     <div className="p-3">
       <div className="mb-2 text-xs">
         Room: <code className="font-mono">{activeDocPath || "none"}</code> · Status:{" "}
         <strong>{syncStatus}</strong>
       </div>
-      {peers.length === 0 ? (
+      {resolvedPeers.length === 0 ? (
         <p className="text-xs text-[var(--ui-muted-foreground)]">
           Working locally. Open this same document in another tab or browser when
           the server is running to see live cursors &amp; awareness.
         </p>
       ) : (
         <ul className="space-y-1 text-xs">
-          {peers.map((peer) => (
+          {resolvedPeers.map((peer) => (
             <li key={peer.clientId} className="flex items-center gap-2">
               <span
                 className="size-2.5 rounded-full"
@@ -1165,6 +1288,7 @@ export const PanelBody = React.memo(function PanelBody(props: PanelBodyProps) {
           revisions={props.revisions}
           onCommitSnapshot={props.onCommitSnapshot}
           onRestoreRevision={props.onRestoreRevision}
+          onDiffOpenChange={props.onDiffOpenChange}
         />
       )
     case "extensions":
@@ -1199,6 +1323,7 @@ export const PanelBody = React.memo(function PanelBody(props: PanelBodyProps) {
     case "collab":
       return (
         <CollabPanel
+          awarenessStore={props.awarenessStore}
           peers={props.peers}
           syncStatus={props.syncStatus}
           activeDocPath={props.activeDocPath}

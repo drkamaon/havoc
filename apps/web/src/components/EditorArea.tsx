@@ -177,13 +177,6 @@ export const EditorArea = React.memo(function EditorArea({
   const pendingTabFocusRef = React.useRef<string | null>(null)
   const tabRefs = React.useRef(new Map<string, HTMLButtonElement | null>())
 
-  const handlePlainMarkdownChange = React.useCallback(
-    (next: string) => {
-      onChangeMarkdown(next)
-    },
-    [onChangeMarkdown]
-  )
-
   React.useLayoutEffect(() => {
     const target = pendingTabFocusRef.current
     if (!target) return
@@ -247,7 +240,7 @@ export const EditorArea = React.memo(function EditorArea({
           srcLang={srcLang}
           tlLang={tlLang}
           focusRequest={focusRequest}
-          onChange={handlePlainMarkdownChange}
+          onChange={onChangeMarkdown}
           onOpenWikilink={onOpenWikilink}
           resolveAssetUrl={resolveAssetUrl}
           enableObsidian={enableObsidian}
@@ -260,12 +253,13 @@ export const EditorArea = React.memo(function EditorArea({
     ) : (
       <React.Suspense fallback={EDITOR_FALLBACK}>
         <MarkdownCodeView
+          docKey={activeDocPath}
           markdown={markdown}
           srcLang={srcLang}
           tlLang={tlLang}
           wordWrap={wordWrap}
           focusRequest={focusRequest}
-          onChange={handlePlainMarkdownChange}
+          onChange={onChangeMarkdown}
           onCursorChange={onCursorChange}
         />
       </React.Suspense>

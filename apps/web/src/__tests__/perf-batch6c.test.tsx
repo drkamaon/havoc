@@ -7,6 +7,8 @@ const renderCounts = vi.hoisted(() => ({
   editorToolbar: 0,
   explorerPanel: 0,
   panelFrame: 0,
+  scmPanel: 0,
+  scmRevisionRow: 0,
   select: 0,
   switchControl: 0,
   textareaSrc: 0,
@@ -58,9 +60,25 @@ vi.mock("../components/PrimarySideBar", async (importOriginal) => {
     renderCounts.explorerPanel += 1
     return React.createElement(RealExplorer, props)
   })
+  const RealScmPanel = actual.ScmPanel
+  const TrackedScmPanel = React.memo(function TrackedScmPanel(
+    props: React.ComponentProps<typeof RealScmPanel>
+  ) {
+    renderCounts.scmPanel += 1
+    return React.createElement(RealScmPanel, props)
+  })
+  const RealScmRevisionRow = actual.ScmRevisionRow
+  const TrackedScmRevisionRow = React.memo(function TrackedScmRevisionRow(
+    props: React.ComponentProps<typeof RealScmRevisionRow>
+  ) {
+    renderCounts.scmRevisionRow += 1
+    return React.createElement(RealScmRevisionRow, props)
+  })
   return {
     ...actual,
     ExplorerPanel: TrackedExplorerPanel,
+    ScmPanel: TrackedScmPanel,
+    ScmRevisionRow: TrackedScmRevisionRow,
   }
 })
 
@@ -114,6 +132,7 @@ import {
   type ScmPanelProps,
 } from "../components/PrimarySideBar"
 import { SplitScriptEditor } from "../components/SplitScriptEditor"
+import * as a11y from "../lib/a11y"
 import { createMemoryApiClient } from "../lib/api"
 
 const SAMPLE_PROFILE = parseTyperExport({
@@ -181,6 +200,8 @@ function resetCounts() {
   renderCounts.editorToolbar = 0
   renderCounts.explorerPanel = 0
   renderCounts.panelFrame = 0
+  renderCounts.scmPanel = 0
+  renderCounts.scmRevisionRow = 0
   renderCounts.select = 0
   renderCounts.switchControl = 0
   renderCounts.textareaSrc = 0
@@ -461,5 +482,152 @@ describe("Batch 6C-Web-Perf optimizations", () => {
     expect(emitted).toHaveLength(1)
     expect(emitted[0]).toContain("> テスト1234")
     expect(emitted[0]).toContain("[hw]Viết tay mới")
+  })
+
+  test("ScmPanel does not re-render on live markdown edits when no diff is open, and resumes live diff when open (c54ee84f)", async () => {
+    const api = createMemoryApiClient({
+      docs: { "chapters/ch01.md": SAMPLE_CHAPTER },
+    })
+
+    render(<App apiClient={api} collabEnabled={false} />)
+
+    fireEvent.click(screen.getByLabelText("Panel: Explorer"))
+    fireEvent.click(await screen.findByText("ch01.md"))
+    const tlInput = await screen.findByLabelText<HTMLTextAreaElement>(
+      "TL for p01_001"
+    )
+
+    // Open Source Control panel (no diff selected yet).
+    fireEvent.click(screen.getByLabelText(/Panel: Source Control/))
+    await screen.findByRole("button", { name: /^Diff, Inspect revision #1$/ })
+
+    // First edit transitions clean -> dirty; settle then measure steady-state edits.
+    fireEvent.input(tlInput, { target: { value: "[n]Warmup edit" } })
+    fireEvent.blur(tlInput)
+    await waitFor(() => {
+      expect(tlInput.value).toBe("[n]Warmup edit")
+    })
+
+    resetCounts()
+
+    // Live markdown edits while SCM panel is open (without a diff) must cause 0 ScmPanel renders.
+    fireEvent.input(tlInput, { target: { value: "[n]Live edit 1" } })
+    fireEvent.blur(tlInput)
+    fireEvent.input(tlInput, { target: { value: "[n]Live edit 2" } })
+    fireEvent.blur(tlInput)
+    fireEvent.input(tlInput, { target: { value: "[n]Live edit 3" } })
+    fireEvent.blur(tlInput)
+
+    expect(renderCounts.scmPanel).toBe(0)
+
+    // Opening a revision diff activates live diff updates.
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Diff, Inspect revision #1$/ })
+    )
+    const preview = await screen.findByRole("region", {
+      name: "Revision diff preview",
+    })
+    await waitFor(() => {
+      expect(preview.textContent).toContain("+ [n]Live edit 3")
+    })
+
+    fireEvent.input(tlInput, { target: { value: "[n]Live edit with diff" } })
+    fireEvent.blur(tlInput)
+    await waitFor(() => {
+      expect(preview.textContent).toContain("+ [n]Live edit with diff")
+    })
+
+    // Closing the diff preview decouples ScmPanel from live markdown edits again.
+    fireEvent.click(screen.getByRole("button", { name: "Close diff preview" }))
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("region", { name: "Revision diff preview" })
+      ).toBeNull()
+    })
+
+    resetCounts()
+    fireEvent.input(tlInput, { target: { value: "[n]After closing diff 1" } })
+    fireEvent.blur(tlInput)
+    fireEvent.input(tlInput, { target: { value: "[n]After closing diff 2" } })
+    fireEvent.blur(tlInput)
+    expect(renderCounts.scmPanel).toBe(0)
+  })
+
+  test("ScmRevisionRow does not re-render when typing commit messages or during live diff edits (c54ee84f)", async () => {
+    const revContent = "line-1\nline-2\nline-3\n"
+    const curContent = "line-1\ncurrent-2\nline-3\n"
+    const api = createMemoryApiClient()
+    vi.spyOn(api, "getRevision").mockResolvedValue({
+      id: 1,
+      doc_path: "chapters/ch01.md",
+      author: "Tester",
+      message: "Rev 1",
+      content_hash: "h1",
+      created_at: 1765929600000,
+      bytes: revContent.length,
+      lines: 3,
+      content: revContent,
+    })
+
+    const revisions = [1, 2, 3, 4, 5].map((id) => ({
+      id,
+      doc_path: "chapters/ch01.md",
+      author: "Tester",
+      message: `Rev ${id}`,
+      content_hash: `h${id}`,
+      created_at: 1765929600000 + id * 60_000,
+      bytes: revContent.length,
+      lines: 3,
+    }))
+
+    const onDiffOpenChange = vi.fn()
+    const props: ScmPanelProps = {
+      api,
+      activeDocPath: "chapters/ch01.md",
+      markdown: curContent,
+      revisions,
+      onCommitSnapshot: vi.fn(async () => {}),
+      onRestoreRevision: vi.fn(async () => {}),
+      onDiffOpenChange,
+    }
+
+    const labelSpy = vi.spyOn(a11y, "formatLabelInName")
+    const countRevisionRowRenders = () =>
+      labelSpy.mock.calls.filter(([visible]) => visible === "Diff").length
+
+    const { rerender } = render(<ScmPanel {...props} />)
+    expect(countRevisionRowRenders()).toBe(5)
+
+    // Open diff on revision #1.
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Diff, Inspect revision #1$/ })
+    )
+    const preview = await screen.findByRole("region", {
+      name: "Revision diff preview",
+    })
+    expect(onDiffOpenChange).toHaveBeenCalledWith(true)
+    expect(preview.textContent).toContain("+ current-2")
+
+    // Typing commit message causes 0 ScmRevisionRow re-renders.
+    labelSpy.mockClear()
+    const commitInput = screen.getByLabelText("Commit Message")
+    for (const msg of ["C", "Ch", "Che", "Checkpoint"]) {
+      fireEvent.input(commitInput, { target: { value: msg } })
+    }
+    expect(countRevisionRowRenders()).toBe(0)
+
+    // Updating markdown while diff is open updates preview with 0 ScmRevisionRow re-renders.
+    rerender(
+      <ScmPanel
+        {...props}
+        markdown={"line-1\nlive-updated-2\nline-3\n"}
+      />
+    )
+    expect(preview.textContent).toContain("+ live-updated-2")
+    expect(countRevisionRowRenders()).toBe(0)
+
+    // Closing diff notifies parent with false.
+    fireEvent.click(screen.getByRole("button", { name: "Close diff preview" }))
+    expect(onDiffOpenChange).toHaveBeenLastCalledWith(false)
   })
 })

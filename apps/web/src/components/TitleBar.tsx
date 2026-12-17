@@ -36,7 +36,12 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { formatLabelInName } from "../lib/a11y"
-import type { CollabPeer, SyncStatus } from "../lib/collab"
+import {
+  useCollabPeerCount,
+  type AwarenessPeerStore,
+  type CollabPeer,
+  type SyncStatus,
+} from "../lib/collab"
 import { useMediaQuery } from "../lib/mediaQuery"
 import { PANEL_IDS, PANEL_META } from "../lib/panelLayout"
 import type {
@@ -284,6 +289,7 @@ export const TitleBar = React.memo(function TitleBar({
   activeBlockId,
   issueCount,
   syncStatus,
+  awarenessStore,
   peers,
   notifications,
   canGoBack,
@@ -305,7 +311,8 @@ export const TitleBar = React.memo(function TitleBar({
   activeBlockId: string | null
   issueCount: number
   syncStatus: SyncStatus
-  peers: CollabPeer[]
+  awarenessStore?: AwarenessPeerStore
+  peers?: CollabPeer[]
   notifications: NotificationEntry[]
   canGoBack: boolean
   canGoForward: boolean
@@ -317,10 +324,11 @@ export const TitleBar = React.memo(function TitleBar({
   onClearNotifications: () => void
 }) {
   const compact = useMediaQuery("(max-width: 639.98px)")
+  const peerCount = useCollabPeerCount(awarenessStore, peers?.length ?? 0)
 
   const syncLabel =
     syncStatus === "synced"
-      ? `Synced (${peers.length})`
+      ? `Synced (${peerCount})`
       : syncStatus === "connected"
         ? "Connected"
         : syncStatus === "connecting"

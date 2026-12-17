@@ -11,6 +11,7 @@ import {
   type VaultSearchResult,
   type VaultTreeNode,
 } from "../lib/api"
+import { PANEL_STORAGE_KEY } from "../lib/panelLayout"
 
 function makePanelProps(overrides: Partial<PanelBodyProps> = {}): PanelBodyProps {
   const api = createMemoryApiClient()
@@ -152,7 +153,19 @@ describe("Batch 2C-Web-2 performance optimizations", () => {
     }
   })
 
-  test("openDocument fires getDocument and listRevisions concurrently", async () => {
+  test("openDocument fires getDocument and listRevisions concurrently when Source Control is open", async () => {
+    window.localStorage.setItem(
+      PANEL_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        left: { activeId: "explorer", pinned: true },
+        right: { activeId: "scm", pinned: true },
+        order: {
+          left: ["explorer", "search", "extensions"],
+          right: ["scm", "validator", "typer", "outline", "collab", "dataset"],
+        },
+      })
+    )
     const api = createMemoryApiClient()
     const origGetDoc = api.getDocument.bind(api)
     let resolveDoc!: (doc: DocumentPayload) => void
@@ -167,7 +180,6 @@ describe("Batch 2C-Web-2 performance optimizations", () => {
     const listRevSpy = vi.spyOn(api, "listRevisions")
 
     render(<App apiClient={api} collabEnabled={false} />)
-    fireEvent.click(screen.getByLabelText("Panel: Explorer"))
     fireEvent.click(await screen.findByText("ch01.md"))
 
     await waitFor(() => {

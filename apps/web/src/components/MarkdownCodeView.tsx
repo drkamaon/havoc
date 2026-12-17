@@ -1,12 +1,14 @@
+import { computeSurrogateSafeDiff } from "@havoc/shared"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { Textarea } from "@ui-sdk/react/textarea"
 import * as React from "react"
 import { normalizeBcp47Lang } from "../lib/a11y"
-import type { EditorFocusRequest } from "./types"
+import type { EditorFocusRequest, MarkdownChangeMeta } from "./types"
 
 const ROW_HEIGHT = 24
 const OVERSCAN = 10
 const FALLBACK_VIEWPORT_HEIGHT = 600
+const DRAFT_FLUSH_MS = 135
 
 function countLines(text: string): number {
   let count = 1
@@ -14,6 +16,55 @@ function countLines(text: string): number {
     if (text.charCodeAt(i) === 10) count++
   }
   return count
+}
+
+function countNewlinesInRange(text: string, start: number, end: number): number {
+  let count = 0
+  const clampedStart = Math.max(0, start)
+  const clampedEnd = Math.min(text.length, end)
+  for (let i = clampedStart; i < clampedEnd; i++) {
+    if (text.charCodeAt(i) === 10) count++
+  }
+  return count
+}
+
+function computeNewlineDelta(
+  prev: string,
+  next: string,
+  prevSelStart: number,
+  prevSelEnd: number,
+  nextSelStart: number
+): number {
+  if (prev === next) return 0
+  if (next.length > prev.length && next.startsWith(prev)) {
+    return countNewlinesInRange(next, prev.length, next.length)
+  }
+  if (prev.length > next.length && prev.startsWith(next)) {
+    return -countNewlinesInRange(prev, next.length, prev.length)
+  }
+  const removedLen = prevSelEnd - prevSelStart
+  const insertedLen = nextSelStart - prevSelStart
+  if (
+    prevSelStart >= 0 &&
+    prevSelEnd >= prevSelStart &&
+    prevSelEnd <= prev.length &&
+    insertedLen >= 0 &&
+    nextSelStart <= next.length &&
+    next.length === prev.length - removedLen + insertedLen &&
+    prev.slice(0, prevSelStart) === next.slice(0, prevSelStart) &&
+    prev.slice(prevSelEnd) === next.slice(nextSelStart)
+  ) {
+    return (
+      countNewlinesInRange(next, prevSelStart, nextSelStart) -
+      countNewlinesInRange(prev, prevSelStart, prevSelEnd)
+    )
+  }
+  const patch = computeSurrogateSafeDiff(prev, next)
+  if (!patch) return 0
+  return (
+    countNewlinesInRange(patch.insert, 0, patch.insert.length) -
+    countNewlinesInRange(prev, patch.index, patch.index + patch.remove)
+  )
 }
 
 function lineStartOffset(text: string, targetLine: number): number {
@@ -43,6 +94,7 @@ function cursorPositionAt(text: string, pos: number): [number, number] {
 }
 
 export const MarkdownCodeView = React.memo(function MarkdownCodeView({
+  docKey,
   markdown,
   wordWrap,
   srcLang,
@@ -51,20 +103,31 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   onChange,
   onCursorChange,
 }: {
+  docKey?: string | null
   markdown: string
   wordWrap: boolean
   srcLang?: string
   tlLang?: string
   focusRequest?: EditorFocusRequest | null
-  onChange: (next: string) => void
+  onChange: (next: string, meta?: MarkdownChangeMeta) => void
   onCursorChange?: (line: number, col: number) => void
 }) {
   const contentLang = normalizeBcp47Lang(tlLang) || normalizeBcp47Lang(srcLang)
-  const lineCount = React.useMemo(() => countLines(markdown), [markdown])
+  const [draft, setDraft] = React.useState(markdown)
+  const [lineCount, setLineCount] = React.useState(() => countLines(markdown))
   const containerRef = React.useRef<HTMLDivElement>(null)
   const gutterRef = React.useRef<HTMLDivElement>(null)
-  const markdownRef = React.useRef(markdown)
-  markdownRef.current = markdown
+  const draftRef = React.useRef(markdown)
+  const lastCommittedRef = React.useRef(markdown)
+  const lastEmittedRef = React.useRef<string | null>(null)
+  const pendingFlushRef = React.useRef(false)
+  const flushTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const prevDocKeyRef = React.useRef(docKey)
+  const prevSelectionRef = React.useRef({ start: 0, end: 0 })
+  const cursorRafRef = React.useRef<number | null>(null)
+  const pendingCursorTargetRef = React.useRef<HTMLTextAreaElement | null>(null)
+  const onChangeRef = React.useRef(onChange)
+  onChangeRef.current = onChange
   const onCursorChangeRef = React.useRef(onCursorChange)
   onCursorChangeRef.current = onCursorChange
   const lastHandledFocusSeqRef = React.useRef<number>(0)
@@ -72,6 +135,76 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   const [viewportHeight, setViewportHeight] = React.useState(
     FALLBACK_VIEWPORT_HEIGHT
   )
+
+  const cancelPendingFlush = React.useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
+    }
+    pendingFlushRef.current = false
+  }, [])
+
+  const cancelCursorRaf = React.useCallback(() => {
+    if (cursorRafRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(cursorRafRef.current)
+      }
+      cursorRafRef.current = null
+    }
+    pendingCursorTargetRef.current = null
+  }, [])
+
+  const flushDraft = React.useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
+    }
+    if (!pendingFlushRef.current) return
+    pendingFlushRef.current = false
+    const next = draftRef.current
+    const base = lastCommittedRef.current
+    if (next === base) return
+    const patch = computeSurrogateSafeDiff(base, next)
+    lastCommittedRef.current = next
+    lastEmittedRef.current = next
+    onChangeRef.current(next, patch ? { patch } : undefined)
+  }, [])
+
+  React.useLayoutEffect(() => {
+    const docChanged = docKey !== prevDocKeyRef.current
+    if (docChanged) {
+      prevDocKeyRef.current = docKey
+      cancelPendingFlush()
+      cancelCursorRaf()
+      lastCommittedRef.current = markdown
+      lastEmittedRef.current = null
+      draftRef.current = markdown
+      prevSelectionRef.current = { start: 0, end: 0 }
+      setDraft(markdown)
+      setLineCount(countLines(markdown))
+      return
+    }
+    if (markdown === lastEmittedRef.current) {
+      lastEmittedRef.current = null
+      return
+    }
+    if (markdown === lastCommittedRef.current) {
+      return
+    }
+    cancelPendingFlush()
+    lastCommittedRef.current = markdown
+    lastEmittedRef.current = null
+    draftRef.current = markdown
+    setDraft(markdown)
+    setLineCount(countLines(markdown))
+  }, [markdown, docKey, cancelPendingFlush, cancelCursorRaf])
+
+  React.useEffect(() => {
+    return () => {
+      flushDraft()
+      cancelCursorRaf()
+    }
+  }, [flushDraft, cancelCursorRaf])
 
   React.useEffect(() => {
     if (
@@ -89,12 +222,13 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
       )
       if (!textarea) return
       focusRequest.consumed = true
-      const text = textarea.value || markdownRef.current
+      const text = textarea.value || draftRef.current
       const offset = lineStartOffset(text, targetLine)
       textarea.focus()
       if (typeof textarea.setSelectionRange === "function") {
         textarea.setSelectionRange(offset, offset)
       }
+      prevSelectionRef.current = { start: offset, end: offset }
       const nextScrollTop = Math.max(0, (targetLine - 3) * ROW_HEIGHT)
       textarea.scrollTop = nextScrollTop
       if (gutterRef.current) {
@@ -144,14 +278,65 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
     )
   }
 
-  const handleCursor = React.useCallback(
-    (el: HTMLTextAreaElement) => {
-      if (!onCursorChange) return
-      const [line, col] = cursorPositionAt(el.value, el.selectionStart ?? 0)
-      onCursorChange(line, col)
+  const handleValueChange = React.useCallback(
+    (next: string) => {
+      const prev = draftRef.current
+      if (next === prev) return
+      const textarea =
+        containerRef.current?.querySelector<HTMLTextAreaElement>("textarea")
+      const nextSelStart = textarea?.selectionStart ?? next.length
+      const nextSelEnd = textarea?.selectionEnd ?? nextSelStart
+      const delta = computeNewlineDelta(
+        prev,
+        next,
+        prevSelectionRef.current.start,
+        prevSelectionRef.current.end,
+        nextSelStart
+      )
+      prevSelectionRef.current = { start: nextSelStart, end: nextSelEnd }
+      draftRef.current = next
+      setDraft(next)
+      if (delta !== 0) {
+        setLineCount((current) => Math.max(1, current + delta))
+      }
+      pendingFlushRef.current = true
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current)
+      }
+      flushTimerRef.current = setTimeout(() => {
+        flushTimerRef.current = null
+        flushDraft()
+      }, DRAFT_FLUSH_MS)
     },
-    [onCursorChange]
+    [flushDraft]
   )
+
+  const scheduleCursorReport = React.useCallback((el: HTMLTextAreaElement) => {
+    prevSelectionRef.current = {
+      start: el.selectionStart ?? 0,
+      end: el.selectionEnd ?? 0,
+    }
+    if (!onCursorChangeRef.current) return
+    pendingCursorTargetRef.current = el
+    if (typeof requestAnimationFrame !== "function") {
+      const [line, col] = cursorPositionAt(el.value, el.selectionStart ?? 0)
+      onCursorChangeRef.current(line, col)
+      pendingCursorTargetRef.current = null
+      return
+    }
+    if (cursorRafRef.current !== null) return
+    cursorRafRef.current = requestAnimationFrame(() => {
+      cursorRafRef.current = null
+      const target = pendingCursorTargetRef.current
+      pendingCursorTargetRef.current = null
+      if (!target || !onCursorChangeRef.current) return
+      const [line, col] = cursorPositionAt(
+        target.value,
+        target.selectionStart ?? 0
+      )
+      onCursorChangeRef.current(line, col)
+    })
+  }, [])
 
   return (
     <div
@@ -174,8 +359,9 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
         <FieldLabel className="sr-only">Obsidian Markdown Source</FieldLabel>
         <Textarea
           lang={contentLang}
-          value={markdown}
-          onValueChange={onChange}
+          value={draft}
+          onValueChange={handleValueChange}
+          onBlur={flushDraft}
           onScroll={(e) => {
             const nextScrollTop = e.currentTarget.scrollTop
             if (gutterRef.current) {
@@ -183,8 +369,9 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
             }
             setScrollTop(nextScrollTop)
           }}
-          onKeyUp={(e) => handleCursor(e.currentTarget)}
-          onClick={(e) => handleCursor(e.currentTarget)}
+          onSelect={(e) => scheduleCursorReport(e.currentTarget)}
+          onKeyUp={(e) => scheduleCursorReport(e.currentTarget)}
+          onClick={(e) => scheduleCursorReport(e.currentTarget)}
           wrap={wordWrap ? "soft" : "off"}
           className="h-full min-h-0 w-full flex-1 resize-none rounded-none border-0 bg-transparent px-4 py-3 font-mono text-[0.8125rem] leading-6 text-[var(--ui-foreground)] focus:outline-none"
         />

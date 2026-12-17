@@ -4383,6 +4383,69 @@ describe("havoc server hardening", () => {
     expect(c1.tree).toEqual(c2.tree)
     expect(c2.tree).toEqual(c3.tree)
   })
+
+  test("document endpoints include accurate revisionCount for lazy SCM badge loading", async () => {
+    const { baseUrl } = await boot()
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "chapters/rev-count.md",
+        content: "# Initial\n",
+        author: "Tester",
+        snapshotMessage: "Init",
+      }),
+    })
+    expect(createRes.status).toBe(201)
+    const created = (await createRes.json()) as { revisionCount?: number }
+    expect(created.revisionCount).toBe(1)
+
+    const getRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("chapters/rev-count.md")}`
+    )
+    expect(getRes.status).toBe(200)
+    const loaded = (await getRes.json()) as { revisionCount?: number }
+    expect(loaded.revisionCount).toBe(1)
+
+    const saveRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("chapters/rev-count.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "# Updated\n",
+          author: "Tester",
+          snapshotMessage: "Second snapshot",
+        }),
+      }
+    )
+    expect(saveRes.status).toBe(200)
+    const saved = (await saveRes.json()) as { revisionCount?: number }
+    expect(saved.revisionCount).toBe(2)
+
+    const revListRes = await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent("chapters/rev-count.md")}`
+    )
+    const revList = (await revListRes.json()) as {
+      revisions: Array<{ id: number }>
+    }
+    expect(revList.revisions).toHaveLength(2)
+
+    const restoreRes = await fetch(
+      `${baseUrl}/api/documents/revisions/${revList.revisions[1].id}/restore`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: "chapters/rev-count.md",
+          author: "Tester",
+        }),
+      }
+    )
+    expect(restoreRes.status).toBe(200)
+    const restored = (await restoreRes.json()) as { revisionCount?: number }
+    expect(restored.revisionCount).toBe(3)
+  })
 })
 
 function directoryExists(target: string): boolean {

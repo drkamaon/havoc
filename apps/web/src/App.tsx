@@ -96,7 +96,12 @@ import {
   type VaultTreeNode,
 } from "./lib/api"
 import { normalizeBcp47Lang } from "./lib/a11y"
-import { useCollabSession } from "./lib/collab"
+import {
+  useCollabPeerCount,
+  useCollabSession,
+  type AwarenessPeerStore,
+  type SyncStatus,
+} from "./lib/collab"
 import {
   closePanelSide,
   focusPanel,
@@ -397,6 +402,33 @@ function resolveJumpTarget(
   return { line: targetLine }
 }
 
+interface CachedOpenTab {
+  markdown: string
+  parsedDoc: ComicScriptDocument
+  revisionCount?: number
+}
+
+const CollabStatusLiveRegion = React.memo(function CollabStatusLiveRegion({
+  status,
+  awarenessStore,
+}: {
+  status: SyncStatus
+  awarenessStore: AwarenessPeerStore
+}) {
+  const peerCount = useCollabPeerCount(awarenessStore)
+  return (
+    <div role="status" aria-live="polite" className="sr-only">
+      {status === "connected"
+        ? `Co-authoring connected${peerCount > 0 ? `, ${peerCount} peer${peerCount === 1 ? "" : "s"}` : ""}`
+        : status === "connecting"
+          ? "Co-authoring connecting"
+          : status === "synced"
+            ? "Co-authoring synced"
+            : "Co-authoring offline"}
+    </div>
+  )
+})
+
 function HavocWorkbench({
   api,
   collabEnabled,
@@ -422,6 +454,8 @@ function HavocWorkbench({
   const [mode, setMode] = React.useState<EditorMode>("split")
   const [dirtyPaths, setDirtyPaths] = React.useState<Set<string>>(() => new Set())
   const [revisions, setRevisions] = React.useState<RevisionSummary[]>([])
+  const [revisionCount, setRevisionCount] = React.useState(0)
+  const [scmDiffOpen, setScmDiffOpen] = React.useState(false)
   const [profiles, setProfiles] = React.useState<StoredTyperProfile[]>([])
   const [activeBlockId, setActiveBlockId] = React.useState<string | null>(null)
   const [focusRequest, setFocusRequest] =
@@ -489,8 +523,14 @@ function HavocWorkbench({
   treeRef.current = tree
   const panelLayoutRef = React.useRef(panelLayout)
   panelLayoutRef.current = panelLayout
-  const openTabCacheRef = React.useRef<Map<string, string>>(new Map())
+  const scmOpen =
+    panelLayout.left.activeId === "scm" || panelLayout.right.activeId === "scm"
+  const scmOpenRef = React.useRef(scmOpen)
+  scmOpenRef.current = scmOpen
+  const openTabCacheRef = React.useRef<Map<string, CachedOpenTab>>(new Map())
   const openRequestIdRef = React.useRef(0)
+  const revisionsDocPathRef = React.useRef<string | null>(null)
+  const revisionRequestIdRef = React.useRef(0)
 
   React.useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme)
@@ -555,15 +595,44 @@ function HavocWorkbench({
 
   const loadRevisions = React.useCallback(
     async (docPath: string | null) => {
+      const reqId = ++revisionRequestIdRef.current
       if (!docPath) {
+        revisionsDocPathRef.current = null
         setRevisions([])
+        setRevisionCount(0)
         return
       }
       const list = await api.listRevisions(docPath).catch(() => [])
+      if (
+        reqId !== revisionRequestIdRef.current ||
+        activePathRef.current !== docPath
+      ) {
+        return
+      }
+      revisionsDocPathRef.current = docPath
       setRevisions(list)
+      setRevisionCount(list.length)
+      const cached = openTabCacheRef.current.get(docPath)
+      if (cached) {
+        cached.revisionCount = list.length
+      }
     },
     [api]
   )
+
+  React.useEffect(() => {
+    if (!scmOpen) {
+      setScmDiffOpen(false)
+      return
+    }
+    if (!activeDocPath) return
+    if (revisionsDocPathRef.current === activeDocPath) return
+    void loadRevisions(activeDocPath)
+  }, [scmOpen, activeDocPath, loadRevisions])
+
+  React.useEffect(() => {
+    setScmDiffOpen(false)
+  }, [activeDocPath])
 
   const syncDocumentState = React.useCallback(
     (nextMarkdown: string, nextDoc: ComicScriptDocument) => {
@@ -582,6 +651,7 @@ function HavocWorkbench({
       opts?: {
         recordHistory?: boolean
         modeOverride?: EditorMode
+        parsedDoc?: ComicScriptDocument
         onApplied?: (doc: ComicScriptDocument) => void
       }
     ) => {
@@ -590,7 +660,7 @@ function HavocWorkbench({
         setHistoryBack((prev) => [...prev.slice(-24), prevPath])
         setHistoryForward([])
       }
-      const nextDoc = parseComicScript(content)
+      const nextDoc = opts?.parsedDoc ?? parseComicScript(content)
       setActiveDocPath(targetPath)
       setOpenDocPaths((prev) =>
         prev.includes(targetPath) ? prev : [...prev, targetPath]
@@ -618,32 +688,108 @@ function HavocWorkbench({
       }
     ) => {
       const requestId = ++openRequestIdRef.current
+      const shouldLoadRevisions = scmOpenRef.current
       const cached = openTabCacheRef.current.get(docPath)
       if (cached !== undefined) {
-        applyLoadedDocument(docPath, cached, opts)
+        const revReqId = ++revisionRequestIdRef.current
+        if (shouldLoadRevisions) {
+          revisionsDocPathRef.current = docPath
+        } else if (revisionsDocPathRef.current !== docPath) {
+          revisionsDocPathRef.current = null
+          setRevisions([])
+        }
+        if (cached.revisionCount !== undefined) {
+          setRevisionCount(cached.revisionCount)
+        }
+        applyLoadedDocument(docPath, cached.markdown, {
+          ...opts,
+          parsedDoc: cached.parsedDoc,
+        })
+        if (collabEnabled) {
+          if (shouldLoadRevisions) {
+            const revs = await api
+              .listRevisions(docPath)
+              .catch(() => [] as RevisionSummary[])
+            if (
+              requestId !== openRequestIdRef.current ||
+              revReqId !== revisionRequestIdRef.current
+            ) {
+              return
+            }
+            revisionsDocPathRef.current = docPath
+            setRevisions(revs)
+            setRevisionCount(revs.length)
+            const entry = openTabCacheRef.current.get(docPath)
+            if (entry) entry.revisionCount = revs.length
+          }
+          return
+        }
         const [doc, revs] = await Promise.all([
           api.getDocument(docPath).catch(() => null),
-          api.listRevisions(docPath).catch(() => [] as RevisionSummary[]),
+          shouldLoadRevisions
+            ? api.listRevisions(docPath).catch(() => [] as RevisionSummary[])
+            : Promise.resolve<RevisionSummary[] | null>(null),
         ])
         if (requestId !== openRequestIdRef.current) return
-        setRevisions(revs)
+        if (revs !== null && revReqId === revisionRequestIdRef.current) {
+          revisionsDocPathRef.current = docPath
+          setRevisions(revs)
+          setRevisionCount(revs.length)
+        } else if (doc?.revisionCount !== undefined) {
+          setRevisionCount(doc.revisionCount)
+        }
         if (doc && !dirtyPathsRef.current.has(doc.path)) {
-          openTabCacheRef.current.set(doc.path, doc.content)
+          const nextRevCount =
+            revs !== null
+              ? revs.length
+              : (doc.revisionCount ?? cached.revisionCount)
           if (doc.content !== latestMarkdownRef.current) {
-            syncDocumentState(doc.content, parseComicScript(doc.content))
+            const nextDoc = parseComicScript(doc.content)
+            openTabCacheRef.current.set(doc.path, {
+              markdown: doc.content,
+              parsedDoc: nextDoc,
+              revisionCount: nextRevCount,
+            })
+            syncDocumentState(doc.content, nextDoc)
+          } else {
+            const entry = openTabCacheRef.current.get(doc.path)
+            if (entry && nextRevCount !== undefined) {
+              entry.revisionCount = nextRevCount
+            }
           }
         }
         return
       }
       try {
+        const revReqId = ++revisionRequestIdRef.current
         const [doc, revs] = await Promise.all([
           api.getDocument(docPath),
-          api.listRevisions(docPath).catch(() => [] as RevisionSummary[]),
+          shouldLoadRevisions
+            ? api.listRevisions(docPath).catch(() => [] as RevisionSummary[])
+            : Promise.resolve<RevisionSummary[] | null>(null),
         ])
         if (requestId !== openRequestIdRef.current) return
-        openTabCacheRef.current.set(doc.path, doc.content)
-        applyLoadedDocument(doc.path, doc.content, opts)
-        setRevisions(revs)
+        const nextDoc = parseComicScript(doc.content)
+        const nextRevCount =
+          revs !== null ? revs.length : (doc.revisionCount ?? 0)
+        openTabCacheRef.current.set(doc.path, {
+          markdown: doc.content,
+          parsedDoc: nextDoc,
+          revisionCount: nextRevCount,
+        })
+        if (revs !== null && revReqId === revisionRequestIdRef.current) {
+          revisionsDocPathRef.current = doc.path
+          setRevisions(revs)
+          setRevisionCount(revs.length)
+        } else {
+          revisionsDocPathRef.current = null
+          setRevisions([])
+          setRevisionCount(nextRevCount)
+        }
+        applyLoadedDocument(doc.path, doc.content, {
+          ...opts,
+          parsedDoc: nextDoc,
+        })
       } catch (err) {
         if (requestId !== openRequestIdRef.current) return
         notify(
@@ -652,7 +798,7 @@ function HavocWorkbench({
         )
       }
     },
-    [api, applyLoadedDocument, notify, syncDocumentState]
+    [api, applyLoadedDocument, collabEnabled, notify, syncDocumentState]
   )
 
   const refreshTree = React.useCallback(async () => {
@@ -671,10 +817,27 @@ function HavocWorkbench({
     userName,
     onRemoteMarkdown: React.useCallback(
       (nextMd: string, docPath: string, deltaRange?: TextDeltaRange) => {
-        if (openTabCacheRef.current.has(docPath)) {
-          openTabCacheRef.current.set(docPath, nextMd)
+        if (docPath !== activePathRef.current) {
+          const cached = openTabCacheRef.current.get(docPath)
+          if (cached && cached.markdown !== nextMd) {
+            openTabCacheRef.current.set(docPath, {
+              ...cached,
+              markdown: nextMd,
+              parsedDoc: deltaRange
+                ? reparseComicScriptIncremental(
+                    cached.markdown,
+                    cached.parsedDoc,
+                    nextMd,
+                    deltaRange
+                  )
+                : parseComicScript(nextMd),
+            })
+          }
+          return
         }
-        if (docPath !== activePathRef.current) return
+        if (nextMd === latestMarkdownRef.current) {
+          return
+        }
         const nextDoc = deltaRange
           ? reparseComicScriptIncremental(
               latestMarkdownRef.current,
@@ -683,6 +846,14 @@ function HavocWorkbench({
               deltaRange
             )
           : parseComicScript(nextMd)
+        const cached = openTabCacheRef.current.get(docPath)
+        if (cached) {
+          openTabCacheRef.current.set(docPath, {
+            ...cached,
+            markdown: nextMd,
+            parsedDoc: nextDoc,
+          })
+        }
         syncDocumentState(nextMd, nextDoc)
       },
       [syncDocumentState]
@@ -705,7 +876,7 @@ function HavocWorkbench({
               content: nextContent,
               author: userNameRef.current,
             })
-            .then(() => {
+            .then((saved) => {
               // Only clear dirty if no newer local edit landed meanwhile.
               if (
                 docPath === activePathRef.current &&
@@ -713,8 +884,13 @@ function HavocWorkbench({
               ) {
                 return
               }
-              if (openTabCacheRef.current.has(docPath)) {
-                openTabCacheRef.current.set(docPath, nextContent)
+              const cached = openTabCacheRef.current.get(docPath)
+              if (cached) {
+                openTabCacheRef.current.set(docPath, {
+                  ...cached,
+                  markdown: nextContent,
+                  revisionCount: saved.revisionCount ?? cached.revisionCount,
+                })
               }
               setDirtyPaths((prev) => {
                 const next = new Set(prev)
@@ -748,7 +924,12 @@ function HavocWorkbench({
       syncDocumentState(nextMarkdown, nextDoc)
       const currentPath = activePathRef.current
       if (!currentPath) return
-      openTabCacheRef.current.set(currentPath, nextMarkdown)
+      const prevCached = openTabCacheRef.current.get(currentPath)
+      openTabCacheRef.current.set(currentPath, {
+        markdown: nextMarkdown,
+        parsedDoc: nextDoc,
+        revisionCount: prevCached?.revisionCount,
+      })
       setDirtyPaths((prev) => {
         if (prev.has(currentPath)) return prev
         const next = new Set(prev)
@@ -788,15 +969,40 @@ function HavocWorkbench({
         snapshotMessage: "Created document",
       })
       openRequestIdRef.current++
-      openTabCacheRef.current.set(created.path, created.content)
-      applyLoadedDocument(created.path, created.content)
+      const revReqId = ++revisionRequestIdRef.current
+      const parsed = parseComicScript(created.content)
+      const initialRevCount = created.revisionCount ?? 1
+      openTabCacheRef.current.set(created.path, {
+        markdown: created.content,
+        parsedDoc: parsed,
+        revisionCount: initialRevCount,
+      })
+      const shouldLoadRevisions = scmOpenRef.current
+      if (shouldLoadRevisions) {
+        revisionsDocPathRef.current = created.path
+      } else {
+        revisionsDocPathRef.current = null
+        setRevisions([])
+      }
+      setRevisionCount(initialRevCount)
+      applyLoadedDocument(created.path, created.content, { parsedDoc: parsed })
       const [nextTree, revs] = await Promise.all([
         api.getVaultTree(),
-        api.listRevisions(created.path).catch(() => [] as RevisionSummary[]),
+        shouldLoadRevisions
+          ? api.listRevisions(created.path).catch(() => [] as RevisionSummary[])
+          : Promise.resolve<RevisionSummary[] | null>(null),
       ])
       setTree(nextTree)
-      if (activePathRef.current === created.path) {
+      if (
+        revs !== null &&
+        revReqId === revisionRequestIdRef.current &&
+        activePathRef.current === created.path
+      ) {
+        revisionsDocPathRef.current = created.path
         setRevisions(revs)
+        setRevisionCount(revs.length)
+        const entry = openTabCacheRef.current.get(created.path)
+        if (entry) entry.revisionCount = revs.length
       }
       notify("Created document", created.path)
     },
@@ -806,6 +1012,7 @@ function HavocWorkbench({
   const handleCloseDoc = React.useCallback(
     (docPath: string) => {
       openTabCacheRef.current.delete(docPath)
+      collabRef.current.evictDoc(docPath)
       const currentOpen = openDocPathsRef.current
       const idx = currentOpen.indexOf(docPath)
       const nextDocs = currentOpen.filter((item) => item !== docPath)
@@ -816,9 +1023,12 @@ function HavocWorkbench({
           void openDocument(fallback, { recordHistory: false })
         } else {
           openRequestIdRef.current++
+          revisionRequestIdRef.current++
+          revisionsDocPathRef.current = null
           setActiveDocPath(null)
           syncDocumentState("", parseComicScript(""))
           setRevisions([])
+          setRevisionCount(0)
           // Keep keyboard focus deterministic instead of dropping to <body>.
           document.getElementById("main-editor")?.focus()
         }
@@ -906,6 +1116,7 @@ function HavocWorkbench({
     async (docPath: string) => {
       await api.deleteDocument(docPath)
       openTabCacheRef.current.delete(docPath)
+      collabRef.current.evictDoc(docPath)
       const nextTree = await api.getVaultTree()
       setTree(nextTree)
       const nextDocs = openDocPathsRef.current.filter((item) => item !== docPath)
@@ -916,9 +1127,12 @@ function HavocWorkbench({
           await openDocument(next, { recordHistory: false })
         } else {
           openRequestIdRef.current++
+          revisionRequestIdRef.current++
+          revisionsDocPathRef.current = null
           setActiveDocPath(null)
           syncDocumentState("", parseComicScript(""))
           setRevisions([])
+          setRevisionCount(0)
           document.getElementById("main-editor")?.focus()
         }
       }
@@ -932,18 +1146,31 @@ function HavocWorkbench({
       const currentPath = activePathRef.current
       if (!currentPath) throw new Error("Open a document before saving a snapshot.")
       const content = latestMarkdownRef.current
-      await api.saveDocument(currentPath, {
+      const saved = await api.saveDocument(currentPath, {
         content,
         author: userNameRef.current,
         snapshotMessage: message,
       })
-      openTabCacheRef.current.set(currentPath, content)
+      const prevCached = openTabCacheRef.current.get(currentPath)
+      const nextRevCount =
+        saved.revisionCount ?? (prevCached?.revisionCount ?? 0) + 1
+      openTabCacheRef.current.set(currentPath, {
+        markdown: content,
+        parsedDoc: parsedDocRef.current,
+        revisionCount: nextRevCount,
+      })
       setDirtyPaths((prev) => {
         const next = new Set(prev)
         next.delete(currentPath)
         return next
       })
-      await loadRevisions(currentPath)
+      if (scmOpenRef.current) {
+        await loadRevisions(currentPath)
+      } else {
+        revisionsDocPathRef.current = null
+        setRevisions([])
+        setRevisionCount(nextRevCount)
+      }
       notify("Saved snapshot", message)
     },
     [api, loadRevisions, notify]
@@ -958,10 +1185,24 @@ function HavocWorkbench({
         currentPath,
         userNameRef.current
       )
-      openTabCacheRef.current.set(currentPath, restored.content)
-      syncDocumentState(restored.content, parseComicScript(restored.content))
-      collabRef.current.setRemoteMarkdown(restored.content, "server-sync")
-      await loadRevisions(currentPath)
+      const restoredDoc = parseComicScript(restored.content)
+      const prevCached = openTabCacheRef.current.get(currentPath)
+      const nextRevCount =
+        restored.revisionCount ?? (prevCached?.revisionCount ?? 0) + 1
+      openTabCacheRef.current.set(currentPath, {
+        markdown: restored.content,
+        parsedDoc: restoredDoc,
+        revisionCount: nextRevCount,
+      })
+      syncDocumentState(restored.content, restoredDoc)
+      collabRef.current.evictDoc(currentPath, { reconnect: true })
+      if (scmOpenRef.current) {
+        await loadRevisions(currentPath)
+      } else {
+        revisionsDocPathRef.current = null
+        setRevisions([])
+        setRevisionCount(nextRevCount)
+      }
       notify("Restored revision", `#${revisionId}`)
     },
     [api, loadRevisions, notify, syncDocumentState]
@@ -1517,15 +1758,40 @@ function HavocWorkbench({
         snapshotMessage: "Imported from legacy script",
       })
       openRequestIdRef.current++
-      openTabCacheRef.current.set(created.path, created.content)
-      applyLoadedDocument(created.path, created.content)
+      const revReqId = ++revisionRequestIdRef.current
+      const parsed = parseComicScript(created.content)
+      const initialRevCount = created.revisionCount ?? 1
+      openTabCacheRef.current.set(created.path, {
+        markdown: created.content,
+        parsedDoc: parsed,
+        revisionCount: initialRevCount,
+      })
+      const shouldLoadRevisions = scmOpenRef.current
+      if (shouldLoadRevisions) {
+        revisionsDocPathRef.current = created.path
+      } else {
+        revisionsDocPathRef.current = null
+        setRevisions([])
+      }
+      setRevisionCount(initialRevCount)
+      applyLoadedDocument(created.path, created.content, { parsedDoc: parsed })
       const [nextTree, revs] = await Promise.all([
         api.getVaultTree(),
-        api.listRevisions(created.path).catch(() => [] as RevisionSummary[]),
+        shouldLoadRevisions
+          ? api.listRevisions(created.path).catch(() => [] as RevisionSummary[])
+          : Promise.resolve<RevisionSummary[] | null>(null),
       ])
       setTree(nextTree)
-      if (activePathRef.current === created.path) {
+      if (
+        revs !== null &&
+        revReqId === revisionRequestIdRef.current &&
+        activePathRef.current === created.path
+      ) {
+        revisionsDocPathRef.current = created.path
         setRevisions(revs)
+        setRevisionCount(revs.length)
+        const entry = openTabCacheRef.current.get(created.path)
+        if (entry) entry.revisionCount = revs.length
       }
       notify("Imported legacy script", created.path)
     },
@@ -1677,7 +1943,6 @@ function HavocWorkbench({
 
   const explorerOpen = leftActive === "explorer" || rightActive === "explorer"
   const searchOpen = leftActive === "search" || rightActive === "search"
-  const scmOpen = leftActive === "scm" || rightActive === "scm"
   const extensionsOpen =
     leftActive === "extensions" || rightActive === "extensions"
   const validatorOpen =
@@ -1686,6 +1951,8 @@ function HavocWorkbench({
   const outlineOpen = leftActive === "outline" || rightActive === "outline"
   const collabOpen = leftActive === "collab" || rightActive === "collab"
   const datasetOpen = leftActive === "dataset" || rightActive === "dataset"
+
+  const scmMarkdown = scmDiffOpen ? deferredMarkdown : ""
 
   const explorerBody = React.useMemo(
     () =>
@@ -1733,17 +2000,18 @@ function HavocWorkbench({
         <ScmPanel
           api={api}
           activeDocPath={activeDocPath}
-          markdown={deferredMarkdown}
+          markdown={scmMarkdown}
           revisions={revisions}
           onCommitSnapshot={handleCommitSnapshot}
           onRestoreRevision={handleRestoreRevision}
+          onDiffOpenChange={setScmDiffOpen}
         />
       ) : null,
     [
       scmOpen,
       api,
       activeDocPath,
-      deferredMarkdown,
+      scmMarkdown,
       revisions,
       handleCommitSnapshot,
       handleRestoreRevision,
@@ -1805,12 +2073,12 @@ function HavocWorkbench({
     () =>
       collabOpen ? (
         <CollabPanel
-          peers={collab.peers}
+          awarenessStore={collab.awarenessStore}
           syncStatus={collab.status}
           activeDocPath={activeDocPath}
         />
       ) : null,
-    [collabOpen, collab.peers, collab.status, activeDocPath]
+    [collabOpen, collab.awarenessStore, collab.status, activeDocPath]
   )
 
   const datasetBody = React.useMemo(
@@ -1953,15 +2221,10 @@ function HavocWorkbench({
       <a href="#main-editor" className="havoc-skip-link">
         Skip to editor
       </a>
-      <div role="status" aria-live="polite" className="sr-only">
-        {collab.status === "connected"
-          ? `Co-authoring connected${collab.peers.length > 0 ? `, ${collab.peers.length} peer${collab.peers.length === 1 ? "" : "s"}` : ""}`
-          : collab.status === "connecting"
-            ? "Co-authoring connecting"
-            : collab.status === "synced"
-              ? "Co-authoring synced"
-              : "Co-authoring offline"}
-      </div>
+      <CollabStatusLiveRegion
+        status={collab.status}
+        awarenessStore={collab.awarenessStore}
+      />
       <TitleBar
         theme={theme}
         activeDocPath={activeDocPath}
@@ -1973,7 +2236,7 @@ function HavocWorkbench({
         activeBlockId={activeBlockId}
         issueCount={issues.length}
         syncStatus={collab.status}
-        peers={collab.peers}
+        awarenessStore={collab.awarenessStore}
         notifications={notifications}
         canGoBack={historyBack.length > 0}
         canGoForward={historyForward.length > 0}
@@ -2018,9 +2281,9 @@ function HavocWorkbench({
           order={panelLayout.order.left}
           activeId={leftActive}
           issueCount={issues.length}
-          revisionCount={revisions.length}
+          revisionCount={revisionCount}
           userName={userName}
-          peers={collab.peers}
+          awarenessStore={collab.awarenessStore}
           syncStatus={collab.status}
           onTogglePanel={handleTogglePanel}
           onChangeUserName={setUserName}
@@ -2112,13 +2375,8 @@ function HavocWorkbench({
           order={panelLayout.order.right}
           activeId={rightActive}
           issueCount={issues.length}
-          revisionCount={revisions.length}
-          userName={userName}
-          peers={collab.peers}
-          syncStatus={collab.status}
+          revisionCount={revisionCount}
           onTogglePanel={handleTogglePanel}
-          onChangeUserName={setUserName}
-          onOpenSettings={openSettings}
         />
       </div>
 

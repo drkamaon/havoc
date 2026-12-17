@@ -3,6 +3,7 @@ import {
   type TextDeltaRange,
   type TextRangePatch,
 } from "@havoc/shared"
+import * as decoding from "lib0/decoding"
 import * as React from "react"
 import { WebsocketProvider } from "y-websocket"
 import * as Y from "yjs"
@@ -15,13 +16,63 @@ export interface CollabPeer {
   isLocal: boolean
 }
 
+export interface CollabPeerIdentity {
+  clientId: number
+  name: string
+  color: string
+  isLocal: boolean
+}
+
 export type SyncStatus = "offline" | "connecting" | "connected" | "synced"
+
+interface AwarenessLike {
+  clientID?: number
+  getStates(): Map<number, Record<string, unknown>>
+  setLocalStateField(field: string, value: unknown): void
+  on(event: string, listener: (...args: unknown[]) => void): void
+  off(event: string, listener: (...args: unknown[]) => void): void
+}
+
+export interface AwarenessPeerStore {
+  subscribe: (listener: () => void) => () => void
+  getPeersSnapshot: () => readonly CollabPeer[]
+  getPeerIdentitiesSnapshot: () => readonly CollabPeerIdentity[]
+  getPeerCountSnapshot: () => number
+  syncFromAwareness: (awareness: AwarenessLike) => boolean
+  reset: () => boolean
+}
+
+export interface YDocPoolOptions {
+  maxEntries?: number
+  maxTotalBytes?: number
+}
+
+export interface PooledYDocEntry {
+  docPath: string
+  yDoc: Y.Doc
+  estimatedBytes: number
+  lastKnownText: string
+  lastSyncedStateVector: Map<number, number> | null
+}
+
+export interface YDocPool {
+  acquire: (docPath: string) => { entry: PooledYDocEntry; reused: boolean }
+  release: (
+    docPath: string,
+    opts?: { activeDocPath?: string | null; destroy?: boolean }
+  ) => void
+  evict: (docPath: string, activeDocPath?: string | null) => boolean
+  clear: (activeDocPath?: string | null) => void
+  has: (docPath: string) => boolean
+  size: () => number
+  totalBytes: () => number
+}
 
 export interface CollabSession {
   yDoc: Y.Doc | null
   provider: WebsocketProvider | null
   status: SyncStatus
-  peers: CollabPeer[]
+  awarenessStore: AwarenessPeerStore
   setRemoteMarkdown: (nextMarkdown: string, origin?: string) => void
   applyTextPatch: (
     patch: TextRangePatch,
@@ -29,6 +80,290 @@ export interface CollabSession {
     fallbackMarkdown?: string
   ) => void
   setActiveBlockAwareness: (blockId?: string) => void
+  evictDoc: (docPath: string, opts?: { reconnect?: boolean }) => void
+  clearDocPool: () => void
+}
+
+const EMPTY_PEERS: readonly CollabPeer[] = Object.freeze([])
+const EMPTY_IDENTITIES: readonly CollabPeerIdentity[] = Object.freeze([])
+const NOOP_UNSUBSCRIBE = () => {}
+const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE
+
+export const DEFAULT_MAX_POOLED_YDOCS = 8
+export const DEFAULT_MAX_POOLED_YDOC_BYTES = 8 * 1024 * 1024
+
+function arePeersEqual(
+  a: readonly CollabPeer[],
+  b: readonly CollabPeer[]
+): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i]
+    const right = b[i]
+    if (
+      left.clientId !== right.clientId ||
+      left.name !== right.name ||
+      left.color !== right.color ||
+      left.activeBlockId !== right.activeBlockId ||
+      left.isLocal !== right.isLocal
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function areIdentitiesEqual(
+  a: readonly CollabPeerIdentity[],
+  b: readonly CollabPeerIdentity[]
+): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i]
+    const right = b[i]
+    if (
+      left.clientId !== right.clientId ||
+      left.name !== right.name ||
+      left.color !== right.color ||
+      left.isLocal !== right.isLocal
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+export function createAwarenessPeerStore(): AwarenessPeerStore {
+  const listeners = new Set<() => void>()
+  let peersSnapshot: readonly CollabPeer[] = EMPTY_PEERS
+  let identitiesSnapshot: readonly CollabPeerIdentity[] = EMPTY_IDENTITIES
+  let peerCount = 0
+
+  const notify = () => {
+    for (const listener of listeners) {
+      listener()
+    }
+  }
+
+  return {
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    getPeersSnapshot() {
+      return peersSnapshot
+    },
+    getPeerIdentitiesSnapshot() {
+      return identitiesSnapshot
+    },
+    getPeerCountSnapshot() {
+      return peerCount
+    },
+    syncFromAwareness(awareness) {
+      const nextPeers: CollabPeer[] = []
+      const localId = awareness.clientID
+      for (const [clientId, state] of awareness.getStates().entries()) {
+        const user = (
+          state as {
+            user?: { name?: string; color?: string; activeBlockId?: string }
+          }
+        )?.user
+        if (!user?.name) continue
+        nextPeers.push({
+          clientId,
+          name: user.name,
+          color: user.color ?? "#2563eb",
+          activeBlockId: user.activeBlockId,
+          isLocal: clientId === localId,
+        })
+      }
+
+      if (arePeersEqual(peersSnapshot, nextPeers)) {
+        return false
+      }
+
+      peersSnapshot = nextPeers.length === 0 ? EMPTY_PEERS : nextPeers
+      peerCount = peersSnapshot.length
+
+      const nextIdentities: CollabPeerIdentity[] =
+        nextPeers.length === 0
+          ? []
+          : nextPeers.map(({ clientId, name, color, isLocal }) => ({
+              clientId,
+              name,
+              color,
+              isLocal,
+            }))
+      if (!areIdentitiesEqual(identitiesSnapshot, nextIdentities)) {
+        identitiesSnapshot =
+          nextIdentities.length === 0 ? EMPTY_IDENTITIES : nextIdentities
+      }
+
+      notify()
+      return true
+    },
+    reset() {
+      if (peersSnapshot.length === 0) return false
+      peersSnapshot = EMPTY_PEERS
+      identitiesSnapshot = EMPTY_IDENTITIES
+      peerCount = 0
+      notify()
+      return true
+    },
+  }
+}
+
+export function useCollabPeerCount(
+  store?: AwarenessPeerStore | null,
+  fallbackCount = 0
+): number {
+  const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE
+  const getSnapshot = store ? store.getPeerCountSnapshot : () => fallbackCount
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+export function useCollabPeerIdentities(
+  store?: AwarenessPeerStore | null,
+  fallbackPeers?: readonly CollabPeerIdentity[]
+): readonly CollabPeerIdentity[] {
+  const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE
+  const fallback = fallbackPeers ?? EMPTY_IDENTITIES
+  const getSnapshot = store ? store.getPeerIdentitiesSnapshot : () => fallback
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+export function useCollabPeers(
+  store?: AwarenessPeerStore | null,
+  fallbackPeers?: readonly CollabPeer[]
+): readonly CollabPeer[] {
+  const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE
+  const fallback = fallbackPeers ?? EMPTY_PEERS
+  const getSnapshot = store ? store.getPeersSnapshot : () => fallback
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+export function isServerStateVectorRegressed(
+  knownServerSv: ReadonlyMap<number, number>,
+  incomingServerSv: ReadonlyMap<number, number>
+): boolean {
+  for (const [clientId, knownClock] of knownServerSv.entries()) {
+    if (knownClock <= 0) continue
+    const incomingClock = incomingServerSv.get(clientId) ?? 0
+    if (incomingClock < knownClock) {
+      return true
+    }
+  }
+  return false
+}
+
+function measureYDocBytes(yDoc: Y.Doc): number {
+  try {
+    return Y.encodeStateAsUpdate(yDoc).byteLength
+  } catch {
+    return 0
+  }
+}
+
+export function createYDocPool(options?: YDocPoolOptions): YDocPool {
+  const maxEntries = Math.max(
+    1,
+    options?.maxEntries ?? DEFAULT_MAX_POOLED_YDOCS
+  )
+  const maxTotalBytes = Math.max(
+    1,
+    options?.maxTotalBytes ?? DEFAULT_MAX_POOLED_YDOC_BYTES
+  )
+  const entries = new Map<string, PooledYDocEntry>()
+  let totalBytes = 0
+
+  const destroyEntry = (entry: PooledYDocEntry) => {
+    totalBytes = Math.max(0, totalBytes - entry.estimatedBytes)
+    try {
+      entry.yDoc.destroy()
+    } catch {
+      // Ignore double-destroy during shutdown.
+    }
+  }
+
+  const touch = (entry: PooledYDocEntry) => {
+    entries.delete(entry.docPath)
+    entries.set(entry.docPath, entry)
+  }
+
+  const enforceBounds = (protectedDocPath?: string | null) => {
+    if (entries.size <= maxEntries && totalBytes <= maxTotalBytes) return
+    for (const [key, entry] of Array.from(entries.entries())) {
+      if (entries.size <= maxEntries && totalBytes <= maxTotalBytes) break
+      if (key === protectedDocPath) continue
+      entries.delete(key)
+      destroyEntry(entry)
+    }
+  }
+
+  return {
+    acquire(docPath) {
+      const existing = entries.get(docPath)
+      if (existing) {
+        touch(existing)
+        return { entry: existing, reused: true }
+      }
+      const yDoc = new Y.Doc()
+      yDoc.getText("markdown")
+      const entry: PooledYDocEntry = {
+        docPath,
+        yDoc,
+        estimatedBytes: 0,
+        lastKnownText: "",
+        lastSyncedStateVector: null,
+      }
+      entries.set(docPath, entry)
+      enforceBounds(docPath)
+      return { entry, reused: false }
+    },
+    release(docPath, opts) {
+      const entry = entries.get(docPath)
+      if (!entry) return
+      if (opts?.destroy) {
+        entries.delete(docPath)
+        destroyEntry(entry)
+        return
+      }
+      const nextBytes = measureYDocBytes(entry.yDoc)
+      totalBytes = Math.max(0, totalBytes - entry.estimatedBytes) + nextBytes
+      entry.estimatedBytes = nextBytes
+      touch(entry)
+      enforceBounds(opts?.activeDocPath ?? null)
+    },
+    evict(docPath, activeDocPath) {
+      const entry = entries.get(docPath)
+      if (!entry) return false
+      entries.delete(docPath)
+      if (docPath === activeDocPath) {
+        totalBytes = Math.max(0, totalBytes - entry.estimatedBytes)
+      } else {
+        destroyEntry(entry)
+      }
+      return true
+    },
+    clear(activeDocPath) {
+      for (const [key, entry] of Array.from(entries.entries())) {
+        if (key === activeDocPath) continue
+        entries.delete(key)
+        destroyEntry(entry)
+      }
+    },
+    has(docPath) {
+      return entries.has(docPath)
+    },
+    size() {
+      return entries.size
+    },
+    totalBytes() {
+      return totalBytes
+    },
+  }
 }
 
 function applyYTextDelta(
@@ -94,41 +429,88 @@ export function pickPeerColor(name: string): string {
   return PEER_COLORS[Math.abs(hash) % PEER_COLORS.length]
 }
 
+interface ProviderWithInternals {
+  messageHandlers?: Array<
+    (
+      encoder: unknown,
+      decoder: decoding.Decoder,
+      provider: WebsocketProvider,
+      emitSynced: boolean,
+      messageType: number
+    ) => void
+  >
+  disconnect?: () => void
+}
+
 export function useCollabSession(options: {
   enabled: boolean
   docPath: string | null
   userName: string
+  poolOptions?: YDocPoolOptions
   onRemoteMarkdown: (
     markdown: string,
     docPath: string,
     deltaRange?: TextDeltaRange
   ) => void
 }): CollabSession {
-  const { enabled, docPath, userName, onRemoteMarkdown } = options
+  const { enabled, docPath, userName, poolOptions, onRemoteMarkdown } = options
+  const [awarenessStore] = React.useState(() => createAwarenessPeerStore())
+  const [docPool] = React.useState(() => createYDocPool(poolOptions))
   const [status, setStatus] = React.useState<SyncStatus>(
-    enabled ? "connecting" : "offline"
+    enabled && docPath ? "connecting" : "offline"
   )
-  const [peers, setPeers] = React.useState<CollabPeer[]>([])
+  const [activeHandles, setActiveHandles] = React.useState<{
+    yDoc: Y.Doc
+    provider: WebsocketProvider
+  } | null>(null)
+  const [sessionEpoch, setSessionEpoch] = React.useState(0)
+
   const sessionRef = React.useRef<{
     docPath: string
     yDoc: Y.Doc
     provider: WebsocketProvider
+    entry: PooledYDocEntry
+    evicted: boolean
+    synced: boolean
   } | null>(null)
   const lastSyncedTextRef = React.useRef("")
+  const lastLocalAwarenessRef = React.useRef<{
+    docPath: string
+    name: string
+    color: string
+    activeBlockId?: string
+  } | null>(null)
+  const userNameRef = React.useRef(userName)
+  userNameRef.current = userName
   const onRemoteRef = React.useRef(onRemoteMarkdown)
   onRemoteRef.current = onRemoteMarkdown
 
   React.useEffect(() => {
+    return () => {
+      docPool.clear()
+      awarenessStore.reset()
+    }
+  }, [awarenessStore, docPool])
+
+  React.useEffect(() => {
     if (!enabled || !docPath || typeof WebSocket === "undefined") {
+      if (!enabled) {
+        docPool.clear()
+      }
       lastSyncedTextRef.current = ""
+      lastLocalAwarenessRef.current = null
+      setActiveHandles(null)
       setStatus("offline")
-      setPeers([])
+      awarenessStore.reset()
       return
     }
 
+    const { entry, reused } = docPool.acquire(docPath)
+    const yDoc = entry.yDoc
+    const yText = yDoc.getText("markdown")
+
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:"
     const wsBase = `${protocol}//${window.location.host}/collab`
-    const yDoc = new Y.Doc()
     const provider = new WebsocketProvider(
       wsBase,
       encodeURIComponent(docPath),
@@ -136,34 +518,89 @@ export function useCollabSession(options: {
       { connect: true }
     )
 
-    sessionRef.current = { docPath, yDoc, provider }
-    lastSyncedTextRef.current = ""
+    const currentSession = {
+      docPath,
+      yDoc,
+      provider,
+      entry,
+      evicted: false,
+      synced: false,
+    }
+    sessionRef.current = currentSession
+    setActiveHandles({ yDoc, provider })
+
+    const initialText = reused
+      ? entry.lastKnownText.length === yText.length
+        ? entry.lastKnownText
+        : yText.toString()
+      : ""
+    entry.lastKnownText = initialText
+    lastSyncedTextRef.current = initialText
     setStatus("connecting")
 
-    const color = pickPeerColor(userName)
+    // Intercept server SyncStep1 before WebsocketProvider replies with SyncStep2:
+    // if the server state vector regressed below clocks we previously synced with
+    // the server, the room was reset/recreated externally — drop the stale pooled
+    // Y.Doc and reconnect with a clean Y.Doc instead of merging duplicate text.
+    const providerInternals = provider as unknown as ProviderWithInternals
+    if (
+      reused &&
+      entry.lastSyncedStateVector &&
+      entry.lastSyncedStateVector.size > 0 &&
+      Array.isArray(providerInternals.messageHandlers) &&
+      typeof providerInternals.messageHandlers[0] === "function"
+    ) {
+      const origSyncHandler = providerInternals.messageHandlers[0]
+      providerInternals.messageHandlers[0] = (
+        encoder,
+        decoder,
+        prov,
+        emitSynced,
+        messageType
+      ) => {
+        const savedPos = decoder.pos
+        try {
+          const syncType = decoding.readVarUint(decoder)
+          if (
+            syncType === 0 &&
+            !currentSession.synced &&
+            entry.lastSyncedStateVector &&
+            entry.lastSyncedStateVector.size > 0
+          ) {
+            const serverSvBytes = decoding.readVarUint8Array(decoder)
+            const serverSv = Y.decodeStateVector(serverSvBytes)
+            if (
+              isServerStateVectorRegressed(entry.lastSyncedStateVector, serverSv)
+            ) {
+              currentSession.evicted = true
+              docPool.evict(docPath, docPath)
+              setSessionEpoch((n) => n + 1)
+              return
+            }
+          }
+        } catch {
+          // Fall through to standard y-websocket sync handler on malformed frames.
+        }
+        decoder.pos = savedPos
+        origSyncHandler(encoder, decoder, prov, emitSynced, messageType)
+      }
+    }
+
+    const currentUserName = userNameRef.current
+    const color = pickPeerColor(currentUserName)
+    lastLocalAwarenessRef.current = {
+      docPath,
+      name: currentUserName,
+      color,
+      activeBlockId: undefined,
+    }
     provider.awareness.setLocalStateField("user", {
-      name: userName,
+      name: currentUserName,
       color,
     })
 
-    const yText = yDoc.getText("markdown")
-
     const refreshPeers = () => {
-      const next: CollabPeer[] = []
-      const localId = provider.awareness.clientID
-      for (const [clientId, state] of provider.awareness.getStates().entries()) {
-        const user = (state as { user?: { name?: string; color?: string; activeBlockId?: string } })
-          ?.user
-        if (!user?.name) continue
-        next.push({
-          clientId,
-          name: user.name,
-          color: user.color ?? "#2563eb",
-          activeBlockId: user.activeBlockId,
-          isLocal: clientId === localId,
-        })
-      }
-      setPeers(next)
+      awarenessStore.syncFromAwareness(provider.awareness)
     }
 
     const onStatus = (event: { status: string }) => {
@@ -174,14 +611,28 @@ export function useCollabSession(options: {
       }
     }
 
+    const onConnectionClose = (event: { code?: number; reason?: string } | null) => {
+      if (event?.reason && /deleted|discarded/i.test(event.reason)) {
+        currentSession.evicted = true
+        docPool.evict(docPath, docPath)
+      }
+    }
+
     const onSync = (synced: boolean) => {
-      if (synced) {
-        setStatus("synced")
-        const text = yText.toString()
+      if (!synced) return
+      currentSession.synced = true
+      setStatus("synced")
+      let text = lastSyncedTextRef.current
+      if (text.length !== yText.length) {
+        text = yText.toString()
         lastSyncedTextRef.current = text
-        if (text.length > 0) {
-          onRemoteRef.current(text, docPath)
-        }
+      }
+      entry.lastKnownText = text
+      entry.lastSyncedStateVector = Y.decodeStateVector(
+        Y.encodeStateVector(yDoc)
+      )
+      if (text.length > 0) {
+        onRemoteRef.current(text, docPath)
       }
     }
 
@@ -190,6 +641,12 @@ export function useCollabSession(options: {
       const applied = applyYTextDelta(lastSyncedTextRef.current, event.delta)
       if (applied && applied.text.length === yText.length) {
         lastSyncedTextRef.current = applied.text
+        entry.lastKnownText = applied.text
+        if (currentSession.synced) {
+          entry.lastSyncedStateVector = Y.decodeStateVector(
+            Y.encodeStateVector(yDoc)
+          )
+        }
         if (applied.text.length > 0) {
           onRemoteRef.current(applied.text, docPath, applied.deltaRange)
         }
@@ -197,6 +654,12 @@ export function useCollabSession(options: {
       }
       const text = yText.toString()
       lastSyncedTextRef.current = text
+      entry.lastKnownText = text
+      if (currentSession.synced) {
+        entry.lastSyncedStateVector = Y.decodeStateVector(
+          Y.encodeStateVector(yDoc)
+        )
+      }
       if (text.length > 0) {
         onRemoteRef.current(text, docPath)
       }
@@ -204,28 +667,66 @@ export function useCollabSession(options: {
 
     provider.on("status", onStatus)
     provider.on("sync", onSync)
-    provider.awareness.on("update", refreshPeers)
+    provider.on("connection-close", onConnectionClose)
+    provider.awareness.on("change", refreshPeers)
     yText.observe(onTextChange)
     refreshPeers()
 
     return () => {
       yText.unobserve(onTextChange)
-      provider.awareness.off("update", refreshPeers)
+      provider.awareness.off("change", refreshPeers)
+      provider.off("connection-close", onConnectionClose)
       provider.off("sync", onSync)
       provider.off("status", onStatus)
+      providerInternals.disconnect?.()
       provider.destroy()
-      yDoc.destroy()
-      sessionRef.current = null
+
+      entry.lastKnownText = lastSyncedTextRef.current
+      const shouldDestroy = currentSession.evicted || !docPool.has(docPath)
+      if (shouldDestroy) {
+        docPool.release(docPath, { destroy: true })
+        try {
+          yDoc.destroy()
+        } catch {
+          // Already destroyed by pool.
+        }
+      } else {
+        docPool.release(docPath, { activeDocPath: null, destroy: false })
+      }
+
+      if (sessionRef.current === currentSession) {
+        sessionRef.current = null
+      }
       lastSyncedTextRef.current = ""
+      lastLocalAwarenessRef.current = null
+      awarenessStore.reset()
     }
-  }, [enabled, docPath])
+  }, [awarenessStore, docPath, docPool, enabled, sessionEpoch])
 
   React.useEffect(() => {
     const active = sessionRef.current
     if (!active) return
+    const color = pickPeerColor(userName)
+    const prev = lastLocalAwarenessRef.current
+    if (
+      prev &&
+      prev.docPath === active.docPath &&
+      prev.name === userName &&
+      prev.color === color
+    ) {
+      return
+    }
+    const activeBlockId = prev?.docPath === active.docPath ? prev.activeBlockId : undefined
+    lastLocalAwarenessRef.current = {
+      docPath: active.docPath,
+      name: userName,
+      color,
+      activeBlockId,
+    }
     active.provider.awareness.setLocalStateField("user", {
       name: userName,
-      color: pickPeerColor(userName),
+      color,
+      ...(activeBlockId !== undefined ? { activeBlockId } : {}),
     })
   }, [userName])
 
@@ -244,12 +745,14 @@ export function useCollabSession(options: {
       if (!patch) return
       if (origin === "local-ui") {
         lastSyncedTextRef.current = nextMarkdown
+        active.entry.lastKnownText = nextMarkdown
       }
       active.yDoc.transact(() => {
         if (patch.remove > 0) yText.delete(patch.index, patch.remove)
         if (patch.insert.length > 0) yText.insert(patch.index, patch.insert)
       }, origin)
       lastSyncedTextRef.current = nextMarkdown
+      active.entry.lastKnownText = nextMarkdown
     },
     []
   )
@@ -285,12 +788,14 @@ export function useCollabSession(options: {
         prevText.slice(patch.index + patch.remove)
       if (origin === "local-ui") {
         lastSyncedTextRef.current = nextText
+        active.entry.lastKnownText = nextText
       }
       active.yDoc.transact(() => {
         if (patch.remove > 0) yText.delete(patch.index, patch.remove)
         if (patch.insert.length > 0) yText.insert(patch.index, patch.insert)
       }, origin)
       lastSyncedTextRef.current = nextText
+      active.entry.lastKnownText = nextText
     },
     [setRemoteMarkdown]
   )
@@ -299,22 +804,78 @@ export function useCollabSession(options: {
     (blockId?: string) => {
       const active = sessionRef.current
       if (!active) return
+      const nextBlockId = blockId || undefined
+      const color = pickPeerColor(userName)
+      const prev = lastLocalAwarenessRef.current
+      if (
+        prev &&
+        prev.docPath === active.docPath &&
+        prev.name === userName &&
+        prev.color === color &&
+        prev.activeBlockId === nextBlockId
+      ) {
+        return
+      }
+      lastLocalAwarenessRef.current = {
+        docPath: active.docPath,
+        name: userName,
+        color,
+        activeBlockId: nextBlockId,
+      }
       active.provider.awareness.setLocalStateField("user", {
         name: userName,
-        color: pickPeerColor(userName),
-        activeBlockId: blockId,
+        color,
+        activeBlockId: nextBlockId,
       })
     },
     [userName]
   )
 
-  return {
-    yDoc: sessionRef.current?.yDoc ?? null,
-    provider: sessionRef.current?.provider ?? null,
-    status,
-    peers,
-    setRemoteMarkdown,
-    applyTextPatch,
-    setActiveBlockAwareness,
-  }
+  const evictDoc = React.useCallback(
+    (targetPath: string, opts?: { reconnect?: boolean }) => {
+      const active = sessionRef.current
+      if (active && active.docPath === targetPath) {
+        active.evicted = true
+        docPool.evict(targetPath, targetPath)
+        if (opts?.reconnect) {
+          setSessionEpoch((n) => n + 1)
+        }
+        return
+      }
+      docPool.evict(targetPath, active?.docPath ?? null)
+    },
+    [docPool]
+  )
+
+  const clearDocPool = React.useCallback(() => {
+    const active = sessionRef.current
+    if (active) {
+      active.evicted = true
+    }
+    docPool.clear(active?.docPath ?? null)
+  }, [docPool])
+
+  return React.useMemo(
+    () => ({
+      yDoc: activeHandles?.yDoc ?? null,
+      provider: activeHandles?.provider ?? null,
+      status,
+      awarenessStore,
+      setRemoteMarkdown,
+      applyTextPatch,
+      setActiveBlockAwareness,
+      evictDoc,
+      clearDocPool,
+    }),
+    [
+      activeHandles,
+      applyTextPatch,
+      awarenessStore,
+      clearDocPool,
+      evictDoc,
+      setActiveBlockAwareness,
+      setRemoteMarkdown,
+      status,
+    ]
+  )
 }

@@ -431,6 +431,7 @@ export function createApp(deps: {
         ...doc,
         updatedAt: row?.updated_at ?? Date.now(),
         lastAuthor: row?.last_author ?? null,
+        revisionCount: db.countRevisions(doc.path),
       })
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -469,7 +470,7 @@ export function createApp(deps: {
         }
       )
       collab.pushExternalContent(saved.path, saved.content)
-      return c.json(saved, 201)
+      return c.json({ ...saved, revisionCount: db.countRevisions(saved.path) }, 201)
     } catch (err) {
       return respondWithSafeError(c, err)
     }
@@ -509,7 +510,7 @@ export function createApp(deps: {
         }
       )
       collab.pushExternalContent(saved.path, saved.content)
-      return c.json(saved)
+      return c.json({ ...saved, revisionCount: db.countRevisions(saved.path) })
     } catch (err) {
       return respondWithSafeError(c, err)
     }
@@ -647,7 +648,7 @@ export function createApp(deps: {
         }
       )
       collab.pushExternalContent(saved.path, saved.content)
-      return c.json(saved)
+      return c.json({ ...saved, revisionCount: db.countRevisions(saved.path) })
     } catch (err) {
       return respondWithSafeError(c, err)
     }

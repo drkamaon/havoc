@@ -26,7 +26,12 @@ import {
   UsersIcon,
 } from "lucide-react"
 import { formatLabelInName } from "../lib/a11y"
-import type { CollabPeer, SyncStatus } from "../lib/collab"
+import {
+  useCollabPeerIdentities,
+  type AwarenessPeerStore,
+  type CollabPeer,
+  type SyncStatus,
+} from "../lib/collab"
 import { PANEL_META } from "../lib/panelLayout"
 import { InlineFormError } from "./InlineFormError"
 import type { PanelId, PanelSide } from "./types"
@@ -54,15 +59,135 @@ function initials(name: string): string {
   )
 }
 
+const CollaboratorAccountPopover = React.memo(
+  function CollaboratorAccountPopover({
+    userName,
+    awarenessStore,
+    peers,
+    syncStatus,
+    onChangeUserName,
+  }: {
+    userName: string
+    awarenessStore?: AwarenessPeerStore
+    peers?: CollabPeer[]
+    syncStatus: SyncStatus
+    onChangeUserName?: (name: string) => void
+  }) {
+    const peerIdentities = useCollabPeerIdentities(awarenessStore, peers)
+    const [authorDraft, setAuthorDraft] = React.useState(userName)
+    const [authorError, setAuthorError] = React.useState("")
+    const authorErrorId = React.useId()
+
+    React.useEffect(() => {
+      setAuthorDraft((prev) => (prev.trim() === userName ? prev : userName))
+    }, [userName])
+
+    const commitAuthorName = React.useCallback(
+      (raw: string) => {
+        const trimmed = raw.trim()
+        if (!trimmed) {
+          setAuthorError("Enter an author display name.")
+          return false
+        }
+        setAuthorError("")
+        onChangeUserName?.(trimmed)
+        return true
+      },
+      [onChangeUserName]
+    )
+
+    return (
+      <Popover
+        onOpenChange={(open) => {
+          if (!open) {
+            setAuthorDraft(userName)
+            setAuthorError("")
+          }
+        }}
+      >
+        <PopoverTrigger
+          aria-label="Collaborator Account"
+          className="havoc-rail-btn"
+        >
+          <Avatar
+            role="img"
+            aria-label={`Account ${userName}`}
+            className="flex size-6 items-center justify-center rounded-full border border-[var(--ui-border)] bg-[var(--ui-secondary)] text-[0.6875rem] font-semibold text-[var(--ui-foreground)]"
+          >
+            <AvatarFallback aria-hidden="true">
+              {initials(userName)}
+            </AvatarFallback>
+          </Avatar>
+        </PopoverTrigger>
+        <PopoverContent side="right" align="end" sideOffset={8} className="w-72 p-3">
+          <PopoverTitle>Collaborator Account</PopoverTitle>
+          <PopoverDescription>
+            Sync: {syncStatus} · {peerIdentities.length} active peer(s)
+          </PopoverDescription>
+          <form
+            noValidate
+            className="mt-2.5 flex flex-col gap-2"
+            onSubmit={(event) => {
+              event.preventDefault()
+              commitAuthorName(authorDraft)
+            }}
+          >
+            <Field invalid={Boolean(authorError)}>
+              <FieldLabel>Author Display Name</FieldLabel>
+              <Input
+                value={authorDraft}
+                required
+                aria-invalid={Boolean(authorError)}
+                aria-describedby={authorError ? authorErrorId : undefined}
+                onValueChange={(val) => {
+                  setAuthorDraft(val)
+                  commitAuthorName(val)
+                }}
+                onBlur={() => {
+                  if (!authorDraft.trim()) {
+                    setAuthorError("Enter an author display name.")
+                  }
+                }}
+              />
+              <InlineFormError id={authorErrorId} message={authorError} />
+            </Field>
+            {peerIdentities.length > 0 ? (
+              <ul className="space-y-1 rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 text-xs">
+                {peerIdentities.map((peer) => (
+                  <li key={peer.clientId} className="flex items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className="size-2 rounded-full"
+                      style={{ backgroundColor: peer.color }}
+                    />
+                    <span className="truncate">
+                      {peer.name}
+                      {peer.isLocal ? " (you)" : ""}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </form>
+          <div className="mt-3 flex justify-end">
+            <PopoverClose data-variant="solid">Close Account</PopoverClose>
+          </div>
+        </PopoverContent>
+      </Popover>
+    )
+  }
+)
+
 export const PanelRail = React.memo(function PanelRail({
   side,
   order,
   activeId,
   issueCount,
   revisionCount,
-  userName,
+  userName = "Translator",
+  awarenessStore,
   peers,
-  syncStatus,
+  syncStatus = "offline",
   onTogglePanel,
   onChangeUserName,
   onOpenSettings,
@@ -72,35 +197,15 @@ export const PanelRail = React.memo(function PanelRail({
   activeId: PanelId | null
   issueCount: number
   revisionCount: number
-  userName: string
-  peers: CollabPeer[]
-  syncStatus: SyncStatus
+  userName?: string
+  awarenessStore?: AwarenessPeerStore
+  peers?: CollabPeer[]
+  syncStatus?: SyncStatus
   onTogglePanel: (id: PanelId) => void
-  onChangeUserName: (name: string) => void
-  onOpenSettings: () => void
+  onChangeUserName?: (name: string) => void
+  onOpenSettings?: () => void
 }) {
   const railLabel = side === "left" ? "Left Panel Rail" : "Right Panel Rail"
-  const [authorDraft, setAuthorDraft] = React.useState(userName)
-  const [authorError, setAuthorError] = React.useState("")
-  const authorErrorId = React.useId()
-
-  React.useEffect(() => {
-    setAuthorDraft((prev) => (prev.trim() === userName ? prev : userName))
-  }, [userName])
-
-  const commitAuthorName = React.useCallback(
-    (raw: string) => {
-      const trimmed = raw.trim()
-      if (!trimmed) {
-        setAuthorError("Enter an author display name.")
-        return false
-      }
-      setAuthorError("")
-      onChangeUserName(trimmed)
-      return true
-    },
-    [onChangeUserName]
-  )
 
   return (
     <aside
@@ -150,83 +255,13 @@ export const PanelRail = React.memo(function PanelRail({
 
       {side === "left" ? (
         <div className="flex flex-col items-center gap-1 pb-1">
-          <Popover
-            onOpenChange={(open) => {
-              if (!open) {
-                setAuthorDraft(userName)
-                setAuthorError("")
-              }
-            }}
-          >
-            <PopoverTrigger
-              aria-label="Collaborator Account"
-              className="havoc-rail-btn"
-            >
-              <Avatar
-                role="img"
-                aria-label={`Account ${userName}`}
-                className="flex size-6 items-center justify-center rounded-full border border-[var(--ui-border)] bg-[var(--ui-secondary)] text-[0.6875rem] font-semibold text-[var(--ui-foreground)]"
-              >
-                <AvatarFallback aria-hidden="true">
-                  {initials(userName)}
-                </AvatarFallback>
-              </Avatar>
-            </PopoverTrigger>
-            <PopoverContent side="right" align="end" sideOffset={8} className="w-72 p-3">
-              <PopoverTitle>Collaborator Account</PopoverTitle>
-              <PopoverDescription>
-                Sync: {syncStatus} · {peers.length} active peer(s)
-              </PopoverDescription>
-              <form
-                noValidate
-                className="mt-2.5 flex flex-col gap-2"
-                onSubmit={(event) => {
-                  event.preventDefault()
-                  commitAuthorName(authorDraft)
-                }}
-              >
-                <Field invalid={Boolean(authorError)}>
-                  <FieldLabel>Author Display Name</FieldLabel>
-                  <Input
-                    value={authorDraft}
-                    required
-                    aria-invalid={Boolean(authorError)}
-                    aria-describedby={authorError ? authorErrorId : undefined}
-                    onValueChange={(val) => {
-                      setAuthorDraft(val)
-                      commitAuthorName(val)
-                    }}
-                    onBlur={() => {
-                      if (!authorDraft.trim()) {
-                        setAuthorError("Enter an author display name.")
-                      }
-                    }}
-                  />
-                  <InlineFormError id={authorErrorId} message={authorError} />
-                </Field>
-                {peers.length > 0 ? (
-                  <ul className="space-y-1 rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 text-xs">
-                    {peers.map((peer) => (
-                      <li key={peer.clientId} className="flex items-center gap-2">
-                        <span
-                          aria-hidden="true"
-                          className="size-2 rounded-full"
-                          style={{ backgroundColor: peer.color }}
-                        />
-                        <span className="truncate">
-                          {peer.name}
-                          {peer.isLocal ? " (you)" : ""}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </form>
-              <div className="mt-3 flex justify-end">
-                <PopoverClose data-variant="solid">Close Account</PopoverClose>
-              </div>
-            </PopoverContent>
-          </Popover>
+          <CollaboratorAccountPopover
+            userName={userName}
+            awarenessStore={awarenessStore}
+            peers={peers}
+            syncStatus={syncStatus}
+            onChangeUserName={onChangeUserName}
+          />
 
           <Button
             aria-label="Open Settings"

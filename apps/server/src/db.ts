@@ -1400,6 +1400,13 @@ export class HavocDatabase {
     }))
   }
 
+  countRevisions(docPath: string): number {
+    const row = this.stmt(
+      `SELECT COUNT(*) AS count FROM revisions WHERE doc_path = ?`
+    ).get(docPath) as { count: number } | undefined
+    return Number(row?.count ?? 0)
+  }
+
   getRevision(id: number): RevisionRow | undefined {
     return this.stmt(`SELECT * FROM revisions WHERE id = ?`).get(id) as
       | RevisionRow

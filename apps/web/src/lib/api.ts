@@ -18,6 +18,7 @@ export interface DocumentPayload {
   kind: "script" | "note"
   updatedAt?: number
   lastAuthor?: string | null
+  revisionCount?: number
 }
 
 export interface RevisionSummary {
@@ -424,6 +425,7 @@ tags:
         content,
         kind: isComicScript(content) ? "script" : "note",
         updatedAt: Date.now(),
+        revisionCount: (revisions.get(docPath) ?? []).length,
       }
     },
     async createDocument(input) {
@@ -446,6 +448,7 @@ tags:
         path: target,
         content: input.content,
         kind: isComicScript(input.content) ? "script" : "note",
+        revisionCount: revList.length,
       }
     },
     async saveDocument(docPath, input) {
@@ -469,6 +472,7 @@ tags:
         path: docPath,
         content: input.content,
         kind: isComicScript(input.content) ? "script" : "note",
+        revisionCount: (revisions.get(docPath) ?? []).length,
       }
     },
     async deleteDocument(docPath) {
@@ -523,6 +527,7 @@ tags:
         path: docPath,
         content: target.content,
         kind: isComicScript(target.content) ? "script" : "note",
+        revisionCount: list.length,
       }
     },
     async uploadAsset(file) {
