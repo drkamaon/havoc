@@ -12,6 +12,7 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
     maxTotalRevisions: config.maxTotalRevisions,
     maxRevisionTotalBytes: config.maxRevisionTotalBytes,
     maxYjsSnapshotTotalBytes: config.maxYjsSnapshotTotalBytes,
+    maxTyperProfileTotalBytes: config.maxTyperProfileTotalBytes,
   })
   seedDemoVaultIfEmpty(config.vaultDir, config.specDemoDir, db)
 
@@ -19,6 +20,10 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
     maxCollabRooms: config.maxCollabRooms,
     maxConnectionsPerRoom: config.maxConnectionsPerRoom,
     maxTotalConnections: config.maxTotalConnections,
+    maxRoomSyncStep1PerWindow: config.maxRoomSyncStep1PerWindow,
+    maxGlobalSyncStep1PerWindow: config.maxGlobalSyncStep1PerWindow,
+    maxRoomUpgradesPerWindow: config.maxRoomUpgradesPerWindow,
+    maxRoomSyncStep2BytesPerWindow: config.maxRoomSyncStep2BytesPerWindow,
     maxWsPayloadBytes: config.maxWsPayloadBytes,
     maxYjsDocBytes: config.maxYjsDocBytes,
     maxAwarenessClientsPerConn: config.maxAwarenessClientsPerConn,

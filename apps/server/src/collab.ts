@@ -28,6 +28,11 @@ const DEFAULT_MAX_TOTAL_CONNECTIONS = 128
 const DEFAULT_MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_YJS_DOC_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_SYNC_STEP1_PER_WINDOW = 10
+const DEFAULT_MAX_ROOM_SYNC_STEP1_PER_WINDOW = 24
+const DEFAULT_MAX_GLOBAL_SYNC_STEP1_PER_WINDOW = 64
+const DEFAULT_MAX_ROOM_UPGRADES_PER_WINDOW = 32
+const DEFAULT_ROOM_UPGRADE_WINDOW_MS = 10_000
+const DEFAULT_MAX_ROOM_SYNC_STEP2_BYTES_PER_WINDOW = 16 * 1024 * 1024
 const DEFAULT_SYNC_STEP1_WINDOW_MS = 10_000
 const DEFAULT_MAX_OUTBOUND_BUFFERED_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_AWARENESS_CLIENTS_PER_CONN = 4
@@ -50,6 +55,11 @@ export interface CollabHubOptions {
   maxWsPayloadBytes?: number
   maxYjsDocBytes?: number
   maxSyncStep1PerWindow?: number
+  maxRoomSyncStep1PerWindow?: number
+  maxGlobalSyncStep1PerWindow?: number
+  maxRoomUpgradesPerWindow?: number
+  roomUpgradeWindowMs?: number
+  maxRoomSyncStep2BytesPerWindow?: number
   syncStep1WindowMs?: number
   maxOutboundBufferedBytes?: number
   maxAwarenessClientsPerConn?: number
@@ -195,6 +205,14 @@ export class CollabHub {
   private readonly roomGenerations = new Map<string, number>()
   private readonly discardingPaths = new Map<string, number>()
   private readonly roomConnections = new Map<string, number>()
+  private readonly roomSyncStep1Times = new Map<string, number[]>()
+  private readonly roomUpgradeTimes = new Map<string, number[]>()
+  private readonly roomSyncStep2Bytes = new Map<
+    string,
+    Array<{ ts: number; bytes: number }>
+  >()
+  private readonly globalSyncStep1Times: number[] = []
+  private lastRateLimitPruneAt = 0
   private totalConnections = 0
   private readonly maxCollabRooms: number
   private readonly maxConnectionsPerRoom: number
@@ -202,6 +220,11 @@ export class CollabHub {
   private readonly maxYjsDocBytes: number
   private readonly maxYjsSnapshotTotalBytes: number
   private readonly maxSyncStep1PerWindow: number
+  private readonly maxRoomSyncStep1PerWindow: number
+  private readonly maxGlobalSyncStep1PerWindow: number
+  private readonly maxRoomUpgradesPerWindow: number
+  private readonly roomUpgradeWindowMs: number
+  private readonly maxRoomSyncStep2BytesPerWindow: number
   private readonly syncStep1WindowMs: number
   private readonly maxOutboundBufferedBytes: number
   private readonly maxAwarenessClientsPerConn: number
@@ -234,6 +257,31 @@ export class CollabHub {
       options.maxSyncStep1PerWindow !== undefined && options.maxSyncStep1PerWindow > 0
         ? options.maxSyncStep1PerWindow
         : DEFAULT_MAX_SYNC_STEP1_PER_WINDOW
+    this.maxRoomSyncStep1PerWindow =
+      options.maxRoomSyncStep1PerWindow !== undefined &&
+      options.maxRoomSyncStep1PerWindow > 0
+        ? options.maxRoomSyncStep1PerWindow
+        : DEFAULT_MAX_ROOM_SYNC_STEP1_PER_WINDOW
+    this.maxGlobalSyncStep1PerWindow =
+      options.maxGlobalSyncStep1PerWindow !== undefined &&
+      options.maxGlobalSyncStep1PerWindow > 0
+        ? options.maxGlobalSyncStep1PerWindow
+        : DEFAULT_MAX_GLOBAL_SYNC_STEP1_PER_WINDOW
+    this.maxRoomUpgradesPerWindow =
+      options.maxRoomUpgradesPerWindow !== undefined &&
+      options.maxRoomUpgradesPerWindow > 0
+        ? options.maxRoomUpgradesPerWindow
+        : DEFAULT_MAX_ROOM_UPGRADES_PER_WINDOW
+    this.roomUpgradeWindowMs =
+      options.roomUpgradeWindowMs !== undefined &&
+      options.roomUpgradeWindowMs > 0
+        ? options.roomUpgradeWindowMs
+        : DEFAULT_ROOM_UPGRADE_WINDOW_MS
+    this.maxRoomSyncStep2BytesPerWindow =
+      options.maxRoomSyncStep2BytesPerWindow !== undefined &&
+      options.maxRoomSyncStep2BytesPerWindow > 0
+        ? options.maxRoomSyncStep2BytesPerWindow
+        : DEFAULT_MAX_ROOM_SYNC_STEP2_BYTES_PER_WINDOW
     this.syncStep1WindowMs =
       options.syncStep1WindowMs !== undefined && options.syncStep1WindowMs > 0
         ? options.syncStep1WindowMs
@@ -293,11 +341,20 @@ export class CollabHub {
     })
   }
 
-  private rejectUpgrade(socket: Duplex, status: string): void {
+  private rejectUpgrade(
+    socket: Duplex,
+    status: string,
+    extraHeaders?: Record<string, string>
+  ): void {
+    const headerLines = extraHeaders
+      ? Object.entries(extraHeaders)
+          .map(([k, v]) => `${k}: ${v}\r\n`)
+          .join("")
+      : ""
     try {
       if (!socket.destroyed) {
         socket.end(
-          `HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`
+          `HTTP/1.1 ${status}\r\n${headerLines}Connection: close\r\nContent-Length: 0\r\n\r\n`
         )
         return
       }
@@ -309,6 +366,65 @@ export class CollabHub {
     } catch {
       // Nothing left to clean up.
     }
+  }
+
+  private pruneTimestamps(times: number[], now: number, windowMs: number): void {
+    while (times.length > 0 && now - times[0]! >= windowMs) {
+      times.shift()
+    }
+  }
+
+  private pruneByteEntries(
+    entries: Array<{ ts: number; bytes: number }>,
+    now: number,
+    windowMs: number
+  ): number {
+    while (entries.length > 0 && now - entries[0]!.ts >= windowMs) {
+      entries.shift()
+    }
+    let total = 0
+    for (const entry of entries) {
+      total += entry.bytes
+    }
+    return total
+  }
+
+  private pruneRateLimitMaps(now: number, force = false): void {
+    const pruneInterval = Math.min(this.syncStep1WindowMs, this.roomUpgradeWindowMs)
+    if (!force && now - this.lastRateLimitPruneAt < pruneInterval) {
+      return
+    }
+    this.lastRateLimitPruneAt = now
+    this.pruneTimestamps(this.globalSyncStep1Times, now, this.syncStep1WindowMs)
+    for (const [docPath, times] of this.roomSyncStep1Times) {
+      this.pruneTimestamps(times, now, this.syncStep1WindowMs)
+      if (times.length === 0) this.roomSyncStep1Times.delete(docPath)
+    }
+    for (const [docPath, times] of this.roomUpgradeTimes) {
+      this.pruneTimestamps(times, now, this.roomUpgradeWindowMs)
+      if (times.length === 0) this.roomUpgradeTimes.delete(docPath)
+    }
+    for (const [docPath, entries] of this.roomSyncStep2Bytes) {
+      this.pruneByteEntries(entries, now, this.syncStep1WindowMs)
+      if (entries.length === 0) this.roomSyncStep2Bytes.delete(docPath)
+    }
+  }
+
+  private consumeRoomUpgradeBudget(docPath: string): boolean {
+    const now = performance.now()
+    this.pruneRateLimitMaps(now)
+    let times = this.roomUpgradeTimes.get(docPath)
+    if (!times) {
+      times = []
+      this.roomUpgradeTimes.set(docPath, times)
+    } else {
+      this.pruneTimestamps(times, now, this.roomUpgradeWindowMs)
+    }
+    if (times.length >= this.maxRoomUpgradesPerWindow) {
+      return false
+    }
+    times.push(now)
+    return true
   }
 
   private async inspectExistingPathAsync(
@@ -455,6 +571,14 @@ export class CollabHub {
     }
     if (this.isDiscarding(docPath)) {
       this.rejectUpgrade(socket, "404 Not Found")
+      return
+    }
+    if (!this.consumeRoomUpgradeBudget(docPath)) {
+      this.rejectUpgrade(socket, "429 Too Many Requests", {
+        "Retry-After": String(
+          Math.max(1, Math.ceil(this.roomUpgradeWindowMs / 1000))
+        ),
+      })
       return
     }
 
@@ -1278,6 +1402,7 @@ export class CollabHub {
       if (this.closingPersists.get(room.docPath) === flush) {
         this.closingPersists.delete(room.docPath)
       }
+      this.pruneRateLimitMaps(performance.now(), true)
     })
     this.closingPersists.set(room.docPath, flush)
   }
@@ -1373,6 +1498,7 @@ export class CollabHub {
       if (discard) {
         this.releaseDiscardGuard(docPath)
       }
+      this.pruneRateLimitMaps(performance.now(), true)
     }
   }
 
@@ -1461,18 +1587,62 @@ export class CollabHub {
           const syncMessageType = decoding.readVarUint(decoder)
           if (syncMessageType === syncProtocol.messageYjsSyncStep1) {
             const now = performance.now()
-            while (
-              syncStep1Times.length > 0 &&
-              now - syncStep1Times[0]! >= this.syncStep1WindowMs
-            ) {
-              syncStep1Times.shift()
+            this.pruneRateLimitMaps(now)
+            this.pruneTimestamps(syncStep1Times, now, this.syncStep1WindowMs)
+            let roomTimes = this.roomSyncStep1Times.get(docPath)
+            if (!roomTimes) {
+              roomTimes = []
+              this.roomSyncStep1Times.set(docPath, roomTimes)
+            } else {
+              this.pruneTimestamps(roomTimes, now, this.syncStep1WindowMs)
             }
-            if (syncStep1Times.length >= this.maxSyncStep1PerWindow) {
+            this.pruneTimestamps(
+              this.globalSyncStep1Times,
+              now,
+              this.syncStep1WindowMs
+            )
+            let roomByteEntries = this.roomSyncStep2Bytes.get(docPath)
+            let roomBytesInWindow = 0
+            if (roomByteEntries) {
+              roomBytesInWindow = this.pruneByteEntries(
+                roomByteEntries,
+                now,
+                this.syncStep1WindowMs
+              )
+              if (roomByteEntries.length === 0) {
+                this.roomSyncStep2Bytes.delete(docPath)
+                roomByteEntries = undefined
+              }
+            }
+            if (
+              syncStep1Times.length >= this.maxSyncStep1PerWindow ||
+              roomTimes.length >= this.maxRoomSyncStep1PerWindow ||
+              this.globalSyncStep1Times.length >=
+                this.maxGlobalSyncStep1PerWindow ||
+              roomBytesInWindow >= this.maxRoomSyncStep2BytesPerWindow
+            ) {
               ws.close(1008, "Sync rate limit exceeded")
               return
             }
             syncStep1Times.push(now)
+            roomTimes.push(now)
+            this.globalSyncStep1Times.push(now)
             syncProtocol.readSyncStep1(decoder, encoder, room.doc)
+            const replyBytes = encoding.length(encoder)
+            if (replyBytes > 1) {
+              if (!roomByteEntries) {
+                roomByteEntries = []
+                this.roomSyncStep2Bytes.set(docPath, roomByteEntries)
+              }
+              roomByteEntries.push({ ts: now, bytes: replyBytes })
+              if (
+                roomBytesInWindow + replyBytes >
+                this.maxRoomSyncStep2BytesPerWindow
+              ) {
+                ws.close(1008, "Sync rate limit exceeded")
+                return
+              }
+            }
           } else if (
             syncMessageType === syncProtocol.messageYjsSyncStep2 ||
             syncMessageType === syncProtocol.messageYjsUpdate
@@ -1615,6 +1785,10 @@ export class CollabHub {
     this.pendingUpgrades.clear()
     this.roomConnections.clear()
     this.discardingPaths.clear()
+    this.roomSyncStep1Times.clear()
+    this.roomUpgradeTimes.clear()
+    this.roomSyncStep2Bytes.clear()
+    this.globalSyncStep1Times.length = 0
     this.totalConnections = 0
   }
 }

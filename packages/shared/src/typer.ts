@@ -1,5 +1,16 @@
 import { parseComicScript, type ComicScriptDocument } from "./script-format.js"
 
+export const MAX_TYPER_PROFILE_NAME_BYTES = 256
+export const MAX_TYPER_PROFILE_ID_BYTES = 128
+
+function buildTyperProfileId(raw: string, fallback = "typer-profile"): string {
+  const slug = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-")
+  if (!slug) return fallback
+  if (slug.length <= MAX_TYPER_PROFILE_ID_BYTES) return slug
+  const capped = slug.slice(0, MAX_TYPER_PROFILE_ID_BYTES).replace(/-+$/g, "")
+  return capped || fallback
+}
+
 export interface TyperFolder {
   id: string
   name: string
@@ -137,7 +148,7 @@ export function parseTyperExport(
       .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
       .map((s) => extractStyleSummary(s, folderId))
     return {
-      id: folderName.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      id: buildTyperProfileId(folderName),
       name: folderName,
       version: typeof data.version === "string" ? data.version : "folder-export",
       folders,
@@ -170,7 +181,7 @@ export function parseTyperExport(
       : fallbackName
 
   return {
-    id: name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "typer-profile",
+    id: buildTyperProfileId(name),
     name,
     version: typeof data.version === "string" ? data.version : "legacy",
     folders,

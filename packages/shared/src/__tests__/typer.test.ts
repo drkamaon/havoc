@@ -6,6 +6,7 @@ import {
   applyStylePrefix,
   exportToTyperScript,
   matchLinePrefix,
+  MAX_TYPER_PROFILE_ID_BYTES,
   parseTyperExport,
 } from "../typer.js"
 
@@ -71,5 +72,32 @@ status: draft
     expect(txt).toContain("[n]Mày định làm thật đấy à?")
     expect(txt).toContain("## TN: casual")
     expect(txt).not.toContain("SFX")
+  })
+
+  test("caps generated profile IDs to MAX_TYPER_PROFILE_ID_BYTES while keeping normal slugs", () => {
+    const normal = parseTyperExport({ styles: [] }, "Custom Scanlation")
+    expect(normal.id).toBe("custom-scanlation")
+
+    const longFallback = parseTyperExport({ styles: [] }, "A".repeat(5000))
+    expect(Buffer.byteLength(longFallback.id, "utf8")).toBeLessThanOrEqual(
+      MAX_TYPER_PROFILE_ID_BYTES
+    )
+    expect(longFallback.id.length).toBe(MAX_TYPER_PROFILE_ID_BYTES)
+
+    const longProfileName = parseTyperExport({
+      profileName: "B".repeat(5000),
+      styles: [],
+    })
+    expect(Buffer.byteLength(longProfileName.id, "utf8")).toBeLessThanOrEqual(
+      MAX_TYPER_PROFILE_ID_BYTES
+    )
+
+    const longFolderExport = parseTyperExport({
+      name: "C".repeat(5000),
+      exportedStyles: [],
+    })
+    expect(Buffer.byteLength(longFolderExport.id, "utf8")).toBeLessThanOrEqual(
+      MAX_TYPER_PROFILE_ID_BYTES
+    )
   })
 })

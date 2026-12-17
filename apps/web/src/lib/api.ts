@@ -108,11 +108,34 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export function createHttpApiClient(baseUrl = ""): ApiClient {
+  let cachedTreeEtag: string | null = null
+  let cachedTree: VaultTreeNode[] | null = null
+
   return {
     async getVaultTree() {
-      const data = await fetchJson<{ tree: VaultTreeNode[] }>(
-        `${baseUrl}/api/vault/tree`
-      )
+      const init: RequestInit | undefined =
+        cachedTreeEtag && cachedTree
+          ? { headers: { "If-None-Match": cachedTreeEtag } }
+          : undefined
+      const res = await fetch(`${baseUrl}/api/vault/tree`, init)
+      if (res.status === 304 && cachedTree) {
+        const nextEtag = res.headers?.get?.("etag") ?? null
+        if (nextEtag) cachedTreeEtag = nextEtag
+        return cachedTree
+      }
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({ error: res.statusText }))
+        throw new Error(body.error || `HTTP ${res.status}`)
+      }
+      const data = (await res.json()) as { tree: VaultTreeNode[] }
+      const etag = res.headers?.get?.("etag") ?? null
+      if (etag) {
+        cachedTreeEtag = etag
+        cachedTree = data.tree
+      } else {
+        cachedTreeEtag = null
+        cachedTree = null
+      }
       return data.tree
     },
     async searchVault(query, caseSensitive = false, signal) {

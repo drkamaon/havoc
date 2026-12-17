@@ -102,6 +102,14 @@ export interface ServerConfig {
   maxConnectionsPerRoom: number
   /** Maximum concurrent WebSocket connections across the entire hub. */
   maxTotalConnections: number
+  /** Maximum SyncStep1 messages accepted per room per 10s window. */
+  maxRoomSyncStep1PerWindow: number
+  /** Maximum SyncStep1 messages accepted across the hub per 10s window. */
+  maxGlobalSyncStep1PerWindow: number
+  /** Maximum WebSocket upgrade attempts accepted per room per 10s window. */
+  maxRoomUpgradesPerWindow: number
+  /** Maximum outbound SyncStep2 bytes sent per room per 10s window. */
+  maxRoomSyncStep2BytesPerWindow: number
   /** WebSocket frame/payload ceiling enforced by `ws`. */
   maxWsPayloadBytes: number
   /** Cumulative Yjs document byte cap per collaborative room. */
@@ -124,8 +132,10 @@ export interface ServerConfig {
   maxPluginSettingsBytes: number
   /** Maximum number of TypeR profiles stored in SQLite. */
   maxTyperProfiles: number
-  /** Maximum raw JSON UTF-8 byte size per TypeR profile. */
+  /** Maximum stored UTF-8 byte size per TypeR profile. */
   maxTyperProfileBytes: number
+  /** Maximum aggregate UTF-8 byte size stored across all SQLite TypeR profiles. */
+  maxTyperProfileTotalBytes: number
   /** Maximum retained revisions per document path. */
   maxRevisionsPerDoc: number
   /** Maximum retained revisions across the entire vault. */
@@ -181,6 +191,18 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxTotalConnections:
       overrides.maxTotalConnections ??
       envPositiveInt("HAVOC_MAX_WS_CONNS_TOTAL", 128),
+    maxRoomSyncStep1PerWindow:
+      overrides.maxRoomSyncStep1PerWindow ??
+      envPositiveInt("HAVOC_MAX_ROOM_SYNC_STEP1_PER_WINDOW", 24),
+    maxGlobalSyncStep1PerWindow:
+      overrides.maxGlobalSyncStep1PerWindow ??
+      envPositiveInt("HAVOC_MAX_GLOBAL_SYNC_STEP1_PER_WINDOW", 64),
+    maxRoomUpgradesPerWindow:
+      overrides.maxRoomUpgradesPerWindow ??
+      envPositiveInt("HAVOC_MAX_ROOM_UPGRADES_PER_WINDOW", 32),
+    maxRoomSyncStep2BytesPerWindow:
+      overrides.maxRoomSyncStep2BytesPerWindow ??
+      envPositiveInt("HAVOC_MAX_ROOM_SYNC_STEP2_BYTES_PER_WINDOW", 16 * MIB),
     maxWsPayloadBytes:
       overrides.maxWsPayloadBytes ??
       envPositiveInt("HAVOC_MAX_WS_PAYLOAD_BYTES", 2 * MIB),
@@ -223,9 +245,16 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxTyperProfiles:
       overrides.maxTyperProfiles ??
       envPositiveInt("HAVOC_MAX_TYPER_PROFILES", 25),
-    maxTyperProfileBytes:
+    maxTyperProfileBytes: Math.min(
       overrides.maxTyperProfileBytes ??
-      envPositiveInt("HAVOC_MAX_TYPER_PROFILE_BYTES", 512 * KIB),
+        envPositiveInt("HAVOC_MAX_TYPER_PROFILE_BYTES", 512 * KIB),
+      maxVaultTotalBytes
+    ),
+    maxTyperProfileTotalBytes: Math.min(
+      overrides.maxTyperProfileTotalBytes ??
+        envPositiveInt("HAVOC_MAX_TYPER_PROFILE_TOTAL_BYTES", 4 * MIB),
+      maxVaultTotalBytes
+    ),
     maxRevisionsPerDoc:
       overrides.maxRevisionsPerDoc ??
       envPositiveInt("HAVOC_MAX_REVISIONS_PER_DOC", 100),

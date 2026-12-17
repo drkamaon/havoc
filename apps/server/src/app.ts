@@ -3,7 +3,12 @@ import { createReadStream, existsSync } from "node:fs"
 import { lstat, realpath } from "node:fs/promises"
 import path from "node:path"
 import { Readable } from "node:stream"
-import { parseTyperExport, type TyperProfile } from "@havoc/shared"
+import {
+  MAX_TYPER_PROFILE_ID_BYTES,
+  MAX_TYPER_PROFILE_NAME_BYTES,
+  parseTyperExport,
+  type TyperProfile,
+} from "@havoc/shared"
 import { Hono, type Context } from "hono"
 import { bodyLimit } from "hono/body-limit"
 import { compress } from "hono/compress"
@@ -11,10 +16,21 @@ import { cors } from "hono/cors"
 import { secureHeaders } from "hono/secure-headers"
 import type { CollabHub } from "./collab.js"
 import { isOriginAllowed, resolveAllowedOrigin, type ServerConfig } from "./config.js"
-import { RevisionQuotaError, type HavocDatabase } from "./db.js"
+import {
+  assertValidAuthor,
+  assertValidRevisionMessage,
+  clampUtf8Bytes,
+  computeRevisionEntryBytes,
+  computeTyperProfileStoredBytes,
+  MAX_REVISION_MESSAGE_BYTES,
+  RevisionQuotaError,
+  TyperProfileQuotaError,
+  ValidationError,
+  type HavocDatabase,
+} from "./db.js"
 import {
   assertVaultDocumentExistsAsync,
-  buildVaultTreeAsync,
+  buildVaultTreeWithMetaAsync,
   deleteVaultDocumentLockedAsync,
   findAssetPathAsync,
   readVaultDocumentAsync,
@@ -78,7 +94,14 @@ function sanitizeNodeError(err: unknown): {
       message: err.message,
     }
   }
-  if (err instanceof RevisionQuotaError) {
+  if (err instanceof ValidationError) {
+    return {
+      status: 400,
+      code: err.code,
+      message: err.message,
+    }
+  }
+  if (err instanceof RevisionQuotaError || err instanceof TyperProfileQuotaError) {
     return {
       status: 507,
       code: err.code,
@@ -194,6 +217,18 @@ function stripWeak(tag: string): string {
   return tag.trim().replace(/^W\//, "")
 }
 
+function matchesIfNoneMatch(
+  ifNoneMatch: string | undefined,
+  etag: string
+): boolean {
+  if (!ifNoneMatch) return false
+  const target = stripWeak(etag)
+  return ifNoneMatch.split(",").some((candidate) => {
+    const tag = candidate.trim()
+    return tag === "*" || stripWeak(tag) === target
+  })
+}
+
 /**
  * Evaluates `If-None-Match` (preferred) and `If-Modified-Since` for the given
  * validator pair. Everything is compared at HTTP second precision.
@@ -205,13 +240,7 @@ function isNotModified(
 ): boolean {
   const ifNoneMatch = c.req.header("if-none-match")
   if (ifNoneMatch) {
-    const target = stripWeak(etag)
-    return ifNoneMatch
-      .split(",")
-      .some((candidate) => {
-        const tag = candidate.trim()
-        return tag === "*" || stripWeak(tag) === target
-      })
+    return matchesIfNoneMatch(ifNoneMatch, etag)
   }
   const ifModifiedSince = c.req.header("if-modified-since")
   if (ifModifiedSince) {
@@ -289,6 +318,7 @@ export function createApp(deps: {
     cors({
       origin: (origin, c) =>
         resolveAllowedOrigin(origin, c.req.header("host"), config.allowedOrigins),
+      exposeHeaders: ["ETag"],
     })
   )
   app.use("*", async (c, next) => {
@@ -332,7 +362,15 @@ export function createApp(deps: {
 
   app.get("/api/vault/tree", async (c) => {
     try {
-      const tree = await buildVaultTreeAsync(config.vaultDir, db)
+      const { tree, etag } = await buildVaultTreeWithMetaAsync(
+        config.vaultDir,
+        db
+      )
+      c.header("ETag", etag)
+      c.header("Cache-Control", "no-cache")
+      if (matchesIfNoneMatch(c.req.header("if-none-match"), etag)) {
+        return c.body(null, 304)
+      }
       return c.json({ tree })
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -415,6 +453,8 @@ export function createApp(deps: {
       ? body.path
       : `${body.path}.md`
     try {
+      assertValidAuthor(body.author)
+      assertValidRevisionMessage(body.snapshotMessage)
       const targetPath = requireMarkdownPath(rawTarget)
       const nextContent = body.content ?? ""
       const saved = await writeVaultDocumentWithQuotaAsync(
@@ -455,6 +495,8 @@ export function createApp(deps: {
       return c.json({ error: "Missing string content" }, 400)
     }
     try {
+      assertValidAuthor(body.author)
+      assertValidRevisionMessage(body.snapshotMessage)
       const saved = await writeVaultDocumentWithQuotaAsync(
         config.vaultDir,
         db,
@@ -517,6 +559,8 @@ export function createApp(deps: {
       }>()
       .catch(() => null)
     try {
+      assertValidAuthor(body?.author)
+      assertValidRevisionMessage(body?.message)
       const clean = requireMarkdownPath(rawPath)
       let content: string
       if (typeof body?.content === "string") {
@@ -525,7 +569,14 @@ export function createApp(deps: {
       } else {
         content = (await readVaultDocumentAsync(config.vaultDir, clean)).content
       }
-      const entryBytes = Buffer.byteLength(content, "utf8")
+      const message = body?.message?.trim() || "Manual snapshot"
+      const author = body?.author?.trim() || "user"
+      const entryBytes = computeRevisionEntryBytes({
+        docPath: clean,
+        message,
+        author,
+        content,
+      })
       const maxSingleRevisionBytes = Math.min(
         config.maxJsonBodyBytes,
         config.maxRevisionTotalBytes
@@ -541,8 +592,8 @@ export function createApp(deps: {
       }
       const rev = db.createRevision({
         docPath: clean,
-        message: body?.message?.trim() || "Manual snapshot",
-        author: body?.author?.trim() || "user",
+        message,
+        author,
         content,
         force: true,
       })
@@ -568,6 +619,22 @@ export function createApp(deps: {
       const body = await c.req
         .json<{ author?: string }>()
         .catch(() => ({} as { author?: string }))
+      assertValidAuthor(body?.author)
+      const restorePrefix = `Restored from #${rev.id} (`
+      const restoreSuffix = ")"
+      const maxInnerBytes = Math.max(
+        0,
+        MAX_REVISION_MESSAGE_BYTES -
+          Buffer.byteLength(restorePrefix, "utf8") -
+          Buffer.byteLength(restoreSuffix, "utf8")
+      )
+      const restoreMessage =
+        maxInnerBytes > 0
+          ? `${restorePrefix}${clampUtf8Bytes(rev.message, maxInnerBytes)}${restoreSuffix}`
+          : clampUtf8Bytes(
+              `Restored from #${rev.id}`,
+              MAX_REVISION_MESSAGE_BYTES
+            )
       const saved = await writeVaultDocumentWithQuotaAsync(
         config.vaultDir,
         db,
@@ -575,8 +642,8 @@ export function createApp(deps: {
         rev.content,
         vaultQuotas,
         {
-          author: body.author ?? "user",
-          snapshotMessage: `Restored from #${rev.id} (${rev.message})`,
+          author: body?.author ?? "user",
+          snapshotMessage: restoreMessage,
         }
       )
       collab.pushExternalContent(saved.path, saved.content)
@@ -684,12 +751,32 @@ export function createApp(deps: {
   app.post("/api/typer/profiles", async (c) => {
     const body = await c.req
       .json<{
-        name?: string
+        name?: unknown
         json?: unknown
         activate?: boolean
       }>()
       .catch(() => null)
     if (!body?.json) return c.json({ error: "Missing json payload" }, 400)
+    if (body.name !== undefined) {
+      if (typeof body.name !== "string") {
+        return c.json(
+          {
+            error: "TypeR profile name must be a string",
+            code: "INVALID_TYPER_PROFILE_NAME",
+          },
+          400
+        )
+      }
+      if (Buffer.byteLength(body.name, "utf8") > MAX_TYPER_PROFILE_NAME_BYTES) {
+        return c.json(
+          {
+            error: `TypeR profile name exceeds maximum length of ${MAX_TYPER_PROFILE_NAME_BYTES} bytes`,
+            code: "TYPER_PROFILE_NAME_TOO_LONG",
+          },
+          400
+        )
+      }
+    }
     let jsonStr: string
     try {
       jsonStr =
@@ -704,10 +791,52 @@ export function createApp(deps: {
       )
     }
     try {
-      const parsed = parseTyperExport(jsonStr, body.name)
+      const requestedName =
+        typeof body.name === "string" ? body.name.trim() : undefined
+      const parsed = parseTyperExport(jsonStr, requestedName || undefined)
+      if (Buffer.byteLength(parsed.name, "utf8") > MAX_TYPER_PROFILE_NAME_BYTES) {
+        return c.json(
+          {
+            error: `TypeR profile name exceeds maximum length of ${MAX_TYPER_PROFILE_NAME_BYTES} bytes`,
+            code: "TYPER_PROFILE_NAME_TOO_LONG",
+          },
+          400
+        )
+      }
+      const name = requestedName || parsed.name
+      if (Buffer.byteLength(name, "utf8") > MAX_TYPER_PROFILE_NAME_BYTES) {
+        return c.json(
+          {
+            error: `TypeR profile name exceeds maximum length of ${MAX_TYPER_PROFILE_NAME_BYTES} bytes`,
+            code: "TYPER_PROFILE_NAME_TOO_LONG",
+          },
+          400
+        )
+      }
       const id =
-        parsed.id ||
-        `profile_${Math.random().toString(36).slice(2, 8)}`
+        parsed.id || `profile_${Math.random().toString(36).slice(2, 8)}`
+      if (Buffer.byteLength(id, "utf8") > MAX_TYPER_PROFILE_ID_BYTES) {
+        return c.json(
+          {
+            error: `TypeR profile ID exceeds maximum length of ${MAX_TYPER_PROFILE_ID_BYTES} bytes`,
+            code: "TYPER_PROFILE_ID_TOO_LONG",
+          },
+          400
+        )
+      }
+      const summaryJson = JSON.stringify({ ...parsed, id, name })
+      const totalStoredBytes = computeTyperProfileStoredBytes({
+        id,
+        name,
+        jsonData: jsonStr,
+        summaryJson,
+      })
+      if (totalStoredBytes > config.maxTyperProfileBytes) {
+        return c.json(
+          { error: "TypeR profile payload too large", code: "PAYLOAD_TOO_LARGE" },
+          413
+        )
+      }
       if (
         !db.hasTyperProfile(id) &&
         db.countTyperProfiles() >= config.maxTyperProfiles
@@ -720,16 +849,21 @@ export function createApp(deps: {
           429
         )
       }
-      const name = body.name?.trim() || parsed.name
       db.upsertTyperProfile({
         id,
         name,
         jsonData: jsonStr,
-        summaryJson: JSON.stringify({ ...parsed, id, name }),
+        summaryJson,
         active: body.activate ?? true,
       })
       return c.json({ ok: true, id, profile: parsed }, 201)
     } catch (err) {
+      if (
+        err instanceof TyperProfileQuotaError ||
+        err instanceof ValidationError
+      ) {
+        return respondWithSafeError(c, err)
+      }
       return c.json(
         {
           error:

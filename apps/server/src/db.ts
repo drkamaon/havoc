@@ -2,12 +2,19 @@ import { createHash } from "node:crypto"
 import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
-import { parseTyperExport } from "@havoc/shared"
+import {
+  MAX_TYPER_PROFILE_ID_BYTES,
+  MAX_TYPER_PROFILE_NAME_BYTES,
+  parseTyperExport,
+} from "@havoc/shared"
 
 const DEFAULT_MAX_REVISIONS_PER_DOC = 100
 const DEFAULT_MAX_TOTAL_REVISIONS = 2000
 const DEFAULT_MAX_REVISION_TOTAL_BYTES = 64 * 1024 * 1024
 const DEFAULT_MAX_YJS_SNAPSHOT_TOTAL_BYTES = 64 * 1024 * 1024
+const DEFAULT_MAX_TYPER_PROFILE_TOTAL_BYTES = 4 * 1024 * 1024
+export const MAX_AUTHOR_BYTES = 128
+export const MAX_REVISION_MESSAGE_BYTES = 512
 export const DEFAULT_SEARCH_MAX_DOCS = 50
 export const DEFAULT_SEARCH_MAX_SCAN_BYTES = 4 * 1024 * 1024
 const MAX_SEARCH_LIMIT = 500
@@ -17,6 +24,17 @@ const FTS_DRAIN_BUDGET_MS = 4
 const FTS_HYDRATION_CHUNK_SIZE = 20
 const PENDING_SEARCH_FALLBACK_CHUNK_SIZE = 64
 export const MAX_PENDING_FTS_PATHS = 32
+
+export class ValidationError extends Error {
+  readonly status = 400
+  readonly code: string
+
+  constructor(message: string, code = "VALIDATION_ERROR") {
+    super(message)
+    this.name = "ValidationError"
+    this.code = code
+  }
+}
 
 export class RevisionQuotaError extends Error {
   readonly status = 507
@@ -38,11 +56,95 @@ export class YjsSnapshotQuotaError extends Error {
   }
 }
 
+export class TyperProfileQuotaError extends Error {
+  readonly status = 507
+  readonly code = "TYPER_PROFILE_QUOTA_EXCEEDED"
+
+  constructor(message = "TypeR profile storage quota exceeded") {
+    super(message)
+    this.name = "TyperProfileQuotaError"
+  }
+}
+
+export function assertValidAuthor(author: unknown): void {
+  if (author === undefined || author === null) return
+  if (typeof author !== "string") {
+    throw new ValidationError("Author must be a string", "INVALID_AUTHOR")
+  }
+  if (Buffer.byteLength(author, "utf8") > MAX_AUTHOR_BYTES) {
+    throw new ValidationError(
+      `Author exceeds maximum length of ${MAX_AUTHOR_BYTES} bytes`,
+      "AUTHOR_TOO_LONG"
+    )
+  }
+}
+
+export function assertValidRevisionMessage(message: unknown): void {
+  if (message === undefined || message === null) return
+  if (typeof message !== "string") {
+    throw new ValidationError(
+      "Revision message must be a string",
+      "INVALID_REVISION_MESSAGE"
+    )
+  }
+  if (Buffer.byteLength(message, "utf8") > MAX_REVISION_MESSAGE_BYTES) {
+    throw new ValidationError(
+      `Revision message exceeds maximum length of ${MAX_REVISION_MESSAGE_BYTES} bytes`,
+      "REVISION_MESSAGE_TOO_LONG"
+    )
+  }
+}
+
+export function clampUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text
+  let bytes = 0
+  let out = ""
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8")
+    if (bytes + chBytes > maxBytes) break
+    out += ch
+    bytes += chBytes
+  }
+  return out
+}
+
+export function computeRevisionEntryBytes(input: {
+  docPath: string
+  message: string
+  author: string
+  content: string
+}): number {
+  return (
+    Buffer.byteLength(input.content, "utf8") +
+    Buffer.byteLength(input.message, "utf8") +
+    Buffer.byteLength(input.author, "utf8") +
+    Buffer.byteLength(input.docPath, "utf8")
+  )
+}
+
+export function computeTyperProfileStoredBytes(input: {
+  id: string
+  name: string
+  jsonData: string
+  summaryJson: string
+}): number {
+  return (
+    Buffer.byteLength(input.id, "utf8") +
+    Buffer.byteLength(input.name, "utf8") +
+    Buffer.byteLength(input.jsonData, "utf8") +
+    Buffer.byteLength(input.summaryJson, "utf8")
+  )
+}
+
+export type DocumentKind = "script" | "note"
+
 export interface HavocDatabaseOptions {
   maxRevisionsPerDoc?: number
   maxTotalRevisions?: number
   maxRevisionTotalBytes?: number
   maxYjsSnapshotTotalBytes?: number
+  maxTyperProfileTotalBytes?: number
 }
 
 export interface SearchQueryOptions {
@@ -54,7 +156,7 @@ export interface SearchQueryOptions {
 export interface DocumentRow {
   path: string
   title: string
-  kind: "script" | "note"
+  kind: DocumentKind
   frontmatter_json: string | null
   updated_at: number
   last_author: string | null
@@ -63,7 +165,7 @@ export interface DocumentRow {
 export interface UpsertDocumentInput {
   path: string
   title: string
-  kind: "script" | "note"
+  kind: DocumentKind
   frontmatterJson: string | null
   author?: string | null
 }
@@ -133,13 +235,18 @@ function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex")
 }
 
-function computeRevisionMetrics(content: string): {
+function computeRevisionMetrics(input: {
+  docPath: string
+  message: string
+  author: string
+  content: string
+}): {
   bytes: number
   lines: number
 } {
   return {
-    bytes: Buffer.byteLength(content, "utf8"),
-    lines: content.split("\n").length,
+    bytes: computeRevisionEntryBytes(input),
+    lines: input.content.split("\n").length,
   }
 }
 
@@ -162,6 +269,7 @@ export class HavocDatabase {
   readonly maxTotalRevisions: number
   readonly maxRevisionTotalBytes: number
   readonly maxYjsSnapshotTotalBytes: number
+  readonly maxTyperProfileTotalBytes: number
   private fts5TrigramEnabled = false
   private readonly stmtCache = new Map<string, StatementSync>()
   private readonly pendingFtsPaths = new Map<string, number>()
@@ -189,6 +297,11 @@ export class HavocDatabase {
       snapshotQuota !== undefined && Number.isFinite(snapshotQuota) && snapshotQuota >= 0
         ? Math.floor(snapshotQuota)
         : DEFAULT_MAX_YJS_SNAPSHOT_TOTAL_BYTES
+    const typerQuota = options.maxTyperProfileTotalBytes
+    this.maxTyperProfileTotalBytes =
+      typerQuota !== undefined && Number.isFinite(typerQuota) && typerQuota >= 0
+        ? Math.floor(typerQuota)
+        : DEFAULT_MAX_TYPER_PROFILE_TOTAL_BYTES
 
     const metaDir = path.join(vaultDir, ".havoc")
     mkdirSync(metaDir, { recursive: true })
@@ -293,8 +406,10 @@ export class HavocDatabase {
     }
 
     this.db.exec(`
-      UPDATE revisions SET bytes = OCTET_LENGTH(content)
-        WHERE bytes IS NULL OR (bytes = 0 AND OCTET_LENGTH(content) > 0);
+      UPDATE revisions
+        SET bytes = OCTET_LENGTH(content) + OCTET_LENGTH(message) + OCTET_LENGTH(author) + OCTET_LENGTH(doc_path)
+        WHERE bytes IS NULL
+           OR bytes < OCTET_LENGTH(content) + OCTET_LENGTH(message) + OCTET_LENGTH(author) + OCTET_LENGTH(doc_path);
       UPDATE yjs_snapshots SET bytes = LENGTH(state)
         WHERE bytes = 0 AND LENGTH(state) > 0;
       CREATE INDEX IF NOT EXISTS idx_revisions_fifo_bytes
@@ -484,6 +599,7 @@ export class HavocDatabase {
   }
 
   upsertDocument(input: UpsertDocumentInput): void {
+    assertValidAuthor(input.author)
     const stmt = this.stmt(`
       INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -506,6 +622,9 @@ export class HavocDatabase {
 
   upsertDocumentsBatch(items: UpsertDocumentInput[]): void {
     if (items.length === 0) return
+    for (const input of items) {
+      assertValidAuthor(input.author)
+    }
     const stmt = this.stmt(`
       INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -538,6 +657,18 @@ export class HavocDatabase {
 
   listDocuments(): DocumentRow[] {
     return this.stmt(`SELECT * FROM documents`).all() as unknown as DocumentRow[]
+  }
+
+  listDocumentKinds(): Map<string, DocumentKind> {
+    const rows = this.stmt(`SELECT path, kind FROM documents`).all() as Array<{
+      path: string
+      kind: DocumentKind
+    }>
+    const kinds = new Map<string, DocumentKind>()
+    for (const row of rows) {
+      kinds.set(row.path, row.kind)
+    }
+    return kinds
   }
 
   getDocument(docPath: string): DocumentRow | undefined {
@@ -1132,9 +1263,16 @@ export class HavocDatabase {
     force?: boolean
     maxRevisionTotalBytes?: number
   }): RevisionRow | null {
+    assertValidAuthor(input.author)
+    assertValidRevisionMessage(input.message)
     const hash = sha256(input.content)
     const now = Date.now()
-    const metrics = computeRevisionMetrics(input.content)
+    const metrics = computeRevisionMetrics({
+      docPath: input.docPath,
+      message: input.message,
+      author: input.author,
+      content: input.content,
+    })
     const byteQuota =
       input.maxRevisionTotalBytes !== undefined &&
       input.maxRevisionTotalBytes > 0
@@ -1383,6 +1521,38 @@ export class HavocDatabase {
     return rows
   }
 
+  getTotalTyperProfileBytes(excludeId?: string): number {
+    const row = (
+      excludeId !== undefined
+        ? this.stmt(
+            `SELECT COALESCE(
+               SUM(
+                 OCTET_LENGTH(id) +
+                 OCTET_LENGTH(name) +
+                 OCTET_LENGTH(json_data) +
+                 COALESCE(OCTET_LENGTH(summary_json), 0)
+               ),
+               0
+             ) AS total_bytes
+             FROM typer_profiles
+             WHERE id <> ?`
+          ).get(excludeId)
+        : this.stmt(
+            `SELECT COALESCE(
+               SUM(
+                 OCTET_LENGTH(id) +
+                 OCTET_LENGTH(name) +
+                 OCTET_LENGTH(json_data) +
+                 COALESCE(OCTET_LENGTH(summary_json), 0)
+               ),
+               0
+             ) AS total_bytes
+             FROM typer_profiles`
+          ).get()
+    ) as { total_bytes: number } | undefined
+    return Number(row?.total_bytes ?? 0)
+  }
+
   upsertTyperProfile(input: {
     id: string
     name: string
@@ -1390,22 +1560,62 @@ export class HavocDatabase {
     summaryJson?: string
     active?: boolean
   }): void {
+    if (
+      typeof input.id !== "string" ||
+      input.id.length === 0 ||
+      Buffer.byteLength(input.id, "utf8") > MAX_TYPER_PROFILE_ID_BYTES
+    ) {
+      throw new ValidationError(
+        `TypeR profile ID must be between 1 and ${MAX_TYPER_PROFILE_ID_BYTES} bytes`,
+        "TYPER_PROFILE_ID_TOO_LONG"
+      )
+    }
+    if (
+      typeof input.name !== "string" ||
+      Buffer.byteLength(input.name, "utf8") > MAX_TYPER_PROFILE_NAME_BYTES
+    ) {
+      throw new ValidationError(
+        `TypeR profile name exceeds maximum length of ${MAX_TYPER_PROFILE_NAME_BYTES} bytes`,
+        "TYPER_PROFILE_NAME_TOO_LONG"
+      )
+    }
     const summaryJson =
       input.summaryJson ??
       buildTyperSummaryJson(input.id, input.name, input.jsonData)
-    if (input.active) {
-      this.db.exec(`UPDATE typer_profiles SET active = 0`)
+    const entryBytes = computeTyperProfileStoredBytes({
+      id: input.id,
+      name: input.name,
+      jsonData: input.jsonData,
+      summaryJson,
+    })
+    const quota = this.maxTyperProfileTotalBytes
+    if (entryBytes > quota) {
+      throw new TyperProfileQuotaError(
+        `TypeR profile size (${entryBytes} bytes) exceeds profile storage quota (${quota} bytes)`
+      )
     }
-    this.stmt(
-      `INSERT INTO typer_profiles (id, name, json_data, summary_json, active, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         name = excluded.name,
-         json_data = excluded.json_data,
-         summary_json = excluded.summary_json,
-         active = CASE WHEN excluded.active = 1 THEN 1 ELSE typer_profiles.active END,
-         updated_at = excluded.updated_at`
-    ).run(
+
+    this.db.exec("BEGIN IMMEDIATE")
+    try {
+      const otherBytes = this.getTotalTyperProfileBytes(input.id)
+      if (otherBytes + entryBytes > quota) {
+        throw new TyperProfileQuotaError(
+          `TypeR profile storage quota exceeded (${otherBytes + entryBytes} > ${quota} bytes)`
+        )
+      }
+      if (input.active) {
+        this.db.exec(`UPDATE typer_profiles SET active = 0`)
+      }
+      this.stmt(
+        `INSERT INTO typer_profiles (id, name, json_data, summary_json, active, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           json_data = excluded.json_data,
+           summary_json = excluded.summary_json,
+           active = CASE WHEN excluded.active = 1 THEN 1 ELSE typer_profiles.active END,
+           updated_at = excluded.updated_at`
+      ).run(
         input.id,
         input.name,
         input.jsonData,
@@ -1413,6 +1623,11 @@ export class HavocDatabase {
         input.active ? 1 : 0,
         Date.now()
       )
+      this.db.exec("COMMIT")
+    } catch (err) {
+      this.db.exec("ROLLBACK")
+      throw err
+    }
   }
 
   activateTyperProfile(id: string): boolean {

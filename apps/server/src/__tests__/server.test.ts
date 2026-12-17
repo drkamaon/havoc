@@ -29,8 +29,13 @@ import * as Y from "yjs"
 import { applyMinimalYTextDiff, type CollabHub } from "../collab.js"
 import { loadConfig } from "../config.js"
 import {
+  computeRevisionEntryBytes,
   HavocDatabase,
+  MAX_AUTHOR_BYTES,
   MAX_PENDING_FTS_PATHS,
+  MAX_REVISION_MESSAGE_BYTES,
+  TyperProfileQuotaError,
+  ValidationError,
   YjsSnapshotQuotaError,
 } from "../db.js"
 import { startServer } from "../index.js"
@@ -38,10 +43,12 @@ import {
   assertVaultAssetQuotaAsync,
   assertVaultDocumentQuotaAsync,
   buildVaultTreeAsync,
+  buildVaultTreeWithMetaAsync,
   findAssetPathAsync,
   getAssetIndexStats,
   getSearchSyncStats,
   searchVaultDocumentsAsync,
+  writeVaultDocumentAsync,
   writeVaultDocumentWithQuotaAsync,
 } from "../vault.js"
 
@@ -616,7 +623,14 @@ describe("havoc server hardening", () => {
 
     const target = revisions.find((rev) => rev.message === "metrics snapshot")
     expect(target).toBeTruthy()
-    expect(target!.bytes).toBe(Buffer.byteLength(saved.content, "utf8"))
+    expect(target!.bytes).toBe(
+      computeRevisionEntryBytes({
+        docPath,
+        message: "metrics snapshot",
+        author: "metrics",
+        content: saved.content,
+      })
+    )
     expect(target!.lines).toBe(saved.content.split("\n").length)
   })
 
@@ -1160,7 +1174,12 @@ describe("havoc server hardening", () => {
       const plan = db.db.prepare(`EXPLAIN QUERY PLAN ${query}`).all()
       expect(plan.map((row) => row.detail).join(" ")).toContain("COVERING INDEX idx_revisions_fifo_bytes")
     }
-    const legacyBytes = Buffer.byteLength(legacyContent, "utf8")
+    const legacyBytes = computeRevisionEntryBytes({
+      docPath: "notes/legacy.md",
+      message: "legacy snap",
+      author: "tester",
+      content: legacyContent,
+    })
     expect(db.getTotalRevisionBytes()).toBe(legacyBytes)
 
     const listed = db.listRevisions("notes/legacy.md")
@@ -1171,7 +1190,7 @@ describe("havoc server hardening", () => {
       message: "legacy snap",
       author: "tester",
       created_at: 1000,
-      bytes: Buffer.byteLength(legacyContent, "utf8"),
+      bytes: legacyBytes,
       lines: 3,
     })
     expect("content" in listed[0]).toBe(false)
@@ -1182,15 +1201,19 @@ describe("havoc server hardening", () => {
       .prepare(`UPDATE revisions SET content = ? WHERE id = 1`)
       .run("changed-body")
     const afterContentEdit = db.listRevisions("notes/legacy.md")
-    expect(afterContentEdit[0].bytes).toBe(
-      Buffer.byteLength(legacyContent, "utf8")
-    )
+    expect(afterContentEdit[0].bytes).toBe(legacyBytes)
     expect(afterContentEdit[0].lines).toBe(3)
     expect(db.getTotalRevisionBytes()).toBe(legacyBytes)
     const content = "é漢🙂"
     const created = db.createRevision({ docPath: "new.md", message: "new", author: "tester", content })
-    expect(created?.bytes).toBe(Buffer.byteLength(content, "utf8"))
-    expect(db.getTotalRevisionBytes()).toBe(legacyBytes + Buffer.byteLength(content, "utf8"))
+    const createdBytes = computeRevisionEntryBytes({
+      docPath: "new.md",
+      message: "new",
+      author: "tester",
+      content,
+    })
+    expect(created?.bytes).toBe(createdBytes)
+    expect(db.getTotalRevisionBytes()).toBe(legacyBytes + createdBytes)
   })
 
   test("clamps Yjs caps to the vault limit and forwards the snapshot cap to SQLite", async () => {
@@ -3120,11 +3143,12 @@ describe("havoc server hardening", () => {
       expect(instance.db.getTotalRevisionBytes()).toBeLessThanOrEqual(1500)
     }
 
+    // Each revision stores 500B content + 28B metadata (docPath + message + author) = 528B,
+    // so only 2 fit under maxRevisionTotalBytes = 1500 (3 would be 1584B).
     const retained = instance.db.listRevisions("notes/rev-quota.md", 20)
     expect(retained.map((r) => r.message)).toEqual([
       "snap-6",
       "snap-5",
-      "snap-4",
     ])
     expect(instance.db.getTotalRevisionBytes()).toBeLessThanOrEqual(1500)
 
@@ -3760,6 +3784,604 @@ describe("havoc server hardening", () => {
         .querySearchIndex("CollabDeferredTokenAlpha")
         .map((r) => r.path)
     ).toEqual([docPath])
+  })
+
+  test("bounds TypeR profile metadata, per-profile bytes, and aggregate profile quota", async () => {
+    vi.stubEnv("HAVOC_MAX_TYPER_PROFILE_TOTAL_BYTES", undefined)
+    try {
+      expect(loadConfig({ maxVaultTotalBytes: 32 * 1024 }).maxTyperProfileBytes).toBe(
+        32 * 1024
+      )
+      expect(
+        loadConfig({ maxVaultTotalBytes: 32 * 1024 }).maxTyperProfileTotalBytes
+      ).toBe(32 * 1024)
+      vi.stubEnv("HAVOC_MAX_TYPER_PROFILE_TOTAL_BYTES", "16384")
+      expect(
+        loadConfig({ maxVaultTotalBytes: 32 * 1024 }).maxTyperProfileTotalBytes
+      ).toBe(16384)
+      expect(
+        loadConfig({ maxVaultTotalBytes: 8192 }).maxTyperProfileTotalBytes
+      ).toBe(8192)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+
+    // Booting with a 64 KiB vault cap must not fail on oversized demo profiles,
+    // and oversized name/profileName/id payloads must be rejected without bloating SQLite.
+    const lowCap = await boot({ maxVaultTotalBytes: 64 * 1024 })
+    const initialLowCapProfiles = lowCap.instance.db.listTyperProfileSummaries()
+    expect(
+      initialLowCapProfiles.some((p) => p.id === "custom-scanlation")
+    ).toBe(false)
+
+    const hugeNameRes = await fetch(`${lowCap.baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "A".repeat(1_000_000),
+        json: { styles: [] },
+      }),
+    })
+    expect([400, 413]).toContain(hugeNameRes.status)
+    expect(lowCap.instance.db.listTyperProfileSummaries()).toHaveLength(
+      initialLowCapProfiles.length
+    )
+
+    const hugeProfileNameRes = await fetch(`${lowCap.baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        json: { profileName: "P".repeat(300), styles: [] },
+      }),
+    })
+    expect(hugeProfileNameRes.status).toBe(400)
+
+    const longValidName = "k".repeat(200)
+    const longValidRes = await fetch(`${lowCap.baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: longValidName,
+        json: { styles: [] },
+      }),
+    })
+    expect(longValidRes.status).toBe(201)
+    const longValidBody = (await longValidRes.json()) as { id: string }
+    expect(Buffer.byteLength(longValidBody.id, "utf8")).toBeLessThanOrEqual(128)
+
+    // Aggregate quota enforcement across multiple profiles + in-place replacement within budget.
+    const quotaBoot = await boot({
+      maxVaultTotalBytes: 200 * 1024,
+      maxTyperProfileBytes: 2500,
+      maxTyperProfileTotalBytes: 4000,
+    })
+
+    const makeProfileJson = (padLen: number) => ({
+      styles: [
+        {
+          id: "s1",
+          name: "Normal",
+          prefix: "[n]",
+          note: "x".repeat(padLen),
+        },
+      ],
+    })
+
+    const saveP1 = await fetch(`${quotaBoot.baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Profile One",
+        json: makeProfileJson(900),
+      }),
+    })
+    expect(saveP1.status).toBe(201)
+
+    const saveP2 = await fetch(`${quotaBoot.baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Profile Two",
+        json: makeProfileJson(900),
+      }),
+    })
+    expect(saveP2.status).toBe(201)
+
+    // Updating an existing profile (same resolved id "profile-one") replaces its stored bytes and stays within 4000B.
+    const updateP1 = await fetch(`${quotaBoot.baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Profile One",
+        json: makeProfileJson(910),
+      }),
+    })
+    expect(updateP1.status).toBe(201)
+
+    // A third profile pushes total stored bytes over 4000B -> 507 TYPER_PROFILE_QUOTA_EXCEEDED.
+    const saveP3 = await fetch(`${quotaBoot.baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Profile Three",
+        json: makeProfileJson(900),
+      }),
+    })
+    expect(saveP3.status).toBe(507)
+    expect(await saveP3.json()).toMatchObject({
+      code: "TYPER_PROFILE_QUOTA_EXCEEDED",
+    })
+
+    // Single profile exceeding maxTyperProfileBytes (2500B) is rejected with 413.
+    const tooLargeSingle = await fetch(`${quotaBoot.baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Too Big",
+        json: makeProfileJson(2600),
+      }),
+    })
+    expect(tooLargeSingle.status).toBe(413)
+
+    // Direct DB helper also enforces TyperProfileQuotaError and ValidationError (name & id bounds).
+    expect(() =>
+      quotaBoot.instance.db.upsertTyperProfile({
+        id: "p4",
+        name: "N".repeat(257),
+        jsonData: "{}",
+        summaryJson: "{}",
+      })
+    ).toThrow(ValidationError)
+    expect(() =>
+      quotaBoot.instance.db.upsertTyperProfile({
+        id: "i".repeat(129),
+        name: "Valid Name",
+        jsonData: "{}",
+        summaryJson: "{}",
+      })
+    ).toThrow(ValidationError)
+    expect(() =>
+      quotaBoot.instance.db.upsertTyperProfile({
+        id: "p4",
+        name: "Overflow",
+        jsonData: "Z".repeat(2500),
+        summaryJson: "{}",
+      })
+    ).toThrow(TyperProfileQuotaError)
+  })
+
+  test("bounds revision author and message metadata, clamps restore messages, and counts metadata in quota", async () => {
+    const { baseUrl, instance, tmpVault } = await boot({
+      maxRevisionTotalBytes: 1200,
+      maxVaultTotalBytes: 10 * 1024 * 1024,
+    })
+    const docPath = "notes/meta-bounds.md"
+
+    // POST /api/documents rejects oversized author and snapshotMessage.
+    const badCreateAuthor = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: docPath,
+        content: "hello\n",
+        author: "B".repeat(100_000),
+      }),
+    })
+    expect([400, 413]).toContain(badCreateAuthor.status)
+
+    const badCreateMsg = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: docPath,
+        content: "hello\n",
+        snapshotMessage: "M".repeat(200_000),
+      }),
+    })
+    expect([400, 413]).toContain(badCreateMsg.status)
+
+    // Valid document creation succeeds.
+    const created = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: docPath,
+        content: "initial body\n",
+        author: "editor",
+        snapshotMessage: "created",
+      }),
+    })
+    expect(created.status).toBe(201)
+
+    // PUT /api/documents rejects oversized author and snapshotMessage.
+    const badPutAuthor = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "updated\n",
+          author: "A".repeat(MAX_AUTHOR_BYTES + 1),
+        }),
+      }
+    )
+    expect(badPutAuthor.status).toBe(400)
+
+    const badPutMsg = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "updated\n",
+          snapshotMessage: "S".repeat(MAX_REVISION_MESSAGE_BYTES + 1),
+        }),
+      }
+    )
+    expect(badPutMsg.status).toBe(400)
+
+    // POST /api/documents/revisions rejects oversized message and author.
+    const badRevMsg = await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "A".repeat(200_000),
+          content: "small\n",
+        }),
+      }
+    )
+    expect([400, 413]).toContain(badRevMsg.status)
+
+    const badRevAuthor = await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          author: "B".repeat(100_000),
+          message: "ok",
+          content: "small\n",
+        }),
+      }
+    )
+    expect([400, 413]).toContain(badRevAuthor.status)
+
+    // Content alone fits under 1200B, but content + message + author + docPath exceeds 1200B.
+    const metaQuotaOverflow = await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          author: "a".repeat(120),
+          message: "m".repeat(500),
+          content: "c".repeat(600),
+        }),
+      }
+    )
+    expect([413, 507]).toContain(metaQuotaOverflow.status)
+    expect(await metaQuotaOverflow.json()).toMatchObject({
+      code: "REVISION_QUOTA_EXCEEDED",
+    })
+
+    // Save a revision with a full 512-byte UTF-8 message and restore it:
+    // the auto-generated restore message must be clamped <= MAX_REVISION_MESSAGE_BYTES.
+    const nearMaxMsg = "é".repeat(256) // 512 UTF-8 bytes
+    expect(Buffer.byteLength(nearMaxMsg, "utf8")).toBe(MAX_REVISION_MESSAGE_BYTES)
+    const revRes = await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: nearMaxMsg,
+          author: "tester",
+          content: "restorable body\n",
+        }),
+      }
+    )
+    expect(revRes.status).toBe(201)
+    const { revision } = (await revRes.json()) as { revision: { id: number } }
+
+    // Write a newer body so restoring `revision.id` creates a distinct restore snapshot.
+    const editRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "intervening edit\n",
+          author: "editor",
+          snapshotMessage: "edit before restore",
+        }),
+      }
+    )
+    expect(editRes.status).toBe(200)
+
+    const badRestoreAuthor = await fetch(
+      `${baseUrl}/api/documents/revisions/${revision.id}/restore`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ author: "Z".repeat(MAX_AUTHOR_BYTES + 1) }),
+      }
+    )
+    expect(badRestoreAuthor.status).toBe(400)
+
+    const restoreRes = await fetch(
+      `${baseUrl}/api/documents/revisions/${revision.id}/restore`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ author: "restorer" }),
+      }
+    )
+    expect(restoreRes.status).toBe(200)
+    const afterRestore = instance.db.listRevisions(docPath, 10)
+    const restoreEntry = afterRestore.find((r) => r.author === "restorer")
+    expect(restoreEntry).toBeTruthy()
+    expect(
+      Buffer.byteLength(restoreEntry!.message, "utf8")
+    ).toBeLessThanOrEqual(MAX_REVISION_MESSAGE_BYTES)
+    expect(restoreEntry!.message.startsWith(`Restored from #${revision.id}`)).toBe(true)
+
+    // Direct DB and vault helpers reject oversized author/message with ValidationError.
+    expect(() =>
+      instance.db.upsertDocument({
+        path: docPath,
+        title: "t",
+        kind: "note",
+        frontmatterJson: null,
+        author: "X".repeat(MAX_AUTHOR_BYTES + 1),
+      })
+    ).toThrow(ValidationError)
+    expect(() =>
+      instance.db.createRevision({
+        docPath,
+        message: "Y".repeat(MAX_REVISION_MESSAGE_BYTES + 1),
+        author: "ok",
+        content: "x",
+      })
+    ).toThrow(ValidationError)
+    await expect(
+      writeVaultDocumentAsync(tmpVault, instance.db, docPath, "x\n", {
+        author: "ok",
+        snapshotMessage: "Y".repeat(MAX_REVISION_MESSAGE_BYTES + 1),
+      })
+    ).rejects.toThrow(ValidationError)
+  })
+
+  test("enforces room, global, bandwidth, and upgrade rate limits across reconnects on CollabHub", async () => {
+    const makeSyncStep1Frame = () => {
+      const doc = new Y.Doc()
+      try {
+        const encoder = encoding.createEncoder()
+        encoding.writeVarUint(encoder, 0)
+        syncProtocol.writeSyncStep1(encoder, doc)
+        return encoding.toUint8Array(encoder)
+      } finally {
+        doc.destroy()
+      }
+    }
+
+    const countSyncStep2 = (ws: WebSocket) => {
+      let replies = 0
+      ws.on("message", (raw: Buffer) => {
+        const decoder = decoding.createDecoder(raw)
+        if (
+          decoding.readVarUint(decoder) === 0 &&
+          decoding.readVarUint(decoder) === syncProtocol.messageYjsSyncStep2
+        ) {
+          replies++
+        }
+      })
+      return () => replies
+    }
+
+    // 1) Per-room SyncStep1 budget persists across socket disconnects and full room teardown.
+    const roomCap = await boot({
+      maxRoomSyncStep1PerWindow: 12,
+      maxGlobalSyncStep1PerWindow: 64,
+      maxRoomUpgradesPerWindow: 32,
+    })
+    const docPath = "chapters/ch01.md"
+    const frame = makeSyncStep1Frame()
+
+    const ws1 = await openCollabSocket(roomCap.port, docPath)
+    const getReplies1 = countSyncStep2(ws1)
+    for (let i = 0; i < 10; i++) ws1.send(frame)
+    await vi.waitFor(() => expect(getReplies1()).toBe(10))
+    ws1.close()
+    await vi.waitFor(() =>
+      expect(roomCap.instance.collab["rooms"].has(docPath)).toBe(false)
+    )
+
+    // New socket after room teardown only gets the remaining 2 replies in the 10s window.
+    const ws2 = await openCollabSocket(roomCap.port, docPath)
+    const getReplies2 = countSyncStep2(ws2)
+    const ws2Closed = collabCloseInfo(ws2)
+    for (let i = 0; i < 3; i++) ws2.send(frame)
+    expect(await withTimeout(ws2Closed, 2000)).toEqual({
+      code: 1008,
+      reason: "Sync rate limit exceeded",
+    })
+    expect(getReplies2()).toBe(2)
+
+    // 2) Global SyncStep1 budget across distinct rooms.
+    const globalCap = await boot({
+      maxRoomSyncStep1PerWindow: 10,
+      maxGlobalSyncStep1PerWindow: 6,
+      maxRoomUpgradesPerWindow: 32,
+    })
+    const wsG1 = await openCollabSocket(globalCap.port, "chapters/ch01.md")
+    const getG1 = countSyncStep2(wsG1)
+    for (let i = 0; i < 4; i++) wsG1.send(frame)
+    await vi.waitFor(() => expect(getG1()).toBe(4))
+
+    const wsG2 = await openCollabSocket(globalCap.port, "notes/welcome.md")
+    const getG2 = countSyncStep2(wsG2)
+    const wsG2Closed = collabCloseInfo(wsG2)
+    for (let i = 0; i < 3; i++) wsG2.send(frame)
+    expect(await withTimeout(wsG2Closed, 2000)).toEqual({
+      code: 1008,
+      reason: "Sync rate limit exceeded",
+    })
+    expect(getG2()).toBe(2)
+
+    // 3) Outbound SyncStep2 byte budget per room.
+    const bwCap = await boot({
+      maxRoomSyncStep1PerWindow: 24,
+      maxGlobalSyncStep1PerWindow: 64,
+      maxRoomSyncStep2BytesPerWindow: 1024,
+    })
+    const bwDoc = "notes/bw-check.md"
+    const bwCreate = await fetch(`${bwCap.baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: bwDoc, content: "B".repeat(700) }),
+    })
+    expect(bwCreate.status).toBe(201)
+    const wsBw = await openCollabSocket(bwCap.port, bwDoc)
+    const getBwReplies = countSyncStep2(wsBw)
+    const wsBwClosed = collabCloseInfo(wsBw)
+    wsBw.send(frame)
+    await vi.waitFor(() => expect(getBwReplies()).toBe(1))
+    wsBw.send(frame)
+    expect(await withTimeout(wsBwClosed, 2000)).toEqual({
+      code: 1008,
+      reason: "Sync rate limit exceeded",
+    })
+    expect(getBwReplies()).toBe(1)
+
+    // 4) Per-room upgrade rate limit returns HTTP 429 with Retry-After: 10.
+    const upgCap = await boot({ maxRoomUpgradesPerWindow: 2 })
+    const wsU1 = await openCollabSocket(upgCap.port, "chapters/ch01.md")
+    wsU1.close()
+    const wsU2 = await openCollabSocket(upgCap.port, "chapters/ch01.md")
+    wsU2.close()
+    const limited = await callHandleUpgrade(
+      upgCap.instance.collab,
+      `/collab/${encodeURIComponent("chapters/ch01.md")}`
+    )
+    expect(limited.handled).toBe(true)
+    expect(limited.response).toContain("429 Too Many Requests")
+    expect(limited.response).toContain("Retry-After: 10")
+
+    // 5) Normal multi-client initial sync remains unaffected under defaults.
+    const normal = await boot()
+    const docA = new Y.Doc()
+    const docB = new Y.Doc()
+    cleanups.push(async () => {
+      docA.destroy()
+      docB.destroy()
+    })
+    const connA = await connectYjsClient(
+      `ws://127.0.0.1:${normal.port}/collab/${encodeURIComponent("notes/welcome.md")}`,
+      docA
+    )
+    const connB = await connectYjsClient(
+      `ws://127.0.0.1:${normal.port}/collab/${encodeURIComponent("notes/welcome.md")}`,
+      docB
+    )
+    cleanups.push(async () => {
+      if (connA.readyState === WebSocket.OPEN) connA.close()
+      if (connB.readyState === WebSocket.OPEN) connB.close()
+    })
+    await vi.waitFor(() => {
+      expect(docA.getText("markdown").toString()).toContain("Havoc Workspace Guide")
+      expect(docB.getText("markdown").toString()).toContain("Havoc Workspace Guide")
+    })
+  })
+
+  test("caches vault tree with ETag/304, coalesces scans, and invalidates on external FS changes", async () => {
+    const { baseUrl, instance, tmpVault } = await boot()
+    const listKindsSpy = vi.spyOn(instance.db, "listDocumentKinds")
+    const mockedReaddir = vi.mocked(readdir)
+
+    const first = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(first.status).toBe(200)
+    const firstEtag = first.headers.get("etag")
+    expect(firstEtag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]{16}"$/)
+    expect(first.headers.get("cache-control")).toBe("no-cache")
+    const firstBody = (await first.json()) as {
+      tree: Array<{ name: string; path: string; children?: Array<{ path: string }> }>
+    }
+    expect(firstBody.tree.length).toBeGreaterThan(0)
+
+    // Warm cache hit: If-None-Match returns 304 with zero readdir and zero listDocumentKinds calls.
+    mockedReaddir.mockClear()
+    listKindsSpy.mockClear()
+    const notModified = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": firstEtag! },
+    })
+    expect(notModified.status).toBe(304)
+    expect(notModified.headers.get("etag")).toBe(firstEtag)
+    expect(await notModified.text()).toBe("")
+    expect(mockedReaddir).not.toHaveBeenCalled()
+    expect(listKindsSpy).not.toHaveBeenCalled()
+
+    // Warm cache hit without If-None-Match still returns 200 with zero readdir/DB queries.
+    const warm200 = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(warm200.status).toBe(200)
+    expect(warm200.headers.get("etag")).toBe(firstEtag)
+    expect(await warm200.json()).toEqual(firstBody)
+    expect(mockedReaddir).not.toHaveBeenCalled()
+    expect(listKindsSpy).not.toHaveBeenCalled()
+
+    // External FS addition is detected immediately via directory mtimeMs and rescans only the dirty dir.
+    await new Promise((r) => setTimeout(r, 25))
+    const externalRel = "notes/external-tree-add.md"
+    const externalAbs = path.join(tmpVault, "notes", "external-tree-add.md")
+    writeFileSync(externalAbs, "# External Note\n")
+
+    mockedReaddir.mockClear()
+    const afterAdd = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": firstEtag! },
+    })
+    expect(afterAdd.status).toBe(200)
+    const addEtag = afterAdd.headers.get("etag")
+    expect(addEtag).toBeTruthy()
+    expect(addEtag).not.toBe(firstEtag)
+    const addBody = (await afterAdd.json()) as {
+      tree: Array<{ path: string; children?: Array<{ path: string }> }>
+    }
+    const notesFolderAfterAdd = addBody.tree.find((n) => n.path === "notes")
+    expect(notesFolderAfterAdd?.children?.some((c) => c.path === externalRel)).toBe(true)
+    const scannedPaths = mockedReaddir.mock.calls.map((c) => String(c[0]))
+    expect(scannedPaths.some((p) => p.endsWith(`${path.sep}notes`))).toBe(true)
+    expect(scannedPaths.some((p) => p.endsWith(`${path.sep}chapters`))).toBe(false)
+
+    // External FS removal is detected on the very next request with a new ETag.
+    await new Promise((r) => setTimeout(r, 25))
+    rmSync(externalAbs)
+
+    const afterRemove = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": addEtag! },
+    })
+    expect(afterRemove.status).toBe(200)
+    const removeEtag = afterRemove.headers.get("etag")
+    expect(removeEtag).toBeTruthy()
+    expect(removeEtag).not.toBe(addEtag)
+    const removeBody = (await afterRemove.json()) as {
+      tree: Array<{ path: string; children?: Array<{ path: string }> }>
+    }
+    const notesFolderAfterRemove = removeBody.tree.find((n) => n.path === "notes")
+    expect(notesFolderAfterRemove?.children?.some((c) => c.path === externalRel)).toBe(false)
+
+    // Concurrent calls coalesce and return identical sorted trees and ETags.
+    await new Promise((r) => setTimeout(r, 25))
+    writeFileSync(path.join(tmpVault, "notes", "coalesce.md"), "# Coalesce\n")
+    const [c1, c2, c3] = await Promise.all([
+      buildVaultTreeWithMetaAsync(tmpVault, instance.db),
+      buildVaultTreeWithMetaAsync(tmpVault, instance.db),
+      buildVaultTreeWithMetaAsync(tmpVault, instance.db),
+    ])
+    expect(c1.etag).toBe(c2.etag)
+    expect(c2.etag).toBe(c3.etag)
+    expect(c1.tree).toEqual(c2.tree)
+    expect(c2.tree).toEqual(c3.tree)
   })
 })
 

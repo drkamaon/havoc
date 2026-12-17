@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type { Dirent, Stats } from "node:fs"
 import {
   copyFileSync,
@@ -32,10 +32,13 @@ import {
   parseTyperExport,
 } from "@havoc/shared"
 import {
+  assertValidAuthor,
+  assertValidRevisionMessage,
   DEFAULT_SEARCH_MAX_DOCS,
   DEFAULT_SEARCH_MAX_SCAN_BYTES,
   RevisionQuotaError,
-  type DocumentRow,
+  TyperProfileQuotaError,
+  type DocumentKind,
   type HavocDatabase,
   type SearchContentEntry,
   type UpsertDocumentInput,
@@ -45,8 +48,14 @@ export interface VaultTreeNode {
   name: string
   path: string
   kind: "folder" | "doc" | "asset"
-  docKind?: "script" | "note"
+  docKind?: DocumentKind
   children?: VaultTreeNode[]
+}
+
+export interface VaultTreeWithMeta {
+  tree: VaultTreeNode[]
+  etag: string
+  version: number
 }
 
 const ASSET_EXTENSIONS = new Set([
@@ -92,14 +101,49 @@ interface SearchSyncState {
   inFlightSync: Promise<void> | null
 }
 
+interface VaultWriteEvent {
+  gen: number
+  parentDir: string | null
+}
+
+interface CachedVaultDirEntry {
+  relPath: string
+  absPath: string
+  mtimeMs: number
+  childDirs: Array<{ name: string; relPath: string }>
+  fileNodes: VaultTreeNode[]
+  docFiles: Map<string, number>
+  assetFiles: Map<string, number>
+  otherBytes: number
+}
+
+interface VaultTreeCache {
+  dirs: Map<string, CachedVaultDirEntry>
+  lastWriteGen: number
+  treeVersion: number
+  tree: VaultTreeNode[]
+  etag: string
+  inFlight: {
+    promise: Promise<VaultTreeWithMeta>
+    startedWriteGen: number
+  } | null
+}
+
+const MAX_VAULT_WRITE_LOG = 128
+
 const vaultUsageByRoot = new Map<string, VaultUsageSnapshot>()
 const vaultWriteGenByRoot = new Map<string, number>()
+const vaultWriteLogByRoot = new Map<string, VaultWriteEvent[]>()
 const inFlightUsageScans = new Map<string, Promise<VaultUsageSnapshot>>()
 const vaultWriteLocks = new Map<string, Promise<void>>()
 const assetIndexByVault = new Map<string, VaultAssetIndex>()
 const searchSyncStateByDb = new WeakMap<
   HavocDatabase,
   Map<string, SearchSyncState>
+>()
+const vaultTreeCacheByDb = new WeakMap<
+  HavocDatabase,
+  Map<string, VaultTreeCache>
 >()
 
 async function withVaultWriteLockByRoot<T>(
@@ -256,12 +300,31 @@ export function getSearchSyncStats(
     : { lastSyncedAt: null, syncCount: 0 }
 }
 
+function parentDirRelPath(relPath: string): string {
+  const clean = relPath.replace(/\\/g, "/")
+  const idx = clean.lastIndexOf("/")
+  return idx === -1 ? "" : clean.slice(0, idx)
+}
+
 function getVaultWriteGen(rootAbs: string): number {
   return vaultWriteGenByRoot.get(rootAbs) ?? 0
 }
 
-function bumpVaultWriteGen(rootAbs: string): void {
-  vaultWriteGenByRoot.set(rootAbs, getVaultWriteGen(rootAbs) + 1)
+function bumpVaultWriteGen(rootAbs: string, relPath?: string): void {
+  const nextGen = getVaultWriteGen(rootAbs) + 1
+  vaultWriteGenByRoot.set(rootAbs, nextGen)
+  let log = vaultWriteLogByRoot.get(rootAbs)
+  if (!log) {
+    log = []
+    vaultWriteLogByRoot.set(rootAbs, log)
+  }
+  log.push({
+    gen: nextGen,
+    parentDir: relPath !== undefined ? parentDirRelPath(relPath) : null,
+  })
+  if (log.length > MAX_VAULT_WRITE_LOG) {
+    log.splice(0, log.length - MAX_VAULT_WRITE_LOG)
+  }
 }
 
 function recordDocumentUsage(
@@ -269,7 +332,7 @@ function recordDocumentUsage(
   relPath: string,
   nextBytes: number
 ): void {
-  bumpVaultWriteGen(rootAbs)
+  bumpVaultWriteGen(rootAbs, relPath)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
   const prev = usage.documents.get(relPath) ?? 0
@@ -278,7 +341,7 @@ function recordDocumentUsage(
 }
 
 function deleteDocumentUsage(rootAbs: string, relPath: string): void {
-  bumpVaultWriteGen(rootAbs)
+  bumpVaultWriteGen(rootAbs, relPath)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
   const prev = usage.documents.get(relPath)
@@ -293,7 +356,7 @@ function recordAssetUsage(
   relPath: string,
   nextBytes: number
 ): void {
-  bumpVaultWriteGen(rootAbs)
+  bumpVaultWriteGen(rootAbs, relPath)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
   const prev = usage.assets.get(relPath) ?? 0
@@ -919,6 +982,8 @@ export function writeVaultDocument(
   content: string,
   options?: { author?: string; snapshotMessage?: string }
 ): { path: string; content: string; kind: "script" | "note" } {
+  assertValidAuthor(options?.author)
+  assertValidRevisionMessage(options?.snapshotMessage)
   const resolved = resolveVaultPath(vaultDir, relPath)
   const existing = lstatSafe(resolved.absPath)
   if (existing.inaccessible) {
@@ -1025,6 +1090,8 @@ export async function writeVaultDocumentAsync(
   content: string,
   options?: WriteVaultDocumentOptions
 ): Promise<{ path: string; content: string; kind: "script" | "note" }> {
+  assertValidAuthor(options?.author)
+  assertValidRevisionMessage(options?.snapshotMessage)
   const { rootAbs, relPath: cleanRel, absPath } =
     await resolveVaultPathWithRootAsync(vaultDir, relPath)
   await inspectExistingTargetAsync(absPath)
@@ -1345,6 +1412,8 @@ export async function writeVaultDocumentWithQuotaAsync(
   limits: VaultQuotaLimits,
   options?: WriteVaultDocumentOptions
 ): Promise<{ path: string; content: string; kind: "script" | "note" }> {
+  assertValidAuthor(options?.author)
+  assertValidRevisionMessage(options?.snapshotMessage)
   const { rootAbs, relPath: cleanRel, absPath } =
     await resolveVaultPathWithRootAsync(vaultDir, relPath)
   const normalized = normalizeNewlines(content)
@@ -1511,10 +1580,7 @@ export function buildVaultTree(
   ensureVaultDir(vaultDir)
   const rootAbs = canonicalVaultRoot(vaultDir)
 
-  const existingDocs = new Map<string, DocumentRow>()
-  for (const row of db.listDocuments()) {
-    existingDocs.set(row.path, row)
-  }
+  const existingDocKinds = db.listDocumentKinds()
   const pendingUpserts: UpsertDocumentInput[] = []
 
   const walk = (absDir: string, relPrefix: string): VaultTreeNode[] => {
@@ -1545,8 +1611,7 @@ export function buildVaultTree(
 
       const ext = path.extname(entry.name).toLowerCase()
       if (ext === ".md") {
-        const indexed = existingDocs.get(relPath)
-        let docKind = indexed?.kind
+        let docKind = existingDocKinds.get(relPath)
         if (!docKind) {
           const text = readFileSync(absEntry, "utf8")
           const meta = detectDocMeta(text, relPath)
@@ -1603,22 +1668,169 @@ async function runWithConcurrency<T>(
   await Promise.all(workers)
 }
 
-export async function buildVaultTreeAsync(
-  vaultDir: string,
-  db: HavocDatabase
-): Promise<VaultTreeNode[]> {
-  await ensureVaultDirAsync(vaultDir)
-  const rootAbs = await canonicalVaultRootAsync(vaultDir)
-  const generation = getVaultWriteGen(rootAbs)
-  const usage = emptyVaultUsage()
-  let usageWalkComplete = true
-
-  const existingDocs = new Map<string, DocumentRow>()
-  for (const row of db.listDocuments()) {
-    existingDocs.set(row.path, row)
+function getOrCreateVaultTreeCache(
+  db: HavocDatabase,
+  rootAbs: string
+): VaultTreeCache {
+  let byVault = vaultTreeCacheByDb.get(db)
+  if (!byVault) {
+    byVault = new Map()
+    vaultTreeCacheByDb.set(db, byVault)
   }
+  let cache = byVault.get(rootAbs)
+  if (!cache) {
+    cache = {
+      dirs: new Map(),
+      lastWriteGen: -1,
+      treeVersion: 0,
+      tree: [],
+      etag: "",
+      inFlight: null,
+    }
+    byVault.set(rootAbs, cache)
+  }
+  return cache
+}
+
+function pruneCachedSubtree(cache: VaultTreeCache, dirRel: string): void {
+  if (dirRel === "") {
+    cache.dirs.clear()
+    return
+  }
+  const prefix = `${dirRel}/`
+  for (const key of Array.from(cache.dirs.keys())) {
+    if (key === dirRel || key.startsWith(prefix)) {
+      cache.dirs.delete(key)
+    }
+  }
+}
+
+function markDirtyFromWriteLog(
+  rootAbs: string,
+  cache: VaultTreeCache,
+  startedWriteGen: number,
+  dirtyDirs: Set<string>
+): void {
+  if (cache.lastWriteGen === startedWriteGen) return
+  const log = vaultWriteLogByRoot.get(rootAbs)
+  if (!log || log.length === 0 || log[0]!.gen > cache.lastWriteGen + 1) {
+    for (const key of cache.dirs.keys()) {
+      dirtyDirs.add(key)
+    }
+    if (dirtyDirs.size === 0) dirtyDirs.add("")
+    return
+  }
+  for (const ev of log) {
+    if (ev.gen <= cache.lastWriteGen || ev.gen > startedWriteGen) continue
+    if (ev.parentDir === null) {
+      for (const key of cache.dirs.keys()) {
+        dirtyDirs.add(key)
+      }
+      if (dirtyDirs.size === 0) dirtyDirs.add("")
+      return
+    }
+    let cur = ev.parentDir
+    for (;;) {
+      if (cache.dirs.has(cur)) {
+        dirtyDirs.add(cur)
+        break
+      }
+      if (cur === "") {
+        dirtyDirs.add("")
+        break
+      }
+      cur = parentDirRelPath(cur)
+    }
+  }
+}
+
+function buildSortedTreeFromCache(cache: VaultTreeCache): VaultTreeNode[] {
+  const buildChildren = (dirRel: string): VaultTreeNode[] => {
+    const entry = cache.dirs.get(dirRel)
+    if (!entry) return []
+    const folders: VaultTreeNode[] = entry.childDirs.map((sub) => ({
+      name: sub.name,
+      path: sub.relPath,
+      kind: "folder" as const,
+      children: buildChildren(sub.relPath),
+    }))
+    return [...folders, ...entry.fileNodes]
+  }
+  return buildChildren("")
+}
+
+async function refreshVaultTreeCacheAsync(
+  vaultDir: string,
+  rootAbs: string,
+  db: HavocDatabase,
+  cache: VaultTreeCache,
+  startedWriteGen: number
+): Promise<VaultTreeWithMeta> {
+  const dirtyDirs = new Set<string>()
+  const removedDirs = new Set<string>()
+
+  if (cache.dirs.size === 0) {
+    await ensureVaultDirAsync(vaultDir)
+    dirtyDirs.add("")
+  } else {
+    markDirtyFromWriteLog(rootAbs, cache, startedWriteGen, dirtyDirs)
+    const trackedDirs = Array.from(cache.dirs.values())
+    await runWithConcurrency(
+      trackedDirs,
+      DEFAULT_FS_CONCURRENCY,
+      async (dirEntry) => {
+        let dirStat: Stats | null = null
+        try {
+          dirStat = await stat(dirEntry.absPath)
+        } catch {
+          dirStat = null
+        }
+        if (!dirStat || !dirStat.isDirectory()) {
+          removedDirs.add(dirEntry.relPath)
+          if (dirEntry.relPath !== "") {
+            dirtyDirs.add(parentDirRelPath(dirEntry.relPath))
+          }
+          return
+        }
+        if (dirStat.mtimeMs !== dirEntry.mtimeMs) {
+          dirtyDirs.add(dirEntry.relPath)
+        }
+      }
+    )
+
+    if (
+      removedDirs.has("") ||
+      !cache.dirs.has("chapters") ||
+      removedDirs.has("chapters") ||
+      !cache.dirs.has("notes") ||
+      removedDirs.has("notes") ||
+      !cache.dirs.has("assets") ||
+      removedDirs.has("assets")
+    ) {
+      await ensureVaultDirAsync(vaultDir)
+      dirtyDirs.add("")
+    }
+
+    if (
+      dirtyDirs.size === 0 &&
+      removedDirs.size === 0 &&
+      startedWriteGen === cache.lastWriteGen
+    ) {
+      return {
+        tree: cache.tree,
+        etag: cache.etag,
+        version: cache.treeVersion,
+      }
+    }
+  }
+
+  for (const rem of removedDirs) {
+    pruneCachedSubtree(cache, rem)
+    dirtyDirs.delete(rem)
+  }
+
+  const existingDocKinds = db.listDocumentKinds()
   const searchIndexMeta = db.listSearchIndexMeta()
-  const seenMdPaths = new Set<string>()
   const pendingUpserts: UpsertDocumentInput[] = []
   const pendingSearchEntries: SearchContentEntry[] = []
   const docsToHydrate: Array<{
@@ -1629,91 +1841,164 @@ export async function buildVaultTreeAsync(
     needsSearchIndex: boolean
     mtimeMs: number
   }> = []
+  let usageWalkComplete = true
 
   const runLimited = createConcurrencyLimiter(DEFAULT_FS_CONCURRENCY)
+  const scannedDirs = new Set<string>()
+  let frontier = Array.from(dirtyDirs)
 
-  const walk = async (
-    absDir: string,
-    relPrefix: string
-  ): Promise<VaultTreeNode[]> => {
-    let entries: Dirent[]
-    try {
-      entries = await runLimited(() => readdir(absDir, { withFileTypes: true }))
-    } catch {
-      usageWalkComplete = false
-      return []
-    }
-
-    const subdirs: Array<{ name: string; relPath: string; absEntry: string }> = []
-    const regularFiles: Array<{ name: string; relPath: string; absEntry: string }> = []
-    const files: VaultTreeNode[] = []
-
-    for (const entry of entries) {
-      if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
-      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
-      const absEntry = path.join(absDir, entry.name)
-      const kind = await classifyDirentAsync(entry, absEntry)
-      if (kind === "skip") continue
-
-      if (kind === "dir") {
-        subdirs.push({ name: entry.name, relPath, absEntry })
-        continue
-      }
-
-      regularFiles.push({ name: entry.name, relPath, absEntry })
-    }
-
-    await runWithConcurrency(regularFiles, DEFAULT_FS_CONCURRENCY, async ({ name, relPath, absEntry }) => {
-      const fileStat = await runLimited(() => inspectEntryStatAsync(absEntry, false))
-      if (!fileStat?.isFile()) {
-        usageWalkComplete = false
-        return
-      }
-      const ext = path.extname(name).toLowerCase()
-      accumulateVaultUsage(usage, relPath, ext, fileStat.size)
-      if (ext === ".md") {
-        seenMdPaths.add(relPath)
-        const indexed = existingDocs.get(relPath)
-        const hasSearchRow = searchIndexMeta.has(relPath)
-        const node: VaultTreeNode = { name, path: relPath, kind: "doc", docKind: indexed?.kind }
-        if (!indexed?.kind || !hasSearchRow) {
-          docsToHydrate.push({
-            absEntry,
-            relPath,
-            node,
-            needsDocRow: !indexed?.kind,
-            needsSearchIndex: !hasSearchRow,
-            mtimeMs: fileStat.mtimeMs,
-          })
-        }
-        files.push(node)
-      } else if (ASSET_EXTENSIONS.has(ext)) {
-        registerAssetInIndex(rootAbs, relPath, absEntry, false)
-        files.push({ name, path: relPath, kind: "asset" })
-      }
+  while (frontier.length > 0) {
+    const currentBatch = frontier.filter((dirRel) => {
+      if (scannedDirs.has(dirRel)) return false
+      scannedDirs.add(dirRel)
+      return true
     })
+    if (currentBatch.length === 0) break
+    const nextFrontier: string[] = []
 
-    const folders: VaultTreeNode[] = await Promise.all(
-      subdirs.map(async (sub) => ({
-        name: sub.name,
-        path: sub.relPath,
-        kind: "folder" as const,
-        children: await walk(sub.absEntry, sub.relPath),
-      }))
+    await runWithConcurrency(
+      currentBatch,
+      DEFAULT_FS_CONCURRENCY,
+      async (dirRel) => {
+        const absDir = dirRel
+          ? path.join(rootAbs, ...dirRel.split("/"))
+          : rootAbs
+        let dirStat: Stats
+        try {
+          dirStat = await runLimited(() => stat(absDir))
+        } catch {
+          pruneCachedSubtree(cache, dirRel)
+          return
+        }
+        if (!dirStat.isDirectory()) {
+          pruneCachedSubtree(cache, dirRel)
+          return
+        }
+
+        let entries: Dirent[]
+        try {
+          entries = await runLimited(() =>
+            readdir(absDir, { withFileTypes: true })
+          )
+        } catch {
+          usageWalkComplete = false
+          return
+        }
+
+        const subdirs: Array<{ name: string; relPath: string }> = []
+        const regularFiles: Array<{
+          name: string
+          relPath: string
+          absEntry: string
+        }> = []
+
+        for (const entry of entries) {
+          if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
+          const relPath = dirRel ? `${dirRel}/${entry.name}` : entry.name
+          const absEntry = path.join(absDir, entry.name)
+          const kind = await classifyDirentAsync(entry, absEntry)
+          if (kind === "skip") continue
+          if (kind === "dir") {
+            subdirs.push({ name: entry.name, relPath })
+          } else {
+            regularFiles.push({ name: entry.name, relPath, absEntry })
+          }
+        }
+
+        const fileNodes: VaultTreeNode[] = []
+        const docFiles = new Map<string, number>()
+        const assetFiles = new Map<string, number>()
+        let otherBytes = 0
+
+        await runWithConcurrency(
+          regularFiles,
+          DEFAULT_FS_CONCURRENCY,
+          async ({ name, relPath, absEntry }) => {
+            const fileStat = await runLimited(() =>
+              inspectEntryStatAsync(absEntry, false)
+            )
+            if (!fileStat?.isFile()) {
+              usageWalkComplete = false
+              return
+            }
+            const ext = path.extname(name).toLowerCase()
+            if (ext === ".md") {
+              docFiles.set(relPath, fileStat.size)
+              const docKind = existingDocKinds.get(relPath)
+              const hasSearchRow = searchIndexMeta.has(relPath)
+              const node: VaultTreeNode = {
+                name,
+                path: relPath,
+                kind: "doc",
+                docKind,
+              }
+              if (!docKind || !hasSearchRow) {
+                docsToHydrate.push({
+                  absEntry,
+                  relPath,
+                  node,
+                  needsDocRow: !docKind,
+                  needsSearchIndex: !hasSearchRow,
+                  mtimeMs: fileStat.mtimeMs,
+                })
+              }
+              fileNodes.push(node)
+            } else if (ASSET_EXTENSIONS.has(ext)) {
+              assetFiles.set(relPath, fileStat.size)
+              registerAssetInIndex(rootAbs, relPath, absEntry, false)
+              fileNodes.push({ name, path: relPath, kind: "asset" })
+            } else {
+              otherBytes += fileStat.size
+            }
+          }
+        )
+
+        subdirs.sort((a, b) => a.name.localeCompare(b.name))
+        fileNodes.sort((a, b) => a.name.localeCompare(b.name))
+
+        const prevEntry = cache.dirs.get(dirRel)
+        const nextChildSet = new Set(subdirs.map((sub) => sub.relPath))
+        if (prevEntry) {
+          for (const prevSub of prevEntry.childDirs) {
+            if (!nextChildSet.has(prevSub.relPath)) {
+              pruneCachedSubtree(cache, prevSub.relPath)
+            }
+          }
+        }
+        for (const sub of subdirs) {
+          if (!cache.dirs.has(sub.relPath) && !scannedDirs.has(sub.relPath)) {
+            nextFrontier.push(sub.relPath)
+          }
+        }
+
+        cache.dirs.set(dirRel, {
+          relPath: dirRel,
+          absPath: absDir,
+          mtimeMs: dirStat.mtimeMs,
+          childDirs: subdirs,
+          fileNodes,
+          docFiles,
+          assetFiles,
+          otherBytes,
+        })
+      }
     )
 
-    folders.sort((a, b) => a.name.localeCompare(b.name))
-    files.sort((a, b) => a.name.localeCompare(b.name))
-    return [...folders, ...files]
+    frontier = nextFrontier
   }
-
-  const tree = await walk(rootAbs, "")
 
   if (docsToHydrate.length > 0) {
     await runWithConcurrency(
       docsToHydrate,
       DEFAULT_FS_CONCURRENCY,
-      async ({ absEntry, relPath, node, needsDocRow, needsSearchIndex, mtimeMs }) => {
+      async ({
+        absEntry,
+        relPath,
+        node,
+        needsDocRow,
+        needsSearchIndex,
+        mtimeMs,
+      }) => {
         try {
           const normalized = normalizeNewlines(await readFile(absEntry, "utf8"))
           if (needsDocRow) {
@@ -1746,6 +2031,21 @@ export async function buildVaultTreeAsync(
     }
   }
 
+  const usage = emptyVaultUsage()
+  const seenMdPaths = new Set<string>()
+  for (const dirEntry of cache.dirs.values()) {
+    for (const [docRel, bytes] of dirEntry.docFiles) {
+      seenMdPaths.add(docRel)
+      usage.documents.set(docRel, bytes)
+      usage.totalBytes += bytes
+    }
+    for (const [assetRel, bytes] of dirEntry.assetFiles) {
+      usage.assets.set(assetRel, bytes)
+      usage.totalBytes += bytes
+    }
+    usage.totalBytes += dirEntry.otherBytes
+  }
+
   const deletedSearchPaths: string[] = []
   for (const indexedPath of searchIndexMeta.keys()) {
     if (!seenMdPaths.has(indexedPath)) {
@@ -1756,10 +2056,78 @@ export async function buildVaultTreeAsync(
     db.deleteSearchContentsBatch(deletedSearchPaths)
   }
   getOrCreateSearchSyncState(db, rootAbs).lastSyncedAt = Date.now()
-  if (usageWalkComplete && getVaultWriteGen(rootAbs) === generation) {
+
+  const tree = buildSortedTreeFromCache(cache)
+  cache.treeVersion++
+  const treeHash = createHash("sha1")
+    .update(JSON.stringify(tree))
+    .digest("hex")
+    .slice(0, 16)
+  cache.tree = tree
+  cache.etag = `W/"${cache.treeVersion.toString(16)}-${treeHash}"`
+
+  if (usageWalkComplete && getVaultWriteGen(rootAbs) === startedWriteGen) {
+    cache.lastWriteGen = startedWriteGen
     vaultUsageByRoot.set(rootAbs, usage)
   }
 
+  return {
+    tree: cache.tree,
+    etag: cache.etag,
+    version: cache.treeVersion,
+  }
+}
+
+export async function buildVaultTreeWithMetaAsync(
+  vaultDir: string,
+  db: HavocDatabase
+): Promise<VaultTreeWithMeta> {
+  let rootAbs = await canonicalVaultRootAsync(vaultDir)
+  let cache = vaultTreeCacheByDb.get(db)?.get(rootAbs)
+  if (!cache) {
+    await ensureVaultDirAsync(vaultDir)
+    rootAbs = await canonicalVaultRootAsync(vaultDir)
+    cache = getOrCreateVaultTreeCache(db, rootAbs)
+  }
+
+  for (;;) {
+    if (cache.inFlight) {
+      const inFlight = cache.inFlight
+      const result = await inFlight.promise
+      if (getVaultWriteGen(rootAbs) === inFlight.startedWriteGen) {
+        return result
+      }
+      continue
+    }
+
+    const startedWriteGen = getVaultWriteGen(rootAbs)
+    const runPromise = refreshVaultTreeCacheAsync(
+      vaultDir,
+      rootAbs,
+      db,
+      cache,
+      startedWriteGen
+    ).finally(() => {
+      if (cache.inFlight?.promise === runPromise) {
+        cache.inFlight = null
+      }
+    })
+    cache.inFlight = {
+      promise: runPromise,
+      startedWriteGen,
+    }
+    const result = await runPromise
+    if (getVaultWriteGen(rootAbs) === startedWriteGen) {
+      return result
+    }
+  }
+}
+
+export async function buildVaultTreeAsync(
+  vaultDir: string,
+  db: HavocDatabase
+): Promise<VaultTreeNode[]> {
+  const { tree } = await buildVaultTreeWithMetaAsync(vaultDir, db)
   return tree
 }
 
@@ -2481,28 +2849,36 @@ Welcome to **Havoc**, a collaborative Obsidian Markdown editor and side-by-side 
         parsed.name === "Imported TypeR Profile"
           ? "Custom Scanlation"
           : parsed.name
-      db.upsertTyperProfile({
-        id: "custom-scanlation",
-        name: resolvedName,
-        jsonData: json,
-        summaryJson: JSON.stringify({
-          ...parsed,
+      try {
+        db.upsertTyperProfile({
           id: "custom-scanlation",
           name: resolvedName,
-        }),
-        active: true,
-      })
+          jsonData: json,
+          summaryJson: JSON.stringify({
+            ...parsed,
+            id: "custom-scanlation",
+            name: resolvedName,
+          }),
+          active: true,
+        })
+      } catch (err) {
+        if (!(err instanceof TyperProfileQuotaError)) throw err
+      }
     }
     if (existsSync(defaultPath)) {
       const json = readFileSync(defaultPath, "utf8")
       const parsed = parseTyperExport(json, "default")
-      db.upsertTyperProfile({
-        id: parsed.id,
-        name: parsed.name,
-        jsonData: json,
-        summaryJson: JSON.stringify(parsed),
-        active: false,
-      })
+      try {
+        db.upsertTyperProfile({
+          id: parsed.id,
+          name: parsed.name,
+          jsonData: json,
+          summaryJson: JSON.stringify(parsed),
+          active: false,
+        })
+      } catch (err) {
+        if (!(err instanceof TyperProfileQuotaError)) throw err
+      }
     }
   }
 }
