@@ -6623,6 +6623,411 @@ describe("havoc server hardening", () => {
       midMissSpy.mockRestore()
     }
   })
+
+  test("fallback search paginates metadata-first, enforces maxScanBytes before body loads, and yields/aborts per row (a0209089)", async () => {
+    const { baseUrl, tmpVault, instance } = await boot()
+    const db = instance.db
+
+    // Seed 12 large docs (512 KiB exact each = 6 MiB total > 4 MiB default maxScanBytes)
+    // sorting first under 00-bulk/, plus a trailing sentinel doc matching all fallback modes.
+    const bulkSize = 512 * 1024
+    const bulkContent = "x".repeat(bulkSize)
+    const bulkEntries: Array<{ path: string; mtimeMs: number; content: string }> = []
+    for (let i = 0; i < 12; i++) {
+      const rel = `00-bulk/doc-${String(i).padStart(2, "0")}.md`
+      const abs = path.join(tmpVault, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, bulkContent, "utf8")
+      bulkEntries.push({ path: rel, mtimeMs: 10_000 + i, content: bulkContent })
+    }
+    const sentinelRel = "00-bulk/zz-sentinel.md"
+    const sentinelContent = "a A É PendingFallbackToken sentinel\n"
+    writeFileSync(path.join(tmpVault, sentinelRel), sentinelContent, "utf8")
+    bulkEntries.push({ path: sentinelRel, mtimeMs: 20_000, content: sentinelContent })
+
+    db.upsertSearchContentsBatch(bulkEntries)
+    db.flushSearchIndex()
+
+    const dbInternal = db as unknown as {
+      stmt: (sql: string) => {
+        get: (...args: unknown[]) => unknown
+        all: (...args: unknown[]) => unknown[]
+        iterate: (...args: unknown[]) => IterableIterator<unknown>
+      }
+    }
+    const origStmt = dbInternal.stmt.bind(db)
+
+    let metaPageQueries: string[] = []
+    let bodyFetchCount = 0
+    let ftsQueryCount = 0
+    const spy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
+      const prepared = origStmt(sql)
+      if (/FROM document_search_fts\b/i.test(sql)) {
+        ftsQueryCount++
+      }
+      if (/FROM document_search_content\s+(?:WHERE path > \?\s+)?ORDER BY path ASC/i.test(sql)) {
+        metaPageQueries.push(sql)
+      }
+      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+        return {
+          ...prepared,
+          get: (...args: unknown[]) => {
+            bodyFetchCount++
+            return prepared.get(...args)
+          },
+          all: (...args: unknown[]) => prepared.all(...args),
+          iterate: (...args: unknown[]) => prepared.iterate(...args),
+        }
+      }
+      return prepared
+    })
+
+    const resetCounters = () => {
+      metaPageQueries = []
+      bodyFetchCount = 0
+      ftsQueryCount = 0
+    }
+
+    try {
+      // Budget fits exactly 2 bulk docs (1,048,576 bytes); the 3rd doc (total 1,572,864 > 1,500,000)
+      // must be rejected from metadata BEFORE fetching its body.
+      const twoDocBudget = 1_500_000
+      const modes: Array<{
+        label: string
+        needle: string
+        caseSensitive: boolean
+      }> = [
+        { label: "short ASCII CI (ascii-lower)", needle: "a", caseSensitive: false },
+        { label: "short Unicode CI (js-unicode-lower)", needle: "é", caseSensitive: false },
+        { label: "short CS (exact)", needle: "A", caseSensitive: true },
+      ]
+
+      for (const mode of modes) {
+        resetCounters()
+        const syncHits: string[] = []
+        const syncRes = db.forEachSearchCandidate(
+          mode.needle,
+          { caseSensitive: mode.caseSensitive, maxScanBytes: twoDocBudget, scanChunkSize: 32 },
+          (row) => {
+            syncHits.push(row.path)
+          }
+        )
+        expect(syncRes.budgetExhausted, mode.label).toBe(true)
+        expect(syncRes.scannedBytes, mode.label).toBe(2 * bulkSize)
+        expect(syncHits, mode.label).toEqual([])
+        expect(bodyFetchCount, mode.label).toBe(2)
+        expect(metaPageQueries.length, mode.label).toBe(1)
+        expect(metaPageQueries[0], mode.label).not.toMatch(/\bLOWER\(/i)
+        expect(metaPageQueries[0], mode.label).not.toMatch(/\bINSTR\(/i)
+        expect(metaPageQueries[0], mode.label).not.toMatch(/matched_content/i)
+
+        resetCounters()
+        const asyncHits: string[] = []
+        const asyncRes = await db.forEachSearchCandidateAsync(
+          mode.needle,
+          { caseSensitive: mode.caseSensitive, maxScanBytes: twoDocBudget, scanChunkSize: 32 },
+          (row) => {
+            asyncHits.push(row.path)
+          }
+        )
+        expect(asyncRes.budgetExhausted, mode.label).toBe(true)
+        expect(asyncRes.aborted, mode.label).toBe(false)
+        expect(asyncRes.scannedBytes, mode.label).toBe(2 * bulkSize)
+        expect(asyncHits, mode.label).toEqual([])
+        expect(bodyFetchCount, mode.label).toBe(2)
+
+        // Tight budget smaller than the first row executes zero body fetches.
+        resetCounters()
+        const zeroRes = await db.forEachSearchCandidateAsync(
+          mode.needle,
+          { caseSensitive: mode.caseSensitive, maxScanBytes: 100, scanChunkSize: 32 },
+          () => undefined
+        )
+        expect(zeroRes.budgetExhausted, mode.label).toBe(true)
+        expect(zeroRes.scannedBytes, mode.label).toBe(0)
+        expect(bodyFetchCount, mode.label).toBe(0)
+
+        // Raising maxScanBytes above the full corpus finds zz-sentinel.md (including Unicode case folding).
+        resetCounters()
+        const fullHits: string[] = []
+        const fullRes = await db.forEachSearchCandidateAsync(
+          mode.needle,
+          { caseSensitive: mode.caseSensitive, maxScanBytes: 8 * 1024 * 1024 },
+          (row) => {
+            fullHits.push(row.path)
+          }
+        )
+        expect(fullRes.budgetExhausted, mode.label).toBe(false)
+        expect(fullHits, mode.label).toContain(sentinelRel)
+      }
+
+      // Pending-FTS fallback (> MAX_PENDING_FTS_PATHS = 32 pending paths forces 3+ char query onto fallback).
+      for (let i = 0; i < 34; i++) {
+        db.upsertSearchContent(
+          `01-pending/p-${String(i).padStart(2, "0")}.md`,
+          30_000 + i,
+          `pending doc ${i}\n`,
+          { ftsQuietDebounceMs: 60_000 }
+        )
+      }
+      expect(db.pendingFtsCount).toBeGreaterThan(32)
+
+      resetCounters()
+      const pendingSyncHits: string[] = []
+      const pendingSyncRes = db.forEachSearchCandidate(
+        "PendingFallbackToken",
+        { caseSensitive: false, maxScanBytes: twoDocBudget, scanChunkSize: 32 },
+        (row) => {
+          pendingSyncHits.push(row.path)
+        }
+      )
+      expect(ftsQueryCount).toBe(0)
+      expect(pendingSyncRes.budgetExhausted).toBe(true)
+      expect(pendingSyncRes.scannedBytes).toBe(2 * bulkSize)
+      expect(pendingSyncHits).toEqual([])
+      expect(bodyFetchCount).toBe(2)
+
+      resetCounters()
+      const pendingAsyncHits: string[] = []
+      const pendingAsyncRes = await db.forEachSearchCandidateAsync(
+        "PendingFallbackToken",
+        { caseSensitive: false, maxScanBytes: twoDocBudget, scanChunkSize: 32 },
+        (row) => {
+          pendingAsyncHits.push(row.path)
+        }
+      )
+      expect(ftsQueryCount).toBe(0)
+      expect(pendingAsyncRes.budgetExhausted).toBe(true)
+      expect(pendingAsyncRes.aborted).toBe(false)
+      expect(pendingAsyncRes.scannedBytes).toBe(2 * bulkSize)
+      expect(pendingAsyncHits).toEqual([])
+      expect(bodyFetchCount).toBe(2)
+
+      // Clean up pending docs before HTTP & early-stop checks.
+      db.deleteSearchContentsBatch(
+        Array.from({ length: 34 }, (_, i) => `01-pending/p-${String(i).padStart(2, "0")}.md`)
+      )
+      db.flushSearchIndex()
+
+      // End-to-end HTTP search enforces default 4 MiB budget before zz-sentinel.md across all 3 short modes.
+      for (const qs of ["q=a&caseSensitive=0", "q=%C3%A9&caseSensitive=0", "q=A&caseSensitive=1"]) {
+        resetCounters()
+        const resp = await fetch(`${baseUrl}/api/vault/search?${qs}`)
+        expect(resp.status).toBe(200)
+        const json = (await resp.json()) as { results: Array<{ path: string }> }
+        expect(json.results.map((r) => r.path)).not.toContain(sentinelRel)
+        // Exactly 8 * 512 KiB = 4 MiB fits default budget; 9th doc + sentinel are never loaded.
+        expect(bodyFetchCount).toBe(8)
+      }
+
+      // Seed 6 small matching docs sorting before 00-bulk/ to test limit, visitor===false, and ORDER BY path ASC.
+      const earlyPaths = Array.from(
+        { length: 6 },
+        (_, i) => `00-a-early/e-${String(i).padStart(2, "0")}.md`
+      )
+      db.upsertSearchContentsBatch(
+        earlyPaths.map((rel, i) => ({
+          path: rel,
+          mtimeMs: 40_000 + i,
+          content: `early ${i} a A É\n`,
+        }))
+      )
+      db.flushSearchIndex()
+
+      // emitted >= safeLimit stops immediately before fetching subsequent row bodies.
+      resetCounters()
+      const limitSyncHits: string[] = []
+      const limitSyncRes = db.forEachSearchCandidate(
+        "é",
+        { caseSensitive: false, limit: 2, scanChunkSize: 32 },
+        (row) => {
+          limitSyncHits.push(row.path)
+        }
+      )
+      expect(limitSyncRes.budgetExhausted).toBe(false)
+      expect(limitSyncHits).toEqual(earlyPaths.slice(0, 2))
+      expect(bodyFetchCount).toBe(2)
+
+      resetCounters()
+      const limitAsyncHits: string[] = []
+      const limitAsyncRes = await db.forEachSearchCandidateAsync(
+        "a",
+        { caseSensitive: false, limit: 2, scanChunkSize: 32 },
+        (row) => {
+          limitAsyncHits.push(row.path)
+        }
+      )
+      expect(limitAsyncRes.budgetExhausted).toBe(false)
+      expect(limitAsyncRes.aborted).toBe(false)
+      expect(limitAsyncHits).toEqual(earlyPaths.slice(0, 2))
+      expect(bodyFetchCount).toBe(2)
+
+      // visitor returning false stops immediately before fetching the next row body.
+      resetCounters()
+      const stopSyncHits: string[] = []
+      db.forEachSearchCandidate(
+        "A",
+        { caseSensitive: true, limit: 10, scanChunkSize: 32 },
+        (row) => {
+          stopSyncHits.push(row.path)
+          return false
+        }
+      )
+      expect(stopSyncHits).toEqual([earlyPaths[0]])
+      expect(bodyFetchCount).toBe(1)
+
+      resetCounters()
+      const stopAsyncHits: string[] = []
+      await db.forEachSearchCandidateAsync(
+        "A",
+        { caseSensitive: true, limit: 10, scanChunkSize: 32 },
+        (row) => {
+          stopAsyncHits.push(row.path)
+          return false
+        }
+      )
+      expect(stopAsyncHits).toEqual([earlyPaths[0]])
+      expect(bodyFetchCount).toBe(1)
+    } finally {
+      spy.mockRestore()
+    }
+
+    // Mid-page AbortSignal cancellation in forEachSearchCandidateAsync:
+    // (a) Synchronous abort on the 3rd body fetch within a single 32-row metadata page.
+    const syncAbortController = new AbortController()
+    let syncAbortFetches = 0
+    const syncAbortSpy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
+      const prepared = origStmt(sql)
+      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+        return {
+          ...prepared,
+          get: (...args: unknown[]) => {
+            syncAbortFetches++
+            const row = prepared.get(...args)
+            if (syncAbortFetches === 3) {
+              syncAbortController.abort()
+            }
+            return row
+          },
+          all: (...args: unknown[]) => prepared.all(...args),
+          iterate: (...args: unknown[]) => prepared.iterate(...args),
+        }
+      }
+      return prepared
+    })
+    try {
+      const visited: string[] = []
+      const res = await db.forEachSearchCandidateAsync(
+        "z",
+        {
+          caseSensitive: false,
+          maxScanBytes: 8 * 1024 * 1024,
+          scanChunkSize: 32,
+          signal: syncAbortController.signal,
+        },
+        (row) => {
+          visited.push(row.path)
+        }
+      )
+      expect(res.aborted).toBe(true)
+      expect(visited).toEqual([])
+      expect(syncAbortFetches).toBe(3)
+    } finally {
+      syncAbortSpy.mockRestore()
+    }
+
+    // (b) Cooperative per-row slice yielding inside a single 32-row metadata page allows a queued
+    // setImmediate(() => controller.abort()) to cancel mid-page before remaining rows are fetched.
+    let fakeNow = 1000
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+      fakeNow += 5
+      return fakeNow
+    })
+    let yieldAbortFetches = 0
+    const yieldAbortSpy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
+      const prepared = origStmt(sql)
+      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+        return {
+          ...prepared,
+          get: (...args: unknown[]) => {
+            yieldAbortFetches++
+            return prepared.get(...args)
+          },
+          all: (...args: unknown[]) => prepared.all(...args),
+          iterate: (...args: unknown[]) => prepared.iterate(...args),
+        }
+      }
+      return prepared
+    })
+    try {
+      const yieldController = new AbortController()
+      const yieldVisitor = vi.fn()
+      const promise = db.forEachSearchCandidateAsync(
+        "z",
+        {
+          caseSensitive: false,
+          maxScanBytes: 8 * 1024 * 1024,
+          scanChunkSize: 32,
+          signal: yieldController.signal,
+        },
+        yieldVisitor
+      )
+      setImmediate(() => yieldController.abort())
+      const res = await promise
+      expect(res.aborted).toBe(true)
+      expect(yieldVisitor).not.toHaveBeenCalled()
+      expect(yieldAbortFetches).toBeGreaterThan(0)
+      expect(yieldAbortFetches).toBeLessThan(6)
+    } finally {
+      yieldAbortSpy.mockRestore()
+      nowSpy.mockRestore()
+    }
+
+    // (c) Race handling between metadata page fetch and per-row fetch:
+    // 1. Deleted row is skipped safely; 2. Updated row growing past maxScanBytes stops before emitting.
+    let raceStep = 0
+    const raceSpy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
+      const prepared = origStmt(sql)
+      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+        return {
+          ...prepared,
+          get: (...args: unknown[]) => {
+            raceStep++
+            if (raceStep === 1) {
+              // Delete e-01.md and grow e-02.md beyond remaining budget while scanning e-00.md.
+              db.deleteSearchContent("00-a-early/e-01.md")
+              db.upsertSearchContent(
+                "00-a-early/e-02.md",
+                50_000,
+                `grown a ${"g".repeat(200)}\n`
+              )
+            }
+            return prepared.get(...args)
+          },
+          all: (...args: unknown[]) => prepared.all(...args),
+          iterate: (...args: unknown[]) => prepared.iterate(...args),
+        }
+      }
+      return prepared
+    })
+    try {
+      const raceHits: string[] = []
+      const raceRes = await db.forEachSearchCandidateAsync(
+        "a",
+        { caseSensitive: false, maxScanBytes: 60, scanChunkSize: 32 },
+        (row) => {
+          raceHits.push(row.path)
+        }
+      )
+      // e-00.md emits (~16 bytes), e-01.md was deleted (skipped safely), e-02.md grew to >200 bytes
+      // (> remaining budget) and stops with budgetExhausted=true without emitting.
+      expect(raceHits).toEqual(["00-a-early/e-00.md"])
+      expect(raceRes.budgetExhausted).toBe(true)
+      expect(raceRes.scannedBytes).toBeLessThanOrEqual(60)
+    } finally {
+      raceSpy.mockRestore()
+    }
+  })
 })
 
 function directoryExists(target: string): boolean {

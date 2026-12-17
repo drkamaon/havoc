@@ -1226,92 +1226,77 @@ export class HavocDatabase {
     return Number(row?.total ?? 0)
   }
 
-  private fetchSearchScanPage(
-    sqlFilterMode: "exact" | "ascii-lower" | "js-unicode-lower",
-    trimmed: string,
+  private fetchSearchScanMetaPage(
     afterPath: string | null,
     limit: number
   ): Array<{
+    rowid: number
     path: string
     byte_len: number
-    matched_content: string | null
   }> {
-    if (sqlFilterMode === "exact") {
-      return (afterPath === null
-        ? this.stmt(`
-            SELECT
-              path,
-              OCTET_LENGTH(content) AS byte_len,
-              CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
-            FROM document_search_content
-            ORDER BY path ASC
-            LIMIT ?
-          `).all(trimmed, limit)
-        : this.stmt(`
-            SELECT
-              path,
-              OCTET_LENGTH(content) AS byte_len,
-              CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
-            FROM document_search_content
-            WHERE path > ?
-            ORDER BY path ASC
-            LIMIT ?
-          `).all(trimmed, afterPath, limit)) as Array<{
-        path: string
-        byte_len: number
-        matched_content: string | null
-      }>
-    }
-    if (sqlFilterMode === "ascii-lower") {
-      return (afterPath === null
-        ? this.stmt(`
-            SELECT
-              path,
-              OCTET_LENGTH(content) AS byte_len,
-              CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
-            FROM document_search_content
-            ORDER BY path ASC
-            LIMIT ?
-          `).all(trimmed, limit)
-        : this.stmt(`
-            SELECT
-              path,
-              OCTET_LENGTH(content) AS byte_len,
-              CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
-            FROM document_search_content
-            WHERE path > ?
-            ORDER BY path ASC
-            LIMIT ?
-          `).all(trimmed, afterPath, limit)) as Array<{
-        path: string
-        byte_len: number
-        matched_content: string | null
-      }>
-    }
     return (afterPath === null
       ? this.stmt(`
           SELECT
+            rowid,
             path,
-            OCTET_LENGTH(content) AS byte_len,
-            content AS matched_content
+            OCTET_LENGTH(content) AS byte_len
           FROM document_search_content
           ORDER BY path ASC
           LIMIT ?
         `).all(limit)
       : this.stmt(`
           SELECT
+            rowid,
             path,
-            OCTET_LENGTH(content) AS byte_len,
-            content AS matched_content
+            OCTET_LENGTH(content) AS byte_len
           FROM document_search_content
           WHERE path > ?
           ORDER BY path ASC
           LIMIT ?
         `).all(afterPath, limit)) as Array<{
+      rowid: number
       path: string
       byte_len: number
-      matched_content: string | null
     }>
+  }
+
+  private fetchSearchScanRowByRowid(
+    sqlFilterMode: SqlFilterMode,
+    trimmed: string,
+    docRowid: number,
+    docPath: string
+  ): { byte_len: number; matched_content: string | null } | undefined {
+    if (sqlFilterMode === "exact") {
+      return this.stmt(
+        `SELECT
+           OCTET_LENGTH(content) AS byte_len,
+           CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
+         FROM document_search_content
+         WHERE rowid = ? AND path = ?`
+      ).get(trimmed, docRowid, docPath) as
+        | { byte_len: number; matched_content: string | null }
+        | undefined
+    }
+    if (sqlFilterMode === "ascii-lower") {
+      return this.stmt(
+        `SELECT
+           OCTET_LENGTH(content) AS byte_len,
+           CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
+         FROM document_search_content
+         WHERE rowid = ? AND path = ?`
+      ).get(trimmed, docRowid, docPath) as
+        | { byte_len: number; matched_content: string | null }
+        | undefined
+    }
+    return this.stmt(
+      `SELECT
+         OCTET_LENGTH(content) AS byte_len,
+         content AS matched_content
+       FROM document_search_content
+       WHERE rowid = ? AND path = ?`
+    ).get(docRowid, docPath) as
+      | { byte_len: number; matched_content: string | null }
+      | undefined
   }
 
   private fetchFtsBodyByRowid(
@@ -1684,29 +1669,42 @@ export class HavocDatabase {
     let lastPath: string | null = null
     let stopped = false
     while (!stopped && !budgetExhausted && emitted < safeLimit) {
-      const page = this.fetchSearchScanPage(
-        sqlFilterMode,
-        trimmed,
-        lastPath,
-        pageSize
-      )
-      if (page.length === 0) break
-      for (const row of page) {
-        lastPath = row.path
-        const rowBytes = Number(row.byte_len)
-        if (scannedBytes + rowBytes > maxScanBytes) {
+      if (this.closed) break
+      const metaPage = this.fetchSearchScanMetaPage(lastPath, pageSize)
+      if (metaPage.length === 0) break
+      for (const metaRow of metaPage) {
+        if (this.closed || emitted >= safeLimit) {
+          stopped = true
+          break
+        }
+        lastPath = metaRow.path
+        const estimatedBytes = Number(metaRow.byte_len)
+        if (scannedBytes + estimatedBytes > maxScanBytes) {
           budgetExhausted = true
           break
         }
-        scannedBytes += rowBytes
+        const body = this.fetchSearchScanRowByRowid(
+          sqlFilterMode,
+          trimmed,
+          Number(metaRow.rowid),
+          metaRow.path
+        )
+        if (!body) continue
+        const actualBytes = Number(body.byte_len)
+        if (scannedBytes + actualBytes > maxScanBytes) {
+          budgetExhausted = true
+          break
+        }
+        scannedBytes += actualBytes
         if (
-          row.matched_content !== null &&
+          body.matched_content !== null &&
           (sqlFilterMode !== "js-unicode-lower" ||
-            matchesContent(row.matched_content))
+            matchesContent(body.matched_content))
         ) {
           emitted++
           if (
-            visitor({ path: row.path, content: row.matched_content }) === false
+            visitor({ path: metaRow.path, content: body.matched_content }) ===
+            false
           ) {
             stopped = true
             break
@@ -1714,7 +1712,7 @@ export class HavocDatabase {
           if (emitted >= safeLimit) break
         }
       }
-      if (page.length < pageSize) break
+      if (metaPage.length < pageSize) break
     }
 
     return { scannedBytes, budgetExhausted }
@@ -1984,6 +1982,7 @@ export class HavocDatabase {
     let budgetExhausted = false
     let lastPath: string | null = null
     let stopped = false
+    let sliceStart = performance.now()
 
     while (!stopped && !budgetExhausted && emitted < safeLimit) {
       if (this.closed || signal?.aborted) {
@@ -1993,50 +1992,110 @@ export class HavocDatabase {
           aborted: Boolean(signal?.aborted),
         }
       }
-      const sliceStart = performance.now()
-      const page = this.fetchSearchScanPage(
-        sqlFilterMode,
-        trimmed,
-        lastPath,
-        pageSize
-      )
-      if (page.length === 0) break
+      const metaPage = this.fetchSearchScanMetaPage(lastPath, pageSize)
+      if (metaPage.length === 0) break
 
-      for (const row of page) {
-        if (signal?.aborted) {
-          return { scannedBytes, budgetExhausted, aborted: true }
+      for (let i = 0; i < metaPage.length; i++) {
+        if (this.closed || signal?.aborted) {
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: Boolean(signal?.aborted),
+          }
         }
-        lastPath = row.path
-        const rowBytes = Number(row.byte_len)
-        if (scannedBytes + rowBytes > maxScanBytes) {
+        if (emitted >= safeLimit) {
+          break
+        }
+        const metaRow = metaPage[i]!
+        lastPath = metaRow.path
+        const estimatedBytes = Number(metaRow.byte_len)
+        if (scannedBytes + estimatedBytes > maxScanBytes) {
           budgetExhausted = true
           break
         }
-        scannedBytes += rowBytes
-        if (
-          row.matched_content !== null &&
-          (sqlFilterMode !== "js-unicode-lower" ||
-            matchesContent(row.matched_content))
-        ) {
-          emitted++
-          if (
-            visitor({ path: row.path, content: row.matched_content }) === false
-          ) {
-            stopped = true
+        const body = this.fetchSearchScanRowByRowid(
+          sqlFilterMode,
+          trimmed,
+          Number(metaRow.rowid),
+          metaRow.path
+        )
+        if (this.closed || signal?.aborted) {
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: Boolean(signal?.aborted),
+          }
+        }
+        if (body) {
+          const actualBytes = Number(body.byte_len)
+          if (scannedBytes + actualBytes > maxScanBytes) {
+            budgetExhausted = true
             break
           }
-          if (emitted >= safeLimit) break
+          scannedBytes += actualBytes
+          if (
+            body.matched_content !== null &&
+            (sqlFilterMode !== "js-unicode-lower" ||
+              matchesContent(body.matched_content))
+          ) {
+            emitted++
+            if (
+              visitor({ path: metaRow.path, content: body.matched_content }) ===
+              false
+            ) {
+              stopped = true
+              break
+            }
+          }
+        }
+
+        if (
+          stopped ||
+          budgetExhausted ||
+          emitted >= safeLimit ||
+          this.closed ||
+          signal?.aborted
+        ) {
+          break
+        }
+
+        if (
+          i + 1 < metaPage.length &&
+          performance.now() - sliceStart >= SEARCH_SCAN_SLICE_BUDGET_MS
+        ) {
+          await new Promise<void>((resolve) => setImmediate(resolve))
+          if (this.closed || signal?.aborted) {
+            return {
+              scannedBytes,
+              budgetExhausted,
+              aborted: Boolean(signal?.aborted),
+            }
+          }
+          sliceStart = performance.now()
         }
       }
 
-      if (stopped || budgetExhausted || emitted >= safeLimit || page.length < pageSize) {
+      if (
+        stopped ||
+        budgetExhausted ||
+        emitted >= safeLimit ||
+        metaPage.length < pageSize ||
+        this.closed ||
+        signal?.aborted
+      ) {
         break
       }
 
-      // Yield to the event loop between materialized pages (or when slice budget is reached).
-      if (performance.now() - sliceStart >= SEARCH_SCAN_SLICE_BUDGET_MS || page.length === pageSize) {
-        await new Promise<void>((resolve) => setImmediate(resolve))
+      // Yield to the event loop between metadata pages so concurrent work/aborts interleave.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      if (this.closed || signal?.aborted) {
+        return {
+          scannedBytes,
+          budgetExhausted,
+          aborted: Boolean(signal?.aborted),
+        }
       }
+      sliceStart = performance.now()
     }
 
     return {
