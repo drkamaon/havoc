@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -19,6 +20,7 @@ import {
   readFile,
   realpath,
   rename,
+  rmdir,
   rm,
   stat,
   unlink,
@@ -71,16 +73,23 @@ const DEFAULT_FS_CONCURRENCY = 8
 const DEFAULT_SEARCH_SYNC_TTL_MS = 30_000
 const DEFAULT_SEARCH_MAX_MATCHES = 200
 export const ASSET_INDEX_WALK_COOLDOWN_MS = 15_000
+export const MAX_VAULT_PATH_DEPTH = 12
+const DEFAULT_MAX_VAULT_DIRECTORIES = 500
+const DEFAULT_VAULT_DIRS = new Set(["chapters", "notes", "assets"])
+const UPLOAD_TEMP_PREFIX = ".havoc-upload-"
+const UPLOAD_TEMP_SUFFIX = ".tmp"
 
 export interface VaultQuotaLimits {
   maxVaultDocuments: number
   maxVaultAssets: number
+  maxVaultDirectories?: number
   maxVaultTotalBytes: number
 }
 
 interface VaultUsageSnapshot {
   documents: Map<string, number>
   assets: Map<string, number>
+  directories: Set<string>
   totalBytes: number
 }
 
@@ -135,6 +144,7 @@ interface VaultQuotaLedger {
   reservedDocs: number
   reservedAssets: number
   reservedBytes: number
+  reservedDirectories: Map<string, number>
   activeWrites: number
 }
 
@@ -145,6 +155,7 @@ const vaultWriteLogByRoot = new Map<string, VaultWriteEvent[]>()
 const inFlightUsageScans = new Map<string, Promise<VaultUsageSnapshot>>()
 const vaultWriteLocks = new Map<string, Promise<void>>()
 const vaultPathLocks = new Map<string, Promise<void>>()
+const activeAssetUploadTempPaths = new Set<string>()
 const assetIndexByVault = new Map<string, VaultAssetIndex>()
 const searchSyncStateByDb = new WeakMap<
   HavocDatabase,
@@ -155,6 +166,36 @@ const vaultTreeCacheByDb = new WeakMap<
   Map<string, VaultTreeCache>
 >()
 
+function effectiveMaxVaultDirectories(limits: VaultQuotaLimits): number {
+  return limits.maxVaultDirectories !== undefined &&
+    limits.maxVaultDirectories > 0
+    ? limits.maxVaultDirectories
+    : DEFAULT_MAX_VAULT_DIRECTORIES
+}
+
+function ancestorDirRelPaths(cleanRel: string): string[] {
+  const segments = cleanRel.split("/")
+  const dirs: string[] = []
+  for (let i = 0; i < segments.length - 1; i++) {
+    dirs.push(i === 0 ? segments[0]! : `${dirs[i - 1]}/${segments[i]}`)
+  }
+  return dirs
+}
+
+function countUnrecordedReservedDirectories(
+  usage: VaultUsageSnapshot,
+  ledger: VaultQuotaLedger | undefined
+): number {
+  if (!ledger || ledger.reservedDirectories.size === 0) return 0
+  let count = 0
+  for (const dir of ledger.reservedDirectories.keys()) {
+    if (!usage.directories.has(dir)) {
+      count++
+    }
+  }
+  return count
+}
+
 function getOrCreateQuotaLedger(rootAbs: string): VaultQuotaLedger {
   let ledger = vaultQuotaLedgerByRoot.get(rootAbs)
   if (!ledger) {
@@ -162,6 +203,7 @@ function getOrCreateQuotaLedger(rootAbs: string): VaultQuotaLedger {
       reservedDocs: 0,
       reservedAssets: 0,
       reservedBytes: 0,
+      reservedDirectories: new Map(),
       activeWrites: 0,
     }
     vaultQuotaLedgerByRoot.set(rootAbs, ledger)
@@ -176,7 +218,8 @@ function hasActiveQuotaReservations(rootAbs: string): boolean {
       (ledger.activeWrites > 0 ||
         ledger.reservedDocs > 0 ||
         ledger.reservedAssets > 0 ||
-        ledger.reservedBytes > 0)
+        ledger.reservedBytes > 0 ||
+        ledger.reservedDirectories.size > 0)
   )
 }
 
@@ -188,7 +231,8 @@ function maybeCleanupQuotaLedger(
     ledger.activeWrites === 0 &&
     ledger.reservedDocs === 0 &&
     ledger.reservedAssets === 0 &&
-    ledger.reservedBytes === 0
+    ledger.reservedBytes === 0 &&
+    ledger.reservedDirectories.size === 0
   ) {
     vaultQuotaLedgerByRoot.delete(rootAbs)
   }
@@ -423,6 +467,17 @@ function bumpVaultWriteGen(rootAbs: string, relPath?: string): void {
   }
 }
 
+function recordDirectoriesUsage(
+  rootAbs: string,
+  dirRelPaths: readonly string[]
+): void {
+  const usage = vaultUsageByRoot.get(rootAbs)
+  if (!usage) return
+  for (const dir of dirRelPaths) {
+    if (dir) usage.directories.add(dir)
+  }
+}
+
 function recordDocumentUsage(
   rootAbs: string,
   relPath: string,
@@ -431,19 +486,31 @@ function recordDocumentUsage(
   bumpVaultWriteGen(rootAbs, relPath)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
+  for (const dir of ancestorDirRelPaths(relPath)) {
+    usage.directories.add(dir)
+  }
   const prev = usage.documents.get(relPath) ?? 0
   usage.documents.set(relPath, nextBytes)
   usage.totalBytes = Math.max(0, usage.totalBytes - prev + nextBytes)
 }
 
-function deleteDocumentUsage(rootAbs: string, relPath: string): void {
-  bumpVaultWriteGen(rootAbs, relPath)
+function deleteDocumentUsage(
+  rootAbs: string,
+  relPath: string,
+  prunedDirs: readonly string[] = []
+): void {
+  const topmostPruned =
+    prunedDirs.length > 0 ? prunedDirs[prunedDirs.length - 1] : undefined
+  bumpVaultWriteGen(rootAbs, topmostPruned ?? relPath)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
   const prev = usage.documents.get(relPath)
   if (prev !== undefined) {
     usage.documents.delete(relPath)
     usage.totalBytes = Math.max(0, usage.totalBytes - prev)
+  }
+  for (const dir of prunedDirs) {
+    usage.directories.delete(dir)
   }
 }
 
@@ -455,6 +522,9 @@ function recordAssetUsage(
   bumpVaultWriteGen(rootAbs, relPath)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
+  for (const dir of ancestorDirRelPaths(relPath)) {
+    usage.directories.add(dir)
+  }
   const prev = usage.assets.get(relPath) ?? 0
   usage.assets.set(relPath, nextBytes)
   usage.totalBytes = Math.max(0, usage.totalBytes - prev + nextBytes)
@@ -523,6 +593,10 @@ export function normalizeRelPath(inputPath: string): string {
     normalized.split("/").includes("..")
   ) {
     throw invalidPath("escapes vault root")
+  }
+  const segmentCount = normalized.split("/").filter(Boolean).length
+  if (segmentCount > MAX_VAULT_PATH_DEPTH) {
+    throw invalidPath(`exceeds maximum path depth (${MAX_VAULT_PATH_DEPTH})`)
   }
   return normalized
 }
@@ -938,11 +1012,111 @@ function createConcurrencyLimiter(limit: number) {
   }
 }
 
+function isOrphanUploadTempName(name: string): boolean {
+  return name.startsWith(UPLOAD_TEMP_PREFIX) && name.endsWith(UPLOAD_TEMP_SUFFIX)
+}
+
+function cleanupOrphanAssetTempsSync(assetsDir: string): void {
+  const rootCheck = lstatSafe(assetsDir)
+  if (
+    rootCheck.missing ||
+    rootCheck.inaccessible ||
+    !rootCheck.stat ||
+    rootCheck.stat.isSymbolicLink() ||
+    !rootCheck.stat.isDirectory()
+  ) {
+    return
+  }
+  const stack = [assetsDir]
+  while (stack.length > 0) {
+    const current = stack.pop()!
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(current, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name)
+      if (isSymlinkOrMissing(full, entry.isSymbolicLink())) continue
+      const st = lstatSafe(full).stat
+      if (!st) continue
+      if (st.isDirectory()) {
+        if (!entry.name.startsWith(".")) {
+          stack.push(full)
+        }
+        continue
+      }
+      if (
+        st.isFile() &&
+        isOrphanUploadTempName(entry.name) &&
+        !activeAssetUploadTempPaths.has(full)
+      ) {
+        try {
+          rmSync(full, { force: true })
+        } catch {
+          // Ignore races with concurrent cleanup or missing files.
+        }
+      }
+    }
+  }
+}
+
+async function cleanupOrphanAssetTempsAsync(assetsDir: string): Promise<void> {
+  const rootCheck = await lstatSafeAsync(assetsDir)
+  if (
+    rootCheck.missing ||
+    rootCheck.inaccessible ||
+    !rootCheck.stat ||
+    rootCheck.stat.isSymbolicLink() ||
+    !rootCheck.stat.isDirectory()
+  ) {
+    return
+  }
+  const runLimited = createConcurrencyLimiter(DEFAULT_FS_CONCURRENCY)
+  const walk = async (absDir: string): Promise<void> => {
+    let entries: Dirent[]
+    try {
+      entries = await runLimited(() => readdir(absDir, { withFileTypes: true }))
+    } catch {
+      return
+    }
+    const subdirs: string[] = []
+    const temps: string[] = []
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const full = path.join(absDir, entry.name)
+      const kind = await classifyDirentAsync(entry, full)
+      if (kind === "dir") {
+        if (!entry.name.startsWith(".")) {
+          subdirs.push(full)
+        }
+      } else if (
+        kind === "file" &&
+        isOrphanUploadTempName(entry.name) &&
+        !activeAssetUploadTempPaths.has(full)
+      ) {
+        temps.push(full)
+      }
+    }
+    if (temps.length > 0) {
+      await runWithConcurrency(temps, DEFAULT_FS_CONCURRENCY, async (tmp) => {
+        await unlink(tmp).catch(() => undefined)
+      })
+    }
+    if (subdirs.length > 0) {
+      await Promise.all(subdirs.map((sub) => walk(sub)))
+    }
+  }
+  await walk(assetsDir)
+}
+
 export function ensureVaultDir(vaultDir: string): void {
   mkdirSync(vaultDir, { recursive: true })
   mkdirSync(path.join(vaultDir, "chapters"), { recursive: true })
   mkdirSync(path.join(vaultDir, "notes"), { recursive: true })
   mkdirSync(path.join(vaultDir, "assets"), { recursive: true })
+  cleanupOrphanAssetTempsSync(path.join(canonicalVaultRoot(vaultDir), "assets"))
 }
 
 export async function ensureVaultDirAsync(vaultDir: string): Promise<void> {
@@ -952,6 +1126,8 @@ export async function ensureVaultDirAsync(vaultDir: string): Promise<void> {
     mkdir(path.join(vaultDir, "notes"), { recursive: true }),
     mkdir(path.join(vaultDir, "assets"), { recursive: true }),
   ])
+  const rootAbs = await canonicalVaultRootAsync(vaultDir)
+  await cleanupOrphanAssetTempsAsync(path.join(rootAbs, "assets"))
 }
 
 function detectDocMeta(content: string, relPath: string): {
@@ -1240,6 +1416,72 @@ export async function writeVaultDocumentAsync(
   }
 }
 
+function pruneEmptyAncestorDirsSync(
+  rootAbs: string,
+  fileAbsPath: string,
+  fileRelPath: string
+): string[] {
+  const pruned: string[] = []
+  const ledger = vaultQuotaLedgerByRoot.get(rootAbs)
+  let currentAbs = path.dirname(fileAbsPath)
+  let currentRel = parentDirRelPath(fileRelPath)
+
+  while (currentRel !== "") {
+    if (DEFAULT_VAULT_DIRS.has(currentRel)) break
+    if (ledger?.reservedDirectories.has(currentRel)) break
+    if (
+      currentAbs === rootAbs ||
+      !isPathInside(rootAbs, currentAbs) ||
+      hasDotSegmentRelativeTo(rootAbs, currentAbs)
+    ) {
+      break
+    }
+    try {
+      rmdirSync(currentAbs)
+      pruned.push(currentRel)
+    } catch {
+      break
+    }
+    currentAbs = path.dirname(currentAbs)
+    currentRel = parentDirRelPath(currentRel)
+  }
+
+  return pruned
+}
+
+async function pruneEmptyAncestorDirsAsync(
+  rootAbs: string,
+  fileAbsPath: string,
+  fileRelPath: string
+): Promise<string[]> {
+  const pruned: string[] = []
+  const ledger = vaultQuotaLedgerByRoot.get(rootAbs)
+  let currentAbs = path.dirname(fileAbsPath)
+  let currentRel = parentDirRelPath(fileRelPath)
+
+  while (currentRel !== "") {
+    if (DEFAULT_VAULT_DIRS.has(currentRel)) break
+    if (ledger?.reservedDirectories.has(currentRel)) break
+    if (
+      currentAbs === rootAbs ||
+      !isPathInside(rootAbs, currentAbs) ||
+      hasDotSegmentRelativeTo(rootAbs, currentAbs)
+    ) {
+      break
+    }
+    try {
+      await rmdir(currentAbs)
+      pruned.push(currentRel)
+    } catch {
+      break
+    }
+    currentAbs = path.dirname(currentAbs)
+    currentRel = parentDirRelPath(currentRel)
+  }
+
+  return pruned
+}
+
 export function deleteVaultDocument(
   vaultDir: string,
   db: HavocDatabase,
@@ -1254,6 +1496,8 @@ export function deleteVaultDocument(
       "Vault path is not accessible"
     )
   }
+  const rootAbs = canonicalVaultRoot(vaultDir)
+  let prunedDirs: string[] = []
   if (!missing) {
     if (stat!.isSymbolicLink()) {
       throw new VaultError(
@@ -1266,9 +1510,14 @@ export function deleteVaultDocument(
       throw new VaultError(400, "NOT_A_FILE", "Not a file")
     }
     rmSync(resolved.absPath)
+    prunedDirs = pruneEmptyAncestorDirsSync(
+      rootAbs,
+      resolved.absPath,
+      resolved.relPath
+    )
   }
   db.deleteDocument(resolved.relPath)
-  deleteDocumentUsage(canonicalVaultRoot(vaultDir), resolved.relPath)
+  deleteDocumentUsage(rootAbs, resolved.relPath, prunedDirs)
 }
 
 export async function deleteVaultDocumentAsync(
@@ -1298,13 +1547,26 @@ export async function deleteVaultDocumentAsync(
     }
   }
   const rootAbs = await canonicalVaultRootAsync(vaultDir)
-  if (!missing) await rm(resolved.absPath)
-  deleteDocumentUsage(rootAbs, resolved.relPath)
+  let prunedDirs: string[] = []
+  if (!missing) {
+    await rm(resolved.absPath)
+    prunedDirs = await pruneEmptyAncestorDirsAsync(
+      rootAbs,
+      resolved.absPath,
+      resolved.relPath
+    )
+  }
+  deleteDocumentUsage(rootAbs, resolved.relPath, prunedDirs)
   db.deleteDocument(resolved.relPath)
 }
 
 function emptyVaultUsage(): VaultUsageSnapshot {
-  return { documents: new Map(), assets: new Map(), totalBytes: 0 }
+  return {
+    documents: new Map(),
+    assets: new Map(),
+    directories: new Set(),
+    totalBytes: 0,
+  }
 }
 
 function accumulateVaultUsage(
@@ -1339,6 +1601,7 @@ async function scanVaultUsageAsync(
       const abs = path.join(absDir, entry.name)
       const kind = await classifyDirentAsync(entry, abs)
       if (kind === "dir") {
+        usage.directories.add(rel)
         subdirs.push({ abs, rel })
       } else if (kind === "file") {
         regularFiles.push({ abs, rel, name: entry.name })
@@ -1386,6 +1649,61 @@ async function getOrScanVaultUsageAsync(
     }
     await scan
     // A concurrent mutation may have made the scan stale; retry if uncached.
+  }
+}
+
+function checkNewDirectoryQuota(
+  usage: VaultUsageSnapshot,
+  ledger: VaultQuotaLedger | undefined,
+  cleanRel: string,
+  limits: VaultQuotaLimits
+): string[] {
+  const maxDirs = effectiveMaxVaultDirectories(limits)
+  const missingDirs = ancestorDirRelPaths(cleanRel).filter(
+    (dir) => !usage.directories.has(dir)
+  )
+  const newlyCountedDirs = ledger
+    ? missingDirs.filter((dir) => !ledger.reservedDirectories.has(dir))
+    : missingDirs
+  if (newlyCountedDirs.length > 0) {
+    const unrecordedReserved = countUnrecordedReservedDirectories(usage, ledger)
+    if (
+      usage.directories.size + unrecordedReserved + newlyCountedDirs.length >
+      maxDirs
+    ) {
+      throw new VaultError(
+        507,
+        "VAULT_QUOTA_EXCEEDED",
+        "Vault directory limit exceeded"
+      )
+    }
+  }
+  return missingDirs
+}
+
+function acquireReservedDirectories(
+  ledger: VaultQuotaLedger,
+  dirs: readonly string[]
+): void {
+  for (const dir of dirs) {
+    ledger.reservedDirectories.set(
+      dir,
+      (ledger.reservedDirectories.get(dir) ?? 0) + 1
+    )
+  }
+}
+
+function releaseReservedDirectories(
+  ledger: VaultQuotaLedger,
+  dirs: readonly string[]
+): void {
+  for (const dir of dirs) {
+    const next = (ledger.reservedDirectories.get(dir) ?? 1) - 1
+    if (next <= 0) {
+      ledger.reservedDirectories.delete(dir)
+    } else {
+      ledger.reservedDirectories.set(dir, next)
+    }
   }
 }
 
@@ -1438,6 +1756,7 @@ export async function assertVaultDocumentQuotaAsync(
       "Vault document limit exceeded"
     )
   }
+  checkNewDirectoryQuota(usage, ledger, resolved.relPath, limits)
   const prevBytes = existsOnDisk
     ? (usage.documents.get(resolved.relPath) ?? existingBytes)
     : 0
@@ -1470,7 +1789,6 @@ export async function assertVaultAssetQuotaAsync(
     )
   }
   let existsOnDisk = false
-  let existingBytes = 0
   if (!existing.missing) {
     if (existing.stat!.isSymbolicLink()) {
       throw new VaultError(
@@ -1483,7 +1801,6 @@ export async function assertVaultAssetQuotaAsync(
       throw new VaultError(400, "NOT_A_FILE", "Not a file")
     }
     existsOnDisk = true
-    existingBytes = existing.stat!.size
   }
 
   const rootAbs = await canonicalVaultRootAsync(vaultDir)
@@ -1502,13 +1819,12 @@ export async function assertVaultAssetQuotaAsync(
       "Vault asset limit exceeded"
     )
   }
-  const prevBytes = existsOnDisk
-    ? (usage.assets.get(resolved.relPath) ?? existingBytes)
-    : 0
-  const byteDelta = nextBytes - prevBytes
+  checkNewDirectoryQuota(usage, ledger, resolved.relPath, limits)
+  // Asset writes stage the full payload in a temp file before atomic rename,
+  // so peak disk usage requires room for `nextBytes` alongside any existing target.
   if (
-    byteDelta > 0 &&
-    usage.totalBytes + reservedBytes + byteDelta > limits.maxVaultTotalBytes
+    nextBytes > 0 &&
+    usage.totalBytes + reservedBytes + nextBytes > limits.maxVaultTotalBytes
   ) {
     throw new VaultError(
       507,
@@ -1559,6 +1875,13 @@ export async function writeVaultDocumentWithQuotaAsync(
         "Vault document limit exceeded"
       )
     }
+    let missingDirs: string[]
+    try {
+      missingDirs = checkNewDirectoryQuota(usage, ledger, cleanRel, limits)
+    } catch (err) {
+      maybeCleanupQuotaLedger(rootAbs, ledger)
+      throw err
+    }
     const prevBytes = existsOnDisk
       ? (usage.documents.get(cleanRel) ?? existingBytes)
       : 0
@@ -1578,6 +1901,7 @@ export async function writeVaultDocumentWithQuotaAsync(
 
     ledger.reservedDocs += docDelta
     ledger.reservedBytes += byteDelta
+    acquireReservedDirectories(ledger, missingDirs)
     ledger.activeWrites++
     let reservationReleased = false
     const releaseReservation = () => {
@@ -1585,12 +1909,14 @@ export async function writeVaultDocumentWithQuotaAsync(
       reservationReleased = true
       ledger.reservedDocs = Math.max(0, ledger.reservedDocs - docDelta)
       ledger.reservedBytes = Math.max(0, ledger.reservedBytes - byteDelta)
+      releaseReservedDirectories(ledger, missingDirs)
       ledger.activeWrites = Math.max(0, ledger.activeWrites - 1)
       maybeCleanupQuotaLedger(rootAbs, ledger)
     }
 
     try {
       await mkdir(path.dirname(absPath), { recursive: true })
+      recordDirectoriesUsage(rootAbs, missingDirs)
       await writeFile(absPath, normalized, "utf8")
       recordDocumentUsage(rootAbs, cleanRel, nextBytes)
       releaseReservation()
@@ -1663,8 +1989,7 @@ export async function writeVaultAssetWithQuotaAsync(
   }
 
   return withVaultPathLock(rootAbs, cleanRel, async () => {
-    const { existsOnDisk, existingBytes } =
-      await inspectExistingTargetAsync(absPath)
+    const { existsOnDisk } = await inspectExistingTargetAsync(absPath)
     const usage = await getOrScanVaultUsageAsync(rootAbs)
     const nextBytes = bytes.byteLength
 
@@ -1688,13 +2013,20 @@ export async function writeVaultAssetWithQuotaAsync(
         "Vault asset limit exceeded"
       )
     }
-    const prevBytes = existsOnDisk
-      ? (usage.assets.get(cleanRel) ?? existingBytes)
-      : 0
-    const byteDelta = Math.max(0, nextBytes - prevBytes)
+    let missingDirs: string[]
+    try {
+      missingDirs = checkNewDirectoryQuota(usage, ledger, cleanRel, limits)
+    } catch (err) {
+      maybeCleanupQuotaLedger(rootAbs, ledger)
+      throw err
+    }
+    // Reserve the full staged payload size (`nextBytes`) because temp-file
+    // staging holds both any existing target and `.havoc-upload-*.tmp` on disk
+    // simultaneously until `rename` completes.
+    const stagedBytes = nextBytes
     if (
-      byteDelta > 0 &&
-      usage.totalBytes + ledger.reservedBytes + byteDelta >
+      stagedBytes > 0 &&
+      usage.totalBytes + ledger.reservedBytes + stagedBytes >
         limits.maxVaultTotalBytes
     ) {
       maybeCleanupQuotaLedger(rootAbs, ledger)
@@ -1706,25 +2038,29 @@ export async function writeVaultAssetWithQuotaAsync(
     }
 
     ledger.reservedAssets += assetDelta
-    ledger.reservedBytes += byteDelta
+    ledger.reservedBytes += stagedBytes
+    acquireReservedDirectories(ledger, missingDirs)
     ledger.activeWrites++
     let reservationReleased = false
     const releaseReservation = () => {
       if (reservationReleased) return
       reservationReleased = true
       ledger.reservedAssets = Math.max(0, ledger.reservedAssets - assetDelta)
-      ledger.reservedBytes = Math.max(0, ledger.reservedBytes - byteDelta)
+      ledger.reservedBytes = Math.max(0, ledger.reservedBytes - stagedBytes)
+      releaseReservedDirectories(ledger, missingDirs)
       ledger.activeWrites = Math.max(0, ledger.activeWrites - 1)
       maybeCleanupQuotaLedger(rootAbs, ledger)
     }
 
     const tempPath = path.join(
       parentDir,
-      `.havoc-upload-${process.pid}-${randomUUID()}.tmp`
+      `${UPLOAD_TEMP_PREFIX}${process.pid}-${randomUUID()}${UPLOAD_TEMP_SUFFIX}`
     )
     let renamed = false
+    activeAssetUploadTempPaths.add(tempPath)
     try {
       await mkdir(parentDir, { recursive: true })
+      recordDirectoriesUsage(rootAbs, missingDirs)
       await writeFile(tempPath, bytes)
       await rename(tempPath, absPath)
       renamed = true
@@ -1737,6 +2073,7 @@ export async function writeVaultAssetWithQuotaAsync(
       if (!renamed) {
         await unlink(tempPath).catch(() => undefined)
       }
+      activeAssetUploadTempPaths.delete(tempPath)
     }
   })
 }
@@ -2216,6 +2553,9 @@ async function refreshVaultTreeCacheAsync(
   const usage = emptyVaultUsage()
   const seenMdPaths = new Set<string>()
   for (const dirEntry of cache.dirs.values()) {
+    if (dirEntry.relPath !== "") {
+      usage.directories.add(dirEntry.relPath)
+    }
     for (const [docRel, bytes] of dirEntry.docFiles) {
       seenMdPaths.add(docRel)
       usage.documents.set(docRel, bytes)

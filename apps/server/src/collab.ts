@@ -40,6 +40,7 @@ const DEFAULT_MAX_AWARENESS_STATE_BYTES = 4096
 const DEFAULT_MAX_ROOM_AWARENESS_BYTES = 65536
 const DEFAULT_MAX_VAULT_DOCUMENTS = 500
 const DEFAULT_MAX_VAULT_ASSETS = 500
+const DEFAULT_MAX_VAULT_DIRECTORIES = 500
 const DEFAULT_MAX_VAULT_TOTAL_BYTES = 256 * 1024 * 1024
 const YJS_CAP_PROBE_MARGIN_BYTES = 256
 const YJS_NEAR_CAP_RATIO = 0.9
@@ -73,6 +74,7 @@ export interface CollabHubOptions {
   maxRoomAwarenessBytes?: number
   maxVaultDocuments?: number
   maxVaultAssets?: number
+  maxVaultDirectories?: number
   maxVaultTotalBytes?: number
   allowedOrigins?: readonly string[]
 }
@@ -329,6 +331,11 @@ export class CollabHub {
         options.maxVaultAssets !== undefined && options.maxVaultAssets > 0
           ? options.maxVaultAssets
           : DEFAULT_MAX_VAULT_ASSETS,
+      maxVaultDirectories:
+        options.maxVaultDirectories !== undefined &&
+        options.maxVaultDirectories > 0
+          ? options.maxVaultDirectories
+          : DEFAULT_MAX_VAULT_DIRECTORIES,
       maxVaultTotalBytes:
         options.maxVaultTotalBytes !== undefined &&
         options.maxVaultTotalBytes > 0
@@ -810,6 +817,7 @@ export class CollabHub {
     const openPromise = this.loadRoomAsync(docPath).finally(() => {
       if (this.openingRooms.get(docPath) === openPromise) {
         this.openingRooms.delete(docPath)
+        this.roomGenerations.delete(docPath)
       }
     })
     this.openingRooms.set(docPath, openPromise)
@@ -1544,10 +1552,12 @@ export class CollabHub {
     options?: { discard?: boolean }
   ): Promise<void> {
     const discard = options?.discard ?? false
-    this.roomGenerations.set(
-      docPath,
-      (this.roomGenerations.get(docPath) ?? 0) + 1
-    )
+    if (this.openingRooms.has(docPath)) {
+      this.roomGenerations.set(
+        docPath,
+        (this.roomGenerations.get(docPath) ?? 0) + 1
+      )
+    }
     if (discard) {
       this.acquireDiscardGuard(docPath)
     }
@@ -1612,6 +1622,10 @@ export class CollabHub {
 
       const opening = this.openingRooms.get(docPath)
       if (opening) {
+        this.roomGenerations.set(
+          docPath,
+          (this.roomGenerations.get(docPath) ?? 0) + 1
+        )
         const openedRoom = await opening.catch(() => null)
         if (openedRoom && !openedRoom.destroyed) {
           await teardownRoom(openedRoom)
@@ -1628,6 +1642,9 @@ export class CollabHub {
         await teardownRoom(leftover)
       }
     } finally {
+      if (!this.openingRooms.has(docPath)) {
+        this.roomGenerations.delete(docPath)
+      }
       if (discard) {
         this.releaseDiscardGuard(docPath)
       }
@@ -1906,6 +1923,7 @@ export class CollabHub {
     })
     await Promise.allSettled(flushPromises)
     this.openingRooms.clear()
+    this.roomGenerations.clear()
     this.closingPersists.clear()
     this.pendingUpgrades.clear()
     this.roomConnections.clear()

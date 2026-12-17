@@ -152,10 +152,14 @@ export interface ServerConfig {
   maxVaultDocuments: number
   /** Maximum number of asset files allowed in the vault. */
   maxVaultAssets: number
+  /** Maximum number of directories allowed in the vault. */
+  maxVaultDirectories: number
   /** Maximum aggregate byte size of regular files in the vault. */
   maxVaultTotalBytes: number
   /** Maximum concurrent in-flight `/api/vault/search` requests. */
   maxConcurrentSearches: number
+  /** Maximum concurrent in-flight `POST /api/assets` upload requests. */
+  maxConcurrentAssetUploads: number
 }
 
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -242,9 +246,11 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxJsonBodyBytes:
       overrides.maxJsonBodyBytes ??
       envPositiveInt("HAVOC_MAX_JSON_BODY_BYTES", 5 * MIB),
-    maxAssetUploadBytes:
+    maxAssetUploadBytes: Math.min(
       overrides.maxAssetUploadBytes ??
-      envPositiveInt("HAVOC_MAX_ASSET_UPLOAD_BYTES", 15 * MIB),
+        envPositiveInt("HAVOC_MAX_ASSET_UPLOAD_BYTES", 15 * MIB),
+      maxVaultTotalBytes
+    ),
     allowedPluginIds: overrides.allowedPluginIds
       ? Array.from(
           new Set(
@@ -283,9 +289,17 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxVaultAssets:
       overrides.maxVaultAssets ??
       envPositiveInt("HAVOC_MAX_VAULT_ASSETS", 500),
+    maxVaultDirectories:
+      overrides.maxVaultDirectories ??
+      envPositiveInt("HAVOC_MAX_VAULT_DIRECTORIES", 500),
     maxVaultTotalBytes,
     maxConcurrentSearches:
       overrides.maxConcurrentSearches ??
       envPositiveInt("HAVOC_MAX_CONCURRENT_SEARCHES", 4),
+    maxConcurrentAssetUploads: Math.max(
+      1,
+      overrides.maxConcurrentAssetUploads ??
+        envPositiveInt("HAVOC_MAX_CONCURRENT_ASSET_UPLOADS", 4)
+    ),
   }
 }

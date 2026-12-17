@@ -8,7 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { readdir, writeFile } from "node:fs/promises"
+import { readdir, readFile, writeFile } from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
 import { request as httpRequest } from "node:http"
 import { connect } from "node:net"
@@ -46,12 +46,17 @@ import {
   assertVaultDocumentQuotaAsync,
   buildVaultTreeAsync,
   buildVaultTreeWithMetaAsync,
+  deleteVaultDocument,
   deleteVaultDocumentLockedAsync,
+  ensureVaultDir,
+  ensureVaultDirAsync,
   findAssetPathAsync,
   getAssetIndexStats,
   getSearchSyncStats,
   getVaultQuotaReservationStats,
+  MAX_VAULT_PATH_DEPTH,
   searchVaultDocumentsAsync,
+  writeVaultAssetWithQuotaAsync,
   writeVaultDocumentAsync,
   writeVaultDocumentWithQuotaAsync,
 } from "../vault.js"
@@ -61,6 +66,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return {
     ...actual,
     readdir: vi.fn(actual.readdir),
+    readFile: vi.fn(actual.readFile),
     writeFile: vi.fn(actual.writeFile),
   }
 })
@@ -3590,10 +3596,11 @@ describe("havoc server hardening", () => {
       statSync(path.join(tmpVault, "notes", "welcome.md")).size
     expect(seededBytes).toBeLessThan(maxVaultTotalBytes - 1500)
 
-    // Oversized asset upload is rejected with 507 and leaves zero .havoc-upload-*.tmp files.
+    // Asset upload within clamped maxAssetUploadBytes (<= maxVaultTotalBytes) but
+    // exceeding remaining vault quota is rejected with 507 and leaves zero temp files.
     const oversizedPng = Buffer.concat([
       Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-      Buffer.alloc(maxVaultTotalBytes, 0x41),
+      Buffer.alloc(maxVaultTotalBytes - 24, 0x41),
     ])
     const oversizedForm = new FormData()
     oversizedForm.append(
@@ -4942,6 +4949,509 @@ describe("havoc server hardening", () => {
     db.deleteSearchContent("chapters/huge.md")
     expect(db.countFtsChunks("chapters/huge.md")).toBe(0)
     expect(db.querySearchIndex("ShortenedDocTokenOnlyOneChunk")).toEqual([])
+  })
+
+  test("enforces vault path depth cap, maxVaultDirectories quota (including concurrent bursts), and prunes empty ancestor dirs on delete", async () => {
+    expect(MAX_VAULT_PATH_DEPTH).toBe(12)
+
+    // 1. Path depth > 12 segments returns 400 INVALID_PATH; 12 segments succeeds.
+    const deepServer = await boot({
+      maxVaultDirectories: 50,
+      specDemoDir: path.join(os.tmpdir(), "havoc-nonexistent-spec-dir-depth"),
+    })
+    const tooDeepPath = `${Array.from({ length: 12 }, (_, i) => `d${i + 1}`).join("/")}/leaf.md` // 13 segments
+    const tooDeepRes = await fetch(`${deepServer.baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: tooDeepPath, content: "nope" }),
+    })
+    expect(tooDeepRes.status).toBe(400)
+    expect(await tooDeepRes.json()).toMatchObject({ code: "INVALID_PATH" })
+    expect(existsSync(path.join(deepServer.tmpVault, "d1"))).toBe(false)
+
+    const exactDepthPath = `${Array.from({ length: 11 }, (_, i) => `a${i + 1}`).join("/")}/ok.md` // 12 segments
+    const exactDepthRes = await fetch(`${deepServer.baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: exactDepthPath, content: "ok" }),
+    })
+    expect(exactDepthRes.status).toBe(201)
+
+    // 2. Directory quota (3 default dirs: chapters, notes, assets -> maxVaultDirectories = 5 allows 2 new dirs).
+    const { baseUrl, tmpVault, instance } = await boot({
+      maxVaultDirectories: 5,
+      maxVaultDocuments: 50,
+      maxVaultAssets: 50,
+      specDemoDir: path.join(os.tmpdir(), "havoc-nonexistent-spec-dir-dirs"),
+    })
+
+    // Creating chapters/arc1/vol1/ch1.md creates 2 new directories (5/5 total).
+    const okNested = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "chapters/arc1/vol1/ch1.md",
+        content: "# Ch 1\n",
+      }),
+    })
+    expect(okNested.status).toBe(201)
+    expect(directoryExists(path.join(tmpVault, "chapters/arc1/vol1"))).toBe(true)
+
+    // Another doc in the same existing directory creates 0 new directories -> succeeds.
+    const okSibling = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "chapters/arc1/vol1/ch2.md",
+        content: "# Ch 2\n",
+      }),
+    })
+    expect(okSibling.status).toBe(201)
+
+    // New directory beyond quota returns 507 VAULT_QUOTA_EXCEEDED without creating dir on disk.
+    const overDirDoc = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "chapters/arc2/ch3.md",
+        content: "# Ch 3\n",
+      }),
+    })
+    expect(overDirDoc.status).toBe(507)
+    expect(await overDirDoc.json()).toMatchObject({
+      code: "VAULT_QUOTA_EXCEEDED",
+    })
+    expect(existsSync(path.join(tmpVault, "chapters/arc2"))).toBe(false)
+
+    // Asset write into a new directory beyond quota also rejects 507 without creating dir on disk.
+    const tinyPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    await expect(
+      writeVaultAssetWithQuotaAsync(tmpVault, "assets/extra/p.png", tinyPng, {
+        maxVaultDocuments: 50,
+        maxVaultAssets: 50,
+        maxVaultDirectories: 5,
+        maxVaultTotalBytes: 1024 * 1024,
+      })
+    ).rejects.toMatchObject({ status: 507, code: "VAULT_QUOTA_EXCEEDED" })
+    expect(existsSync(path.join(tmpVault, "assets/extra"))).toBe(false)
+
+    // 3. Delete prunes empty non-default ancestors from disk & /api/vault/tree, preserving defaults & non-empty dirs.
+    const warmTreeRes = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(warmTreeRes.status).toBe(200)
+    const warmTreeJson = (await warmTreeRes.json()) as {
+      tree: Array<{ path: string; children?: Array<{ path: string }> }>
+    }
+    const chaptersNodeBefore = warmTreeJson.tree.find(
+      (n) => n.path === "chapters"
+    )
+    expect(
+      chaptersNodeBefore?.children?.some((c) => c.path === "chapters/arc1")
+    ).toBe(true)
+
+    // Deleting ch1 leaves ch2 -> chapters/arc1/vol1 stays intact.
+    const delFirst = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("chapters/arc1/vol1/ch1.md")}`,
+      { method: "DELETE" }
+    )
+    expect(delFirst.status).toBe(200)
+    expect(directoryExists(path.join(tmpVault, "chapters/arc1/vol1"))).toBe(true)
+
+    // Deleting ch2 empties vol1 and arc1 -> both are pruned, while default `chapters` survives.
+    const delSecond = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("chapters/arc1/vol1/ch2.md")}`,
+      { method: "DELETE" }
+    )
+    expect(delSecond.status).toBe(200)
+    expect(existsSync(path.join(tmpVault, "chapters/arc1/vol1"))).toBe(false)
+    expect(existsSync(path.join(tmpVault, "chapters/arc1"))).toBe(false)
+    expect(directoryExists(path.join(tmpVault, "chapters"))).toBe(true)
+    expect(directoryExists(path.join(tmpVault, "notes"))).toBe(true)
+    expect(directoryExists(path.join(tmpVault, "assets"))).toBe(true)
+
+    const treeAfterPruneRes = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(treeAfterPruneRes.status).toBe(200)
+    const treeAfterPrune = (await treeAfterPruneRes.json()) as {
+      tree: Array<{ path: string; children?: Array<{ path: string }> }>
+    }
+    const chaptersNodeAfter = treeAfterPrune.tree.find(
+      (n) => n.path === "chapters"
+    )
+    expect(
+      chaptersNodeAfter?.children?.some((c) => c.path === "chapters/arc1")
+    ).toBe(false)
+
+    // Freed directory quota is reusable immediately; non-default top-level folders also prune cleanly.
+    const customCreate = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "custom/nested/leaf.md",
+        content: "# Custom\n",
+      }),
+    })
+    expect(customCreate.status).toBe(201)
+    const customDel = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("custom/nested/leaf.md")}`,
+      { method: "DELETE" }
+    )
+    expect(customDel.status).toBe(200)
+    expect(existsSync(path.join(tmpVault, "custom/nested"))).toBe(false)
+    expect(existsSync(path.join(tmpVault, "custom"))).toBe(false)
+    expect(directoryExists(tmpVault)).toBe(true)
+
+    // Sync deleteVaultDocument also prunes empty non-default ancestors and preserves defaults.
+    const syncNestedRel = "notes/sync-outer/sync-inner/doc.md"
+    const syncCreate = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: syncNestedRel, content: "# Sync\n" }),
+    })
+    expect(syncCreate.status).toBe(201)
+    deleteVaultDocument(tmpVault, instance.db, syncNestedRel)
+    expect(existsSync(path.join(tmpVault, "notes/sync-outer/sync-inner"))).toBe(
+      false
+    )
+    expect(existsSync(path.join(tmpVault, "notes/sync-outer"))).toBe(false)
+    expect(directoryExists(path.join(tmpVault, "notes"))).toBe(true)
+
+    // 4. Concurrent burst cannot race past maxVaultDirectories or create rejected directories on disk.
+    const burstServer = await boot({
+      maxVaultDirectories: 5, // 3 default dirs + 2 available slots
+      maxVaultDocuments: 50,
+      maxVaultAssets: 50,
+      specDemoDir: path.join(os.tmpdir(), "havoc-nonexistent-spec-dir-burst"),
+    })
+    const burstPaths = Array.from(
+      { length: 8 },
+      (_, idx) => `chapters/burst-${idx}/doc.md`
+    )
+    const burstResponses = await Promise.all(
+      burstPaths.map((docPath) =>
+        fetch(`${burstServer.baseUrl}/api/documents`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: docPath, content: "burst" }),
+        })
+      )
+    )
+    const okIndices: number[] = []
+    const rejectedIndices: number[] = []
+    for (let i = 0; i < burstResponses.length; i++) {
+      if (burstResponses[i]!.status === 201) {
+        okIndices.push(i)
+      } else {
+        expect(burstResponses[i]!.status).toBe(507)
+        rejectedIndices.push(i)
+      }
+    }
+    expect(okIndices.length).toBe(2)
+    expect(rejectedIndices.length).toBe(6)
+    for (const idx of okIndices) {
+      expect(
+        directoryExists(path.join(burstServer.tmpVault, `chapters/burst-${idx}`))
+      ).toBe(true)
+    }
+    for (const idx of rejectedIndices) {
+      expect(
+        existsSync(path.join(burstServer.tmpVault, `chapters/burst-${idx}`))
+      ).toBe(false)
+    }
+  })
+
+  test("bounds CollabHub roomGenerations to in-flight opens and preserves cancellation for closeRoom", async () => {
+    const { baseUrl, instance } = await boot()
+
+    // 1. 2,000 DELETE /api/documents requests for nonexistent paths leave roomGenerations empty.
+    const totalDeletes = 2000
+    const batchSize = 50
+    for (let offset = 0; offset < totalDeletes; offset += batchSize) {
+      const batch = Array.from({ length: batchSize }, (_, i) => {
+        const docPath = `notes/nonexistent-gen-${offset + i}.md`
+        return fetch(
+          `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+          { method: "DELETE" }
+        )
+      })
+      const responses = await Promise.all(batch)
+      for (const res of responses) {
+        expect(res.status).toBe(200)
+      }
+    }
+    expect(instance.collab["roomGenerations"].size).toBe(0)
+
+    // 2. Concurrent closeRoom (both discard: true and discard: false) while loadRoomAsync is
+    //    awaiting disk I/O cancels room registration and leaves roomGenerations empty after settling.
+    const actualFs = await vi.importActual<typeof import("node:fs/promises")>(
+      "node:fs/promises"
+    )
+    const readFileMock = vi.mocked(readFile)
+
+    const verifyMidLoadCancellation = async (
+      docPath: string,
+      discard: boolean
+    ): Promise<void> => {
+      const createRes = await fetch(`${baseUrl}/api/documents`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: docPath, content: `content for ${docPath}` }),
+      })
+      expect(createRes.status).toBe(201)
+
+      let enteredRead!: () => void
+      let releaseRead!: () => void
+      const enteredPromise = new Promise<void>((resolve) => {
+        enteredRead = resolve
+      })
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseRead = resolve
+      })
+      const targetBase = path.posix.basename(docPath)
+
+      readFileMock.mockImplementation(async (filePath, options) => {
+        if (String(filePath).endsWith(targetBase)) {
+          enteredRead()
+          await gatePromise
+        }
+        return await actualFs.readFile(filePath, options as never)
+      })
+
+      try {
+        const openPromise = instance.collab["getOrCreateRoomAsync"](docPath)
+        await withTimeout(enteredPromise, 2000)
+        expect(instance.collab["openingRooms"].has(docPath)).toBe(true)
+
+        const closePromise = instance.collab.closeRoom(docPath, { discard })
+        expect(instance.collab["roomGenerations"].has(docPath)).toBe(true)
+
+        releaseRead()
+        await expect(openPromise).rejects.toThrow("Room discarded")
+        await closePromise
+
+        expect(instance.collab["rooms"].has(docPath)).toBe(false)
+        expect(instance.collab["openingRooms"].has(docPath)).toBe(false)
+        expect(instance.collab["roomGenerations"].size).toBe(0)
+      } finally {
+        readFileMock.mockImplementation(actualFs.readFile)
+      }
+    }
+
+    await verifyMidLoadCancellation("notes/cancel-discard-true.md", true)
+    await verifyMidLoadCancellation("notes/cancel-discard-false.md", false)
+
+    // 3. CollabHub.close() clears roomGenerations unconditionally.
+    instance.collab["roomGenerations"].set("notes/manual-stale.md", 7)
+    expect(instance.collab["roomGenerations"].size).toBe(1)
+    await instance.collab.close()
+    expect(instance.collab["roomGenerations"].size).toBe(0)
+  })
+
+  test("clamps maxAssetUploadBytes, sweeps startup orphan upload temps, guards upload concurrency, and enforces peak staging quota", async () => {
+    // 1. Config clamping & upload concurrency bounds.
+    expect(
+      loadConfig({
+        maxVaultTotalBytes: 4096,
+        maxAssetUploadBytes: 1024 * 1024,
+      }).maxAssetUploadBytes
+    ).toBe(4096)
+    expect(
+      loadConfig({ maxVaultTotalBytes: 4096 }).maxAssetUploadBytes
+    ).toBe(4096)
+    expect(
+      loadConfig({ maxConcurrentAssetUploads: 0 }).maxConcurrentAssetUploads
+    ).toBe(1)
+    expect(
+      loadConfig({ maxConcurrentAssetUploads: 3 }).maxConcurrentAssetUploads
+    ).toBe(3)
+
+    // 2. Startup ensureVaultDir & ensureVaultDirAsync sweep orphan .havoc-upload-*.tmp files under assets/.
+    const syncVault = tempDir("havoc-orphan-sync-")
+    mkdirSync(path.join(syncVault, "assets/nested"), { recursive: true })
+    const syncOrphanTop = path.join(
+      syncVault,
+      "assets/.havoc-upload-99991-top.tmp"
+    )
+    const syncOrphanNested = path.join(
+      syncVault,
+      "assets/nested/.havoc-upload-99991-nested.tmp"
+    )
+    const syncKeep = path.join(syncVault, "assets/keep.png")
+    writeFileSync(syncOrphanTop, Buffer.alloc(64, 0xaa))
+    writeFileSync(syncOrphanNested, Buffer.alloc(64, 0xbb))
+    writeFileSync(syncKeep, Buffer.from([137, 80, 78, 71]))
+    ensureVaultDir(syncVault)
+    expect(existsSync(syncOrphanTop)).toBe(false)
+    expect(existsSync(syncOrphanNested)).toBe(false)
+    expect(existsSync(syncKeep)).toBe(true)
+
+    const asyncVault = tempDir("havoc-orphan-async-")
+    mkdirSync(path.join(asyncVault, "assets/nested"), { recursive: true })
+    const asyncOrphanTop = path.join(
+      asyncVault,
+      "assets/.havoc-upload-99992-top.tmp"
+    )
+    const asyncOrphanNested = path.join(
+      asyncVault,
+      "assets/nested/.havoc-upload-99992-nested.tmp"
+    )
+    const asyncKeep = path.join(asyncVault, "assets/keep.png")
+    writeFileSync(asyncOrphanTop, Buffer.alloc(64, 0xcc))
+    writeFileSync(asyncOrphanNested, Buffer.alloc(64, 0xdd))
+    writeFileSync(asyncKeep, Buffer.from([137, 80, 78, 71]))
+    await ensureVaultDirAsync(asyncVault)
+    expect(existsSync(asyncOrphanTop)).toBe(false)
+    expect(existsSync(asyncOrphanNested)).toBe(false)
+    expect(existsSync(asyncKeep)).toBe(true)
+
+    const makePngBytes = (
+      totalBytes: number,
+      fill = 0x42
+    ): Uint8Array<ArrayBuffer> => {
+      const header = [137, 80, 78, 71, 13, 10, 26, 10]
+      const out = new Uint8Array(Math.max(header.length, totalBytes))
+      out.set(header, 0)
+      out.fill(fill, header.length)
+      return out
+    }
+    const makeAssetForm = (
+      filename: string,
+      bytes: Uint8Array<ArrayBuffer>
+    ): FormData => {
+      const form = new FormData()
+      form.append("file", new File([bytes], filename, { type: "image/png" }))
+      return form
+    }
+
+    // 3. Concurrent POST /api/assets exceeding maxConcurrentAssetUploads returns 503 and recovers.
+    const actualFs = await vi.importActual<typeof import("node:fs/promises")>(
+      "node:fs/promises"
+    )
+    const writeFileMock = vi.mocked(writeFile)
+    const concServer = await boot({
+      maxConcurrentAssetUploads: 2,
+      specDemoDir: path.join(os.tmpdir(), "havoc-nonexistent-spec-dir-conc-up"),
+    })
+
+    let enteredCount = 0
+    let bothEntered!: () => void
+    let releaseUploads!: () => void
+    const bothEnteredPromise = new Promise<void>((resolve) => {
+      bothEntered = resolve
+    })
+    const uploadGate = new Promise<void>((resolve) => {
+      releaseUploads = resolve
+    })
+
+    writeFileMock.mockImplementation(async (filePath, data, options) => {
+      if (String(filePath).includes(".havoc-upload-")) {
+        enteredCount++
+        if (enteredCount === 2) bothEntered()
+        if (enteredCount <= 2) {
+          await uploadGate
+        }
+      }
+      return await actualFs.writeFile(filePath, data, options)
+    })
+
+    try {
+      const u1 = fetch(`${concServer.baseUrl}/api/assets`, {
+        method: "POST",
+        body: makeAssetForm("u1.png", makePngBytes(64)),
+      })
+      const u2 = fetch(`${concServer.baseUrl}/api/assets`, {
+        method: "POST",
+        body: makeAssetForm("u2.png", makePngBytes(64)),
+      })
+      await withTimeout(bothEnteredPromise, 2000)
+
+      // 3rd concurrent upload is rejected immediately with 503 UPLOAD_BUSY.
+      const u3 = await fetch(`${concServer.baseUrl}/api/assets`, {
+        method: "POST",
+        body: makeAssetForm("u3.png", makePngBytes(64)),
+      })
+      expect(u3.status).toBe(503)
+      expect(await u3.json()).toMatchObject({ code: "UPLOAD_BUSY" })
+      expect(existsSync(path.join(concServer.tmpVault, "assets/u3.png"))).toBe(
+        false
+      )
+
+      releaseUploads()
+      const [r1, r2] = await Promise.all([u1, u2])
+      expect(r1.status).toBe(201)
+      expect(r2.status).toBe(201)
+
+      // Recovers cleanly once in-flight uploads finish.
+      const u4 = await fetch(`${concServer.baseUrl}/api/assets`, {
+        method: "POST",
+        body: makeAssetForm("u4.png", makePngBytes(64)),
+      })
+      expect(u4.status).toBe(201)
+    } finally {
+      writeFileMock.mockImplementation(actualFs.writeFile)
+    }
+
+    // 4. Peak staging quota & concurrent uploads exceeding maxVaultTotalBytes return 507 with zero leftover temps.
+    const quotaServer = await boot({
+      maxVaultTotalBytes: 3000,
+      maxVaultDocuments: 20,
+      maxVaultAssets: 20,
+      maxConcurrentAssetUploads: 8,
+      specDemoDir: path.join(os.tmpdir(), "havoc-nonexistent-spec-dir-peak"),
+    })
+    const seededBytes =
+      statSync(path.join(quotaServer.tmpVault, "chapters/ch01.md")).size +
+      statSync(path.join(quotaServer.tmpVault, "notes/welcome.md")).size
+    const freeBytes = 3000 - seededBytes
+    expect(freeBytes).toBeGreaterThan(800)
+
+    // Upload an existing asset occupying >50% of free budget.
+    const halfPlus = Math.floor(freeBytes * 0.6)
+    const firstUpload = await fetch(`${quotaServer.baseUrl}/api/assets`, {
+      method: "POST",
+      body: makeAssetForm("peak.png", makePngBytes(halfPlus)),
+    })
+    expect(firstUpload.status).toBe(201)
+
+    // Overwriting peak.png with the same size would exceed maxVaultTotalBytes during staging -> 507.
+    const overStagingOverwrite = await fetch(
+      `${quotaServer.baseUrl}/api/assets`,
+      {
+        method: "POST",
+        body: makeAssetForm("peak.png", makePngBytes(halfPlus)),
+      }
+    )
+    expect(overStagingOverwrite.status).toBe(507)
+    expect(await overStagingOverwrite.json()).toMatchObject({
+      code: "VAULT_QUOTA_EXCEEDED",
+    })
+
+    // Upload larger than clamped maxAssetUploadBytes (3000) is rejected with 413.
+    const overUploadLimit = await fetch(`${quotaServer.baseUrl}/api/assets`, {
+      method: "POST",
+      body: makeAssetForm("too-large-single.png", makePngBytes(3064)),
+    })
+    expect(overUploadLimit.status).toBe(413)
+
+    // Concurrent burst of uploads exceeding remaining quota returns 507 for excess with zero temp files left.
+    const remainingAfterFirst = freeBytes - halfPlus
+    const chunkSize = Math.max(64, Math.floor(remainingAfterFirst / 2) - 8)
+    const concurrentUploads = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        fetch(`${quotaServer.baseUrl}/api/assets`, {
+          method: "POST",
+          body: makeAssetForm(`burst-asset-${idx}.png`, makePngBytes(chunkSize)),
+        })
+      )
+    )
+    const succeeded = concurrentUploads.filter((r) => r.status === 201)
+    const quotaRejected = concurrentUploads.filter((r) => r.status === 507)
+    expect(succeeded.length).toBeGreaterThanOrEqual(1)
+    expect(succeeded.length).toBeLessThanOrEqual(2)
+    expect(succeeded.length + quotaRejected.length).toBe(5)
+
+    const leftoverTemps = (
+      await readdir(path.join(quotaServer.tmpVault, "assets"))
+    ).filter((name) => name.startsWith(".havoc-upload-"))
+    expect(leftoverTemps).toEqual([])
   })
 })
 

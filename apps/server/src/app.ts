@@ -292,10 +292,16 @@ export function createApp(deps: {
   const vaultQuotas = {
     maxVaultDocuments: config.maxVaultDocuments,
     maxVaultAssets: config.maxVaultAssets,
+    maxVaultDirectories: config.maxVaultDirectories,
     maxVaultTotalBytes: config.maxVaultTotalBytes,
   }
   const maxConcurrentSearches = Math.max(1, config.maxConcurrentSearches)
   let inFlightSearches = 0
+  const maxConcurrentAssetUploads = Math.max(
+    1,
+    config.maxConcurrentAssetUploads
+  )
+  let inFlightAssetUploads = 0
   const app = new Hono()
 
   // `overwrite: false` keeps handler-authored headers such as the SVG
@@ -693,50 +699,68 @@ export function createApp(deps: {
     }
   })
 
-  app.post("/api/assets", assetBodyLimit, async (c) => {
-    const form = await c.req.formData().catch(() => null)
-    if (!form) return c.json({ error: "Invalid multipart body" }, 400)
-    const file = form.get("file")
-    if (!(file instanceof File)) {
-      return c.json({ error: "Missing multipart file field" }, 400)
-    }
-    const targetName = path.posix
-      .basename(file.name.replace(/\\/g, "/"))
-      .trim()
-    const ext = path.extname(targetName).toLowerCase()
-    if (
-      !targetName ||
-      targetName.startsWith(".") ||
-      !UPLOAD_EXTENSIONS.has(ext)
-    ) {
-      return c.json(
-        {
-          error:
-            "Unsupported asset type: only .png, .jpg, .jpeg, .webp and .gif uploads are allowed",
-        },
-        400
-      )
-    }
-    if (file.size > config.maxAssetUploadBytes) {
-      return c.json({ error: "Asset upload is too large" }, 413)
-    }
-    try {
-      const relPath = `assets/${targetName}`
-      const bytes = new Uint8Array(await file.arrayBuffer())
-      if (bytes.byteLength > config.maxAssetUploadBytes) {
+  app.post(
+    "/api/assets",
+    async (c, next) => {
+      if (inFlightAssetUploads >= maxConcurrentAssetUploads) {
+        return c.json(
+          { error: "Too many concurrent asset uploads", code: "UPLOAD_BUSY" },
+          503
+        )
+      }
+      inFlightAssetUploads++
+      try {
+        await next()
+      } finally {
+        inFlightAssetUploads--
+      }
+    },
+    assetBodyLimit,
+    async (c) => {
+      const form = await c.req.formData().catch(() => null)
+      if (!form) return c.json({ error: "Invalid multipart body" }, 400)
+      const file = form.get("file")
+      if (!(file instanceof File)) {
+        return c.json({ error: "Missing multipart file field" }, 400)
+      }
+      const targetName = path.posix
+        .basename(file.name.replace(/\\/g, "/"))
+        .trim()
+      const ext = path.extname(targetName).toLowerCase()
+      if (
+        !targetName ||
+        targetName.startsWith(".") ||
+        !UPLOAD_EXTENSIONS.has(ext)
+      ) {
+        return c.json(
+          {
+            error:
+              "Unsupported asset type: only .png, .jpg, .jpeg, .webp and .gif uploads are allowed",
+          },
+          400
+        )
+      }
+      if (file.size > config.maxAssetUploadBytes) {
         return c.json({ error: "Asset upload is too large" }, 413)
       }
-      const resolved = await writeVaultAssetWithQuotaAsync(
-        config.vaultDir,
-        relPath,
-        bytes,
-        vaultQuotas
-      )
-      return c.json({ path: resolved.relPath, name: targetName }, 201)
-    } catch (err) {
-      return respondWithSafeError(c, err)
+      try {
+        const relPath = `assets/${targetName}`
+        const bytes = new Uint8Array(await file.arrayBuffer())
+        if (bytes.byteLength > config.maxAssetUploadBytes) {
+          return c.json({ error: "Asset upload is too large" }, 413)
+        }
+        const resolved = await writeVaultAssetWithQuotaAsync(
+          config.vaultDir,
+          relPath,
+          bytes,
+          vaultQuotas
+        )
+        return c.json({ path: resolved.relPath, name: targetName }, 201)
+      } catch (err) {
+        return respondWithSafeError(c, err)
+      }
     }
-  })
+  )
 
   app.get("/api/typer/profiles", (c) => {
     const rows = db.listTyperProfileSummaries()

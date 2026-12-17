@@ -34,6 +34,7 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
     maxRoomAwarenessBytes: config.maxRoomAwarenessBytes,
     maxVaultDocuments: config.maxVaultDocuments,
     maxVaultAssets: config.maxVaultAssets,
+    maxVaultDirectories: config.maxVaultDirectories,
     maxVaultTotalBytes: config.maxVaultTotalBytes,
     allowedOrigins: config.allowedOrigins,
   })
