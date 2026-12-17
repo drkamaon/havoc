@@ -14,7 +14,11 @@ export type SerializedObsidianCommentNode = Spread<
   SerializedLexicalNode
 >
 
-function CommentBadge({ comment }: { comment: string }) {
+export const CommentBadge = React.memo(function CommentBadge({
+  comment,
+}: {
+  comment: string
+}) {
   return (
     <span
       className="mx-0.5 inline-flex items-center gap-1 rounded border border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-1.5 py-0.5 font-mono text-xs text-[var(--havoc-amber)]"
@@ -25,7 +29,7 @@ function CommentBadge({ comment }: { comment: string }) {
       <span aria-hidden="true">%%</span>
     </span>
   )
-}
+})
 
 export class ObsidianCommentNode extends DecoratorNode<React.ReactElement> {
   __comment: string

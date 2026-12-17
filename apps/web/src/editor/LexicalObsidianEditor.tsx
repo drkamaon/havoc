@@ -7,10 +7,6 @@ import {
   ListNode,
   REMOVE_LIST_COMMAND,
 } from "@lexical/list"
-import {
-  $convertFromMarkdownString,
-  $convertToMarkdownString,
-} from "@lexical/markdown"
 import { LexicalComposer } from "@lexical/react/LexicalComposer"
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext"
 import { ContentEditable } from "@lexical/react/LexicalContentEditable"
@@ -19,7 +15,6 @@ import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin"
 import { LinkPlugin } from "@lexical/react/LexicalLinkPlugin"
 import { ListPlugin } from "@lexical/react/LexicalListPlugin"
 import { MarkdownShortcutPlugin } from "@lexical/react/LexicalMarkdownShortcutPlugin"
-import { OnChangePlugin } from "@lexical/react/LexicalOnChangePlugin"
 import { RichTextPlugin } from "@lexical/react/LexicalRichTextPlugin"
 import {
   $createHeadingNode,
@@ -50,6 +45,7 @@ import {
   UNDO_COMMAND,
   type EditorState,
   type LexicalEditor,
+  type NodeKey,
   type RangeSelection,
 } from "lexical"
 import {
@@ -67,6 +63,13 @@ import type {
   MarkdownChangeMeta,
 } from "../components/types"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
+import {
+  findDirtyTopLevelKeys,
+  normalizeSyncBody,
+  reconcileExternalMarkdown,
+  serializeBlocksIncremental,
+  type CachedBlockEntry,
+} from "./lexicalBlockSync"
 import { ObsidianEditorProvider } from "./ObsidianContext"
 import {
   $createObsidianCommentNode,
@@ -363,30 +366,101 @@ function MarkdownSyncPlugin({
   bodyMarkdown,
   transformers,
   lastEmittedBodyRef,
+  blockCacheRef,
+  dirtyKeysRef,
+  hasPendingLocalEditsRef,
   onExternalSync,
 }: {
   bodyMarkdown: string
   transformers: ReturnType<typeof getObsidianTransformers>
   lastEmittedBodyRef: React.MutableRefObject<string>
+  blockCacheRef: React.MutableRefObject<Map<NodeKey, CachedBlockEntry>>
+  dirtyKeysRef: React.MutableRefObject<Set<NodeKey>>
+  hasPendingLocalEditsRef: React.MutableRefObject<boolean>
   onExternalSync: () => void
 }) {
   const [editor] = useLexicalComposerContext()
   const initializedRef = React.useRef(false)
+  const prevTransformersRef = React.useRef(transformers)
 
   React.useEffect(() => {
-    if (initializedRef.current && bodyMarkdown === lastEmittedBodyRef.current) {
+    const normalizedIncoming = normalizeSyncBody(bodyMarkdown)
+    const transformersChanged = prevTransformersRef.current !== transformers
+    prevTransformersRef.current = transformers
+    if (
+      initializedRef.current &&
+      !transformersChanged &&
+      normalizedIncoming === lastEmittedBodyRef.current
+    ) {
       return
     }
+    const prevBody = lastEmittedBodyRef.current
+    const forceFull =
+      !initializedRef.current ||
+      transformersChanged ||
+      hasPendingLocalEditsRef.current
     initializedRef.current = true
     onExternalSync()
-    lastEmittedBodyRef.current = bodyMarkdown
+    dirtyKeysRef.current.clear()
+    lastEmittedBodyRef.current = normalizedIncoming
     editor.update(
       () => {
-        $convertFromMarkdownString(bodyMarkdown, transformers)
+        reconcileExternalMarkdown(
+          prevBody,
+          bodyMarkdown,
+          transformers,
+          blockCacheRef.current,
+          { forceFull }
+        )
       },
       { tag: "external-markdown-sync" }
     )
-  }, [bodyMarkdown, transformers, editor, lastEmittedBodyRef, onExternalSync])
+  }, [
+    bodyMarkdown,
+    transformers,
+    editor,
+    lastEmittedBodyRef,
+    blockCacheRef,
+    dirtyKeysRef,
+    hasPendingLocalEditsRef,
+    onExternalSync,
+  ])
+
+  return null
+}
+
+function IncrementalChangePlugin({
+  dirtyKeysRef,
+  onLocalChange,
+  onExternalSyncChange,
+}: {
+  dirtyKeysRef: React.MutableRefObject<Set<NodeKey>>
+  onLocalChange: (editorState: EditorState) => void
+  onExternalSyncChange: () => void
+}) {
+  const [editor] = useLexicalComposerContext()
+
+  React.useEffect(() => {
+    return editor.registerUpdateListener(
+      ({ editorState, dirtyElements, dirtyLeaves, tags }) => {
+        if (tags.has("external-markdown-sync")) {
+          onExternalSyncChange()
+          return
+        }
+        // Match `OnChangePlugin ignoreSelectionChange`: ignore selection-only updates.
+        if (dirtyElements.size === 0 && dirtyLeaves.size === 0) {
+          return
+        }
+        editorState.read(() => {
+          const dirtyTopKeys = findDirtyTopLevelKeys(dirtyElements, dirtyLeaves)
+          for (const key of dirtyTopKeys) {
+            dirtyKeysRef.current.add(key)
+          }
+        })
+        onLocalChange(editorState)
+      }
+    )
+  }, [editor, dirtyKeysRef, onLocalChange, onExternalSyncChange])
 
   return null
 }
@@ -556,8 +630,17 @@ export function LexicalObsidianEditor({
     () => getObsidianTransformers(enableObsidian),
     [enableObsidian]
   )
-  const lastEmittedBodyRef = React.useRef<string>(bodyMarkdown)
+  const obsidianContextValue = React.useMemo(
+    () => ({ onOpenWikilink, resolveAssetUrl }),
+    [onOpenWikilink, resolveAssetUrl]
+  )
+  const lastEmittedBodyRef = React.useRef<string>(
+    normalizeSyncBody(bodyMarkdown)
+  )
   const lastCommittedMarkdownRef = React.useRef<string>(markdown)
+  const blockCacheRef = React.useRef<Map<NodeKey, CachedBlockEntry>>(new Map())
+  const dirtyKeysRef = React.useRef<Set<NodeKey>>(new Set())
+  const hasPendingLocalEditsRef = React.useRef<boolean>(false)
   const localHandleRef = React.useRef<RichEditorHandle | null>(null)
   const bridgeRef = shellHandleRef ?? localHandleRef
 
@@ -621,6 +704,7 @@ export function LexicalObsidianEditor({
       debounceTimerRef.current = null
     }
     pendingStateRef.current = null
+    hasPendingLocalEditsRef.current = false
   }, [])
 
   const flushPendingSync = React.useCallback(() => {
@@ -631,11 +715,19 @@ export function LexicalObsidianEditor({
     const pendingState = pendingStateRef.current
     if (!pendingState) return
     pendingStateRef.current = null
+    hasPendingLocalEditsRef.current = false
+    const dirtyKeys = new Set(dirtyKeysRef.current)
+    dirtyKeysRef.current.clear()
     const ctx = syncContextRef.current
     pendingState.read(() => {
-      const nextBody = $convertToMarkdownString(ctx.transformers)
-      if (nextBody === lastEmittedBodyRef.current) return
-      lastEmittedBodyRef.current = nextBody
+      const nextBody = serializeBlocksIncremental(
+        ctx.transformers,
+        blockCacheRef.current,
+        dirtyKeys
+      )
+      const normalizedNextBody = normalizeSyncBody(nextBody)
+      if (normalizedNextBody === lastEmittedBodyRef.current) return
+      lastEmittedBodyRef.current = normalizedNextBody
       const tail = nextBody.endsWith("\n") ? "" : "\n"
       const nextMarkdown = `${ctx.frontmatterPrefix}${nextBody}${tail}`
       // Preserve frontmatter metadata while refreshing `body` to match parseFrontmatter slicing.
@@ -659,6 +751,8 @@ export function LexicalObsidianEditor({
 
   React.useEffect(() => {
     cancelPendingSync()
+    blockCacheRef.current.clear()
+    dirtyKeysRef.current.clear()
   }, [docKey, cancelPendingSync])
 
   React.useEffect(() => {
@@ -667,13 +761,10 @@ export function LexicalObsidianEditor({
     }
   }, [flushPendingSync])
 
-  const handleChange = React.useCallback(
-    (editorState: EditorState, _editor: LexicalEditor, tags: Set<string>) => {
-      if (tags.has("external-markdown-sync")) {
-        cancelPendingSync()
-        return
-      }
+  const handleLocalChange = React.useCallback(
+    (editorState: EditorState) => {
       pendingStateRef.current = editorState
+      hasPendingLocalEditsRef.current = true
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current)
       }
@@ -682,11 +773,11 @@ export function LexicalObsidianEditor({
         flushPendingSync()
       }, 120)
     },
-    [cancelPendingSync, flushPendingSync]
+    [flushPendingSync]
   )
 
   return (
-    <ObsidianEditorProvider value={{ onOpenWikilink, resolveAssetUrl }}>
+    <ObsidianEditorProvider value={obsidianContextValue}>
       <div className="flex h-full min-h-0 flex-col">
         {fm.hasFrontmatter && !fm.error ? (
           <div className="flex flex-wrap items-center gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-4 py-1 text-xs">
@@ -741,7 +832,11 @@ export function LexicalObsidianEditor({
               <ListPlugin />
               <LinkPlugin />
               <MarkdownShortcutPlugin transformers={transformers} />
-              <OnChangePlugin ignoreSelectionChange onChange={handleChange} />
+              <IncrementalChangePlugin
+                dirtyKeysRef={dirtyKeysRef}
+                onLocalChange={handleLocalChange}
+                onExternalSyncChange={cancelPendingSync}
+              />
               <HistoryPlugin />
               <QuoteLangPlugin srcLang={resolvedSrcLang} />
               <FocusRequestPlugin focusRequest={focusRequest} />
@@ -749,6 +844,9 @@ export function LexicalObsidianEditor({
                 bodyMarkdown={bodyMarkdown}
                 transformers={transformers}
                 lastEmittedBodyRef={lastEmittedBodyRef}
+                blockCacheRef={blockCacheRef}
+                dirtyKeysRef={dirtyKeysRef}
+                hasPendingLocalEditsRef={hasPendingLocalEditsRef}
                 onExternalSync={cancelPendingSync}
               />
             </div>

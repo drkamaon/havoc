@@ -4,20 +4,28 @@ import { AlertTriangleIcon, CheckCircle2Icon, DownloadIcon } from "lucide-react"
 import * as React from "react"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
 
-function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
-  const fallbackIssues = React.useMemo(
-    () =>
-      ctx.issues !== undefined
-        ? null
-        : validateComicScript(ctx.parsedDoc, ctx.docPath ?? undefined),
-    [ctx.issues, ctx.parsedDoc, ctx.docPath]
-  )
+export const ValidatorInspector = React.memo(function ValidatorInspector({
+  ctx,
+}: {
+  ctx: PluginInspectorContext
+}) {
+  const fallbackIssues = React.useMemo(() => {
+    if (ctx.issues !== undefined) return null
+    const doc = ctx.parsedDoc ?? ctx.getParsedDoc?.()
+    return doc ? validateComicScript(doc, ctx.docPath ?? undefined) : []
+  }, [ctx.issues, ctx.parsedDoc, ctx.getParsedDoc, ctx.docPath])
   const issues = ctx.issues ?? fallbackIssues ?? []
-  const status = String(ctx.parsedDoc.frontmatter.status ?? "draft")
+  const status = String(
+    ctx.scriptStatus ?? ctx.parsedDoc?.frontmatter.status ?? "draft"
+  )
   const eligible = status === "done"
 
   const downloadJsonl = () => {
-    const dataset = extractDatasetPairs(ctx.parsedDoc, ctx.docPath ?? undefined)
+    const doc = ctx.getParsedDoc?.() ?? ctx.parsedDoc
+    if (!doc) return
+    const dataset = extractDatasetPairs(doc, ctx.docPath ?? undefined, {
+      issues,
+    })
     const lines = dataset.pairs.map((p) => JSON.stringify(p)).join("\n")
     const blob = new Blob([`${lines}\n`], {
       type: "application/x-ndjson;charset=utf-8",
@@ -74,7 +82,7 @@ function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
       </div>
     </div>
   )
-}
+})
 
 export const validatorPlugin: HavocWebPlugin = {
   manifest: {

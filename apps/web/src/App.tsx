@@ -43,6 +43,10 @@ import {
 } from "./editor/richTypes"
 import { normalizeBcp47Lang } from "./lib/a11y"
 import {
+  createActiveBlockStore,
+  type ActiveBlockStore,
+} from "./lib/activeBlockStore"
+import {
   createAwarenessPeerStore,
   useCollabPeerCount,
   type AwarenessPeerStore,
@@ -268,6 +272,91 @@ const EMPTY_PARSED_DOC: ComicScriptDocument = {
   orphanBlocks: [],
   bodyLines: [""],
   bodyStartLine: 1,
+  structuralRevision: 0,
+}
+
+interface CachedValidationEntry {
+  docPath: string
+  structuralRevision: number
+  issues: ValidationIssue[]
+  totalLines: number
+  blockLines: number[]
+}
+
+function collectBlockLines(doc: ComicScriptDocument): number[] {
+  const lines: number[] = []
+  for (const block of doc.orphanBlocks) {
+    lines.push(block.line)
+  }
+  for (const page of doc.pages) {
+    for (const block of page.blocks) {
+      lines.push(block.line)
+    }
+  }
+  return lines
+}
+
+function shiftValidationIssuesForBodyEdit(
+  cached: CachedValidationEntry,
+  nextDoc: ComicScriptDocument,
+  nextTotalLines: number,
+  nextBlockLines: number[]
+): ValidationIssue[] {
+  const prevLines = cached.blockLines
+  const prevTotalLines = cached.totalLines
+  const bodyStartLine = nextDoc.bodyStartLine ?? 1
+  const totalDelta = nextTotalLines - prevTotalLines
+
+  let anyLineMoved = totalDelta !== 0
+  if (!anyLineMoved) {
+    for (let i = 0; i < prevLines.length; i++) {
+      if (prevLines[i] !== nextBlockLines[i]) {
+        anyLineMoved = true
+        break
+      }
+    }
+  }
+  if (!anyLineMoved) {
+    return cached.issues
+  }
+
+  const shiftLine = (oldLine: number): number => {
+    if (oldLine < bodyStartLine) return oldLine
+    let lo = 0
+    let hi = prevLines.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (prevLines[mid] < oldLine) {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    if (lo < prevLines.length) {
+      return oldLine + (nextBlockLines[lo] - prevLines[lo])
+    }
+    return oldLine + totalDelta
+  }
+
+  let changed = false
+  const shifted = cached.issues.map((issue) => {
+    const nextLine = shiftLine(issue.line)
+    const nextMessage = issue.message.replace(
+      /\(first defined at line (\d+)\)/,
+      (_match, rawLine: string) =>
+        `(first defined at line ${shiftLine(Number(rawLine))})`
+    )
+    if (nextLine === issue.line && nextMessage === issue.message) {
+      return issue
+    }
+    changed = true
+    return {
+      ...issue,
+      line: nextLine,
+      message: nextMessage,
+    }
+  })
+  return changed ? shifted : cached.issues
 }
 
 const NOOP_COLLAB_HANDLE: CollabBridgeHandle = {
@@ -281,37 +370,37 @@ const NOOP_COLLAB_HANDLE: CollabBridgeHandle = {
 
 const LazyTyperInspector = React.lazy(() =>
   import("./plugins/typerPlugin").then((m) => ({
-    default: function TyperInspectorBridge({
+    default: React.memo(function TyperInspectorBridge({
       ctx,
     }: {
       ctx: PluginInspectorContext
     }) {
       return <>{m.typerPlugin.renderInspector?.(ctx)}</>
-    },
+    }),
   }))
 )
 
 const LazyValidatorInspector = React.lazy(() =>
   import("./plugins/validatorPlugin").then((m) => ({
-    default: function ValidatorInspectorBridge({
+    default: React.memo(function ValidatorInspectorBridge({
       ctx,
     }: {
       ctx: PluginInspectorContext
     }) {
       return <>{m.validatorPlugin.renderInspector?.(ctx)}</>
-    },
+    }),
   }))
 )
 
 const LazyLegacyImporterInspector = React.lazy(() =>
   import("./plugins/legacyImporterPlugin").then((m) => ({
-    default: function LegacyImporterInspectorBridge({
+    default: React.memo(function LegacyImporterInspectorBridge({
       ctx,
     }: {
       ctx: PluginInspectorContext
     }) {
       return <>{m.legacyImporterPlugin.renderInspector?.(ctx)}</>
-    },
+    }),
   }))
 )
 
@@ -589,7 +678,22 @@ function HavocWorkbench({
   const [revisionCount, setRevisionCount] = React.useState(0)
   const [scmDiffOpen, setScmDiffOpen] = React.useState(false)
   const [profiles, setProfiles] = React.useState<StoredTyperProfile[]>([])
-  const [activeBlockId, setActiveBlockId] = React.useState<string | null>(null)
+  const [activeBlockId, setActiveBlockIdState] = React.useState<string | null>(
+    null
+  )
+  const [activeBlockStore] = React.useState<ActiveBlockStore>(() =>
+    createActiveBlockStore(null)
+  )
+  const activeBlockIdRef = React.useRef<string | null>(activeBlockId)
+  activeBlockIdRef.current = activeBlockId
+  const setActiveBlockId = React.useCallback(
+    (next: string | null) => {
+      activeBlockIdRef.current = next
+      activeBlockStore.setActiveBlockId(next)
+      setActiveBlockIdState(next)
+    },
+    [activeBlockStore]
+  )
   const [focusRequest, setFocusRequest] =
     React.useState<EditorFocusRequest | null>(null)
   const focusSeqRef = React.useRef(0)
@@ -643,8 +747,6 @@ function HavocWorkbench({
   openDocPathsRef.current = openDocPaths
   const dirtyPathsRef = React.useRef(dirtyPaths)
   dirtyPathsRef.current = dirtyPaths
-  const activeBlockIdRef = React.useRef(activeBlockId)
-  activeBlockIdRef.current = activeBlockId
   const modeRef = React.useRef(mode)
   modeRef.current = mode
   const splitPageIndexRef = React.useRef(splitPageIndex)
@@ -1467,12 +1569,60 @@ function HavocWorkbench({
     [handleMarkdownChange]
   )
 
+  const validationCacheRef = React.useRef<CachedValidationEntry | null>(null)
   const issues = React.useMemo(() => {
     const engine = cachedDocumentEngine
     if (!engine || !activeDocPath || !engine.isComicScript(deferredParsedDoc)) {
+      validationCacheRef.current = null
       return [] as ValidationIssue[]
     }
-    return engine.validateComicScript(deferredParsedDoc, activeDocPath)
+    const revision = deferredParsedDoc.structuralRevision
+    const cached = validationCacheRef.current
+    if (
+      revision !== undefined &&
+      cached &&
+      cached.docPath === activeDocPath &&
+      cached.structuralRevision === revision
+    ) {
+      if (cached.issues.length === 0) {
+        return cached.issues
+      }
+      const nextTotalLines = deferredParsedDoc.bodyLines?.length ?? 0
+      const nextBlockLines = collectBlockLines(deferredParsedDoc)
+      if (nextBlockLines.length === cached.blockLines.length) {
+        const nextIssues = shiftValidationIssuesForBodyEdit(
+          cached,
+          deferredParsedDoc,
+          nextTotalLines,
+          nextBlockLines
+        )
+        validationCacheRef.current = {
+          docPath: activeDocPath,
+          structuralRevision: revision,
+          issues: nextIssues,
+          totalLines: nextTotalLines,
+          blockLines: nextBlockLines,
+        }
+        return nextIssues
+      }
+    }
+
+    const nextIssues = engine.validateComicScript(
+      deferredParsedDoc,
+      activeDocPath
+    )
+    if (revision !== undefined) {
+      validationCacheRef.current = {
+        docPath: activeDocPath,
+        structuralRevision: revision,
+        issues: nextIssues,
+        totalLines: deferredParsedDoc.bodyLines?.length ?? 0,
+        blockLines: nextIssues.length > 0 ? collectBlockLines(deferredParsedDoc) : [],
+      }
+    } else {
+      validationCacheRef.current = null
+    }
+    return nextIssues
   }, [activeDocPath, deferredParsedDoc])
 
   const outlineActive =
@@ -1989,16 +2139,33 @@ function HavocWorkbench({
     [api, applyLoadedDocument, collabEnabled, notify]
   )
 
+  const getLatestMarkdown = React.useCallback(
+    () => latestMarkdownRef.current,
+    []
+  )
+  const getLatestParsedDoc = React.useCallback(() => parsedDocRef.current, [])
+  const getLatestActiveBlockId = React.useCallback(
+    () => activeBlockIdRef.current,
+    []
+  )
+  const inspectorSrcLang = normalizeBcp47Lang(deferredParsedDoc.frontmatter.src)
+  const inspectorTlLang = normalizeBcp47Lang(deferredParsedDoc.frontmatter.tgt)
+  const inspectorScriptStatus = String(
+    deferredParsedDoc.frontmatter.status ?? "draft"
+  )
+
   const inspectorContext = React.useMemo<PluginInspectorContext>(
     () => ({
       docPath: activeDocPath,
-      markdown: deferredMarkdown,
-      parsedDoc: deferredParsedDoc,
-      srcLang: normalizeBcp47Lang(deferredParsedDoc.frontmatter.src),
-      tlLang: normalizeBcp47Lang(deferredParsedDoc.frontmatter.tgt),
+      getMarkdown: getLatestMarkdown,
+      getParsedDoc: getLatestParsedDoc,
+      scriptStatus: inspectorScriptStatus,
+      srcLang: inspectorSrcLang,
+      tlLang: inspectorTlLang,
       issues,
       onChangeMarkdown: handlePlainMarkdownChange,
-      activeBlockId,
+      getActiveBlockId: getLatestActiveBlockId,
+      activeBlockStore,
       activeProfile,
       profiles,
       onSelectProfile: handleSelectProfile,
@@ -2008,16 +2175,20 @@ function HavocWorkbench({
       notify,
     }),
     [
-      activeBlockId,
+      activeBlockStore,
       activeDocPath,
       activeProfile,
       applyPrefixToActiveBlock,
-      deferredMarkdown,
-      deferredParsedDoc,
+      getLatestActiveBlockId,
+      getLatestMarkdown,
+      getLatestParsedDoc,
       handleCreateDocumentFromImport,
       handleImportProfile,
       handlePlainMarkdownChange,
       handleSelectProfile,
+      inspectorScriptStatus,
+      inspectorSrcLang,
+      inspectorTlLang,
       issues,
       notify,
       profiles,
@@ -2237,7 +2408,7 @@ function HavocWorkbench({
             inspectorContext,
             onSelectDoc: handleSelectDocWithLine,
             onJumpToIssue: handleJumpToIssue,
-            activeBlockId,
+            activeBlockStore,
           }}
         />
       ) : null,
@@ -2247,7 +2418,7 @@ function HavocWorkbench({
       inspectorContext,
       handleSelectDocWithLine,
       handleJumpToIssue,
-      activeBlockId,
+      activeBlockStore,
     ]
   )
 

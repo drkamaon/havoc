@@ -52,12 +52,19 @@ Thật luôn á…?
 [n]Trang hai
 `
 
+function stripStructuralRevision(doc: ComicScriptDocument) {
+  const { structuralRevision: _structuralRevision, ...rest } = doc
+  return rest
+}
+
 function expectFullDocParity(
   actualDoc: ComicScriptDocument,
   actualMarkdown: string
 ) {
   const expectedDoc = parseComicScript(actualMarkdown)
-  expect(actualDoc).toEqual(expectedDoc)
+  expect(stripStructuralRevision(actualDoc)).toEqual(
+    stripStructuralRevision(expectedDoc)
+  )
   expect(validateComicScript(actualDoc, "chapters/ch07.md")).toEqual(
     validateComicScript(actualMarkdown, "chapters/ch07.md")
   )
@@ -405,5 +412,137 @@ describe("span-indexed ComicScriptDocument & incremental patch/re-parse", () => 
         expect(isHighSurrogate(insert.charCodeAt(insert.length - 1))).toBe(false)
       }
     }
+  })
+
+  test("structuralRevision stays stable on body-only edits and increments on structural edits", () => {
+    const baseDoc = parseComicScript(MULTI_PAGE_SCRIPT)
+    expect(typeof baseDoc.structuralRevision).toBe("number")
+    const baseRev = baseDoc.structuralRevision!
+
+    // Body-only patchComicScriptBlock keeps structuralRevision identical
+    const patchedBody = patchComicScriptBlock(
+      MULTI_PAGE_SCRIPT,
+      baseDoc,
+      0,
+      0,
+      (b) => ({
+        ...b,
+        src: "新しい行1\n新しい行2",
+        tl: "[n]Updated line 1\nUpdated line 2",
+      })
+    )
+    expect(patchedBody).not.toBeNull()
+    expect(patchedBody!.doc.structuralRevision).toBe(baseRev)
+
+    // Body-only reparseComicScriptIncremental keeps structuralRevision identical
+    const reparsedBody = reparseComicScriptIncremental(
+      patchedBody!.markdown,
+      patchedBody!.doc,
+      patchedBody!.markdown.replace("Updated line 2", "Updated line 2 ✨\nLine 3")
+    )
+    expect(reparsedBody.structuralRevision).toBe(baseRev)
+
+    // Heading/type/skip mutation via patchComicScriptBlock increments structuralRevision
+    const patchedHeading = patchComicScriptBlock(
+      patchedBody!.markdown,
+      patchedBody!.doc,
+      0,
+      1,
+      (b) => ({ ...b, type: "bubble", skip: true })
+    )
+    expect(patchedHeading).not.toBeNull()
+    expect(patchedHeading!.doc.structuralRevision).toBeGreaterThan(baseRev)
+
+    // Frontmatter edit via reparseComicScriptIncremental increments structuralRevision
+    const fmEdited = reparseComicScriptIncremental(
+      MULTI_PAGE_SCRIPT,
+      baseDoc,
+      MULTI_PAGE_SCRIPT.replace("status: done", "status: draft")
+    )
+    expect(fmEdited.structuralRevision).toBeGreaterThan(baseRev)
+
+    // Block insertion via reparseComicScriptIncremental increments structuralRevision
+    const blockInserted = reparseComicScriptIncremental(
+      MULTI_PAGE_SCRIPT,
+      baseDoc,
+      MULTI_PAGE_SCRIPT.replace(
+        "[n]Trang hai",
+        "[n]Trang hai\n\n### p02_002 `bubble`\n> hi\n\nhi"
+      )
+    )
+    expect(blockInserted.structuralRevision).toBeGreaterThan(baseRev)
+
+    // Fresh parseComicScript allocates a strictly newer structuralRevision
+    const fresh = parseComicScript(MULTI_PAGE_SCRIPT)
+    expect(fresh.structuralRevision).toBeGreaterThan(baseRev)
+  })
+
+  test("extractDatasetPairs reuses precomputed issues and bounds preview pairs with exact counts", () => {
+    const blocks = Array.from({ length: 12 }, (_, idx) => {
+      const id = `p01_${String(idx + 1).padStart(3, "0")}`
+      if (idx === 2) {
+        return `### ${id} \`bubble\` #skip\n> skipped src\n\nskipped tl`
+      }
+      if (idx === 5) {
+        // Only Obsidian comment + embed in TL -> sanitized TL becomes empty -> skipped
+        return `### ${id} \`bubble\`\n> comment-only src\n\n%% TN: only comment %% ![[p01.png]]`
+      }
+      if (idx === 8) {
+        // Missing TL -> skipped
+        return `### ${id} \`bubble\`\n> missing tl src`
+      }
+      return `### ${id} \`bubble\`\n> ソース ${idx + 1}\n\n[n]Translation ${idx + 1} %% note %%`
+    }).join("\n\n")
+
+    const md = `---\nchapter: ch09\nsrc: ja\ntgt: vi\nstatus: done\n---\n\n## Page 01\n\n${blocks}\n`
+    const doc = parseComicScript(md)
+    const precomputedIssues = validateComicScript(doc, "chapters/ch09.md")
+    expect(precomputedIssues).toEqual([])
+
+    const full = extractDatasetPairs(doc, "chapters/ch09.md")
+    const preview = extractDatasetPairs(doc, "chapters/ch09.md", {
+      issues: precomputedIssues,
+      previewLimit: 6,
+    })
+
+    expect(full.eligible).toBe(true)
+    expect(full.pairs).toHaveLength(9)
+    expect(full.pairCount).toBe(9)
+    expect(full.skippedCount).toBe(3)
+
+    expect(preview.eligible).toBe(true)
+    expect(preview.pairs).toHaveLength(6)
+    expect(preview.pairCount).toBe(9)
+    expect(preview.skippedCount).toBe(3)
+    expect(preview.pairs).toEqual(full.pairs.slice(0, 6))
+
+    // Passing precomputed issues reuses them verbatim without re-running validation
+    const customIssues = [
+      {
+        severity: "error" as const,
+        line: 10,
+        message: "Simulated error",
+      },
+    ]
+    const reused = extractDatasetPairs(doc, "chapters/ch09.md", {
+      issues: customIssues,
+      previewLimit: 6,
+    })
+    expect(reused.eligible).toBe(true)
+    expect(reused.issues).toBe(customIssues)
+    expect(reused.pairs).toHaveLength(6)
+    expect(reused.pairCount).toBe(9)
+    expect(reused.skippedCount).toBe(3)
+
+    // Non-done status remains ineligible while still returning precomputed issues
+    const draftDoc = parseComicScript(md.replace("status: done", "status: draft"))
+    const gated = extractDatasetPairs(draftDoc, "chapters/ch09.md", {
+      issues: customIssues,
+      previewLimit: 6,
+    })
+    expect(gated.eligible).toBe(false)
+    expect(gated.issues).toBe(customIssues)
+    expect(gated.pairs).toEqual([])
+    expect(gated.pairCount).toBe(0)
   })
 })

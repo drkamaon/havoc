@@ -45,6 +45,10 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
+import {
+  useActiveBlockId,
+  type ActiveBlockStore,
+} from "../lib/activeBlockStore"
 import { InlineFormError } from "./InlineFormError"
 import type {
   ApiClient,
@@ -96,7 +100,8 @@ export interface ValidatorPanelProps {
   inspectorContext: PluginInspectorContext
   onSelectDoc: (path: string, line?: number) => void
   onJumpToIssue?: (issue: ValidationIssue) => void
-  activeBlockId: string | null
+  activeBlockId?: string | null
+  activeBlockStore?: ActiveBlockStore
 }
 
 export interface TyperPanelProps {
@@ -144,6 +149,7 @@ export interface PanelBodyProps {
   peers?: CollabPeer[]
   syncStatus: SyncStatus
   activeBlockId: string | null
+  activeBlockStore?: ActiveBlockStore
   scriptStatus: string
   onSetStatus: (status: string) => void
   onSelectDoc: (path: string, line?: number) => void
@@ -1035,12 +1041,29 @@ export const ExtensionsPanel = React.memo(function ExtensionsPanel() {
   )
 })
 
+const ValidatorActiveBlockBadge = React.memo(function ValidatorActiveBlockBadge({
+  activeBlockStore,
+  fallbackBlockId,
+}: {
+  activeBlockStore?: ActiveBlockStore
+  fallbackBlockId?: string | null
+}) {
+  const activeBlockId = useActiveBlockId(activeBlockStore, fallbackBlockId)
+  if (!activeBlockId) return null
+  return (
+    <p className="px-3 py-2 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
+      Active block: <span className="font-mono">{activeBlockId}</span>
+    </p>
+  )
+})
+
 export const ValidatorPanel = React.memo(function ValidatorPanel({
   issues,
   inspectorContext,
   onSelectDoc,
   onJumpToIssue,
   activeBlockId,
+  activeBlockStore,
 }: ValidatorPanelProps) {
   const { plugins, isEnabled } = usePlugins()
   const validator = plugins.find((p) => p.manifest.id === "script-validator")
@@ -1099,11 +1122,10 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
       {importer?.renderInspector && isEnabled("legacy-importer")
         ? importer.renderInspector(inspectorContext)
         : null}
-      {activeBlockId ? (
-        <p className="px-3 py-2 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
-          Active block: <span className="font-mono">{activeBlockId}</span>
-        </p>
-      ) : null}
+      <ValidatorActiveBlockBadge
+        activeBlockStore={activeBlockStore ?? inspectorContext.activeBlockStore}
+        fallbackBlockId={activeBlockId}
+      />
     </div>
   )
 })
@@ -1322,6 +1344,8 @@ export const CollabPanel = React.memo(function CollabPanel({
   )
 })
 
+const DATASET_PREVIEW_LIMIT = 6
+
 export const DatasetPanel = React.memo(function DatasetPanel({
   parsedDoc,
   activeDocPath,
@@ -1329,18 +1353,36 @@ export const DatasetPanel = React.memo(function DatasetPanel({
   onNotify,
 }: DatasetPanelProps) {
   // Gated: only computed while this panel is the mounted active panel.
+  // Passes precomputed `issues` (avoiding duplicate validation) and bounds
+  // allocated preview pairs to `DATASET_PREVIEW_LIMIT`.
   const dataset = React.useMemo<DatasetExtractionResult>(
     () =>
       activeDocPath
-        ? extractDatasetPairs(parsedDoc, activeDocPath)
-        : { eligible: false, pairs: [], skippedCount: 0, issues: [] },
-    [activeDocPath, parsedDoc]
+        ? extractDatasetPairs(parsedDoc, activeDocPath, {
+            issues,
+            previewLimit: DATASET_PREVIEW_LIMIT,
+          })
+        : {
+            eligible: false,
+            pairs: [],
+            pairCount: 0,
+            skippedCount: 0,
+            issues: [],
+          },
+    [activeDocPath, parsedDoc, issues]
   )
 
+  const totalPairCount = dataset.pairCount ?? dataset.pairs.length
+  const previewPairs = dataset.pairs.slice(0, DATASET_PREVIEW_LIMIT)
   const srcLang = normalizeBcp47Lang(parsedDoc.frontmatter.src)
   const tgtLang = normalizeBcp47Lang(parsedDoc.frontmatter.tgt)
   const downloadJsonl = () => {
-    const lines = dataset.pairs.map((p) => JSON.stringify(p)).join("\n")
+    if (!activeDocPath) return
+    const fullDataset =
+      dataset.pairs.length >= totalPairCount
+        ? dataset
+        : extractDatasetPairs(parsedDoc, activeDocPath, { issues })
+    const lines = fullDataset.pairs.map((p) => JSON.stringify(p)).join("\n")
     const blob = new Blob([`${lines}\n`], {
       type: "application/x-ndjson;charset=utf-8",
     })
@@ -1350,7 +1392,7 @@ export const DatasetPanel = React.memo(function DatasetPanel({
     a.download = `${(activeDocPath || "dataset").replace(/\.md$/i, "").replace(/\//g, "_")}.jsonl`
     a.click()
     URL.revokeObjectURL(url)
-    onNotify("Exported JSONL Dataset", `${dataset.pairs.length} pairs`)
+    onNotify("Exported JSONL Dataset", `${fullDataset.pairs.length} pairs`)
   }
 
   return (
@@ -1358,7 +1400,7 @@ export const DatasetPanel = React.memo(function DatasetPanel({
       <div className="mb-2 flex items-center justify-between gap-2">
         <span className="text-xs text-[var(--ui-muted-foreground)]">
           {dataset.eligible
-            ? `Eligible (status: done) — ${dataset.pairs.length} pairs ready, ${dataset.skippedCount} skipped.`
+            ? `Eligible (status: done) — ${totalPairCount} pairs ready, ${dataset.skippedCount} skipped.`
             : "Gate locked: set frontmatter status to 'done' to enable JSONL export."}
         </span>
         <Button
@@ -1375,7 +1417,7 @@ export const DatasetPanel = React.memo(function DatasetPanel({
         aria-label="Dataset pairs preview"
         className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[0.6875rem] whitespace-pre-wrap"
       >
-        {dataset.pairs.length ? dataset.pairs.slice(0, 6).map((pair, index) => (
+        {previewPairs.length ? previewPairs.map((pair, index) => (
           <React.Fragment key={pair.id}>
             {index ? "\n" : ""}{`{"id":${JSON.stringify(pair.id)},"src":`}
             <span lang={srcLang}>{JSON.stringify(pair.src)}</span>
@@ -1383,9 +1425,9 @@ export const DatasetPanel = React.memo(function DatasetPanel({
           </React.Fragment>
         )) : "No exportable pairs."}
       </pre>
-      {dataset.pairs.length > 6 ? (
+      {totalPairCount > DATASET_PREVIEW_LIMIT ? (
         <p className="mt-2 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
-          Showing first 6 of {dataset.pairs.length} pairs.
+          Showing first {DATASET_PREVIEW_LIMIT} of {totalPairCount} pairs.
         </p>
       ) : null}
     </div>
@@ -1434,6 +1476,7 @@ export const PanelBody = React.memo(function PanelBody(props: PanelBodyProps) {
           onSelectDoc={props.onSelectDoc}
           onJumpToIssue={props.onJumpToIssue}
           activeBlockId={props.activeBlockId}
+          activeBlockStore={props.activeBlockStore}
         />
       )
     case "typer":

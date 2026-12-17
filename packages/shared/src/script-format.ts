@@ -57,6 +57,13 @@ export interface ComicScriptDocument {
   bodyLines?: string[]
   bodyStartLine?: number
   frontmatterError?: string
+  /**
+   * Monotonic token that remains unchanged across body-only block edits
+   * (`patchComicScriptBlock` / `reparseComicScriptIncremental`) and increments
+   * whenever frontmatter, headings, block IDs, block count/order, or
+   * structural boundaries change.
+   */
+  structuralRevision?: number
 }
 
 export interface ValidationIssue {
@@ -73,11 +80,37 @@ export interface DatasetPair {
   tl: string
 }
 
+export interface DatasetExtractionOptions {
+  /** Precomputed validation issues to reuse instead of re-running `validateComicScript`. */
+  issues?: ValidationIssue[]
+  /**
+   * Maximum number of pair objects to allocate and return in `pairs`.
+   * Exact `eligible`, `pairCount`, and `skippedCount` are still computed across the full document.
+   */
+  previewLimit?: number
+}
+
 export interface DatasetExtractionResult {
   eligible: boolean
   pairs: DatasetPair[]
+  /** Total number of exportable pairs in the document (matches `pairs.length` when unbounded). */
+  pairCount: number
   skippedCount: number
   issues: ValidationIssue[]
+}
+
+let nextStructuralRevision = 1
+
+function allocateStructuralRevision(): number {
+  return nextStructuralRevision++
+}
+
+function bumpStructuralRevision(prevRevision?: number): number {
+  const minNext = (prevRevision ?? 0) + 1
+  if (nextStructuralRevision < minNext) {
+    nextStructuralRevision = minNext
+  }
+  return nextStructuralRevision++
 }
 
 const PAGE_HEADING_RE = /^##\s+Page\s+(\d+).*$/
@@ -590,6 +623,7 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
     bodyLines: lines,
     bodyStartLine: fm.bodyStartLine,
     frontmatterError: fm.error,
+    structuralRevision: allocateStructuralRevision(),
   }
   if (frontmatterSpan !== undefined) {
     doc.frontmatterSpan = frontmatterSpan
@@ -968,11 +1002,15 @@ export function patchComicScriptBlock(
 
   const nextMarkdown =
     markdown.slice(0, start) + serializedNextBlock + markdown.slice(end)
+  const headingChanged = oldLines[0] !== newLines[0]
   const nextDoc: ComicScriptDocument = {
     ...doc,
     pages: nextPages,
     orphanBlocks: nextOrphanBlocks,
     bodyLines: nextBodyLines,
+    structuralRevision: headingChanged
+      ? bumpStructuralRevision(doc.structuralRevision)
+      : (doc.structuralRevision ?? allocateStructuralRevision()),
   }
 
   return {
@@ -997,6 +1035,19 @@ export function reparseComicScriptIncremental(
 ): ComicScriptDocument {
   if (prevMarkdown === nextMarkdown) return prevDoc
 
+  const fallbackFullParse = (): ComicScriptDocument => {
+    const parsed = parseComicScript(nextMarkdown)
+    if (
+      prevDoc.structuralRevision !== undefined &&
+      (parsed.structuralRevision ?? 0) <= prevDoc.structuralRevision
+    ) {
+      parsed.structuralRevision = bumpStructuralRevision(
+        prevDoc.structuralRevision
+      )
+    }
+    return parsed
+  }
+
   let range = deltaRange
   if (!range) {
     const diff = computeSurrogateSafeDiff(prevMarkdown, nextMarkdown)
@@ -1020,11 +1071,11 @@ export function reparseComicScriptIncremental(
     prevMarkdown.charCodeAt(0) === 0xfeff ||
     nextMarkdown.charCodeAt(0) === 0xfeff
   ) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   if (prevDoc.frontmatterSpan && start <= prevDoc.frontmatterSpan.end) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   const removed = prevMarkdown.slice(start, oldEnd)
@@ -1039,7 +1090,7 @@ export function reparseComicScriptIncremental(
     inserted.includes("\n### ") ||
     inserted.includes("---")
   ) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   let pageIndex = findPageIndexForSpan(prevDoc.pages, start, oldEnd)
@@ -1060,7 +1111,7 @@ export function reparseComicScriptIncremental(
   }
 
   if (blockIndex === -1) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   const targetBlock = isOrphan
@@ -1073,27 +1124,27 @@ export function reparseComicScriptIncremental(
     span.end < span.start ||
     span.end > prevMarkdown.length
   ) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
   if (span.start > 0 && prevMarkdown.charCodeAt(span.start - 1) !== 10) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
   if (span.end < prevMarkdown.length && prevMarkdown.charCodeAt(span.end) !== 10) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   const headingLineEnd = prevMarkdown.indexOf("\n", span.start)
   if (headingLineEnd === -1 || headingLineEnd > span.end) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
   // Never incrementally re-parse edits touching the `### ...` heading line.
   if (start <= headingLineEnd) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   const prevBlockSlice = prevMarkdown.slice(span.start, span.end)
   if (prevBlockSlice.includes("\r")) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   const nextBlockRawEnd = span.end + delta
@@ -1101,20 +1152,20 @@ export function reparseComicScriptIncremental(
     nextBlockRawEnd < headingLineEnd + 1 ||
     nextBlockRawEnd > nextMarkdown.length
   ) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
   if (
     nextBlockRawEnd < nextMarkdown.length &&
     nextMarkdown.charCodeAt(nextBlockRawEnd) !== 10
   ) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   const prevHeading = prevMarkdown.slice(span.start, headingLineEnd)
   const nextBlockRawSlice = nextMarkdown.slice(span.start, nextBlockRawEnd)
   const nextBlockLines = nextBlockRawSlice.split("\n")
   if (nextBlockLines[0] !== prevHeading) {
-    return parseComicScript(nextMarkdown)
+    return fallbackFullParse()
   }
 
   for (let k = 1; k < nextBlockLines.length; k++) {
@@ -1125,7 +1176,7 @@ export function reparseComicScriptIncremental(
       ANY_H3_RE.test(line) ||
       line.trimEnd() === "---"
     ) {
-      return parseComicScript(nextMarkdown)
+      return fallbackFullParse()
     }
   }
 
@@ -1141,7 +1192,7 @@ export function reparseComicScriptIncremental(
       bodyLineStart + oldBlockLinesCount > prevDoc.bodyLines.length ||
       prevDoc.bodyLines[bodyLineStart] !== prevHeading
     ) {
-      return parseComicScript(nextMarkdown)
+      return fallbackFullParse()
     }
     if (lineDelta === 0) {
       nextBodyLines = prevDoc.bodyLines.slice()
@@ -1179,6 +1230,9 @@ export function reparseComicScriptIncremental(
     span: { start: span.start, end: actualBlockSpanEnd },
   }
 
+  const preservedRevision =
+    prevDoc.structuralRevision ?? allocateStructuralRevision()
+
   if (isOrphan) {
     const nextOrphanBlocks = new Array<ScriptBlock>(prevDoc.orphanBlocks.length)
     for (let j = 0; j < prevDoc.orphanBlocks.length; j++) {
@@ -1203,6 +1257,7 @@ export function reparseComicScriptIncremental(
       pages: nextPages,
       orphanBlocks: nextOrphanBlocks,
       bodyLines: nextBodyLines,
+      structuralRevision: preservedRevision,
     }
   }
 
@@ -1253,6 +1308,7 @@ export function reparseComicScriptIncremental(
     pages: nextPages,
     orphanBlocks: nextOrphanBlocks,
     bodyLines: nextBodyLines,
+    structuralRevision: preservedRevision,
   }
 }
 
@@ -1406,48 +1462,94 @@ export function sanitizeText(text: string, mode: "src" | "tl"): string {
   return trimmed.join("\n")
 }
 
+function hasSanitizedContent(text: string, mode: "src" | "tl"): boolean {
+  if (text.trim() === "") return false
+  const hasComment = text.includes("%%")
+  const hasEmbed = text.includes("![[")
+  const hasWikilink = mode === "tl" && text.includes("[[")
+  if (!hasComment && !hasEmbed && !hasWikilink) {
+    return true
+  }
+  let result = normalizeNewlines(text)
+  if (hasComment) result = result.replace(/%%[\s\S]*?%%/g, "")
+  if (hasEmbed) result = result.replace(/!\[\[.*?\]\]/g, "")
+  if (hasWikilink) {
+    result = result.replace(/\[\[[^\]|]+\|([^\]]+)\]\]/g, "$1")
+    result = result.replace(/\[\[([^\]]+)\]\]/g, "$1")
+  }
+  return result.trim() !== ""
+}
+
 export function extractDatasetPairs(
   input: string | ComicScriptDocument,
-  filePath?: string
+  filePath?: string,
+  options?: DatasetExtractionOptions
 ): DatasetExtractionResult {
   const doc = typeof input === "string" ? parseComicScript(input) : input
-  const issues = validateComicScript(doc, filePath)
+  const issues =
+    options?.issues !== undefined
+      ? options.issues
+      : validateComicScript(doc, filePath)
   const status = doc.frontmatter.status
 
   if (status !== "done") {
     return {
       eligible: false,
       pairs: [],
+      pairCount: 0,
       skippedCount: 0,
       issues,
     }
   }
 
-  const allBlocks = [
-    ...doc.orphanBlocks,
-    ...doc.pages.flatMap((page) => page.blocks),
-  ]
+  const previewLimit =
+    options?.previewLimit !== undefined
+      ? Math.max(0, Math.floor(options.previewLimit))
+      : Number.POSITIVE_INFINITY
 
   const pairs: DatasetPair[] = []
+  let pairCount = 0
   let skippedCount = 0
 
-  for (const block of allBlocks) {
+  const visitBlock = (block: ScriptBlock) => {
     if (block.skip) {
       skippedCount++
-      continue
+      return
     }
-    const src = sanitizeText(block.src, "src")
-    const tl = sanitizeText(block.tl, "tl")
-    if (src === "" || tl === "") {
+    if (pairs.length < previewLimit) {
+      const src = sanitizeText(block.src, "src")
+      const tl = sanitizeText(block.tl, "tl")
+      if (src === "" || tl === "") {
+        skippedCount++
+        return
+      }
+      pairCount++
+      pairs.push({ id: block.id, src, tl })
+      return
+    }
+    if (
+      !hasSanitizedContent(block.src, "src") ||
+      !hasSanitizedContent(block.tl, "tl")
+    ) {
       skippedCount++
-      continue
+      return
     }
-    pairs.push({ id: block.id, src, tl })
+    pairCount++
+  }
+
+  for (const block of doc.orphanBlocks) {
+    visitBlock(block)
+  }
+  for (const page of doc.pages) {
+    for (const block of page.blocks) {
+      visitBlock(block)
+    }
   }
 
   return {
     eligible: true,
     pairs,
+    pairCount,
     skippedCount,
     issues,
   }

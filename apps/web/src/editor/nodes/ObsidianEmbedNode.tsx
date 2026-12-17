@@ -15,7 +15,11 @@ export type SerializedObsidianEmbedNode = Spread<
   SerializedLexicalNode
 >
 
-function EmbedPreview({ target }: { target: string }) {
+export const EmbedPreview = React.memo(function EmbedPreview({
+  target,
+}: {
+  target: string
+}) {
   const { resolveAssetUrl } = useObsidianEditorContext()
   const [failed, setFailed] = React.useState(false)
   const src = resolveAssetUrl(target)
@@ -39,7 +43,7 @@ function EmbedPreview({ target }: { target: string }) {
       </span>
     </span>
   )
-}
+})
 
 export class ObsidianEmbedNode extends DecoratorNode<React.ReactElement> {
   __target: string

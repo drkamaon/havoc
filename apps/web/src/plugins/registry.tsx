@@ -5,20 +5,33 @@ import type {
 } from "@havoc/shared/script-format"
 import * as React from "react"
 import type { EditorToolbarAction } from "../editor/richTypes"
+import type { ActiveBlockStore } from "../lib/activeBlockStore"
 import type { ApiClient, StoredTyperProfile } from "../lib/api"
 
 export interface PluginInspectorContext {
   docPath: string | null
-  markdown: string
-  /** Shared deferred parse of `markdown`; inspectors reuse it instead of re-parsing YAML. */
-  parsedDoc: ComicScriptDocument
+  /** Legacy snapshot field (optional; prefer `getMarkdown()` for on-demand reads). */
+  markdown?: string
+  /** On-demand getter for the latest markdown string (decouples inspector renders from typing). */
+  getMarkdown?: () => string
+  /** Legacy parsed document snapshot (optional; prefer `getParsedDoc()` for on-demand reads). */
+  parsedDoc?: ComicScriptDocument
+  /** On-demand getter for the latest parsed script document. */
+  getParsedDoc?: () => ComicScriptDocument
+  /** Active script frontmatter status (e.g. "draft" | "in-review" | "done"). */
+  scriptStatus?: string
   /** Canonical BCP-47 source language tag from active frontmatter. */
   srcLang?: string
   /** Canonical BCP-47 target/translation language tag from active frontmatter. */
   tlLang?: string
   issues?: ValidationIssue[]
   onChangeMarkdown: (next: string) => void
-  activeBlockId: string | null
+  /** Legacy focused block ID (optional; prefer `activeBlockStore` / `getActiveBlockId`). */
+  activeBlockId?: string | null
+  /** On-demand getter for the focused script block ID. */
+  getActiveBlockId?: () => string | null
+  /** External store subscribed to only by leaf active-block indicators. */
+  activeBlockStore?: ActiveBlockStore
   activeProfile: StoredTyperProfile | null
   profiles: StoredTyperProfile[]
   onSelectProfile: (id: string) => Promise<void>

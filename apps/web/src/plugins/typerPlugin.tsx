@@ -21,14 +21,40 @@ import * as React from "react"
 import { InlineFormError } from "../components/InlineFormError"
 import { TypeRPrefixBadge } from "../components/TypeRPrefixBadge"
 import { normalizeBcp47Lang } from "../lib/a11y"
+import {
+  useActiveBlockId,
+  type ActiveBlockStore,
+} from "../lib/activeBlockStore"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
 
-function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
+const TyperActiveBlockBadge = React.memo(function TyperActiveBlockBadge({
+  activeBlockStore,
+  fallbackBlockId,
+}: {
+  activeBlockStore?: ActiveBlockStore
+  fallbackBlockId?: string | null
+}) {
+  const activeBlockId = useActiveBlockId(activeBlockStore, fallbackBlockId)
+  if (!activeBlockId) {
+    return <span>Select a block to apply</span>
+  }
+  return (
+    <span className="font-mono text-[var(--ui-foreground)]">
+      Target: {activeBlockId}
+    </span>
+  )
+})
+
+export const TyperStudioInspector = React.memo(function TyperStudioInspector({
+  ctx,
+}: {
+  ctx: PluginInspectorContext
+}) {
   const scriptLang =
     normalizeBcp47Lang(ctx.tlLang) ??
-    normalizeBcp47Lang(ctx.parsedDoc.frontmatter.tgt) ??
+    normalizeBcp47Lang(ctx.parsedDoc?.frontmatter.tgt) ??
     normalizeBcp47Lang(ctx.srcLang) ??
-    normalizeBcp47Lang(ctx.parsedDoc.frontmatter.src)
+    normalizeBcp47Lang(ctx.parsedDoc?.frontmatter.src)
   const profileItems = React.useMemo(
     () => ctx.profiles.map((p) => ({ value: p.id, label: p.name })),
     [ctx.profiles]
@@ -97,7 +123,8 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
   }
 
   const handleExportTyper = () => {
-    const output = exportToTyperScript(ctx.markdown)
+    const markdown = ctx.getMarkdown?.() ?? ctx.markdown ?? ""
+    const output = exportToTyperScript(markdown)
     const blob = new Blob([output], { type: "text/plain;charset=utf-8" })
     const url = URL.createObjectURL(blob)
     const a = document.createElement("a")
@@ -177,13 +204,10 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
             <span>
               {activeProfile.styles.length} styles · v{activeProfile.version}
             </span>
-            {ctx.activeBlockId ? (
-              <span className="font-mono text-[var(--ui-foreground)]">
-                Target: {ctx.activeBlockId}
-              </span>
-            ) : (
-              <span>Select a block to apply</span>
-            )}
+            <TyperActiveBlockBadge
+              activeBlockStore={ctx.activeBlockStore}
+              fallbackBlockId={ctx.activeBlockId}
+            />
           </div>
 
           <Accordion
@@ -258,7 +282,7 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
       )}
     </div>
   )
-}
+})
 
 export const typerPlugin: HavocWebPlugin = {
   manifest: {

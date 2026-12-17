@@ -16,7 +16,13 @@ export type SerializedObsidianWikilinkNode = Spread<
   SerializedLexicalNode
 >
 
-function WikilinkBadge({ target, alias }: { target: string; alias?: string }) {
+export const WikilinkBadge = React.memo(function WikilinkBadge({
+  target,
+  alias,
+}: {
+  target: string
+  alias?: string
+}) {
   const { onOpenWikilink } = useObsidianEditorContext()
   return (
     <button
@@ -33,7 +39,7 @@ function WikilinkBadge({ target, alias }: { target: string; alias?: string }) {
       <span aria-hidden="true">]]</span>
     </button>
   )
-}
+})
 
 export class ObsidianWikilinkNode extends DecoratorNode<React.ReactElement> {
   __target: string
