@@ -10,9 +10,9 @@ export default defineConfig({
         codeSplitting: {
           groups: [
             {
-              name: "lexical",
-              test: /node_modules[\\/](@lexical|lexical)[\\/]/,
-              priority: 30,
+              name: "react-vendor",
+              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 40,
             },
             {
               name: "yjs",
@@ -22,6 +22,7 @@ export default defineConfig({
             {
               name: "ui-sdk",
               test: /node_modules[\\/]@ui-sdk[\\/]/,
+              minShareCount: 2,
               priority: 20,
             },
             {
@@ -30,8 +31,8 @@ export default defineConfig({
               priority: 15,
             },
             {
-              name: "react-vendor",
-              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              name: "lexical",
+              test: /node_modules[\\/](@lexical|lexical)[\\/]/,
               priority: 10,
             },
           ],

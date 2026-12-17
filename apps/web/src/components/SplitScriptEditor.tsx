@@ -245,6 +245,105 @@ function useLocalDraft(
   return [draft, change]
 }
 
+function isSamePrefixMatch(
+  a: PrefixMatchResult | null,
+  b: PrefixMatchResult | null
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.prefix === b.prefix && a.style === b.style
+}
+
+function getFirstLineMatch(
+  text: string,
+  matchPrefix?: (line: string, folderId?: string | null) => PrefixMatchResult | null
+): PrefixMatchResult | null {
+  if (!matchPrefix) return null
+  const nl = text.indexOf("\n")
+  return matchPrefix(nl === -1 ? text : text.slice(0, nl))
+}
+
+export const DraftTextareaField = React.memo(function DraftTextareaField({
+  label,
+  value,
+  revision,
+  lang,
+  placeholder,
+  className,
+  onDraft,
+  matchPrefix,
+  onPrefixMatchChange,
+}: {
+  label: string
+  value: string
+  revision: number
+  lang?: string
+  placeholder: string
+  className: string
+  onDraft: (text: string) => void
+  matchPrefix?: (line: string, folderId?: string | null) => PrefixMatchResult | null
+  onPrefixMatchChange?: (match: PrefixMatchResult | null) => void
+}) {
+  const lastMatchRef = React.useRef<PrefixMatchResult | null>(
+    getFirstLineMatch(value, matchPrefix)
+  )
+  const [localMatch, setLocalMatch] = React.useState<PrefixMatchResult | null>(
+    () => lastMatchRef.current
+  )
+
+  const handleDraft = React.useCallback(
+    (next: string) => {
+      onDraft(next)
+      if (matchPrefix) {
+        const nextMatch = getFirstLineMatch(next, matchPrefix)
+        if (!isSamePrefixMatch(lastMatchRef.current, nextMatch)) {
+          lastMatchRef.current = nextMatch
+          setLocalMatch(nextMatch)
+          onPrefixMatchChange?.(nextMatch)
+        }
+      }
+    },
+    [matchPrefix, onDraft, onPrefixMatchChange]
+  )
+
+  const [draft, change] = useLocalDraft(value, revision, handleDraft)
+
+  React.useEffect(() => {
+    const nextMatch = getFirstLineMatch(draft, matchPrefix)
+    if (!isSamePrefixMatch(lastMatchRef.current, nextMatch)) {
+      lastMatchRef.current = nextMatch
+      setLocalMatch(nextMatch)
+      onPrefixMatchChange?.(nextMatch)
+    }
+  }, [draft, matchPrefix, onPrefixMatchChange])
+
+  const textareaStyle = React.useMemo<React.CSSProperties | undefined>(() => {
+    if (!localMatch) return undefined
+    return {
+      fontWeight: localMatch.style.syntheticBold ? 700 : undefined,
+      fontStyle: localMatch.style.syntheticItalic ? "italic" : undefined,
+      textAlign: localMatch.style.alignment,
+    }
+  }, [localMatch])
+
+  return (
+    <Field>
+      <FieldLabel className="font-mono text-xs text-[var(--ui-muted-foreground)]">
+        {label}
+      </FieldLabel>
+      <Textarea
+        autoResize
+        lang={lang}
+        value={draft}
+        onValueChange={change}
+        placeholder={placeholder}
+        className={className}
+        style={textareaStyle}
+      />
+    </Field>
+  )
+})
+
 const ScriptBlockCard = React.memo(function ScriptBlockCard({
   blockId,
   blockType,
@@ -294,13 +393,15 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
     (text: string) => onDraftChange(blockId, "tl", text),
     [blockId, onDraftChange]
   )
-  const [draftSrc, changeSrc] = useLocalDraft(src, revision, handleSrcDraft)
-  const [draftTl, changeTl] = useLocalDraft(tl, revision, handleTlDraft)
-
-  const matched = React.useMemo(() => {
-    const firstLine = draftTl.split("\n")[0] ?? ""
-    return matchPrefix(firstLine)
-  }, [draftTl, matchPrefix])
+  const [matched, setMatched] = React.useState<PrefixMatchResult | null>(() =>
+    getFirstLineMatch(tl, matchPrefix)
+  )
+  const handlePrefixMatchChange = React.useCallback(
+    (next: PrefixMatchResult | null) => {
+      setMatched((prev) => (isSamePrefixMatch(prev, next) ? prev : next))
+    },
+    []
+  )
 
   return (
     <div
@@ -423,44 +524,27 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
       </div>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <Field>
-          <FieldLabel className="font-mono text-xs text-[var(--ui-muted-foreground)]">
-            SRC for {blockId}
-          </FieldLabel>
-          <Textarea
-            autoResize
-            lang={srcLang}
-            value={draftSrc}
-            onValueChange={changeSrc}
-            placeholder="> Source OCR text"
-            className="font-mono text-sm"
-          />
-        </Field>
+        <DraftTextareaField
+          label={`SRC for ${blockId}`}
+          value={src}
+          revision={revision}
+          lang={srcLang}
+          placeholder="> Source OCR text"
+          className="font-mono text-sm"
+          onDraft={handleSrcDraft}
+        />
 
-        <Field>
-          <FieldLabel className="font-mono text-xs text-[var(--ui-muted-foreground)]">
-            TL for {blockId}
-          </FieldLabel>
-          <Textarea
-            autoResize
-            lang={tgtLang}
-            value={draftTl}
-            onValueChange={changeTl}
-            placeholder="[n]Translated dialogue"
-            className="text-sm"
-            style={
-              matched
-                ? {
-                    fontWeight: matched.style.syntheticBold ? 700 : undefined,
-                    fontStyle: matched.style.syntheticItalic
-                      ? "italic"
-                      : undefined,
-                    textAlign: matched.style.alignment,
-                  }
-                : undefined
-            }
-          />
-        </Field>
+        <DraftTextareaField
+          label={`TL for ${blockId}`}
+          value={tl}
+          revision={revision}
+          lang={tgtLang}
+          placeholder="[n]Translated dialogue"
+          className="text-sm"
+          onDraft={handleTlDraft}
+          matchPrefix={matchPrefix}
+          onPrefixMatchChange={handlePrefixMatchChange}
+        />
       </div>
     </div>
   )

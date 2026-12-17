@@ -56,6 +56,67 @@ import type { CollabPeer, SyncStatus } from "../lib/collab"
 import { usePlugins, type PluginInspectorContext } from "../plugins/registry"
 import type { OutlineSymbol, PanelId } from "./types"
 
+export interface ExplorerPanelProps {
+  tree: VaultTreeNode[]
+  openDocPaths: string[]
+  dirtyPaths: ReadonlySet<string>
+  activeDocPath: string | null
+  editorMode?: "split" | "rich" | "markdown"
+  scriptStatus: string
+  onSetStatus: (status: string) => void
+  onSelectDoc: (path: string, line?: number) => void
+  onCloseDoc: (path: string) => void
+  onRequestDelete: (path: string) => void
+  onOpenNewDoc: (template: "script" | "note") => void
+}
+
+export interface SearchPanelProps {
+  api: ApiClient
+  onSelectDoc: (path: string, line?: number) => void
+}
+
+export interface ScmPanelProps {
+  api: ApiClient
+  activeDocPath: string | null
+  markdown: string
+  revisions: RevisionSummary[]
+  onCommitSnapshot: (message: string) => Promise<void>
+  onRestoreRevision: (id: number) => Promise<void>
+}
+
+export interface ValidatorPanelProps {
+  issues: ValidationIssue[]
+  inspectorContext: PluginInspectorContext
+  onSelectDoc: (path: string, line?: number) => void
+  activeBlockId: string | null
+}
+
+export interface TyperPanelProps {
+  parsedDoc: ComicScriptDocument
+  activeDocPath: string | null
+  inspectorContext: PluginInspectorContext
+  onNotify: (title: string, description?: string) => void
+}
+
+export interface OutlinePanelProps {
+  outline: OutlineSymbol[]
+  onJumpToOutline: (symbol: OutlineSymbol) => void
+  activeBlockId: string | null
+}
+
+export interface CollabPanelProps {
+  peers: CollabPeer[]
+  syncStatus: SyncStatus
+  activeDocPath: string | null
+}
+
+export interface DatasetPanelProps {
+  parsedDoc: ComicScriptDocument
+  activeDocPath: string | null
+  issues: ValidationIssue[]
+  onNotify: (title: string, description?: string) => void
+}
+
 export interface PanelBodyProps {
   panelId: PanelId
   tree: VaultTreeNode[]
@@ -91,24 +152,55 @@ const STATUS_ITEMS = [
   { value: "done", label: "done" },
 ]
 
-function computeLineDiff(
+export function computeLineDiff(
   oldText: string,
-  newText: string
+  newText: string,
+  maxRows = 120
 ): Array<{ kind: "same" | "add" | "del"; text: string }> {
-  const oldLines = oldText.split("\n")
-  const newLines = newText.split("\n")
   const out: Array<{ kind: "same" | "add" | "del"; text: string }> = []
-  const max = Math.max(oldLines.length, newLines.length)
-  for (let i = 0; i < max; i++) {
-    const a = oldLines[i]
-    const b = newLines[i]
+  if (maxRows <= 0) return out
+  let oldPos = 0
+  let newPos = 0
+  let oldDone = false
+  let newDone = false
+
+  while ((!oldDone || !newDone) && out.length < maxRows) {
+    let a: string | undefined
+    if (!oldDone) {
+      const nl = oldText.indexOf("\n", oldPos)
+      if (nl === -1) {
+        a = oldText.slice(oldPos)
+        oldDone = true
+      } else {
+        a = oldText.slice(oldPos, nl)
+        oldPos = nl + 1
+      }
+    }
+
+    let b: string | undefined
+    if (!newDone) {
+      const nl = newText.indexOf("\n", newPos)
+      if (nl === -1) {
+        b = newText.slice(newPos)
+        newDone = true
+      } else {
+        b = newText.slice(newPos, nl)
+        newPos = nl + 1
+      }
+    }
+
     if (a === b && a !== undefined) {
       out.push({ kind: "same", text: a })
     } else {
-      if (a !== undefined) out.push({ kind: "del", text: a })
-      if (b !== undefined) out.push({ kind: "add", text: b })
+      if (a !== undefined && out.length < maxRows) {
+        out.push({ kind: "del", text: a })
+      }
+      if (b !== undefined && out.length < maxRows) {
+        out.push({ kind: "add", text: b })
+      }
     }
   }
+
   return out
 }
 
@@ -196,7 +288,9 @@ function ExplorerTreeNode({
   )
 }
 
-function ExplorerPanel(props: PanelBodyProps) {
+export const ExplorerPanel = React.memo(function ExplorerPanel(
+  props: ExplorerPanelProps
+) {
   const {
     tree,
     openDocPaths,
@@ -371,9 +465,12 @@ function ExplorerPanel(props: PanelBodyProps) {
       </Collapsible>
     </div>
   )
-}
+})
 
-function SearchPanel({ api, onSelectDoc }: PanelBodyProps) {
+export const SearchPanel = React.memo(function SearchPanel({
+  api,
+  onSelectDoc,
+}: SearchPanelProps) {
   const [searchQuery, setSearchQuery] = React.useState("")
   const [caseSensitive, setCaseSensitive] = React.useState(false)
   const [searchResults, setSearchResults] = React.useState<VaultSearchResult[]>([])
@@ -483,16 +580,16 @@ function SearchPanel({ api, onSelectDoc }: PanelBodyProps) {
       )}
     </div>
   )
-}
+})
 
-function ScmPanel({
+export const ScmPanel = React.memo(function ScmPanel({
   api,
   activeDocPath,
   markdown,
   revisions,
   onCommitSnapshot,
   onRestoreRevision,
-}: PanelBodyProps) {
+}: ScmPanelProps) {
   const [commitMessage, setCommitMessage] = React.useState("")
   const [commitError, setCommitError] = React.useState("")
   const commitErrorId = React.useId()
@@ -503,6 +600,14 @@ function ScmPanel({
   React.useEffect(() => {
     setSelectedRevision(null)
   }, [activeDocPath])
+
+  const diffRows = React.useMemo(
+    () =>
+      selectedRevision
+        ? computeLineDiff(selectedRevision.content, markdown)
+        : [],
+    [selectedRevision?.id, selectedRevision?.content, markdown]
+  )
 
   return (
     <div className="flex flex-col gap-3 p-3">
@@ -621,9 +726,7 @@ function ScmPanel({
             aria-label="Revision diff preview"
             className="max-h-52 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-1.5 font-mono text-[11px]"
           >
-            {computeLineDiff(selectedRevision.content, markdown)
-              .slice(0, 120)
-              .map((line, i) => (
+            {diffRows.map((line, i) => (
                 <div
                   key={i}
                   className={
@@ -643,9 +746,9 @@ function ScmPanel({
       ) : null}
     </div>
   )
-}
+})
 
-function ExtensionsPanel() {
+export const ExtensionsPanel = React.memo(function ExtensionsPanel() {
   const { plugins, isEnabled, togglePlugin } = usePlugins()
   return (
     <div className="flex flex-col gap-2.5 p-3">
@@ -675,14 +778,14 @@ function ExtensionsPanel() {
       ))}
     </div>
   )
-}
+})
 
-function ValidatorPanel({
+export const ValidatorPanel = React.memo(function ValidatorPanel({
   issues,
   inspectorContext,
   onSelectDoc,
   activeBlockId,
-}: PanelBodyProps) {
+}: ValidatorPanelProps) {
   const { plugins, isEnabled } = usePlugins()
   const validator = plugins.find((p) => p.manifest.id === "script-validator")
   const importer = plugins.find((p) => p.manifest.id === "legacy-importer")
@@ -743,9 +846,14 @@ function ValidatorPanel({
       ) : null}
     </div>
   )
-}
+})
 
-function TyperPanel({ parsedDoc, activeDocPath, inspectorContext, onNotify }: PanelBodyProps) {
+export const TyperPanel = React.memo(function TyperPanel({
+  parsedDoc,
+  activeDocPath,
+  inspectorContext,
+  onNotify,
+}: TyperPanelProps) {
   const { plugins, isEnabled } = usePlugins()
   const typer = plugins.find((p) => p.manifest.id === "typer-studio")
   // Gated: only computed while this panel is the mounted active panel.
@@ -791,13 +899,17 @@ function TyperPanel({ parsedDoc, activeDocPath, inspectorContext, onNotify }: Pa
       )}
     </div>
   )
-}
+})
 
 const OUTLINE_ROW_HEIGHT = 24
 const OUTLINE_OVERSCAN = 8
 const OUTLINE_FALLBACK_HEIGHT = 480
 
-function OutlinePanel({ outline, onJumpToOutline, activeBlockId }: PanelBodyProps) {
+export const OutlinePanel = React.memo(function OutlinePanel({
+  outline,
+  onJumpToOutline,
+  activeBlockId,
+}: OutlinePanelProps) {
   const scrollRef = React.useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = React.useState(0)
   const [viewportHeight, setViewportHeight] = React.useState(
@@ -887,9 +999,13 @@ function OutlinePanel({ outline, onJumpToOutline, activeBlockId }: PanelBodyProp
       </div>
     </div>
   )
-}
+})
 
-function CollabPanel({ peers, syncStatus, activeDocPath }: PanelBodyProps) {
+export const CollabPanel = React.memo(function CollabPanel({
+  peers,
+  syncStatus,
+  activeDocPath,
+}: CollabPanelProps) {
   return (
     <div className="p-3">
       <div className="mb-2 text-xs">
@@ -925,14 +1041,14 @@ function CollabPanel({ peers, syncStatus, activeDocPath }: PanelBodyProps) {
       )}
     </div>
   )
-}
+})
 
-function DatasetPanel({
+export const DatasetPanel = React.memo(function DatasetPanel({
   parsedDoc,
   activeDocPath,
   issues,
   onNotify,
-}: PanelBodyProps) {
+}: DatasetPanelProps) {
   // Gated: only computed while this panel is the mounted active panel.
   const dataset = React.useMemo<DatasetExtractionResult>(
     () =>
@@ -995,29 +1111,85 @@ function DatasetPanel({
       ) : null}
     </div>
   )
-}
+})
 
-export function PanelBody(props: PanelBodyProps) {
+export const PanelBody = React.memo(function PanelBody(props: PanelBodyProps) {
   switch (props.panelId) {
     case "explorer":
-      return <ExplorerPanel {...props} />
+      return (
+        <ExplorerPanel
+          tree={props.tree}
+          openDocPaths={props.openDocPaths}
+          dirtyPaths={props.dirtyPaths}
+          activeDocPath={props.activeDocPath}
+          editorMode={props.editorMode}
+          scriptStatus={props.scriptStatus}
+          onSetStatus={props.onSetStatus}
+          onSelectDoc={props.onSelectDoc}
+          onCloseDoc={props.onCloseDoc}
+          onRequestDelete={props.onRequestDelete}
+          onOpenNewDoc={props.onOpenNewDoc}
+        />
+      )
     case "search":
-      return <SearchPanel {...props} />
+      return <SearchPanel api={props.api} onSelectDoc={props.onSelectDoc} />
     case "scm":
-      return <ScmPanel {...props} />
+      return (
+        <ScmPanel
+          api={props.api}
+          activeDocPath={props.activeDocPath}
+          markdown={props.markdown}
+          revisions={props.revisions}
+          onCommitSnapshot={props.onCommitSnapshot}
+          onRestoreRevision={props.onRestoreRevision}
+        />
+      )
     case "extensions":
       return <ExtensionsPanel />
     case "validator":
-      return <ValidatorPanel {...props} />
+      return (
+        <ValidatorPanel
+          issues={props.issues}
+          inspectorContext={props.inspectorContext}
+          onSelectDoc={props.onSelectDoc}
+          activeBlockId={props.activeBlockId}
+        />
+      )
     case "typer":
-      return <TyperPanel {...props} />
+      return (
+        <TyperPanel
+          parsedDoc={props.parsedDoc}
+          activeDocPath={props.activeDocPath}
+          inspectorContext={props.inspectorContext}
+          onNotify={props.onNotify}
+        />
+      )
     case "outline":
-      return <OutlinePanel {...props} />
+      return (
+        <OutlinePanel
+          outline={props.outline}
+          onJumpToOutline={props.onJumpToOutline}
+          activeBlockId={props.activeBlockId}
+        />
+      )
     case "collab":
-      return <CollabPanel {...props} />
+      return (
+        <CollabPanel
+          peers={props.peers}
+          syncStatus={props.syncStatus}
+          activeDocPath={props.activeDocPath}
+        />
+      )
     case "dataset":
-      return <DatasetPanel {...props} />
+      return (
+        <DatasetPanel
+          parsedDoc={props.parsedDoc}
+          activeDocPath={props.activeDocPath}
+          issues={props.issues}
+          onNotify={props.onNotify}
+        />
+      )
     default:
       return null
   }
-}
+})

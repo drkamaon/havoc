@@ -1,5 +1,6 @@
 import {
   applyStylePrefix,
+  exportToTyperScript,
   extractComicScriptOutline,
   isComicScript,
   parseComicScript,
@@ -53,13 +54,21 @@ import {
 } from "@ui-sdk/react/toast"
 import * as React from "react"
 import { PanelRail } from "./components/ActivityBar"
-import { CommandPalette } from "./components/CommandPalette"
 import { EditorArea } from "./components/EditorArea"
 import { EditorToolbar } from "./components/EditorToolbar"
 import { InlineFormError } from "./components/InlineFormError"
 import { PanelFrame } from "./components/PanelFrame"
-import { PanelBody } from "./components/PrimarySideBar"
-import { SettingsDialog } from "./components/SettingsDialog"
+import {
+  CollabPanel,
+  DatasetPanel,
+  ExplorerPanel,
+  ExtensionsPanel,
+  OutlinePanel,
+  ScmPanel,
+  SearchPanel,
+  TyperPanel,
+  ValidatorPanel,
+} from "./components/PrimarySideBar"
 import { TitleBar } from "./components/TitleBar"
 import type {
   EditorMode,
@@ -93,7 +102,6 @@ import {
   togglePanel,
   writePanelLayout,
 } from "./lib/panelLayout"
-import { legacyImporterPlugin } from "./plugins/legacyImporterPlugin"
 import { obsidianPlugin } from "./plugins/obsidianPlugin"
 import {
   PluginProvider,
@@ -101,14 +109,134 @@ import {
   type HavocWebPlugin,
   type PluginInspectorContext,
 } from "./plugins/registry"
-import { typerPlugin } from "./plugins/typerPlugin"
-import { validatorPlugin } from "./plugins/validatorPlugin"
+
+type CommandPaletteComponent = typeof import("./components/CommandPalette")["CommandPalette"]
+let cachedCommandPalette: CommandPaletteComponent | null = null
+let commandPalettePromise: Promise<{ default: CommandPaletteComponent }> | null =
+  null
+
+function loadCommandPalette(): Promise<{ default: CommandPaletteComponent }> {
+  if (!commandPalettePromise) {
+    commandPalettePromise = import("./components/CommandPalette").then((m) => {
+      cachedCommandPalette = m.CommandPalette
+      return { default: m.CommandPalette }
+    })
+  }
+  return commandPalettePromise
+}
+
+const LazyCommandPalette = React.lazy(loadCommandPalette)
+
+const LazySettingsDialog = React.lazy(() =>
+  import("./components/SettingsDialog").then((m) => ({
+    default: m.SettingsDialog,
+  }))
+)
+
+const LazyTyperInspector = React.lazy(() =>
+  import("./plugins/typerPlugin").then((m) => ({
+    default: function TyperInspectorBridge({
+      ctx,
+    }: {
+      ctx: PluginInspectorContext
+    }) {
+      return <>{m.typerPlugin.renderInspector?.(ctx)}</>
+    },
+  }))
+)
+
+const LazyValidatorInspector = React.lazy(() =>
+  import("./plugins/validatorPlugin").then((m) => ({
+    default: function ValidatorInspectorBridge({
+      ctx,
+    }: {
+      ctx: PluginInspectorContext
+    }) {
+      return <>{m.validatorPlugin.renderInspector?.(ctx)}</>
+    },
+  }))
+)
+
+const LazyLegacyImporterInspector = React.lazy(() =>
+  import("./plugins/legacyImporterPlugin").then((m) => ({
+    default: function LegacyImporterInspectorBridge({
+      ctx,
+    }: {
+      ctx: PluginInspectorContext
+    }) {
+      return <>{m.legacyImporterPlugin.renderInspector?.(ctx)}</>
+    },
+  }))
+)
+
+const INSPECTOR_FALLBACK = (
+  <div className="p-3 text-xs text-[var(--ui-muted-foreground)]">
+    Loading inspector…
+  </div>
+)
 
 const BUILTIN_PLUGINS: HavocWebPlugin[] = [
   obsidianPlugin,
-  typerPlugin,
-  validatorPlugin,
-  legacyImporterPlugin,
+  {
+    manifest: {
+      id: "typer-studio",
+      name: "TypeR Studio",
+      version: "3.0.1",
+      description:
+        "Integrates TypeR style libraries, prefix autocomplete/badges, live typography preview, and TypeR .txt export.",
+      builtIn: true,
+    },
+    defaultEnabled: true,
+    inspectorTitle: "TypeR",
+    renderInspector: (ctx) => (
+      <React.Suspense fallback={INSPECTOR_FALLBACK}>
+        <LazyTyperInspector ctx={ctx} />
+      </React.Suspense>
+    ),
+    exporters: [
+      {
+        id: "typer-txt",
+        label: "TypeR Script (.txt)",
+        extension: "txt",
+        mimeType: "text/plain",
+        exportDocument: (markdown) => exportToTyperScript(markdown),
+      },
+    ],
+  },
+  {
+    manifest: {
+      id: "script-validator",
+      name: "Script Validator & Dataset",
+      version: "1.0.0",
+      description:
+        "Validates Obsidian Comic Script syntax, duplicate block IDs, and exports sanitized JSONL pairs.",
+      builtIn: true,
+    },
+    defaultEnabled: true,
+    inspectorTitle: "Validator",
+    renderInspector: (ctx) => (
+      <React.Suspense fallback={INSPECTOR_FALLBACK}>
+        <LazyValidatorInspector ctx={ctx} />
+      </React.Suspense>
+    ),
+  },
+  {
+    manifest: {
+      id: "legacy-importer",
+      name: "Legacy Script Importer",
+      version: "1.0.0",
+      description:
+        "Converts ==01 multi-chapter and {ja}/{vi} oneshot scripts into Obsidian Comic Script format.",
+      builtIn: true,
+    },
+    defaultEnabled: true,
+    inspectorTitle: "Import",
+    renderInspector: (ctx) => (
+      <React.Suspense fallback={INSPECTOR_FALLBACK}>
+        <LazyLegacyImporterInspector ctx={ctx} />
+      </React.Suspense>
+    ),
+  },
 ]
 
 const TEMPLATE_ITEMS = [
@@ -216,7 +344,9 @@ function HavocWorkbench({
   const [historyForward, setHistoryForward] = React.useState<string[]>([])
 
   const [commandOpen, setCommandOpen] = React.useState(false)
+  const [commandMounted, setCommandMounted] = React.useState(false)
   const [settingsOpen, setSettingsOpen] = React.useState(false)
+  const [settingsMounted, setSettingsMounted] = React.useState(false)
   const [snapshotOpen, setSnapshotOpen] = React.useState(false)
   const [snapshotMsg, setSnapshotMsg] = React.useState("")
   const [snapshotError, setSnapshotError] = React.useState("")
@@ -308,6 +438,10 @@ function HavocWorkbench({
     },
     [toaster]
   )
+
+  React.useEffect(() => {
+    if (activeDocPath) void loadCommandPalette()
+  }, [activeDocPath])
 
   React.useEffect(() => {
     const timers = saveTimersRef.current
@@ -687,16 +821,25 @@ function HavocWorkbench({
     setNewDocOpen(true)
   }, [])
 
+  const openCommandPalette = React.useCallback(() => {
+    setCommandMounted(true)
+    setCommandOpen(true)
+  }, [])
+  const openSettings = React.useCallback(() => {
+    setSettingsMounted(true)
+    setSettingsOpen(true)
+  }, [])
+
   useShortcut(
     "mod+alt+n",
     () => requestNewDoc("script"),
     { description: "New Comic Script" }
   )
-  useShortcut("mod+p", () => setCommandOpen(true), {
+  useShortcut("mod+p", openCommandPalette, {
     allowInInput: true,
     description: "Quick Open / Command Palette",
   })
-  useShortcut("mod+shift+p", () => setCommandOpen(true), {
+  useShortcut("mod+shift+p", openCommandPalette, {
     allowInInput: true,
     description: "Show All Commands",
   })
@@ -714,7 +857,7 @@ function HavocWorkbench({
     allowInInput: true,
     description: "Save Revision Snapshot",
   })
-  useShortcut("mod+,", () => setSettingsOpen(true), {
+  useShortcut("mod+,", openSettings, {
     allowInInput: true,
     description: "Open Settings",
   })
@@ -840,14 +983,28 @@ function HavocWorkbench({
     return items
   }, [activeProfile])
 
-  const splitPages = React.useMemo(
-    () =>
-      parsedDoc.pages.map((page, idx) => ({
-        value: String(idx),
-        label: page.heading,
-      })),
-    [parsedDoc.pages]
-  )
+  const prevSplitPagesRef = React.useRef<
+    Array<{ value: string; label: string }>
+  >([])
+  const splitPages = React.useMemo(() => {
+    const pages = parsedDoc.pages
+    const prev = prevSplitPagesRef.current
+    if (
+      prev.length === pages.length &&
+      pages.every(
+        (page, idx) =>
+          prev[idx].value === String(idx) && prev[idx].label === page.heading
+      )
+    ) {
+      return prev
+    }
+    const next = pages.map((page, idx) => ({
+      value: String(idx),
+      label: page.heading,
+    }))
+    prevSplitPagesRef.current = next
+    return next
+  }, [parsedDoc.pages])
 
   const exporters = React.useMemo(
     () =>
@@ -1080,7 +1237,7 @@ function HavocWorkbench({
         case "command-palette":
         case "quick-open":
         case "open-file":
-          setCommandOpen(true)
+          openCommandPalette()
           break
         case "close-tab":
           if (currentPath) handleCloseDoc(currentPath)
@@ -1141,7 +1298,7 @@ function HavocWorkbench({
           )
           break
         case "open-settings":
-          setSettingsOpen(true)
+          openSettings()
           break
       }
     },
@@ -1154,7 +1311,9 @@ function HavocWorkbench({
       handleMarkdownChange,
       handlePaste,
       notify,
+      openCommandPalette,
       openDocument,
+      openSettings,
       requestNewDoc,
       runEditorCommand,
       updateActiveBlock,
@@ -1327,6 +1486,180 @@ function HavocWorkbench({
     }
   }, [])
 
+  const explorerOpen = leftActive === "explorer" || rightActive === "explorer"
+  const searchOpen = leftActive === "search" || rightActive === "search"
+  const scmOpen = leftActive === "scm" || rightActive === "scm"
+  const extensionsOpen =
+    leftActive === "extensions" || rightActive === "extensions"
+  const validatorOpen =
+    leftActive === "validator" || rightActive === "validator"
+  const typerOpen = leftActive === "typer" || rightActive === "typer"
+  const outlineOpen = leftActive === "outline" || rightActive === "outline"
+  const collabOpen = leftActive === "collab" || rightActive === "collab"
+  const datasetOpen = leftActive === "dataset" || rightActive === "dataset"
+
+  const explorerBody = React.useMemo(
+    () =>
+      explorerOpen ? (
+        <ExplorerPanel
+          tree={tree}
+          openDocPaths={openDocPaths}
+          dirtyPaths={dirtyPaths}
+          activeDocPath={activeDocPath}
+          editorMode={mode}
+          scriptStatus={scriptStatus}
+          onSetStatus={handleSetStatus}
+          onSelectDoc={handleSelectDocWithLine}
+          onCloseDoc={handleCloseDoc}
+          onRequestDelete={setDeleteTarget}
+          onOpenNewDoc={requestNewDoc}
+        />
+      ) : null,
+    [
+      explorerOpen,
+      tree,
+      openDocPaths,
+      dirtyPaths,
+      activeDocPath,
+      mode,
+      scriptStatus,
+      handleSetStatus,
+      handleSelectDocWithLine,
+      handleCloseDoc,
+      requestNewDoc,
+    ]
+  )
+
+  const searchBody = React.useMemo(
+    () =>
+      searchOpen ? (
+        <SearchPanel api={api} onSelectDoc={handleSelectDocWithLine} />
+      ) : null,
+    [searchOpen, api, handleSelectDocWithLine]
+  )
+
+  const scmBody = React.useMemo(
+    () =>
+      scmOpen ? (
+        <ScmPanel
+          api={api}
+          activeDocPath={activeDocPath}
+          markdown={deferredMarkdown}
+          revisions={revisions}
+          onCommitSnapshot={handleCommitSnapshot}
+          onRestoreRevision={handleRestoreRevision}
+        />
+      ) : null,
+    [
+      scmOpen,
+      api,
+      activeDocPath,
+      deferredMarkdown,
+      revisions,
+      handleCommitSnapshot,
+      handleRestoreRevision,
+    ]
+  )
+
+  const extensionsBody = React.useMemo(
+    () => (extensionsOpen ? <ExtensionsPanel /> : null),
+    [extensionsOpen]
+  )
+
+  const validatorBody = React.useMemo(
+    () =>
+      validatorOpen ? (
+        <ValidatorPanel
+          issues={issues}
+          inspectorContext={inspectorContext}
+          onSelectDoc={handleSelectDocWithLine}
+          activeBlockId={activeBlockId}
+        />
+      ) : null,
+    [
+      validatorOpen,
+      issues,
+      inspectorContext,
+      handleSelectDocWithLine,
+      activeBlockId,
+    ]
+  )
+
+  const typerBody = React.useMemo(
+    () =>
+      typerOpen ? (
+        <TyperPanel
+          parsedDoc={deferredParsedDoc}
+          activeDocPath={activeDocPath}
+          inspectorContext={inspectorContext}
+          onNotify={notify}
+        />
+      ) : null,
+    [typerOpen, deferredParsedDoc, activeDocPath, inspectorContext, notify]
+  )
+
+  const outlineBody = React.useMemo(
+    () =>
+      outlineOpen ? (
+        <OutlinePanel
+          outline={outline}
+          onJumpToOutline={handleJumpToOutline}
+          activeBlockId={activeBlockId}
+        />
+      ) : null,
+    [outlineOpen, outline, handleJumpToOutline, activeBlockId]
+  )
+
+  const collabBody = React.useMemo(
+    () =>
+      collabOpen ? (
+        <CollabPanel
+          peers={collab.peers}
+          syncStatus={collab.status}
+          activeDocPath={activeDocPath}
+        />
+      ) : null,
+    [collabOpen, collab.peers, collab.status, activeDocPath]
+  )
+
+  const datasetBody = React.useMemo(
+    () =>
+      datasetOpen ? (
+        <DatasetPanel
+          parsedDoc={deferredParsedDoc}
+          activeDocPath={activeDocPath}
+          issues={issues}
+          onNotify={notify}
+        />
+      ) : null,
+    [datasetOpen, deferredParsedDoc, activeDocPath, issues, notify]
+  )
+
+  const getPanelBody = (id: PanelId): React.ReactNode => {
+    switch (id) {
+      case "explorer":
+        return explorerBody
+      case "search":
+        return searchBody
+      case "scm":
+        return scmBody
+      case "extensions":
+        return extensionsBody
+      case "validator":
+        return validatorBody
+      case "typer":
+        return typerBody
+      case "outline":
+        return outlineBody
+      case "collab":
+        return collabBody
+      case "dataset":
+        return datasetBody
+      default:
+        return null
+    }
+  }
+
   const renderPanel = (id: PanelId, side: "left" | "right") => {
     const pinned = side === "left" ? panelLayout.left.pinned : panelLayout.right.pinned
     const docked = pinned && isWide
@@ -1346,34 +1679,7 @@ function HavocWorkbench({
         onTogglePin={side === "left" ? handlePinLeftPanel : handlePinRightPanel}
         onMove={side === "left" ? handleMoveLeftPanel : handleMoveRightPanel}
       >
-        <PanelBody
-          panelId={id}
-          tree={tree}
-          openDocPaths={openDocPaths}
-          dirtyPaths={dirtyPaths}
-          activeDocPath={activeDocPath}
-          editorMode={mode}
-          markdown={markdown}
-          parsedDoc={parsedDoc}
-          issues={issues}
-          outline={outline}
-          revisions={revisions}
-          api={api}
-          inspectorContext={inspectorContext}
-          peers={collab.peers}
-          syncStatus={collab.status}
-          activeBlockId={activeBlockId}
-          scriptStatus={scriptStatus}
-          onSetStatus={handleSetStatus}
-          onSelectDoc={handleSelectDocWithLine}
-          onCloseDoc={handleCloseDoc}
-          onRequestDelete={setDeleteTarget}
-          onOpenNewDoc={requestNewDoc}
-          onCommitSnapshot={handleCommitSnapshot}
-          onRestoreRevision={handleRestoreRevision}
-          onJumpToOutline={handleJumpToOutline}
-          onNotify={notify}
-        />
+        {getPanelBody(id)}
       </PanelFrame>
     )
   }
@@ -1381,13 +1687,11 @@ function HavocWorkbench({
   const leftPanel = leftActive ? renderPanel(leftActive, "left") : null
   const rightPanel = rightActive ? renderPanel(rightActive, "right") : null
 
-  const openCommandPalette = React.useCallback(() => setCommandOpen(true), [])
   const clearNotifications = React.useCallback(() => setNotifications([]), [])
   const handleTogglePanel = React.useCallback(
     (id: PanelId) => setPanelLayout((prev) => togglePanel(prev, id)),
     []
   )
-  const openSettings = React.useCallback(() => setSettingsOpen(true), [])
   const handleCursorChange = React.useCallback((line: number, col: number) => {
     setCursorLine((prevLine) => (prevLine === line ? prevLine : line))
     setCursorCol((prevCol) => (prevCol === col ? prevCol : col))
@@ -1793,24 +2097,42 @@ function HavocWorkbench({
         </AlertDialogContent>
       </AlertDialog>
 
-      <CommandPalette
-        open={commandOpen}
-        onOpenChange={setCommandOpen}
-        tree={tree}
-        onSelectDoc={handleSelectDocPath}
-        onRunCommand={handleMenuAction}
-      />
+      {commandOpen || commandMounted ? (
+        cachedCommandPalette ? (
+          React.createElement(cachedCommandPalette, {
+            open: commandOpen,
+            onOpenChange: setCommandOpen,
+            tree,
+            onSelectDoc: handleSelectDocPath,
+            onRunCommand: handleMenuAction,
+          })
+        ) : (
+          <React.Suspense fallback={null}>
+            <LazyCommandPalette
+              open={commandOpen}
+              onOpenChange={setCommandOpen}
+              tree={tree}
+              onSelectDoc={handleSelectDocPath}
+              onRunCommand={handleMenuAction}
+            />
+          </React.Suspense>
+        )
+      ) : null}
 
-      <SettingsDialog
-        open={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        theme={theme}
-        onChangeTheme={setTheme}
-        wordWrap={wordWrap}
-        onChangeWordWrap={setWordWrap}
-        authorName={userName}
-        onChangeAuthorName={setUserName}
-      />
+      {settingsOpen || settingsMounted ? (
+        <React.Suspense fallback={null}>
+          <LazySettingsDialog
+            open={settingsOpen}
+            onOpenChange={setSettingsOpen}
+            theme={theme}
+            onChangeTheme={setTheme}
+            wordWrap={wordWrap}
+            onChangeWordWrap={setWordWrap}
+            authorName={userName}
+            onChangeAuthorName={setUserName}
+          />
+        </React.Suspense>
+      ) : null}
 
       <ToastRegion toaster={toaster} data-agent-hidden="">
         {() => (
