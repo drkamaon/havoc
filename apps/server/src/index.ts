@@ -11,6 +11,7 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
     maxRevisionsPerDoc: config.maxRevisionsPerDoc,
     maxTotalRevisions: config.maxTotalRevisions,
     maxRevisionTotalBytes: config.maxRevisionTotalBytes,
+    maxYjsSnapshotTotalBytes: config.maxYjsSnapshotTotalBytes,
   })
   seedDemoVaultIfEmpty(config.vaultDir, config.specDemoDir, db)
 

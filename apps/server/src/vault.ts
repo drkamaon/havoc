@@ -69,7 +69,6 @@ export interface VaultQuotaLimits {
 interface VaultUsageSnapshot {
   documents: Map<string, number>
   assets: Map<string, number>
-  otherBytes: number
   totalBytes: number
 }
 
@@ -85,11 +84,14 @@ interface VaultAssetIndex {
 }
 
 interface SearchSyncState {
-  lastSyncedAt: number
+  lastSyncedAt: number | null
   syncCount: number
+  inFlightSync: Promise<void> | null
 }
 
 const vaultUsageByRoot = new Map<string, VaultUsageSnapshot>()
+const vaultWriteGenByRoot = new Map<string, number>()
+const inFlightUsageScans = new Map<string, Promise<VaultUsageSnapshot>>()
 const vaultWriteLocks = new Map<string, Promise<void>>()
 const assetIndexByVault = new Map<string, VaultAssetIndex>()
 const searchSyncStateByDb = new WeakMap<
@@ -216,21 +218,21 @@ function getSearchSyncState(
   return searchSyncStateByDb.get(db)?.get(rootAbs)
 }
 
-function recordSearchSync(
+function getOrCreateSearchSyncState(
   db: HavocDatabase,
-  rootAbs: string,
-  incrementWalkCount: boolean
-): void {
+  rootAbs: string
+): SearchSyncState {
   let byVault = searchSyncStateByDb.get(db)
   if (!byVault) {
     byVault = new Map()
     searchSyncStateByDb.set(db, byVault)
   }
-  const prev = byVault.get(rootAbs)
-  byVault.set(rootAbs, {
-    lastSyncedAt: Date.now(),
-    syncCount: (prev?.syncCount ?? 0) + (incrementWalkCount ? 1 : 0),
-  })
+  let state = byVault.get(rootAbs)
+  if (!state) {
+    state = { lastSyncedAt: null, syncCount: 0, inFlightSync: null }
+    byVault.set(rootAbs, state)
+  }
+  return state
 }
 
 export function getSearchSyncStats(
@@ -244,11 +246,20 @@ export function getSearchSyncStats(
     : { lastSyncedAt: null, syncCount: 0 }
 }
 
+function getVaultWriteGen(rootAbs: string): number {
+  return vaultWriteGenByRoot.get(rootAbs) ?? 0
+}
+
+function bumpVaultWriteGen(rootAbs: string): void {
+  vaultWriteGenByRoot.set(rootAbs, getVaultWriteGen(rootAbs) + 1)
+}
+
 function recordDocumentUsage(
   rootAbs: string,
   relPath: string,
   nextBytes: number
 ): void {
+  bumpVaultWriteGen(rootAbs)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
   const prev = usage.documents.get(relPath) ?? 0
@@ -257,6 +268,7 @@ function recordDocumentUsage(
 }
 
 function deleteDocumentUsage(rootAbs: string, relPath: string): void {
+  bumpVaultWriteGen(rootAbs)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
   const prev = usage.documents.get(relPath)
@@ -271,6 +283,7 @@ function recordAssetUsage(
   relPath: string,
   nextBytes: number
 ): void {
+  bumpVaultWriteGen(rootAbs)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
   const prev = usage.assets.get(relPath) ?? 0
@@ -975,9 +988,11 @@ export async function writeVaultDocumentAsync(
       throw new VaultError(400, "NOT_A_FILE", "Not a file")
     }
   }
+  const rootAbs = await canonicalVaultRootAsync(vaultDir)
   await mkdir(path.dirname(resolved.absPath), { recursive: true })
   const normalized = normalizeNewlines(content)
   await writeFile(resolved.absPath, normalized, "utf8")
+  recordDocumentUsage(rootAbs, resolved.relPath, Buffer.byteLength(normalized, "utf8"))
   let mtimeMs = Date.now()
   try {
     mtimeMs = (await stat(resolved.absPath)).mtimeMs
@@ -994,11 +1009,6 @@ export async function writeVaultDocumentAsync(
     author: options?.author ?? null,
   })
   db.upsertSearchContent(resolved.relPath, mtimeMs, normalized)
-  recordDocumentUsage(
-    await canonicalVaultRootAsync(vaultDir),
-    resolved.relPath,
-    Buffer.byteLength(normalized, "utf8")
-  )
 
   if (options?.snapshotMessage) {
     try {
@@ -1076,19 +1086,32 @@ export async function deleteVaultDocumentAsync(
     if (!stat!.isFile()) {
       throw new VaultError(400, "NOT_A_FILE", "Not a file")
     }
-    await rm(resolved.absPath)
   }
+  const rootAbs = await canonicalVaultRootAsync(vaultDir)
+  if (!missing) await rm(resolved.absPath)
+  deleteDocumentUsage(rootAbs, resolved.relPath)
   db.deleteDocument(resolved.relPath)
-  deleteDocumentUsage(await canonicalVaultRootAsync(vaultDir), resolved.relPath)
+}
+
+function emptyVaultUsage(): VaultUsageSnapshot {
+  return { documents: new Map(), assets: new Map(), totalBytes: 0 }
+}
+
+function accumulateVaultUsage(
+  usage: VaultUsageSnapshot,
+  relPath: string,
+  ext: string,
+  bytes: number
+): void {
+  if (ext === ".md") usage.documents.set(relPath, bytes)
+  else if (ASSET_EXTENSIONS.has(ext)) usage.assets.set(relPath, bytes)
+  usage.totalBytes += bytes
 }
 
 async function scanVaultUsageAsync(
   rootAbs: string
 ): Promise<VaultUsageSnapshot> {
-  const documents = new Map<string, number>()
-  const assets = new Map<string, number>()
-  let otherBytes = 0
-  let totalBytes = 0
+  const usage = emptyVaultUsage()
   const runLimited = createConcurrencyLimiter(DEFAULT_FS_CONCURRENCY)
 
   const walk = async (absDir: string, relPrefix: string): Promise<void> => {
@@ -1119,14 +1142,7 @@ async function scanVaultUsageAsync(
           const st = await inspectEntryStatAsync(file.abs, false)
           if (!st || !st.isFile()) return
           const ext = path.extname(file.name).toLowerCase()
-          if (ext === ".md") {
-            documents.set(file.rel, st.size)
-          } else if (ASSET_EXTENSIONS.has(ext)) {
-            assets.set(file.rel, st.size)
-          } else {
-            otherBytes += st.size
-          }
-          totalBytes += st.size
+          accumulateVaultUsage(usage, file.rel, ext, st.size)
         }
       )
     }
@@ -1136,22 +1152,31 @@ async function scanVaultUsageAsync(
   }
 
   await walk(rootAbs, "")
-  const snapshot: VaultUsageSnapshot = {
-    documents,
-    assets,
-    otherBytes,
-    totalBytes,
-  }
-  vaultUsageByRoot.set(rootAbs, snapshot)
-  return snapshot
+  return usage
 }
 
 async function getOrScanVaultUsageAsync(
   rootAbs: string
 ): Promise<VaultUsageSnapshot> {
-  const cached = vaultUsageByRoot.get(rootAbs)
-  if (cached) return cached
-  return scanVaultUsageAsync(rootAbs)
+  for (;;) {
+    const cached = vaultUsageByRoot.get(rootAbs)
+    if (cached) return cached
+    const generation = getVaultWriteGen(rootAbs)
+    let scan = inFlightUsageScans.get(rootAbs)
+    if (!scan) {
+      scan = scanVaultUsageAsync(rootAbs)
+        .then((usage) => {
+          if (getVaultWriteGen(rootAbs) === generation && !vaultUsageByRoot.has(rootAbs)) {
+            vaultUsageByRoot.set(rootAbs, usage)
+          }
+          return usage
+        })
+        .finally(() => inFlightUsageScans.delete(rootAbs))
+      inFlightUsageScans.set(rootAbs, scan)
+    }
+    await scan
+    // A concurrent mutation may have made the scan stale; retry if uncached.
+  }
 }
 
 export async function assertVaultDocumentQuotaAsync(
@@ -1420,6 +1445,9 @@ export async function buildVaultTreeAsync(
 ): Promise<VaultTreeNode[]> {
   await ensureVaultDirAsync(vaultDir)
   const rootAbs = await canonicalVaultRootAsync(vaultDir)
+  const generation = getVaultWriteGen(rootAbs)
+  const usage = emptyVaultUsage()
+  let usageWalkComplete = true
 
   const existingDocs = new Map<string, DocumentRow>()
   for (const row of db.listDocuments()) {
@@ -1435,6 +1463,7 @@ export async function buildVaultTreeAsync(
     node: VaultTreeNode
     needsDocRow: boolean
     needsSearchIndex: boolean
+    mtimeMs: number
   }> = []
 
   const runLimited = createConcurrencyLimiter(DEFAULT_FS_CONCURRENCY)
@@ -1447,10 +1476,12 @@ export async function buildVaultTreeAsync(
     try {
       entries = await runLimited(() => readdir(absDir, { withFileTypes: true }))
     } catch {
+      usageWalkComplete = false
       return []
     }
 
     const subdirs: Array<{ name: string; relPath: string; absEntry: string }> = []
+    const regularFiles: Array<{ name: string; relPath: string; absEntry: string }> = []
     const files: VaultTreeNode[] = []
 
     for (const entry of entries) {
@@ -1465,17 +1496,22 @@ export async function buildVaultTreeAsync(
         continue
       }
 
-      const ext = path.extname(entry.name).toLowerCase()
+      regularFiles.push({ name: entry.name, relPath, absEntry })
+    }
+
+    await runWithConcurrency(regularFiles, DEFAULT_FS_CONCURRENCY, async ({ name, relPath, absEntry }) => {
+      const fileStat = await runLimited(() => inspectEntryStatAsync(absEntry, false))
+      if (!fileStat?.isFile()) {
+        usageWalkComplete = false
+        return
+      }
+      const ext = path.extname(name).toLowerCase()
+      accumulateVaultUsage(usage, relPath, ext, fileStat.size)
       if (ext === ".md") {
         seenMdPaths.add(relPath)
         const indexed = existingDocs.get(relPath)
         const hasSearchRow = searchIndexMeta.has(relPath)
-        const node: VaultTreeNode = {
-          name: entry.name,
-          path: relPath,
-          kind: "doc",
-          docKind: indexed?.kind,
-        }
+        const node: VaultTreeNode = { name, path: relPath, kind: "doc", docKind: indexed?.kind }
         if (!indexed?.kind || !hasSearchRow) {
           docsToHydrate.push({
             absEntry,
@@ -1483,18 +1519,15 @@ export async function buildVaultTreeAsync(
             node,
             needsDocRow: !indexed?.kind,
             needsSearchIndex: !hasSearchRow,
+            mtimeMs: fileStat.mtimeMs,
           })
         }
         files.push(node)
       } else if (ASSET_EXTENSIONS.has(ext)) {
         registerAssetInIndex(rootAbs, relPath, absEntry, false)
-        files.push({
-          name: entry.name,
-          path: relPath,
-          kind: "asset",
-        })
+        files.push({ name, path: relPath, kind: "asset" })
       }
-    }
+    })
 
     const folders: VaultTreeNode[] = await Promise.all(
       subdirs.map(async (sub) => ({
@@ -1516,13 +1549,9 @@ export async function buildVaultTreeAsync(
     await runWithConcurrency(
       docsToHydrate,
       DEFAULT_FS_CONCURRENCY,
-      async ({ absEntry, relPath, node, needsDocRow, needsSearchIndex }) => {
+      async ({ absEntry, relPath, node, needsDocRow, needsSearchIndex, mtimeMs }) => {
         try {
-          const [raw, fileStat] = await Promise.all([
-            readFile(absEntry, "utf8"),
-            stat(absEntry),
-          ])
-          const normalized = normalizeNewlines(raw)
+          const normalized = normalizeNewlines(await readFile(absEntry, "utf8"))
           if (needsDocRow) {
             const meta = detectDocMeta(normalized, relPath)
             node.docKind = meta.kind
@@ -1536,7 +1565,7 @@ export async function buildVaultTreeAsync(
           if (needsSearchIndex) {
             pendingSearchEntries.push({
               path: relPath,
-              mtimeMs: fileStat.mtimeMs,
+              mtimeMs,
               content: normalized,
             })
           }
@@ -1549,7 +1578,7 @@ export async function buildVaultTreeAsync(
       db.upsertDocumentsBatch(pendingUpserts)
     }
     if (pendingSearchEntries.length > 0) {
-      db.upsertSearchContentsBatch(pendingSearchEntries)
+      await db.upsertSearchContentsChunkedAsync(pendingSearchEntries)
     }
   }
 
@@ -1562,8 +1591,10 @@ export async function buildVaultTreeAsync(
   if (deletedSearchPaths.length > 0) {
     db.deleteSearchContentsBatch(deletedSearchPaths)
   }
-  recordSearchSync(db, rootAbs, false)
-  vaultUsageByRoot.delete(rootAbs)
+  getOrCreateSearchSyncState(db, rootAbs).lastSyncedAt = Date.now()
+  if (usageWalkComplete && getVaultWriteGen(rootAbs) === generation) {
+    vaultUsageByRoot.set(rootAbs, usage)
+  }
 
   return tree
 }
@@ -1959,11 +1990,10 @@ async function collectMarkdownFilesAsync(
 }
 
 async function syncSearchIndexWithVaultAsync(
-  vaultDir: string,
+  rootAbs: string,
   db: HavocDatabase,
   concurrency: number
 ): Promise<void> {
-  const rootAbs = await canonicalVaultRootAsync(vaultDir)
   const mdFiles = await collectMarkdownFilesAsync(rootAbs, concurrency)
   const indexedMeta = db.listSearchIndexMeta()
 
@@ -2008,7 +2038,7 @@ async function syncSearchIndexWithVaultAsync(
   })
 
   if (staleEntries.length > 0) {
-    db.upsertSearchContentsBatch(staleEntries)
+    await db.upsertSearchContentsChunkedAsync(staleEntries)
   }
 }
 
@@ -2062,16 +2092,24 @@ export async function searchVaultDocumentsAsync(
   if (db) {
     const rootAbs = await canonicalVaultRootAsync(vaultDir)
     const syncTtlMs = options?.syncTtlMs ?? DEFAULT_SEARCH_SYNC_TTL_MS
-    const syncState = getSearchSyncState(db, rootAbs)
-    const now = Date.now()
-    const needsSync =
+    const syncState = getOrCreateSearchSyncState(db, rootAbs)
+    if (syncState.inFlightSync) {
+      await syncState.inFlightSync
+    } else if (
       options?.forceSync === true ||
-      syncState === undefined ||
-      now - syncState.lastSyncedAt >= syncTtlMs ||
+      syncState.lastSyncedAt === null ||
+      Date.now() - syncState.lastSyncedAt >= syncTtlMs ||
       db.countSearchIndexRows() === 0
-    if (needsSync) {
-      await syncSearchIndexWithVaultAsync(vaultDir, db, concurrency)
-      recordSearchSync(db, rootAbs, true)
+    ) {
+      syncState.inFlightSync = syncSearchIndexWithVaultAsync(rootAbs, db, concurrency)
+        .then(() => {
+          syncState.lastSyncedAt = Date.now()
+          syncState.syncCount++
+        })
+        .finally(() => {
+          syncState.inFlightSync = null
+        })
+      await syncState.inFlightSync
     }
 
     const results: VaultSearchResult[] = []

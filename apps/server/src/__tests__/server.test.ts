@@ -8,6 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
+import { readdir } from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
 import { request as httpRequest } from "node:http"
 import { connect } from "node:net"
@@ -18,7 +19,7 @@ import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
 import { gunzipSync } from "node:zlib"
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test, vi } from "vitest"
 import { WebSocket } from "ws"
 import * as awarenessProtocol from "y-protocols/awareness"
 import * as syncProtocol from "y-protocols/sync"
@@ -26,15 +27,24 @@ import * as decoding from "lib0/decoding"
 import * as encoding from "lib0/encoding"
 import * as Y from "yjs"
 import { applyMinimalYTextDiff, type CollabHub } from "../collab.js"
-import { HavocDatabase } from "../db.js"
+import { loadConfig } from "../config.js"
+import { HavocDatabase, YjsSnapshotQuotaError } from "../db.js"
 import { startServer } from "../index.js"
 import {
+  assertVaultAssetQuotaAsync,
+  assertVaultDocumentQuotaAsync,
   buildVaultTreeAsync,
   findAssetPathAsync,
   getAssetIndexStats,
   getSearchSyncStats,
   searchVaultDocumentsAsync,
+  writeVaultDocumentWithQuotaAsync,
 } from "../vault.js"
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>()
+  return { ...actual, readdir: vi.fn(actual.readdir) }
+})
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
@@ -1138,6 +1148,16 @@ describe("havoc server hardening", () => {
       db.db.prepare(`PRAGMA index_list(revisions)`).all() as Array<{ name: string }>
     ).map((idx) => idx.name)
     expect(indexes).toContain("idx_revisions_doc_summary")
+    expect(indexes).not.toContain("idx_revisions_fifo")
+    for (const query of [
+      "SELECT SUM(bytes) FROM revisions INDEXED BY idx_revisions_fifo_bytes",
+      "SELECT id, bytes FROM revisions ORDER BY created_at ASC, id ASC",
+    ]) {
+      const plan = db.db.prepare(`EXPLAIN QUERY PLAN ${query}`).all()
+      expect(plan.map((row) => row.detail).join(" ")).toContain("COVERING INDEX idx_revisions_fifo_bytes")
+    }
+    const legacyBytes = Buffer.byteLength(legacyContent, "utf8")
+    expect(db.getTotalRevisionBytes()).toBe(legacyBytes)
 
     const listed = db.listRevisions("notes/legacy.md")
     expect(listed).toHaveLength(1)
@@ -1162,6 +1182,63 @@ describe("havoc server hardening", () => {
       Buffer.byteLength(legacyContent, "utf8")
     )
     expect(afterContentEdit[0].lines).toBe(3)
+    expect(db.getTotalRevisionBytes()).toBe(legacyBytes)
+    const content = "é漢🙂"
+    const created = db.createRevision({ docPath: "new.md", message: "new", author: "tester", content })
+    expect(created?.bytes).toBe(Buffer.byteLength(content, "utf8"))
+    expect(db.getTotalRevisionBytes()).toBe(legacyBytes + Buffer.byteLength(content, "utf8"))
+  })
+
+  test("clamps Yjs caps to the vault limit and forwards the snapshot cap to SQLite", async () => {
+    vi.stubEnv("HAVOC_MAX_YJS_SNAPSHOT_BYTES", undefined)
+    try {
+      expect(loadConfig({ maxVaultTotalBytes: 1024 }).maxYjsSnapshotTotalBytes).toBe(1024)
+      expect(loadConfig({ maxVaultTotalBytes: 128 * 1024 * 1024 }).maxYjsSnapshotTotalBytes).toBe(64 * 1024 * 1024)
+      vi.stubEnv("HAVOC_MAX_YJS_SNAPSHOT_BYTES", "2048")
+      expect(loadConfig({ maxVaultTotalBytes: 4096 }).maxYjsSnapshotTotalBytes).toBe(2048)
+      const { instance } = await boot({ maxVaultTotalBytes: 1024, maxYjsDocBytes: 4096 })
+      expect(instance.config.maxYjsDocBytes).toBe(1024)
+      expect(instance.db.maxYjsSnapshotTotalBytes).toBe(1024)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  test("backfills legacy snapshot bytes and evicts other snapshots by timestamp then path", () => {
+    const root = tempDir("havoc-yjs-quota-")
+    mkdirSync(path.join(root, ".havoc"))
+    const legacy = new DatabaseSync(path.join(root, ".havoc", "havoc.db"))
+    try {
+      legacy.exec(`
+        CREATE TABLE yjs_snapshots (doc_path TEXT PRIMARY KEY, state BLOB NOT NULL, updated_at INTEGER NOT NULL);
+        INSERT INTO yjs_snapshots VALUES ('kept.md', X'010203', 1), ('b.md', X'010203', 2), ('a.md', X'010203', 2);
+      `)
+    } finally {
+      legacy.close()
+    }
+    const db = new HavocDatabase(root, { maxYjsSnapshotTotalBytes: 9 })
+    cleanups.push(async () => db.close())
+    const total = () => db.db.prepare("SELECT SUM(bytes) AS total FROM yjs_snapshots").get()?.total
+    expect(total()).toBe(9)
+
+    const sameSize = Uint8Array.of(4, 5, 6)
+    db.saveYjsSnapshot("kept.md", sameSize)
+    expect(total()).toBe(9)
+    const larger = Uint8Array.of(0, 7, 8, 9, 10, 11, 12, 0).subarray(1, 7)
+    db.saveYjsSnapshot("kept.md", larger)
+    expect(db.getYjsSnapshot("a.md")).toBeNull()
+    expect(db.getYjsSnapshot("b.md")).not.toBeNull()
+    expect(db.getYjsSnapshot("kept.md")).toEqual(larger)
+    expect(total()).toBe(9)
+
+    expect(() => db.saveYjsSnapshot("kept.md", new Uint8Array(10))).toThrow(YjsSnapshotQuotaError)
+    expect(db.getYjsSnapshot("kept.md")).toEqual(larger)
+    expect(db.getYjsSnapshot("b.md")).not.toBeNull()
+    expect(total()).toBe(9)
+    db.saveYjsSnapshot("new.md", new Uint8Array(9))
+    expect(db.getYjsSnapshot("kept.md")).toBeNull()
+    expect(db.getYjsSnapshot("b.md")).toBeNull()
+    expect(total()).toBe(9)
   })
 
   test("rejects missing-file collab rooms with 404 and caps cumulative Yjs doc growth", async () => {
@@ -2193,6 +2270,78 @@ describe("havoc server hardening", () => {
     expect(shrinkBytes.status).toBe(200)
   })
 
+  test("tree walks cache vault usage without a second quota walk", async () => {
+    const root = tempDir("havoc-tree-usage-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.close())
+    writeFileSync(path.join(root, "one.md"), "é\r\n")
+    writeFileSync(path.join(root, "panel.png"), Buffer.alloc(3))
+    writeFileSync(path.join(root, "other.bin"), Buffer.alloc(2))
+    writeFileSync(path.join(root, ".ignored"), Buffer.alloc(100))
+    const hydrate = vi.spyOn(db, "upsertSearchContentsChunkedAsync")
+    await buildVaultTreeAsync(root, db)
+    expect(hydrate).toHaveBeenCalledTimes(1)
+
+    const walks = vi.mocked(readdir)
+    walks.mockClear()
+    const limits = { maxVaultDocuments: 2, maxVaultAssets: 2, maxVaultTotalBytes: 10 }
+    await expect(assertVaultDocumentQuotaAsync(root, "two.md", "x", limits)).resolves.toBeUndefined()
+    await expect(assertVaultDocumentQuotaAsync(root, "two.md", "xx", limits)).rejects.toThrow("storage quota")
+    await expect(assertVaultDocumentQuotaAsync(root, "two.md", "x", { ...limits, maxVaultDocuments: 1 })).rejects.toThrow("document limit")
+    await expect(assertVaultAssetQuotaAsync(root, "two.png", 1, { ...limits, maxVaultAssets: 1 })).rejects.toThrow("asset limit")
+    expect(walks).not.toHaveBeenCalled()
+  })
+
+  test("a tree walk cannot overwrite quota usage updated by a concurrent write", async () => {
+    const root = tempDir("havoc-tree-generation-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.close())
+    const limits = { maxVaultDocuments: 3, maxVaultAssets: 2, maxVaultTotalBytes: 10 }
+    writeFileSync(path.join(root, "hydrate.md"), "y")
+    await writeVaultDocumentWithQuotaAsync(root, db, "one.md", "x", limits)
+    const hydrate = db.upsertSearchContentsChunkedAsync.bind(db)
+    vi.spyOn(db, "upsertSearchContentsChunkedAsync").mockImplementationOnce(async (entries) => {
+      await writeVaultDocumentWithQuotaAsync(root, db, "one.md", "123456789", limits)
+      await hydrate(entries)
+    })
+    await buildVaultTreeAsync(root, db)
+    await expect(assertVaultDocumentQuotaAsync(root, "new.md", "xx", limits)).rejects.toThrow("storage quota")
+  })
+
+  test("concurrent cold quota checks share one usage scan", async () => {
+    const root = tempDir("havoc-usage-coalesce-")
+    writeFileSync(path.join(root, "existing.md"), "abcd")
+    const walks = vi.mocked(readdir)
+    walks.mockClear()
+    const limits = { maxVaultDocuments: 2, maxVaultAssets: 2, maxVaultTotalBytes: 5 }
+    const outcomes = await Promise.allSettled([
+      assertVaultDocumentQuotaAsync(root, "new.md", "x", limits),
+      assertVaultAssetQuotaAsync(root, "new.png", 2, limits),
+      assertVaultDocumentQuotaAsync(root, "another.md", "x", limits),
+    ])
+    expect(outcomes.map(({ status }) => status)).toEqual(["fulfilled", "rejected", "fulfilled"])
+    expect(walks).toHaveBeenCalledTimes(1)
+  })
+
+  test("concurrent expired search requests share one sync walk and chunked hydration", async () => {
+    const root = tempDir("havoc-search-coalesce-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.close())
+    writeFileSync(path.join(root, "one.md"), "CoalescedToken first")
+    await searchVaultDocumentsAsync(root, db, "CoalescedToken")
+    writeFileSync(path.join(root, "two.md"), "CoalescedToken second")
+    const walks = vi.mocked(readdir)
+    walks.mockClear()
+    const hydrate = vi.spyOn(db, "upsertSearchContentsChunkedAsync")
+    const results = await Promise.all(Array.from({ length: 6 }, () =>
+      searchVaultDocumentsAsync(root, db, "CoalescedToken", { syncTtlMs: 0 })
+    ))
+    expect(walks).toHaveBeenCalledTimes(1)
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    expect(getSearchSyncStats(root, db).syncCount).toBe(2)
+    for (const hits of results) expect(hits.map(({ path }) => path)).toEqual(["one.md", "two.md"])
+  })
+
   test("steady-state search avoids disk re-walks and querySearchIndex bounds 1-2 char non-ASCII rows", async () => {
     const { tmpVault, instance } = await boot()
 
@@ -2292,6 +2441,44 @@ describe("havoc server hardening", () => {
     // Removing a cached file invalidates its stale entry cleanly.
     rmSync(nestedFile)
     expect(await findAssetPathAsync(tmpVault, "deep_panel.png")).toBeNull()
+  })
+
+  test("chunked hydration yields and batched pending search sees coalesced FTS updates", async () => {
+    const db = new HavocDatabase(tempDir("havoc-chunked-fts-"))
+    cleanups.push(async () => db.close())
+    expect(db.hasFts5Trigram).toBe(true)
+    const entries = Array.from({ length: 5 }, (_, i) => ({
+      path: `note-${i}.md`, mtimeMs: 1, content: "HydrationToken",
+    }))
+    const hydrated = db.upsertSearchContentsChunkedAsync(entries, { chunkSize: 2 })
+    expect(db.countSearchIndexRows()).toBe(2)
+    await hydrated
+    expect(db.querySearchIndex("HydrationToken").map((row) => row.path)).toEqual(entries.map((entry) => entry.path))
+    db.flushSearchIndex()
+    const baseline = db.ftsIndexRebuildCount
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    try {
+      db.upsertSearchContent("note-0.md", 2, "DiscardedToken")
+      vi.advanceTimersByTime(100)
+      db.upsertSearchContent("note-0.md", 3, "LatestToken")
+      db.upsertSearchContent("note-2.md", 3, "LatestToken")
+      vi.advanceTimersByTime(149)
+      expect(db.pendingFtsCount).toBe(2)
+      expect(db.ftsIndexRebuildCount).toBe(baseline)
+      expect(db.querySearchIndex("DiscardedToken")).toEqual([])
+      expect(db.querySearchIndex("LatestToken").map((row) => row.path)).toEqual(["note-0.md", "note-2.md"])
+      expect(db.querySearchIndex("HydrationToken").map((row) => row.path)).toEqual(["note-1.md", "note-3.md", "note-4.md"])
+      vi.advanceTimersByTime(1)
+      expect(db.pendingFtsCount).toBe(1)
+      vi.advanceTimersByTime(20)
+      expect(db.pendingFtsCount).toBe(0)
+      expect(db.ftsIndexRebuildCount).toBe(baseline + 2)
+      expect(db.querySearchIndex("LatestToken")).toHaveLength(2)
+    } finally {
+      db.flushSearchIndex()
+      vi.useRealTimers()
+    }
   })
 
   test("decoupled async FTS5 indexing keeps writes immediately searchable and flushes cleanly on close", async () => {
@@ -2592,6 +2779,166 @@ describe("havoc server hardening", () => {
       `${baseUrl}/api/vault/search?q=${encodeURIComponent("Kei")}`
     )
     expect(afterBurst.status).toBe(200)
+  })
+
+  async function openCollabSocket(port: number, docPath: string): Promise<WebSocket> {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+      { headers: { Origin: "http://127.0.0.1:3001" } }
+    )
+    cleanups.push(async () => ws.terminate())
+    await withTimeout(new Promise<void>((resolve, reject) => {
+      ws.once("open", resolve)
+      ws.once("error", reject)
+    }), 2000)
+    return ws
+  }
+
+  function collabCloseInfo(ws: WebSocket) {
+    return new Promise<{ code: number; reason: string }>((resolve) => {
+      ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() }))
+    })
+  }
+
+  function sendCollabUpdate(ws: WebSocket, update: Uint8Array): void {
+    const encoder = encoding.createEncoder()
+    encoding.writeVarUint(encoder, 0)
+    syncProtocol.writeUpdate(encoder, update)
+    ws.send(encoding.toUint8Array(encoder))
+  }
+
+  test("defers UTF-8 scans during a burst of 2500 single-character collaboration deletes", async () => {
+    const { instance, port, tmpVault } = await boot()
+    const docPath = "delete-burst.md"
+    const size = 768 * 1024
+    const deletes = 2500
+    writeFileSync(path.join(tmpVault, docPath), "x".repeat(size))
+
+    const client = new Y.Doc()
+    cleanups.push(async () => client.destroy())
+    const ws = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${docPath}`,
+      client
+    )
+    cleanups.push(async () => ws.terminate())
+    const text = client.getText("markdown")
+    await vi.waitFor(() => expect(text.length).toBe(size))
+
+    const room = instance.collab["rooms"].get(docPath)!
+    const serverText = room.doc.getText("markdown")
+    const originalToString = serverText.toString
+    const scan = vi.fn(originalToString.bind(serverText))
+    serverText.toString = scan
+    try {
+      const start = performance.now()
+      for (let i = 0; i < deletes; i++) text.delete(0, 1)
+      await vi.waitFor(() => expect(serverText.length).toBe(size - deletes), { interval: 5 })
+      expect(performance.now() - start).toBeLessThan(2000)
+      expect(scan).not.toHaveBeenCalled()
+      expect(room.textBytesDirty).toBe(true)
+      expect(room.textBytes).toBe(size)
+
+      await instance.collab["persistRoomAsync"](room)
+      expect(scan).toHaveBeenCalledTimes(1)
+      expect(room.textBytesDirty).toBe(false)
+      expect(room.textBytes).toBe(size - deletes)
+      expect(statSync(path.join(tmpVault, docPath)).size).toBe(size - deletes)
+    } finally {
+      serverText.toString = originalToString
+    }
+  })
+
+  test("rejects an unexpected Yjs root atomically under a small vault quota", async () => {
+    const { instance, port, tmpVault } = await boot({ maxVaultTotalBytes: 64 * 1024 })
+    const docPath = "shared-root.md"
+    writeFileSync(path.join(tmpVault, docPath), "")
+    const peer = await openCollabSocket(port, docPath)
+    const ws = await openCollabSocket(port, docPath)
+    const closed = collabCloseInfo(ws)
+    const client = new Y.Doc()
+    cleanups.push(async () => client.destroy())
+    client.getText("markdown").insert(0, "not accepted")
+    client.getArray("junk").push(["other root"])
+    sendCollabUpdate(ws, Y.encodeStateAsUpdate(client))
+    expect(await withTimeout(closed, 2000)).toEqual({
+      code: 1008, reason: "Unsupported shared type",
+    })
+    expect(peer.readyState).toBe(WebSocket.OPEN)
+
+    const room = instance.collab["rooms"].get(docPath)!
+    expect([...room.doc.share.keys()]).toEqual(["markdown"])
+    expect(room.doc.getText("markdown").length).toBe(0)
+    await instance.collab["persistRoomAsync"](room)
+    expect(instance.db.getYjsSnapshot(docPath)).toEqual(Y.encodeStateAsUpdate(new Y.Doc()))
+    expect(instance.config.maxYjsDocBytes).toBe(64 * 1024)
+    expect(instance.config.maxYjsSnapshotTotalBytes).toBe(64 * 1024)
+  })
+
+  test("enforces the snapshot storage quota even when the markdown string is empty", async () => {
+    const { instance, port, tmpVault } = await boot({
+      maxVaultTotalBytes: 64 * 1024,
+      maxYjsSnapshotTotalBytes: 1024,
+    })
+    const docPath = "empty-markdown.md"
+    writeFileSync(path.join(tmpVault, docPath), "")
+    const ws = await openCollabSocket(port, docPath)
+    const room = instance.collab["rooms"].get(docPath)!
+    const client = new Y.Doc()
+    cleanups.push(async () => client.destroy())
+    client.getText("markdown").insertEmbed(0, { label: "x".repeat(2048) })
+    sendCollabUpdate(ws, Y.encodeStateAsUpdate(client))
+    await vi.waitFor(() => expect(room.doc.getText("markdown").length).toBe(1))
+    expect(room.doc.getText("markdown").toString()).toBe("")
+    expect(Y.encodeStateAsUpdate(room.doc).byteLength).toBeGreaterThan(1024)
+
+    await instance.collab["persistRoomAsync"](room)
+    expect(instance.db.getYjsSnapshot(docPath)).toBeNull()
+    expect(ws.readyState).toBe(WebSocket.OPEN)
+  })
+
+  test("limits SyncStep1 replies per socket and closes before encoding another reply", async () => {
+    const { port } = await boot()
+    const ws = await openCollabSocket(port, "chapters/ch01.md")
+    const peer = await openCollabSocket(port, "chapters/ch01.md")
+    const client = new Y.Doc()
+    cleanups.push(async () => client.destroy())
+    const encoder = encoding.createEncoder()
+    encoding.writeVarUint(encoder, 0)
+    syncProtocol.writeSyncStep1(encoder, client)
+    const frame = encoding.toUint8Array(encoder)
+    let replies = 0
+    ws.on("message", (raw: Buffer) => {
+      const decoder = decoding.createDecoder(raw)
+      if (decoding.readVarUint(decoder) === 0 &&
+          decoding.readVarUint(decoder) === syncProtocol.messageYjsSyncStep2) replies++
+    })
+    const closed = collabCloseInfo(ws)
+    for (let i = 0; i < 11; i++) ws.send(frame)
+    expect(await withTimeout(closed, 2000)).toEqual({
+      code: 1008, reason: "Sync rate limit exceeded",
+    })
+    expect(replies).toBe(10)
+    expect(peer.readyState).toBe(WebSocket.OPEN)
+  })
+
+  test("closes a stalled outbound socket without queueing another message", async () => {
+    const { instance, port } = await boot()
+    const docPath = "chapters/ch01.md"
+    const ws = await openCollabSocket(port, docPath)
+    const serverSocket = instance.collab["rooms"].get(docPath)!.conns.keys().next().value!
+    const buffered = vi.spyOn(serverSocket, "bufferedAmount", "get").mockReturnValue(2 * 1024 * 1024 - 1)
+    const send = vi.spyOn(serverSocket, "send")
+    try {
+      const closed = collabCloseInfo(ws)
+      instance.collab.pushExternalContent(docPath, "replacement")
+      expect(await withTimeout(closed, 2000)).toEqual({
+        code: 1008, reason: "Outbound buffer limit exceeded",
+      })
+      expect(send).not.toHaveBeenCalled()
+    } finally {
+      buffered.mockRestore()
+      send.mockRestore()
+    }
   })
 
   test("tracks exact UTF-8 text bytes on 1.5 MiB ASCII docs and rate-limits near-cap probes", async () => {

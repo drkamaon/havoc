@@ -106,6 +106,8 @@ export interface ServerConfig {
   maxWsPayloadBytes: number
   /** Cumulative Yjs document byte cap per collaborative room. */
   maxYjsDocBytes: number
+  /** Maximum aggregate bytes stored across all SQLite Yjs snapshots. */
+  maxYjsSnapshotTotalBytes: number
   /** Maximum awareness client IDs tracked per WebSocket connection. */
   maxAwarenessClientsPerConn: number
   /** Maximum UTF-8 byte length of a single awareness client state JSON payload. */
@@ -182,9 +184,15 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxWsPayloadBytes:
       overrides.maxWsPayloadBytes ??
       envPositiveInt("HAVOC_MAX_WS_PAYLOAD_BYTES", 2 * MIB),
-    maxYjsDocBytes:
-      overrides.maxYjsDocBytes ??
-      envPositiveInt("HAVOC_MAX_YJS_DOC_BYTES", 4 * MIB),
+    maxYjsDocBytes: Math.min(
+      overrides.maxYjsDocBytes ?? envPositiveInt("HAVOC_MAX_YJS_DOC_BYTES", 4 * MIB),
+      maxVaultTotalBytes
+    ),
+    maxYjsSnapshotTotalBytes: Math.min(
+      overrides.maxYjsSnapshotTotalBytes ??
+        envPositiveInt("HAVOC_MAX_YJS_SNAPSHOT_BYTES", 64 * MIB),
+      maxVaultTotalBytes
+    ),
     maxAwarenessClientsPerConn:
       overrides.maxAwarenessClientsPerConn ??
       envPositiveInt("HAVOC_MAX_AWARENESS_CLIENTS_PER_CONN", 4),
