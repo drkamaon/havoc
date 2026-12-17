@@ -31,7 +31,7 @@ import {
   type AwarenessPeerStore,
   type CollabPeer,
   type SyncStatus,
-} from "../lib/collab"
+} from "../lib/collabStore"
 import { PANEL_META } from "../lib/panelLayout"
 import { InlineFormError } from "./InlineFormError"
 import type { PanelId, PanelSide } from "./types"

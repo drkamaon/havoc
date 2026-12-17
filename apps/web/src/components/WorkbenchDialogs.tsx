@@ -1,0 +1,282 @@
+import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+} from "@ui-sdk/react/alert-dialog"
+import { Button } from "@ui-sdk/react/button"
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@ui-sdk/react/dialog"
+import { Field, FieldLabel } from "@ui-sdk/react/field"
+import { Input } from "@ui-sdk/react/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@ui-sdk/react/select"
+import * as React from "react"
+import { InlineFormError } from "./InlineFormError"
+
+const TEMPLATE_ITEMS = [
+  { value: "script", label: "Comic Script (.md)" },
+  { value: "note", label: "Obsidian Note (.md)" },
+]
+
+export interface SnapshotDialogProps {
+  open: boolean
+  activeDocPath: string | null
+  onOpenChange: (open: boolean) => void
+  onCommitSnapshot: (message: string) => Promise<void>
+}
+
+export function SnapshotDialog({
+  open,
+  activeDocPath,
+  onOpenChange,
+  onCommitSnapshot,
+}: SnapshotDialogProps) {
+  const [message, setMessage] = React.useState("")
+  const [error, setError] = React.useState("")
+  const [saving, setSaving] = React.useState(false)
+  const errorId = React.useId()
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (saving) return
+        onOpenChange(next)
+        if (!next) setError("")
+      }}
+    >
+      <DialogBackdrop />
+      <DialogContent>
+        <DialogTitle>Save Revision Snapshot</DialogTitle>
+        <DialogDescription>
+          Records an immutable checkpoint of {activeDocPath ?? "active file"} in
+          version history.
+        </DialogDescription>
+        <form
+          onSubmit={async (event) => {
+            event.preventDefault()
+            if (saving) return
+            setError("")
+            setSaving(true)
+            try {
+              await onCommitSnapshot(message.trim() || "Manual checkpoint")
+              setMessage("")
+              onOpenChange(false)
+            } catch (err) {
+              setError(
+                err instanceof Error
+                  ? err.message
+                  : "Could not save the snapshot. Try again."
+              )
+            } finally {
+              setSaving(false)
+            }
+          }}
+        >
+          <Field className="mt-3" invalid={Boolean(error)}>
+            <FieldLabel>Snapshot Message</FieldLabel>
+            <Input
+              value={message}
+              readOnly={saving}
+              onValueChange={(value) => {
+                setMessage(value)
+                setError("")
+              }}
+              placeholder="Finished Page 01 translation"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? errorId : undefined}
+            />
+            <InlineFormError id={errorId} message={error} />
+          </Field>
+          <div className="mt-4 flex justify-end gap-2">
+            <DialogClose disabled={saving}>Cancel</DialogClose>
+            <Button type="submit" data-variant="solid" disabled={saving}>
+              Commit Snapshot
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export interface NewDocDialogProps {
+  open: boolean
+  path: string
+  template: "script" | "note"
+  onPathChange: (path: string) => void
+  onTemplateChange: (template: "script" | "note") => void
+  onOpenChange: (open: boolean) => void
+  onCreateDoc: (path: string, template: "script" | "note") => Promise<void>
+}
+
+export function NewDocDialog({
+  open,
+  path,
+  template,
+  onPathChange,
+  onTemplateChange,
+  onOpenChange,
+  onCreateDoc,
+}: NewDocDialogProps) {
+  const [error, setError] = React.useState("")
+  const [saving, setSaving] = React.useState(false)
+  const errorId = React.useId()
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (saving) return
+        onOpenChange(next)
+        if (!next) setError("")
+      }}
+    >
+      <DialogBackdrop />
+      <DialogContent>
+        <DialogTitle>Create New Document</DialogTitle>
+        <DialogDescription>
+          Choose a vault path and template for the new Markdown file.
+        </DialogDescription>
+        <form
+          noValidate
+          className="mt-3 flex flex-col gap-3"
+          onSubmit={async (event) => {
+            event.preventDefault()
+            if (saving) return
+            const trimmed = path.trim()
+            const invalidPath =
+              /^[\\/]|^[A-Za-z]:/.test(trimmed) ||
+              trimmed.includes("\0") ||
+              trimmed.split(/[\\/]/).some((part) => part.startsWith("."))
+            if (!trimmed || invalidPath || !/\.md$/i.test(trimmed)) {
+              setError(
+                "Enter a relative vault path such as chapters/ch02.md, without hidden folders or .. segments."
+              )
+              return
+            }
+            setError("")
+            setSaving(true)
+            try {
+              await onCreateDoc(trimmed, template)
+              onOpenChange(false)
+            } catch (err) {
+              setError(
+                err instanceof Error
+                  ? err.message
+                  : "Could not create the document. Check the path and try again."
+              )
+            } finally {
+              setSaving(false)
+            }
+          }}
+        >
+          <Field invalid={Boolean(error)}>
+            <FieldLabel>Document Path</FieldLabel>
+            <Input
+              value={path}
+              required
+              readOnly={saving}
+              onValueChange={(value) => {
+                onPathChange(value)
+                setError("")
+              }}
+              placeholder="chapters/ch02.md"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? errorId : undefined}
+            />
+            <InlineFormError id={errorId} message={error} />
+          </Field>
+          <Field>
+            <FieldLabel>Document Template</FieldLabel>
+            <Select
+              items={TEMPLATE_ITEMS}
+              value={template}
+              onValueChange={(value) => {
+                if (value === "script" || value === "note") {
+                  onTemplateChange(value)
+                }
+              }}
+            >
+              <SelectTrigger aria-label="Document Template">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {TEMPLATE_ITEMS.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+          <div className="mt-1 flex justify-end gap-2">
+            <DialogClose disabled={saving}>Cancel</DialogClose>
+            <Button type="submit" data-variant="solid" disabled={saving}>
+              Create File
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export interface DeleteDocDialogProps {
+  target: string | null
+  onCancel: () => void
+  onConfirmDelete: (path: string) => void
+}
+
+export function DeleteDocDialog({
+  target,
+  onCancel,
+  onConfirmDelete,
+}: DeleteDocDialogProps) {
+  return (
+    <AlertDialog
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open) onCancel()
+      }}
+    >
+      <AlertDialogBackdrop />
+      <AlertDialogContent>
+        <AlertDialogTitle>Delete this document?</AlertDialogTitle>
+        <AlertDialogDescription>
+          This permanently deletes <strong>{target}</strong> and its revision
+          history from the server.
+        </AlertDialogDescription>
+        <div className="mt-4 flex justify-end gap-2">
+          <AlertDialogClose>Cancel</AlertDialogClose>
+          <AlertDialogClose
+            value="confirm"
+            data-variant="solid"
+            data-agent-confirm={`Permanently deletes ${target} and its revision history`}
+            onClick={() => {
+              const current = target
+              onCancel()
+              if (current) onConfirmDelete(current)
+            }}
+          >
+            Confirm Delete
+          </AlertDialogClose>
+        </div>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}

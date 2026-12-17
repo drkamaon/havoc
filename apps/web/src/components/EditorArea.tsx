@@ -15,11 +15,42 @@ import type {
   MarkdownChangeMeta,
 } from "./types"
 
-const SplitScriptEditor = React.lazy(() =>
-  import("./SplitScriptEditor").then((m) => ({
-    default: m.SplitScriptEditor,
-  }))
-)
+type SplitScriptEditorComponent =
+  typeof import("./SplitScriptEditor")["SplitScriptEditor"]
+let cachedSplitScriptEditor: SplitScriptEditorComponent | null = null
+let splitScriptEditorPromise: Promise<{
+  default: SplitScriptEditorComponent
+}> | null = null
+
+export function preloadSplitScriptEditor(): Promise<{
+  default: SplitScriptEditorComponent
+}> {
+  if (!splitScriptEditorPromise) {
+    splitScriptEditorPromise = import("./SplitScriptEditor").then((m) => {
+      cachedSplitScriptEditor = m.SplitScriptEditor
+      return { default: m.SplitScriptEditor }
+    })
+  }
+  return splitScriptEditorPromise
+}
+
+const LazySplitScriptEditor = React.lazy(preloadSplitScriptEditor)
+
+function SplitScriptEditorHost(
+  props: React.ComponentProps<SplitScriptEditorComponent>
+) {
+  const [SyncComponent] = React.useState<SplitScriptEditorComponent | null>(
+    () => cachedSplitScriptEditor
+  )
+  if (SyncComponent) {
+    return <SyncComponent {...props} />
+  }
+  return (
+    <React.Suspense fallback={EDITOR_FALLBACK}>
+      <LazySplitScriptEditor {...props} />
+    </React.Suspense>
+  )
+}
 
 const LexicalObsidianEditor = React.lazy(() =>
   import("../editor/LexicalObsidianEditor").then((m) => ({
@@ -214,24 +245,22 @@ export const EditorArea = React.memo(function EditorArea({
 
   const editor = activeDocPath ? (
     mode === "split" ? (
-      <React.Suspense fallback={EDITOR_FALLBACK}>
-        <SplitScriptEditor
-          markdown={markdown}
-          parsedDoc={parsedDoc}
-          onChange={onChangeMarkdown}
-          activeProfile={activeProfile}
-          resolveAssetUrl={resolveAssetUrl}
-          onUploadAsset={onUploadAsset}
-          activeBlockId={activeBlockId}
-          focusRequest={focusRequest}
-          onFocusBlock={onFocusBlock}
-          embeddedInShell
-          pageIndex={splitPageIndex}
-          onPageIndexChange={onSplitPageIndexChange}
-          zoom={splitZoom}
-          onZoomChange={onSplitZoomChange}
-        />
-      </React.Suspense>
+      <SplitScriptEditorHost
+        markdown={markdown}
+        parsedDoc={parsedDoc}
+        onChange={onChangeMarkdown}
+        activeProfile={activeProfile}
+        resolveAssetUrl={resolveAssetUrl}
+        onUploadAsset={onUploadAsset}
+        activeBlockId={activeBlockId}
+        focusRequest={focusRequest}
+        onFocusBlock={onFocusBlock}
+        embeddedInShell
+        pageIndex={splitPageIndex}
+        onPageIndexChange={onSplitPageIndexChange}
+        zoom={splitZoom}
+        onZoomChange={onSplitZoomChange}
+      />
     ) : mode === "rich" ? (
       <React.Suspense fallback={EDITOR_FALLBACK}>
         <LexicalObsidianEditor

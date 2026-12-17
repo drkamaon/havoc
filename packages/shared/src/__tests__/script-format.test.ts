@@ -5,6 +5,7 @@ import { describe, expect, test } from "vitest"
 import {
   extractDatasetPairs,
   importLegacyScript,
+  importLegacyScriptWithMetadata,
   isComicScript,
   parseComicScript,
   parseFrontmatter,
@@ -322,5 +323,74 @@ c
 
     const plainWithFrontmatter = "---\ntitle: Glossary\ntags:\n  - ref\n---\n\n# Glossary\n"
     expect(isComicScript(parseFrontmatter(plainWithFrontmatter))).toBe(false)
+  })
+
+  test("importLegacyScriptWithMetadata matches importLegacyScript and parseComicScript line roles", () => {
+    const cases = [
+      {
+        name: "equals-page paired",
+        options: {
+          chapter: "ch02",
+          srcLang: "ja",
+          tgtLang: "vi",
+          srcText: "==01\n対話1\n対話2\n==02\n次ページ",
+          tlText: "==01\n[n]Xin chào\n==02\n[n]Trang tiếp",
+          imageExt: "jpg",
+        },
+      },
+      {
+        name: "braced oneshot",
+        options: {
+          chapter: "oneshot",
+          srcLang: "ja",
+          tgtLang: "vi",
+          srcText: "{ja}\nはじめまして\nよろしく\n{vi}\nRất vui được gặp",
+        },
+      },
+      {
+        name: "plain fallback lines",
+        options: {
+          chapter: "ch03",
+          srcLang: "ja",
+          tgtLang: "en",
+          srcText: "一行目\n二行目",
+          tlText: "First line\nSecond line",
+        },
+      },
+    ]
+
+    for (const { name, options } of cases) {
+      const legacyMarkdown = importLegacyScript(options)
+      const meta = importLegacyScriptWithMetadata(options)
+
+      expect(meta.markdown, `${name}: markdown`).toBe(legacyMarkdown)
+      expect(meta.lines, `${name}: lines`).toEqual(legacyMarkdown.split("\n"))
+      expect(meta.lineRoles.length, `${name}: lineRoles length`).toBe(
+        meta.lines.length
+      )
+
+      const parsed = parseComicScript(meta.markdown)
+      const expectedRoles: Array<"src" | "tl" | null> = new Array(
+        meta.lines.length
+      ).fill(null)
+      for (const page of parsed.pages) {
+        for (const block of page.blocks) {
+          const srcCount = block.src.split("\n").length
+          for (let i = 0; i < srcCount; i++) {
+            expectedRoles[block.line + i] = "src"
+          }
+          if (block.tl) {
+            const tlStart = block.line + srcCount + 1
+            for (let i = 0; i < block.tl.split("\n").length; i++) {
+              expectedRoles[tlStart + i] = "tl"
+            }
+          }
+        }
+      }
+
+      expect(meta.lineRoles, `${name}: lineRoles vs parseComicScript`).toEqual(
+        expectedRoles
+      )
+    }
   })
 })

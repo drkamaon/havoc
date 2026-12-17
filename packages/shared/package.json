@@ -7,6 +7,18 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./plugin-sdk": {
+      "types": "./dist/plugin-sdk.d.ts",
+      "default": "./dist/plugin-sdk.js"
+    },
+    "./script-format": {
+      "types": "./dist/script-format.d.ts",
+      "default": "./dist/script-format.js"
+    },
+    "./typer": {
+      "types": "./dist/typer.d.ts",
+      "default": "./dist/typer.js"
     }
   },
   "scripts": {

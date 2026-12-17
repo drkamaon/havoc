@@ -20,6 +20,11 @@ export default defineConfig({
               priority: 25,
             },
             {
+              name: "script-engine",
+              test: /(?:node_modules[\\/]yaml[\\/]|packages[\\/]shared[\\/]dist[\\/](?:script-format|typer)\.js)/,
+              priority: 22,
+            },
+            {
               name: "ui-sdk",
               test: /node_modules[\\/]@ui-sdk[\\/]/,
               minShareCount: 2,

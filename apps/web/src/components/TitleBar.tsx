@@ -41,7 +41,7 @@ import {
   type AwarenessPeerStore,
   type CollabPeer,
   type SyncStatus,
-} from "../lib/collab"
+} from "../lib/collabStore"
 import { useMediaQuery } from "../lib/mediaQuery"
 import { PANEL_IDS, PANEL_META } from "../lib/panelLayout"
 import type {

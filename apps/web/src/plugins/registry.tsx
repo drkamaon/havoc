@@ -1,4 +1,8 @@
-import { PluginManager, type ComicScriptDocument, type HavocPluginBase, type ValidationIssue } from "@havoc/shared"
+import { PluginManager, type HavocPluginBase } from "@havoc/shared/plugin-sdk"
+import type {
+  ComicScriptDocument,
+  ValidationIssue,
+} from "@havoc/shared/script-format"
 import * as React from "react"
 import type { EditorToolbarAction } from "../editor/richTypes"
 import type { ApiClient, StoredTyperProfile } from "../lib/api"

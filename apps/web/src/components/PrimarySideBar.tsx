@@ -57,7 +57,7 @@ import {
   type AwarenessPeerStore,
   type CollabPeer,
   type SyncStatus,
-} from "../lib/collab"
+} from "../lib/collabStore"
 import { usePlugins, type PluginInspectorContext } from "../plugins/registry"
 import type { OutlineSymbol, PanelId } from "./types"
 
@@ -236,19 +236,46 @@ export function computeLineDiff(
   return out
 }
 
-function ExplorerTreeNode({
-  node,
-  depth,
-  smallVault,
-  activeDocPath,
-  onSelectDoc,
-}: {
+export interface ExplorerTreeNodeProps {
   node: VaultTreeNode
   depth: number
   smallVault: boolean
   activeDocPath: string | null
   onSelectDoc: (path: string, line?: number) => void
-}) {
+}
+
+function areExplorerTreeNodePropsEqual(
+  prev: ExplorerTreeNodeProps,
+  next: ExplorerTreeNodeProps
+): boolean {
+  if (
+    prev.node !== next.node ||
+    prev.depth !== next.depth ||
+    prev.smallVault !== next.smallVault ||
+    prev.onSelectDoc !== next.onSelectDoc
+  ) {
+    return false
+  }
+  if (prev.activeDocPath === next.activeDocPath) return true
+  if (next.node.kind === "folder") {
+    const prefix = `${next.node.path}/`
+    const prevInside = Boolean(prev.activeDocPath?.startsWith(prefix))
+    const nextInside = Boolean(next.activeDocPath?.startsWith(prefix))
+    return !prevInside && !nextInside
+  }
+  return (
+    prev.activeDocPath !== next.node.path &&
+    next.activeDocPath !== next.node.path
+  )
+}
+
+export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
+  node,
+  depth,
+  smallVault,
+  activeDocPath,
+  onSelectDoc,
+}: ExplorerTreeNodeProps) {
   const isAncestorOfActive = Boolean(
     activeDocPath && activeDocPath.startsWith(`${node.path}/`)
   )
@@ -318,7 +345,58 @@ function ExplorerTreeNode({
       <span className="truncate">{node.name}</span>
     </Button>
   )
+}, areExplorerTreeNodePropsEqual)
+ExplorerTreeNode.displayName = "ExplorerTreeNode"
+
+export interface ExplorerVaultTreeProps {
+  tree: VaultTreeNode[]
+  activeDocPath: string | null
+  onSelectDoc: (path: string, line?: number) => void
 }
+
+export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
+  tree,
+  activeDocPath,
+  onSelectDoc,
+}: ExplorerVaultTreeProps) {
+  const smallVault = React.useMemo(() => {
+    let folders = 0
+    for (const n of tree) {
+      if (n.kind === "folder") folders++
+    }
+    return folders <= 3
+  }, [tree])
+
+  return (
+    <Collapsible defaultOpen>
+      <CollapsibleTrigger className="flex w-full items-center gap-1 border-b border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
+        <ChevronRightIcon
+          className="size-3.5 transition-transform in-data-open:rotate-90"
+          aria-hidden="true"
+        />
+        <span>Havoc Vault</span>
+      </CollapsibleTrigger>
+      <CollapsiblePanel>
+        <div
+          aria-label="Vault Explorer"
+          role="group"
+          className="havoc-tree flex flex-col gap-0.5 px-1 py-1"
+        >
+          {tree.map((node) => (
+            <ExplorerTreeNode
+              key={node.path}
+              node={node}
+              depth={0}
+              smallVault={smallVault}
+              activeDocPath={activeDocPath}
+              onSelectDoc={onSelectDoc}
+            />
+          ))}
+        </div>
+      </CollapsiblePanel>
+    </Collapsible>
+  )
+})
 
 export const ExplorerPanel = React.memo(function ExplorerPanel(
   props: ExplorerPanelProps
@@ -336,14 +414,6 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
     onRequestDelete,
     onOpenNewDoc,
   } = props
-
-  const smallVault = React.useMemo(() => {
-    let folders = 0
-    for (const n of tree) {
-      if (n.kind === "folder") folders++
-    }
-    return folders <= 3
-  }, [tree])
 
   return (
     <div className="flex flex-col">
@@ -399,29 +469,11 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
         </div>
       ) : null}
 
-      <Collapsible defaultOpen>
-        <CollapsibleTrigger className="flex w-full items-center gap-1 border-b border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
-          <ChevronRightIcon
-            className="size-3.5 transition-transform in-data-open:rotate-90"
-            aria-hidden="true"
-          />
-          <span>Havoc Vault</span>
-        </CollapsibleTrigger>
-        <CollapsiblePanel>
-          <div aria-label="Vault Explorer" role="group" className="havoc-tree flex flex-col gap-0.5 px-1 py-1">
-        {tree.map((node) => (
-          <ExplorerTreeNode
-            key={node.path}
-            node={node}
-            depth={0}
-            smallVault={smallVault}
-            activeDocPath={activeDocPath}
-            onSelectDoc={onSelectDoc}
-          />
-        ))}
-          </div>
-        </CollapsiblePanel>
-      </Collapsible>
+      <ExplorerVaultTree
+        tree={tree}
+        activeDocPath={activeDocPath}
+        onSelectDoc={onSelectDoc}
+      />
 
       <Collapsible defaultOpen>
         <CollapsibleTrigger className="flex w-full items-center gap-1 border-y border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">

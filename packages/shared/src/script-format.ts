@@ -1512,6 +1512,8 @@ function formatBlockId(pageNum: number, seq: number): string {
   return `p${p}_${s}`
 }
 
+export type LegacyImportLineRole = "src" | "tl" | null
+
 export interface LegacyImportOptions {
   chapter: string
   srcLang: string
@@ -1521,7 +1523,114 @@ export interface LegacyImportOptions {
   imageExt?: string
 }
 
-export function importLegacyScript(options: LegacyImportOptions): string {
+export interface LegacyImportResult {
+  markdown: string
+  lines: string[]
+  lineRoles: LegacyImportLineRole[]
+}
+
+function serializeBlockWithLineRoles(block: ScriptBlock): {
+  lines: string[]
+  roles: LegacyImportLineRole[]
+} {
+  const parts = [`### ${block.id}`]
+  if (block.type) parts.push(`\`${block.type}\``)
+  if (block.skip) parts.push("#skip")
+
+  const lines: string[] = [parts.join(" ")]
+  const roles: LegacyImportLineRole[] = [null]
+
+  const srcLines = block.src.split("\n")
+  for (const s of srcLines) {
+    lines.push(s === "" ? ">" : `> ${s}`)
+    roles.push("src")
+  }
+
+  if (block.tl.trim() !== "") {
+    lines.push("")
+    roles.push(null)
+    for (const tlLine of block.tl.split("\n")) {
+      lines.push(tlLine)
+      roles.push("tl")
+    }
+  }
+
+  return { lines, roles }
+}
+
+function serializeComicScriptWithLineRoles(
+  doc: ComicScriptDocument
+): LegacyImportResult {
+  const lines: string[] = []
+  const lineRoles: LegacyImportLineRole[] = []
+
+  const appendSection = (
+    sectionLines: string[],
+    sectionRoles: LegacyImportLineRole[]
+  ) => {
+    if (lines.length > 0) {
+      lines.push("")
+      lineRoles.push(null)
+    }
+    for (let i = 0; i < sectionLines.length; i++) {
+      lines.push(sectionLines[i])
+      lineRoles.push(sectionRoles[i])
+    }
+  }
+
+  if (doc.hasFrontmatter || Object.keys(doc.frontmatter).length > 0) {
+    const fmLines = serializeFrontmatter(doc.frontmatter).split("\n")
+    appendSection(
+      fmLines,
+      new Array<LegacyImportLineRole>(fmLines.length).fill(null)
+    )
+  }
+
+  if (doc.preamble.trim() !== "") {
+    const preambleLines = doc.preamble.trim().split("\n")
+    appendSection(
+      preambleLines,
+      new Array<LegacyImportLineRole>(preambleLines.length).fill(null)
+    )
+  }
+
+  for (const block of doc.orphanBlocks) {
+    const serialized = serializeBlockWithLineRoles(block)
+    appendSection(serialized.lines, serialized.roles)
+  }
+
+  for (const page of doc.pages) {
+    const headerLines = [`## ${page.heading}`]
+    const headerRoles: LegacyImportLineRole[] = [null]
+    if (page.imageEmbed) {
+      headerLines.push(`![[${page.imageEmbed}]]`)
+      headerRoles.push(null)
+    }
+    appendSection(headerLines, headerRoles)
+
+    for (const block of page.blocks) {
+      const serialized = serializeBlockWithLineRoles(block)
+      appendSection(serialized.lines, serialized.roles)
+    }
+  }
+
+  if (lines.length === 0) {
+    lines.push("")
+    lineRoles.push(null)
+  }
+  lines.push("")
+  lineRoles.push(null)
+
+  return {
+    markdown: lines.join("\n"),
+    lines,
+    lineRoles,
+  }
+}
+
+function buildLegacyImportDocument(
+  options: LegacyImportOptions
+): ComicScriptDocument {
   const fm = parseFrontmatter(options.srcText)
   const srcBody = fm.hasFrontmatter ? fm.body : normalizeNewlines(options.srcText)
   const tlBody = options.tlText ? normalizeNewlines(options.tlText) : ""
@@ -1580,7 +1689,7 @@ export function importLegacyScript(options: LegacyImportOptions): string {
       })
     }
 
-    return serializeComicScript(doc)
+    return doc
   }
 
   const braced = parseBracedLangSections(srcBody)
@@ -1609,7 +1718,7 @@ export function importLegacyScript(options: LegacyImportOptions): string {
       blocks,
       line: 1,
     })
-    return serializeComicScript(doc)
+    return doc
   }
 
   const rawLines = srcBody
@@ -1639,5 +1748,15 @@ export function importLegacyScript(options: LegacyImportOptions): string {
     blocks,
     line: 1,
   })
-  return serializeComicScript(doc)
+  return doc
+}
+
+export function importLegacyScriptWithMetadata(
+  options: LegacyImportOptions
+): LegacyImportResult {
+  return serializeComicScriptWithLineRoles(buildLegacyImportDocument(options))
+}
+
+export function importLegacyScript(options: LegacyImportOptions): string {
+  return serializeComicScript(buildLegacyImportDocument(options))
 }

@@ -53,6 +53,12 @@ function restoreFocusAfterClose(panelId: PanelId) {
   document.getElementById("main-editor")?.focus()
 }
 
+const PANEL_BODY_FALLBACK = (
+  <div className="p-3 text-xs text-[var(--ui-muted-foreground)]">
+    Loading panel…
+  </div>
+)
+
 export const PanelFrame = React.memo(function PanelFrame({
   panelId,
   side,
@@ -243,7 +249,9 @@ export const PanelFrame = React.memo(function PanelFrame({
         aria-label={`${meta.title} content`}
         className="min-h-0 flex-1 overflow-y-auto"
       >
-        {children}
+        <React.Suspense fallback={PANEL_BODY_FALLBACK}>
+          {children}
+        </React.Suspense>
       </div>
     </section>
   )
