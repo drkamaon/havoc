@@ -131,11 +131,20 @@ interface VaultTreeCache {
 
 const MAX_VAULT_WRITE_LOG = 128
 
+interface VaultQuotaLedger {
+  reservedDocs: number
+  reservedAssets: number
+  reservedBytes: number
+  activeWrites: number
+}
+
 const vaultUsageByRoot = new Map<string, VaultUsageSnapshot>()
+const vaultQuotaLedgerByRoot = new Map<string, VaultQuotaLedger>()
 const vaultWriteGenByRoot = new Map<string, number>()
 const vaultWriteLogByRoot = new Map<string, VaultWriteEvent[]>()
 const inFlightUsageScans = new Map<string, Promise<VaultUsageSnapshot>>()
 const vaultWriteLocks = new Map<string, Promise<void>>()
+const vaultPathLocks = new Map<string, Promise<void>>()
 const assetIndexByVault = new Map<string, VaultAssetIndex>()
 const searchSyncStateByDb = new WeakMap<
   HavocDatabase,
@@ -145,6 +154,93 @@ const vaultTreeCacheByDb = new WeakMap<
   HavocDatabase,
   Map<string, VaultTreeCache>
 >()
+
+function getOrCreateQuotaLedger(rootAbs: string): VaultQuotaLedger {
+  let ledger = vaultQuotaLedgerByRoot.get(rootAbs)
+  if (!ledger) {
+    ledger = {
+      reservedDocs: 0,
+      reservedAssets: 0,
+      reservedBytes: 0,
+      activeWrites: 0,
+    }
+    vaultQuotaLedgerByRoot.set(rootAbs, ledger)
+  }
+  return ledger
+}
+
+function hasActiveQuotaReservations(rootAbs: string): boolean {
+  const ledger = vaultQuotaLedgerByRoot.get(rootAbs)
+  return Boolean(
+    ledger &&
+      (ledger.activeWrites > 0 ||
+        ledger.reservedDocs > 0 ||
+        ledger.reservedAssets > 0 ||
+        ledger.reservedBytes > 0)
+  )
+}
+
+function maybeCleanupQuotaLedger(
+  rootAbs: string,
+  ledger: VaultQuotaLedger
+): void {
+  if (
+    ledger.activeWrites === 0 &&
+    ledger.reservedDocs === 0 &&
+    ledger.reservedAssets === 0 &&
+    ledger.reservedBytes === 0
+  ) {
+    vaultQuotaLedgerByRoot.delete(rootAbs)
+  }
+}
+
+export function getVaultQuotaReservationStats(vaultDir: string): {
+  reservedDocs: number
+  reservedAssets: number
+  reservedBytes: number
+  activeWrites: number
+} {
+  const rootAbs = canonicalVaultRoot(vaultDir)
+  const ledger = vaultQuotaLedgerByRoot.get(rootAbs)
+  return ledger
+    ? {
+        reservedDocs: ledger.reservedDocs,
+        reservedAssets: ledger.reservedAssets,
+        reservedBytes: ledger.reservedBytes,
+        activeWrites: ledger.activeWrites,
+      }
+    : { reservedDocs: 0, reservedAssets: 0, reservedBytes: 0, activeWrites: 0 }
+}
+
+function normalizePathLockKey(rootAbs: string, cleanRel: string): string {
+  const relKey =
+    process.platform === "win32" ? cleanRel.toLowerCase() : cleanRel
+  return `${rootAbs}\0${relKey}`
+}
+
+async function withVaultPathLock<T>(
+  rootAbs: string,
+  cleanRel: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = normalizePathLockKey(rootAbs, cleanRel)
+  const prev = vaultPathLocks.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const next = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const chained = prev.then(() => next)
+  vaultPathLocks.set(key, chained)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (vaultPathLocks.get(key) === chained) {
+      vaultPathLocks.delete(key)
+    }
+  }
+}
 
 async function withVaultWriteLockByRoot<T>(
   key: string,
@@ -1327,9 +1423,15 @@ export async function assertVaultDocumentQuotaAsync(
 
   const rootAbs = await canonicalVaultRootAsync(vaultDir)
   const usage = await getOrScanVaultUsageAsync(rootAbs)
+  const ledger = vaultQuotaLedgerByRoot.get(rootAbs)
+  const reservedDocs = ledger?.reservedDocs ?? 0
+  const reservedBytes = ledger?.reservedBytes ?? 0
   const nextBytes = Buffer.byteLength(normalizeNewlines(content), "utf8")
 
-  if (!existsOnDisk && usage.documents.size + 1 > limits.maxVaultDocuments) {
+  if (
+    !existsOnDisk &&
+    usage.documents.size + reservedDocs + 1 > limits.maxVaultDocuments
+  ) {
     throw new VaultError(
       507,
       "VAULT_QUOTA_EXCEEDED",
@@ -1340,7 +1442,10 @@ export async function assertVaultDocumentQuotaAsync(
     ? (usage.documents.get(resolved.relPath) ?? existingBytes)
     : 0
   const byteDelta = nextBytes - prevBytes
-  if (byteDelta > 0 && usage.totalBytes + byteDelta > limits.maxVaultTotalBytes) {
+  if (
+    byteDelta > 0 &&
+    usage.totalBytes + reservedBytes + byteDelta > limits.maxVaultTotalBytes
+  ) {
     throw new VaultError(
       507,
       "VAULT_QUOTA_EXCEEDED",
@@ -1383,8 +1488,14 @@ export async function assertVaultAssetQuotaAsync(
 
   const rootAbs = await canonicalVaultRootAsync(vaultDir)
   const usage = await getOrScanVaultUsageAsync(rootAbs)
+  const ledger = vaultQuotaLedgerByRoot.get(rootAbs)
+  const reservedAssets = ledger?.reservedAssets ?? 0
+  const reservedBytes = ledger?.reservedBytes ?? 0
 
-  if (!existsOnDisk && usage.assets.size + 1 > limits.maxVaultAssets) {
+  if (
+    !existsOnDisk &&
+    usage.assets.size + reservedAssets + 1 > limits.maxVaultAssets
+  ) {
     throw new VaultError(
       507,
       "VAULT_QUOTA_EXCEEDED",
@@ -1395,7 +1506,10 @@ export async function assertVaultAssetQuotaAsync(
     ? (usage.assets.get(resolved.relPath) ?? existingBytes)
     : 0
   const byteDelta = nextBytes - prevBytes
-  if (byteDelta > 0 && usage.totalBytes + byteDelta > limits.maxVaultTotalBytes) {
+  if (
+    byteDelta > 0 &&
+    usage.totalBytes + reservedBytes + byteDelta > limits.maxVaultTotalBytes
+  ) {
     throw new VaultError(
       507,
       "VAULT_QUOTA_EXCEEDED",
@@ -1420,12 +1534,25 @@ export async function writeVaultDocumentWithQuotaAsync(
   const nextBytes = Buffer.byteLength(normalized, "utf8")
   const meta = detectDocMeta(normalized, cleanRel)
 
-  return withVaultWriteLockByRoot(rootAbs, async () => {
+  return withVaultPathLock(rootAbs, cleanRel, async () => {
     const { existsOnDisk, existingBytes } =
       await inspectExistingTargetAsync(absPath)
     const usage = await getOrScanVaultUsageAsync(rootAbs)
 
-    if (!existsOnDisk && usage.documents.size + 1 > limits.maxVaultDocuments) {
+    if (!existsOnDisk && usage.documents.has(cleanRel)) {
+      const staleBytes = usage.documents.get(cleanRel) ?? 0
+      usage.documents.delete(cleanRel)
+      usage.totalBytes = Math.max(0, usage.totalBytes - staleBytes)
+    }
+
+    const ledger = getOrCreateQuotaLedger(rootAbs)
+    const docDelta = existsOnDisk ? 0 : 1
+    if (
+      docDelta > 0 &&
+      usage.documents.size + ledger.reservedDocs + docDelta >
+        limits.maxVaultDocuments
+    ) {
+      maybeCleanupQuotaLedger(rootAbs, ledger)
       throw new VaultError(
         507,
         "VAULT_QUOTA_EXCEEDED",
@@ -1435,11 +1562,13 @@ export async function writeVaultDocumentWithQuotaAsync(
     const prevBytes = existsOnDisk
       ? (usage.documents.get(cleanRel) ?? existingBytes)
       : 0
-    const byteDelta = nextBytes - prevBytes
+    const byteDelta = Math.max(0, nextBytes - prevBytes)
     if (
       byteDelta > 0 &&
-      usage.totalBytes + byteDelta > limits.maxVaultTotalBytes
+      usage.totalBytes + ledger.reservedBytes + byteDelta >
+        limits.maxVaultTotalBytes
     ) {
+      maybeCleanupQuotaLedger(rootAbs, ledger)
       throw new VaultError(
         507,
         "VAULT_QUOTA_EXCEEDED",
@@ -1447,9 +1576,28 @@ export async function writeVaultDocumentWithQuotaAsync(
       )
     }
 
-    await mkdir(path.dirname(absPath), { recursive: true })
-    await writeFile(absPath, normalized, "utf8")
-    recordDocumentUsage(rootAbs, cleanRel, nextBytes)
+    ledger.reservedDocs += docDelta
+    ledger.reservedBytes += byteDelta
+    ledger.activeWrites++
+    let reservationReleased = false
+    const releaseReservation = () => {
+      if (reservationReleased) return
+      reservationReleased = true
+      ledger.reservedDocs = Math.max(0, ledger.reservedDocs - docDelta)
+      ledger.reservedBytes = Math.max(0, ledger.reservedBytes - byteDelta)
+      ledger.activeWrites = Math.max(0, ledger.activeWrites - 1)
+      maybeCleanupQuotaLedger(rootAbs, ledger)
+    }
+
+    try {
+      await mkdir(path.dirname(absPath), { recursive: true })
+      await writeFile(absPath, normalized, "utf8")
+      recordDocumentUsage(rootAbs, cleanRel, nextBytes)
+      releaseReservation()
+    } finally {
+      releaseReservation()
+    }
+
     let mtimeMs = Date.now()
     try {
       mtimeMs = (await stat(absPath)).mtimeMs
@@ -1513,54 +1661,84 @@ export async function writeVaultAssetWithQuotaAsync(
       "Path escapes vault directory"
     )
   }
-  await mkdir(parentDir, { recursive: true })
-  const lockRootAbs = await canonicalVaultRootAsync(vaultDir)
-  const tempPath = path.join(
-    parentDir,
-    `.havoc-upload-${process.pid}-${randomUUID()}.tmp`
-  )
-  let renamed = false
-  try {
-    await writeFile(tempPath, bytes)
-    return await withVaultWriteLockByRoot(lockRootAbs, async () => {
-      const { existsOnDisk, existingBytes } =
-        await inspectExistingTargetAsync(absPath)
-      const usage = await getOrScanVaultUsageAsync(lockRootAbs)
-      const nextBytes = bytes.byteLength
 
-      if (!existsOnDisk && usage.assets.size + 1 > limits.maxVaultAssets) {
-        throw new VaultError(
-          507,
-          "VAULT_QUOTA_EXCEEDED",
-          "Vault asset limit exceeded"
-        )
-      }
-      const prevBytes = existsOnDisk
-        ? (usage.assets.get(cleanRel) ?? existingBytes)
-        : 0
-      const byteDelta = nextBytes - prevBytes
-      if (
-        byteDelta > 0 &&
-        usage.totalBytes + byteDelta > limits.maxVaultTotalBytes
-      ) {
-        throw new VaultError(
-          507,
-          "VAULT_QUOTA_EXCEEDED",
-          "Vault storage quota exceeded"
-        )
-      }
+  return withVaultPathLock(rootAbs, cleanRel, async () => {
+    const { existsOnDisk, existingBytes } =
+      await inspectExistingTargetAsync(absPath)
+    const usage = await getOrScanVaultUsageAsync(rootAbs)
+    const nextBytes = bytes.byteLength
 
+    if (!existsOnDisk && usage.assets.has(cleanRel)) {
+      const staleBytes = usage.assets.get(cleanRel) ?? 0
+      usage.assets.delete(cleanRel)
+      usage.totalBytes = Math.max(0, usage.totalBytes - staleBytes)
+    }
+
+    const ledger = getOrCreateQuotaLedger(rootAbs)
+    const assetDelta = existsOnDisk ? 0 : 1
+    if (
+      assetDelta > 0 &&
+      usage.assets.size + ledger.reservedAssets + assetDelta >
+        limits.maxVaultAssets
+    ) {
+      maybeCleanupQuotaLedger(rootAbs, ledger)
+      throw new VaultError(
+        507,
+        "VAULT_QUOTA_EXCEEDED",
+        "Vault asset limit exceeded"
+      )
+    }
+    const prevBytes = existsOnDisk
+      ? (usage.assets.get(cleanRel) ?? existingBytes)
+      : 0
+    const byteDelta = Math.max(0, nextBytes - prevBytes)
+    if (
+      byteDelta > 0 &&
+      usage.totalBytes + ledger.reservedBytes + byteDelta >
+        limits.maxVaultTotalBytes
+    ) {
+      maybeCleanupQuotaLedger(rootAbs, ledger)
+      throw new VaultError(
+        507,
+        "VAULT_QUOTA_EXCEEDED",
+        "Vault storage quota exceeded"
+      )
+    }
+
+    ledger.reservedAssets += assetDelta
+    ledger.reservedBytes += byteDelta
+    ledger.activeWrites++
+    let reservationReleased = false
+    const releaseReservation = () => {
+      if (reservationReleased) return
+      reservationReleased = true
+      ledger.reservedAssets = Math.max(0, ledger.reservedAssets - assetDelta)
+      ledger.reservedBytes = Math.max(0, ledger.reservedBytes - byteDelta)
+      ledger.activeWrites = Math.max(0, ledger.activeWrites - 1)
+      maybeCleanupQuotaLedger(rootAbs, ledger)
+    }
+
+    const tempPath = path.join(
+      parentDir,
+      `.havoc-upload-${process.pid}-${randomUUID()}.tmp`
+    )
+    let renamed = false
+    try {
+      await mkdir(parentDir, { recursive: true })
+      await writeFile(tempPath, bytes)
       await rename(tempPath, absPath)
       renamed = true
-      recordAssetUsage(lockRootAbs, cleanRel, nextBytes)
-      registerAssetInIndex(lockRootAbs, cleanRel, absPath, true)
+      recordAssetUsage(rootAbs, cleanRel, nextBytes)
+      registerAssetInIndex(rootAbs, cleanRel, absPath, true)
+      releaseReservation()
       return { relPath: cleanRel, absPath }
-    })
-  } finally {
-    if (!renamed) {
-      await unlink(tempPath).catch(() => undefined)
+    } finally {
+      releaseReservation()
+      if (!renamed) {
+        await unlink(tempPath).catch(() => undefined)
+      }
     }
-  }
+  })
 }
 
 export async function deleteVaultDocumentLockedAsync(
@@ -1568,8 +1746,12 @@ export async function deleteVaultDocumentLockedAsync(
   db: HavocDatabase,
   relPath: string
 ): Promise<void> {
-  return withVaultWriteLock(vaultDir, async () => {
-    await deleteVaultDocumentAsync(vaultDir, db, relPath)
+  const { rootAbs, relPath: cleanRel } = await resolveVaultPathWithRootAsync(
+    vaultDir,
+    relPath
+  )
+  return withVaultPathLock(rootAbs, cleanRel, async () => {
+    await deleteVaultDocumentAsync(vaultDir, db, cleanRel)
   })
 }
 
@@ -2068,7 +2250,9 @@ async function refreshVaultTreeCacheAsync(
 
   if (usageWalkComplete && getVaultWriteGen(rootAbs) === startedWriteGen) {
     cache.lastWriteGen = startedWriteGen
-    vaultUsageByRoot.set(rootAbs, usage)
+    if (!hasActiveQuotaReservations(rootAbs)) {
+      vaultUsageByRoot.set(rootAbs, usage)
+    }
   }
 
   return {
@@ -2422,6 +2606,8 @@ export interface SearchVaultOptions {
   concurrency?: number
   forceSync?: boolean
   syncTtlMs?: number
+  signal?: AbortSignal
+  scanChunkSize?: number
 }
 
 function extractMatchesFromContent(
@@ -2607,6 +2793,7 @@ export async function searchVaultDocumentsAsync(
 
   const needle = query.trim()
   if (!needle) return []
+  if (options?.signal?.aborted) return []
   const caseSensitive = options?.caseSensitive ?? false
   const needleCmp = caseSensitive ? needle : needle.toLowerCase()
   const maxResults = options?.maxResults ?? DEFAULT_SEARCH_MAX_MATCHES
@@ -2623,6 +2810,7 @@ export async function searchVaultDocumentsAsync(
 
   if (db) {
     const rootAbs = await canonicalVaultRootAsync(vaultDir)
+    if (options?.signal?.aborted) return []
     const syncTtlMs = options?.syncTtlMs ?? DEFAULT_SEARCH_SYNC_TTL_MS
     const syncState = getOrCreateSearchSyncState(db, rootAbs)
     if (syncState.inFlightSync) {
@@ -2644,16 +2832,21 @@ export async function searchVaultDocumentsAsync(
       await syncState.inFlightSync
     }
 
+    if (options?.signal?.aborted) return []
+
     const results: VaultSearchResult[] = []
     let totalMatches = 0
-    db.forEachSearchCandidate(
+    await db.forEachSearchCandidateAsync(
       needle,
       {
         caseSensitive,
         limit: maxDocs,
         maxScanBytes,
+        signal: options?.signal,
+        scanChunkSize: options?.scanChunkSize,
       },
       (candidate) => {
+        if (options?.signal?.aborted) return false
         const remaining = maxResults - totalMatches
         if (remaining <= 0 || results.length >= maxDocs) return false
         const matches = extractMatchesFromContent(
@@ -2669,6 +2862,7 @@ export async function searchVaultDocumentsAsync(
         return totalMatches < maxResults && results.length < maxDocs
       }
     )
+    if (options?.signal?.aborted) return []
     results.sort((a, b) => a.path.localeCompare(b.path))
     return results
   }
@@ -2677,6 +2871,7 @@ export async function searchVaultDocumentsAsync(
     await canonicalVaultRootAsync(vaultDir),
     concurrency
   )
+  if (options?.signal?.aborted) return []
   mdFiles.sort((a, b) => a.rel.localeCompare(b.rel))
 
   const results: VaultSearchResult[] = []
@@ -2687,6 +2882,7 @@ export async function searchVaultDocumentsAsync(
   const workerCount = Math.min(concurrency, mdFiles.length)
   const workers = Array.from({ length: workerCount }, async () => {
     while (
+      !options?.signal?.aborted &&
       totalMatches < maxResults &&
       results.length < maxDocs &&
       scannedBytes < maxScanBytes
@@ -2700,6 +2896,7 @@ export async function searchVaultDocumentsAsync(
       } catch {
         continue
       }
+      if (options?.signal?.aborted) break
       if (scannedBytes + fileStat.size > maxScanBytes) {
         scannedBytes = maxScanBytes
         break
@@ -2711,6 +2908,7 @@ export async function searchVaultDocumentsAsync(
       } catch {
         continue
       }
+      if (options?.signal?.aborted) break
       const remainingBeforeScan = maxResults - totalMatches
       if (remainingBeforeScan <= 0 || results.length >= maxDocs) break
 
@@ -2733,6 +2931,7 @@ export async function searchVaultDocumentsAsync(
   })
 
   await Promise.all(workers)
+  if (options?.signal?.aborted) return []
   results.sort((a, b) => a.path.localeCompare(b.path))
   return results
 }

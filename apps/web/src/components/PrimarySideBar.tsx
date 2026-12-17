@@ -38,6 +38,7 @@ import {
   ImageIcon,
   RotateCcwIcon,
   ScrollTextIcon,
+  SearchIcon,
   Trash2Icon,
   XIcon,
   HistoryIcon as TimelineIcon,
@@ -551,6 +552,16 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
   )
 })
 
+const CJK_KANA_HANGUL_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+
+export function shouldAutoSearchVault(query: string): boolean {
+  const trimmed = query.trim()
+  if (!trimmed) return false
+  if (CJK_KANA_HANGUL_RE.test(trimmed)) return true
+  return Array.from(trimmed).length >= 3
+}
+
 export const SearchPanel = React.memo(function SearchPanel({
   api,
   onSelectDoc,
@@ -559,19 +570,35 @@ export const SearchPanel = React.memo(function SearchPanel({
   const [caseSensitive, setCaseSensitive] = React.useState(false)
   const [searchResults, setSearchResults] = React.useState<VaultSearchResult[]>([])
   const [searchError, setSearchError] = React.useState("")
+  const [hasSearchedQuery, setHasSearchedQuery] = React.useState(false)
   const searchErrorId = React.useId()
+  const activeControllerRef = React.useRef<AbortController | null>(null)
+  const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  )
 
-  React.useEffect(() => {
-    setSearchError("")
-    setSearchResults([])
-    const query = searchQuery.trim()
-    if (!query) return
-    const controller = new AbortController()
-    const timer = setTimeout(async () => {
+  const cancelPendingSearch = React.useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current)
+      debounceTimerRef.current = null
+    }
+    if (activeControllerRef.current) {
+      activeControllerRef.current.abort()
+      activeControllerRef.current = null
+    }
+  }, [])
+
+  const executeSearch = React.useCallback(
+    async (query: string, matchCase: boolean) => {
+      cancelPendingSearch()
+      setSearchError("")
+      setHasSearchedQuery(true)
+      const controller = new AbortController()
+      activeControllerRef.current = controller
       try {
         const results = await api.searchVault(
           query,
-          caseSensitive,
+          matchCase,
           controller.signal
         )
         if (!controller.signal.aborted) {
@@ -589,27 +616,77 @@ export const SearchPanel = React.memo(function SearchPanel({
             ? err.message
             : "Could not search the vault. Try again."
         )
+      } finally {
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null
+        }
       }
+    },
+    [api, cancelPendingSearch]
+  )
+
+  React.useEffect(() => {
+    cancelPendingSearch()
+    setSearchError("")
+    setSearchResults([])
+    const query = searchQuery.trim()
+    if (!query || !shouldAutoSearchVault(query)) {
+      setHasSearchedQuery(false)
+      return
+    }
+    setHasSearchedQuery(true)
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null
+      void executeSearch(query, caseSensitive)
     }, 150)
     return () => {
-      clearTimeout(timer)
-      controller.abort()
+      cancelPendingSearch()
     }
-  }, [searchQuery, caseSensitive, api])
+  }, [searchQuery, caseSensitive, api, cancelPendingSearch, executeSearch])
+
+  const handleExplicitSearch = React.useCallback(() => {
+    const query = searchQuery.trim()
+    if (!query) return
+    void executeSearch(query, caseSensitive)
+  }, [searchQuery, caseSensitive, executeSearch])
+
+  const trimmedQuery = searchQuery.trim()
+  const needsExplicitSubmit =
+    Boolean(trimmedQuery) && !shouldAutoSearchVault(trimmedQuery)
 
   return (
     <div className="flex flex-col gap-3 p-3">
-      <div className="flex items-end gap-1.5">
+      <form
+        className="flex items-end gap-1.5"
+        onSubmit={(event) => {
+          event.preventDefault()
+          handleExplicitSearch()
+        }}
+      >
         <Field className="min-w-0 flex-1" invalid={Boolean(searchError)}>
           <FieldLabel className="text-xs">Search Vault</FieldLabel>
           <Input
             value={searchQuery}
             onValueChange={setSearchQuery}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault()
+                handleExplicitSearch()
+              }
+            }}
             placeholder="Search dialogue, IDs, or notes…"
             aria-invalid={Boolean(searchError)}
             aria-describedby={searchError ? searchErrorId : undefined}
           />
         </Field>
+        <Button
+          type="submit"
+          aria-label="Run search"
+          disabled={!trimmedQuery}
+          className="havoc-icon-btn h-8 w-8 border border-[var(--ui-border)]"
+        >
+          <SearchIcon className="size-4" aria-hidden="true" />
+        </Button>
         <Toggle
           aria-label="Match Case"
           pressed={caseSensitive}
@@ -618,10 +695,10 @@ export const SearchPanel = React.memo(function SearchPanel({
         >
           <CaseSensitiveIcon className="size-4" aria-hidden="true" />
         </Toggle>
-      </div>
+      </form>
 
       <InlineFormError id={searchErrorId} message={searchError} />
-      {searchError ? null : searchQuery.trim() ? (
+      {searchError ? null : trimmedQuery && hasSearchedQuery ? (
         <div className="space-y-2">
           <div
             role="status"
@@ -657,6 +734,10 @@ export const SearchPanel = React.memo(function SearchPanel({
             </div>
           ))}
         </div>
+      ) : needsExplicitSubmit ? (
+        <p className="text-xs text-[var(--ui-muted-foreground)]">
+          Type at least 3 characters (or any Japanese/CJK character), or press Enter to search short terms.
+        </p>
       ) : (
         <p className="text-xs text-[var(--ui-muted-foreground)]">
           Type to search across every Markdown chapter and note in the vault.

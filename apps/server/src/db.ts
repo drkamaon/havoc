@@ -23,6 +23,12 @@ const FTS_QUIET_DEBOUNCE_MS = 150
 const FTS_DRAIN_BUDGET_MS = 4
 const FTS_HYDRATION_CHUNK_SIZE = 20
 const PENDING_SEARCH_FALLBACK_CHUNK_SIZE = 64
+const SEARCH_SCAN_PAGE_SIZE = 32
+const SEARCH_SCAN_UNICODE_PAGE_SIZE = 16
+const SEARCH_SCAN_SLICE_BUDGET_MS = 4
+export const FTS_CHUNK_CHARS = 8192
+export const FTS_CHUNK_OVERLAP_CHARS = 256
+const FTS_CHUNK_STEP_CHARS = FTS_CHUNK_CHARS - FTS_CHUNK_OVERLAP_CHARS
 export const MAX_PENDING_FTS_PATHS = 32
 
 export class ValidationError extends Error {
@@ -151,6 +157,22 @@ export interface SearchQueryOptions {
   caseSensitive?: boolean
   limit?: number
   maxScanBytes?: number
+  signal?: AbortSignal
+  scanChunkSize?: number
+}
+
+export interface FtsContentChunk {
+  chunkIndex: number
+  chunkHash: string
+  content: string
+}
+
+interface FtsDocSyncProgress {
+  docRowid: number
+  chunks: FtsContentChunk[]
+  existingByIndex: Map<number, { ftsRowid: number; chunkHash: string }>
+  nextChunkIdx: number
+  contentVersion: number
 }
 
 export interface DocumentRow {
@@ -235,6 +257,70 @@ function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex")
 }
 
+export function splitContentIntoFtsChunks(content: string): FtsContentChunk[] {
+  if (content.length === 0) return []
+  const chunks: FtsContentChunk[] = []
+  let chunkIndex = 0
+  let start = 0
+  while (start < content.length) {
+    let sliceStart = start
+    if (
+      sliceStart > 0 &&
+      content.charCodeAt(sliceStart) >= 0xdc00 &&
+      content.charCodeAt(sliceStart) <= 0xdfff
+    ) {
+      sliceStart--
+    }
+    let sliceEnd = Math.min(content.length, start + FTS_CHUNK_CHARS)
+    if (
+      sliceEnd < content.length &&
+      content.charCodeAt(sliceEnd - 1) >= 0xd800 &&
+      content.charCodeAt(sliceEnd - 1) <= 0xdbff
+    ) {
+      sliceEnd++
+    }
+    const slice = content.slice(sliceStart, sliceEnd)
+    chunks.push({
+      chunkIndex,
+      chunkHash: sha256(slice),
+      content: slice,
+    })
+    if (sliceEnd >= content.length) break
+    start += FTS_CHUNK_STEP_CHARS
+    chunkIndex++
+  }
+  return chunks
+}
+
+const CJK_KANA_HANGUL_CHAR_RE =
+  /^[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff66-\uff9f]$/
+
+type SqlFilterMode = "exact" | "ascii-lower" | "js-unicode-lower"
+
+function classifySqlFilterMode(
+  trimmed: string,
+  caseSensitive: boolean
+): SqlFilterMode {
+  if (caseSensitive) return "exact"
+  let hasAsciiLetter = false
+  for (const ch of trimmed) {
+    const code = ch.codePointAt(0)!
+    if (code <= 0x7f) {
+      if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+        hasAsciiLetter = true
+      }
+      continue
+    }
+    // Non-ASCII characters are safe for SQLite's exact/ASCII-LOWER filtering
+    // only when they are caseless CJK/Kana/Hangul characters (no Unicode case
+    // folding can produce or alter them).
+    if (!CJK_KANA_HANGUL_CHAR_RE.test(ch)) {
+      return "js-unicode-lower"
+    }
+  }
+  return hasAsciiLetter ? "ascii-lower" : "exact"
+}
+
 function computeRevisionMetrics(input: {
   docPath: string
   message: string
@@ -273,9 +359,13 @@ export class HavocDatabase {
   private fts5TrigramEnabled = false
   private readonly stmtCache = new Map<string, StatementSync>()
   private readonly pendingFtsPaths = new Map<string, number>()
+  private readonly pendingFtsVersions = new Map<string, number>()
+  private readonly ftsChunkProgress = new Map<string, FtsDocSyncProgress>()
   private ftsDrainTimer: NodeJS.Timeout | null = null
   private ftsDrainTargetAt = 0
   private ftsRebuildCount = 0
+  private ftsChunkWriteCountValue = 0
+  private ftsChunkDeleteCountValue = 0
   private closed = false
 
   constructor(vaultDir: string, options: HavocDatabaseOptions = {}) {
@@ -327,6 +417,17 @@ export class HavocDatabase {
         content TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS document_search_fts_chunks (
+        fts_rowid INTEGER PRIMARY KEY,
+        doc_rowid INTEGER NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        chunk_hash TEXT NOT NULL,
+        UNIQUE(doc_rowid, chunk_index)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_fts_chunks_doc_rowid
+        ON document_search_fts_chunks (doc_rowid, chunk_index);
+
       CREATE TABLE IF NOT EXISTS revisions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_path TEXT NOT NULL,
@@ -365,14 +466,52 @@ export class HavocDatabase {
       );
     `)
 
+    let needsFtsBackfill = false
     try {
+      const existingFtsCols = new Set(
+        (
+          this.db
+            .prepare(`PRAGMA table_info(document_search_fts)`)
+            .all() as Array<{ name: string }>
+        ).map((col) => col.name)
+      )
+      const hasChunkedSchema =
+        existingFtsCols.size > 0 &&
+        existingFtsCols.has("doc_rowid") &&
+        existingFtsCols.has("chunk_index") &&
+        existingFtsCols.has("chunk_hash") &&
+        existingFtsCols.has("content") &&
+        !existingFtsCols.has("path")
+      if (existingFtsCols.size > 0 && !hasChunkedSchema) {
+        this.db.exec(`
+          DROP TABLE IF EXISTS document_search_fts;
+          DELETE FROM document_search_fts_chunks;
+        `)
+        needsFtsBackfill = true
+      } else if (existingFtsCols.size === 0) {
+        needsFtsBackfill = true
+      }
       this.db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS document_search_fts
-        USING fts5(path UNINDEXED, content, tokenize='trigram');
+        USING fts5(doc_rowid UNINDEXED, chunk_index UNINDEXED, chunk_hash UNINDEXED, content, tokenize='trigram');
       `)
       this.fts5TrigramEnabled = true
     } catch {
       this.fts5TrigramEnabled = false
+    }
+
+    if (this.fts5TrigramEnabled && needsFtsBackfill) {
+      const existingPaths = this.db
+        .prepare(`SELECT path FROM document_search_content`)
+        .all() as Array<{ path: string }>
+      if (existingPaths.length > 0) {
+        const now = Date.now()
+        for (const row of existingPaths) {
+          this.pendingFtsPaths.set(row.path, now)
+          this.pendingFtsVersions.set(row.path, 1)
+        }
+        this.scheduleFtsDrain(now)
+      }
     }
 
     const revisionColumns = new Set(
@@ -460,6 +599,31 @@ export class HavocDatabase {
     return this.ftsRebuildCount
   }
 
+  get ftsChunkWriteCount(): number {
+    return this.ftsChunkWriteCountValue
+  }
+
+  get ftsChunkDeleteCount(): number {
+    return this.ftsChunkDeleteCountValue
+  }
+
+  countFtsChunks(docPath?: string): number {
+    if (!this.fts5TrigramEnabled) return 0
+    if (docPath !== undefined) {
+      const row = this.stmt(
+        `SELECT COUNT(*) AS total
+         FROM document_search_fts_chunks fc
+         JOIN document_search_content c ON c.rowid = fc.doc_rowid
+         WHERE c.path = ?`
+      ).get(docPath) as { total: number } | undefined
+      return Number(row?.total ?? 0)
+    }
+    const row = this.stmt(
+      `SELECT COUNT(*) AS total FROM document_search_fts_chunks`
+    ).get() as { total: number } | undefined
+    return Number(row?.total ?? 0)
+  }
+
   private scheduleFtsDrain(now = Date.now()): void {
     if (
       this.closed ||
@@ -499,65 +663,269 @@ export class HavocDatabase {
     this.ftsDrainTimer.unref?.()
   }
 
-  private syncFtsPaths(paths: readonly string[]): void {
-    if (paths.length === 0 || this.closed || !this.fts5TrigramEnabled) return
-    const selectRow = this.stmt(
-      `SELECT rowid, content FROM document_search_content WHERE path = ?`
+  private deleteFtsChunksForDocRowid(docRowid: number): number {
+    if (!this.fts5TrigramEnabled) return 0
+    const rows = this.stmt(
+      `SELECT fts_rowid FROM document_search_fts_chunks WHERE doc_rowid = ?`
+    ).all(docRowid) as Array<{ fts_rowid: number }>
+    if (rows.length === 0) return 0
+    const delFts = this.stmt(`DELETE FROM document_search_fts WHERE rowid = ?`)
+    const delMeta = this.stmt(
+      `DELETE FROM document_search_fts_chunks WHERE fts_rowid = ?`
     )
-    const deleteFts = this.stmt(
-      `DELETE FROM document_search_fts WHERE rowid = ?`
-    )
-    const insertFts = this.stmt(
-      `INSERT INTO document_search_fts (rowid, path, content) VALUES (?, ?, ?)`
-    )
-    this.db.exec("BEGIN")
-    try {
-      for (const docPath of paths) {
-        const row = selectRow.get(docPath) as
-          | { rowid: number; content: string }
-          | undefined
-        if (!row) continue
-        deleteFts.run(row.rowid)
-        insertFts.run(row.rowid, docPath, row.content)
-        this.ftsRebuildCount++
-      }
-      this.db.exec("COMMIT")
-    } catch (err) {
-      this.db.exec("ROLLBACK")
-      throw err
+    for (const row of rows) {
+      delFts.run(row.fts_rowid)
+      delMeta.run(row.fts_rowid)
     }
+    this.ftsChunkDeleteCountValue += rows.length
+    return rows.length
+  }
+
+  private getOrInitFtsDocProgress(docPath: string): FtsDocSyncProgress | null {
+    const contentVersion = this.pendingFtsVersions.get(docPath) ?? 0
+    const existingProgress = this.ftsChunkProgress.get(docPath)
+    if (existingProgress && existingProgress.contentVersion === contentVersion) {
+      return existingProgress
+    }
+    const row = this.stmt(
+      `SELECT rowid, content FROM document_search_content WHERE path = ?`
+    ).get(docPath) as { rowid: number; content: string } | undefined
+    if (!row) {
+      this.pendingFtsPaths.delete(docPath)
+      this.ftsChunkProgress.delete(docPath)
+      this.pendingFtsVersions.delete(docPath)
+      return null
+    }
+    const docRowid = Number(row.rowid)
+    const chunks = splitContentIntoFtsChunks(row.content)
+    const existingRows = this.stmt(
+      `SELECT fts_rowid, chunk_index, chunk_hash
+       FROM document_search_fts_chunks
+       WHERE doc_rowid = ?
+       ORDER BY chunk_index ASC`
+    ).all(docRowid) as Array<{
+      fts_rowid: number
+      chunk_index: number
+      chunk_hash: string
+    }>
+    const existingByIndex = new Map<
+      number,
+      { ftsRowid: number; chunkHash: string }
+    >()
+    for (const r of existingRows) {
+      existingByIndex.set(Number(r.chunk_index), {
+        ftsRowid: Number(r.fts_rowid),
+        chunkHash: r.chunk_hash,
+      })
+    }
+    const progress: FtsDocSyncProgress = {
+      docRowid,
+      chunks,
+      existingByIndex,
+      nextChunkIdx: 0,
+      contentVersion,
+    }
+    this.ftsChunkProgress.set(docPath, progress)
+    return progress
+  }
+
+  private syncDocFtsStep(
+    docPath: string,
+    syncAll: boolean
+  ): { didWork: boolean; docFinished: boolean } {
+    if (this.closed || !this.fts5TrigramEnabled) {
+      return { didWork: false, docFinished: true }
+    }
+    const progress = this.getOrInitFtsDocProgress(docPath)
+    if (!progress) {
+      return { didWork: false, docFinished: true }
+    }
+
+    const delFts = this.stmt(`DELETE FROM document_search_fts WHERE rowid = ?`)
+    const delMeta = this.stmt(
+      `DELETE FROM document_search_fts_chunks WHERE fts_rowid = ?`
+    )
+    const insFts = this.stmt(
+      `INSERT INTO document_search_fts (doc_rowid, chunk_index, chunk_hash, content) VALUES (?, ?, ?, ?)`
+    )
+    const insMeta = this.stmt(
+      `INSERT INTO document_search_fts_chunks (fts_rowid, doc_rowid, chunk_index, chunk_hash) VALUES (?, ?, ?, ?)`
+    )
+
+    const advancePastUnchanged = (): void => {
+      while (progress.nextChunkIdx < progress.chunks.length) {
+        const chunk = progress.chunks[progress.nextChunkIdx]!
+        const existing = progress.existingByIndex.get(chunk.chunkIndex)
+        if (existing && existing.chunkHash === chunk.chunkHash) {
+          progress.nextChunkIdx++
+        } else {
+          break
+        }
+      }
+    }
+
+    const collectTrailingStale = (): Array<{
+      chunkIndex: number
+      ftsRowid: number
+    }> => {
+      const stale: Array<{ chunkIndex: number; ftsRowid: number }> = []
+      for (const [idx, info] of progress.existingByIndex) {
+        if (idx >= progress.chunks.length) {
+          stale.push({ chunkIndex: idx, ftsRowid: info.ftsRowid })
+        }
+      }
+      stale.sort((a, b) => a.chunkIndex - b.chunkIndex)
+      return stale
+    }
+
+    const writeChunk = (chunk: FtsContentChunk): void => {
+      const prev = progress.existingByIndex.get(chunk.chunkIndex)
+      if (prev) {
+        delFts.run(prev.ftsRowid)
+        delMeta.run(prev.ftsRowid)
+      }
+      const res = insFts.run(
+        progress.docRowid,
+        chunk.chunkIndex,
+        chunk.chunkHash,
+        chunk.content
+      )
+      const ftsRowid = Number(res.lastInsertRowid)
+      insMeta.run(ftsRowid, progress.docRowid, chunk.chunkIndex, chunk.chunkHash)
+      progress.existingByIndex.set(chunk.chunkIndex, {
+        ftsRowid,
+        chunkHash: chunk.chunkHash,
+      })
+      this.ftsChunkWriteCountValue++
+      this.ftsRebuildCount++
+    }
+
+    const finishDoc = (): void => {
+      this.pendingFtsPaths.delete(docPath)
+      this.ftsChunkProgress.delete(docPath)
+      this.pendingFtsVersions.delete(docPath)
+    }
+
+    if (syncAll) {
+      let mutated = false
+      this.db.exec("BEGIN")
+      try {
+        for (;;) {
+          advancePastUnchanged()
+          if (progress.nextChunkIdx >= progress.chunks.length) break
+          const chunk = progress.chunks[progress.nextChunkIdx]!
+          writeChunk(chunk)
+          progress.nextChunkIdx++
+          mutated = true
+        }
+        const trailing = collectTrailingStale()
+        for (const stale of trailing) {
+          delFts.run(stale.ftsRowid)
+          delMeta.run(stale.ftsRowid)
+          progress.existingByIndex.delete(stale.chunkIndex)
+          this.ftsChunkDeleteCountValue++
+          mutated = true
+        }
+        this.db.exec("COMMIT")
+      } catch (err) {
+        this.db.exec("ROLLBACK")
+        this.ftsChunkProgress.delete(docPath)
+        throw err
+      }
+      finishDoc()
+      return { didWork: mutated, docFinished: true }
+    }
+
+    // Incremental tick: update at most ONE changed chunk per tick.
+    advancePastUnchanged()
+    if (progress.nextChunkIdx < progress.chunks.length) {
+      const chunk = progress.chunks[progress.nextChunkIdx]!
+      this.db.exec("BEGIN")
+      try {
+        writeChunk(chunk)
+        this.db.exec("COMMIT")
+      } catch (err) {
+        this.db.exec("ROLLBACK")
+        this.ftsChunkProgress.delete(docPath)
+        throw err
+      }
+      progress.nextChunkIdx++
+      advancePastUnchanged()
+      if (
+        progress.nextChunkIdx >= progress.chunks.length &&
+        collectTrailingStale().length === 0
+      ) {
+        finishDoc()
+        return { didWork: true, docFinished: true }
+      }
+      return { didWork: true, docFinished: false }
+    }
+
+    // All active chunks match; delete any trailing stale chunks if the doc shrank.
+    const trailing = collectTrailingStale()
+    if (trailing.length > 0) {
+      const sliceStart = performance.now()
+      let deletedCount = 0
+      this.db.exec("BEGIN")
+      try {
+        for (const stale of trailing) {
+          delFts.run(stale.ftsRowid)
+          delMeta.run(stale.ftsRowid)
+          progress.existingByIndex.delete(stale.chunkIndex)
+          this.ftsChunkDeleteCountValue++
+          deletedCount++
+          if (
+            deletedCount < trailing.length &&
+            performance.now() - sliceStart >= FTS_DRAIN_BUDGET_MS
+          ) {
+            break
+          }
+        }
+        this.db.exec("COMMIT")
+      } catch (err) {
+        this.db.exec("ROLLBACK")
+        this.ftsChunkProgress.delete(docPath)
+        throw err
+      }
+      if (deletedCount >= trailing.length) {
+        finishDoc()
+        return { didWork: true, docFinished: true }
+      }
+      return { didWork: true, docFinished: false }
+    }
+
+    finishDoc()
+    return { didWork: false, docFinished: true }
   }
 
   private drainFtsSlice(): void {
-    if (this.closed || !this.fts5TrigramEnabled || this.pendingFtsPaths.size === 0) {
+    if (
+      this.closed ||
+      !this.fts5TrigramEnabled ||
+      this.pendingFtsPaths.size === 0
+    ) {
       return
     }
     const startMs = performance.now()
     const now = Date.now()
-    let targetPath: string | null = null
-    let targetReadyAt = 0
-    for (const [docPath, readyAt] of this.pendingFtsPaths) {
-      if (readyAt <= now) {
-        targetPath = docPath
-        targetReadyAt = readyAt
-        break
+    for (const [docPath, readyAt] of Array.from(this.pendingFtsPaths)) {
+      if (readyAt > now) {
+        if (performance.now() - startMs >= FTS_DRAIN_BUDGET_MS) break
+        continue
       }
-      if (performance.now() - startMs >= FTS_DRAIN_BUDGET_MS) {
-        break
-      }
-    }
-    if (targetPath !== null) {
-      this.pendingFtsPaths.delete(targetPath)
       try {
-        this.syncFtsPaths([targetPath])
-      } catch (err) {
-        if (!this.pendingFtsPaths.has(targetPath)) {
-          this.pendingFtsPaths.set(targetPath, targetReadyAt)
+        const { didWork } = this.syncDocFtsStep(docPath, false)
+        if (didWork) {
+          break
         }
+      } catch (err) {
         console.error(
           `[db] Failed to drain FTS5 search index slice: ${err instanceof Error ? err.message : String(err)}`
         )
         return
+      }
+      if (performance.now() - startMs >= FTS_DRAIN_BUDGET_MS) {
+        break
       }
     }
     if (this.pendingFtsPaths.size > 0 && !this.closed) {
@@ -572,12 +940,17 @@ export class HavocDatabase {
       this.ftsDrainTimer = null
     }
     this.ftsDrainTargetAt = 0
-    if (this.closed || !this.fts5TrigramEnabled || this.pendingFtsPaths.size === 0) {
+    if (
+      this.closed ||
+      !this.fts5TrigramEnabled ||
+      this.pendingFtsPaths.size === 0
+    ) {
       return
     }
     const remaining = Array.from(this.pendingFtsPaths.keys())
-    this.pendingFtsPaths.clear()
-    this.syncFtsPaths(remaining)
+    for (const docPath of remaining) {
+      this.syncDocFtsStep(docPath, true)
+    }
   }
 
   close(): void {
@@ -594,6 +967,8 @@ export class HavocDatabase {
     }
     this.closed = true
     this.pendingFtsPaths.clear()
+    this.pendingFtsVersions.clear()
+    this.ftsChunkProgress.clear()
     this.stmtCache.clear()
     this.db.close()
   }
@@ -693,14 +1068,14 @@ export class HavocDatabase {
 
   private deleteSearchContentRow(docPath: string): void {
     this.pendingFtsPaths.delete(docPath)
+    this.pendingFtsVersions.delete(docPath)
+    this.ftsChunkProgress.delete(docPath)
     const existing = this.stmt(
       `SELECT rowid FROM document_search_content WHERE path = ?`
     ).get(docPath) as { rowid: number } | undefined
     if (!existing) return
     if (this.fts5TrigramEnabled) {
-      this.stmt(`DELETE FROM document_search_fts WHERE rowid = ?`).run(
-        existing.rowid
-      )
+      this.deleteFtsChunksForDocRowid(existing.rowid)
     }
     this.stmt(`DELETE FROM document_search_content WHERE path = ?`).run(docPath)
   }
@@ -720,35 +1095,11 @@ export class HavocDatabase {
     if (this.fts5TrigramEnabled) {
       this.pendingFtsPaths.delete(entry.path)
       this.pendingFtsPaths.set(entry.path, readyAt)
-    }
-  }
-
-  private enforcePendingFtsCeiling(): void {
-    if (
-      this.closed ||
-      !this.fts5TrigramEnabled ||
-      this.pendingFtsPaths.size <= MAX_PENDING_FTS_PATHS
-    ) {
-      return
-    }
-    const overflow = this.pendingFtsPaths.size - MAX_PENDING_FTS_PATHS
-    const toEvict: Array<[string, number]> = []
-    for (const entry of this.pendingFtsPaths) {
-      toEvict.push(entry)
-      if (toEvict.length >= overflow) break
-    }
-    for (const [docPath] of toEvict) {
-      this.pendingFtsPaths.delete(docPath)
-    }
-    try {
-      this.syncFtsPaths(toEvict.map(([docPath]) => docPath))
-    } catch (err) {
-      for (const [docPath, readyAt] of toEvict) {
-        if (!this.pendingFtsPaths.has(docPath)) {
-          this.pendingFtsPaths.set(docPath, readyAt)
-        }
-      }
-      throw err
+      this.pendingFtsVersions.set(
+        entry.path,
+        (this.pendingFtsVersions.get(entry.path) ?? 0) + 1
+      )
+      this.ftsChunkProgress.delete(entry.path)
     }
   }
 
@@ -788,7 +1139,6 @@ export class HavocDatabase {
       { path: docPath, mtimeMs, content },
       now + debounceMs
     )
-    this.enforcePendingFtsCeiling()
     this.scheduleFtsDrain(now)
   }
 
@@ -805,7 +1155,6 @@ export class HavocDatabase {
       this.db.exec("ROLLBACK")
       throw err
     }
-    this.enforcePendingFtsCeiling()
     this.scheduleFtsDrain(now)
   }
 
@@ -870,6 +1219,94 @@ export class HavocDatabase {
     return Number(row?.total ?? 0)
   }
 
+  private fetchSearchScanPage(
+    sqlFilterMode: "exact" | "ascii-lower" | "js-unicode-lower",
+    trimmed: string,
+    afterPath: string | null,
+    limit: number
+  ): Array<{
+    path: string
+    byte_len: number
+    matched_content: string | null
+  }> {
+    if (sqlFilterMode === "exact") {
+      return (afterPath === null
+        ? this.stmt(`
+            SELECT
+              path,
+              OCTET_LENGTH(content) AS byte_len,
+              CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
+            FROM document_search_content
+            ORDER BY path ASC
+            LIMIT ?
+          `).all(trimmed, limit)
+        : this.stmt(`
+            SELECT
+              path,
+              OCTET_LENGTH(content) AS byte_len,
+              CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
+            FROM document_search_content
+            WHERE path > ?
+            ORDER BY path ASC
+            LIMIT ?
+          `).all(trimmed, afterPath, limit)) as Array<{
+        path: string
+        byte_len: number
+        matched_content: string | null
+      }>
+    }
+    if (sqlFilterMode === "ascii-lower") {
+      return (afterPath === null
+        ? this.stmt(`
+            SELECT
+              path,
+              OCTET_LENGTH(content) AS byte_len,
+              CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
+            FROM document_search_content
+            ORDER BY path ASC
+            LIMIT ?
+          `).all(trimmed, limit)
+        : this.stmt(`
+            SELECT
+              path,
+              OCTET_LENGTH(content) AS byte_len,
+              CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
+            FROM document_search_content
+            WHERE path > ?
+            ORDER BY path ASC
+            LIMIT ?
+          `).all(trimmed, afterPath, limit)) as Array<{
+        path: string
+        byte_len: number
+        matched_content: string | null
+      }>
+    }
+    return (afterPath === null
+      ? this.stmt(`
+          SELECT
+            path,
+            OCTET_LENGTH(content) AS byte_len,
+            content AS matched_content
+          FROM document_search_content
+          ORDER BY path ASC
+          LIMIT ?
+        `).all(limit)
+      : this.stmt(`
+          SELECT
+            path,
+            OCTET_LENGTH(content) AS byte_len,
+            content AS matched_content
+          FROM document_search_content
+          WHERE path > ?
+          ORDER BY path ASC
+          LIMIT ?
+        `).all(afterPath, limit)) as Array<{
+      path: string
+      byte_len: number
+      matched_content: string | null
+    }>
+  }
+
   forEachSearchCandidate(
     needle: string,
     options: SearchQueryOptions | undefined,
@@ -887,8 +1324,7 @@ export class HavocDatabase {
     const caseSensitive = options?.caseSensitive ?? false
     const needleCmp = caseSensitive ? trimmed : trimmed.toLowerCase()
     const codePointCount = Array.from(trimmed).length
-
-    const isAsciiNeedle = !/[^\x00-\x7f]/.test(trimmed)
+    const sqlFilterMode = classifySqlFilterMode(trimmed, caseSensitive)
 
     const matchesContent = (content: string): boolean =>
       caseSensitive
@@ -899,7 +1335,13 @@ export class HavocDatabase {
     let emitted = 0
     let budgetExhausted = false
 
-    if (this.fts5TrigramEnabled && codePointCount >= 3) {
+    const canUseFts5 =
+      this.fts5TrigramEnabled &&
+      codePointCount >= 3 &&
+      trimmed.length <= FTS_CHUNK_OVERLAP_CHARS &&
+      this.pendingFtsPaths.size <= MAX_PENDING_FTS_PATHS
+
+    if (canUseFts5) {
       const ftsQuery = `"${trimmed.replace(/"/g, '""')}"`
       const pendingCount = this.pendingFtsPaths.size
       let ftsIter: IterableIterator<{
@@ -912,18 +1354,24 @@ export class HavocDatabase {
           ftsIter = (caseSensitive
             ? this.stmt(`
                 SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
-                FROM document_search_fts f
-                JOIN document_search_content c ON c.rowid = f.rowid
-                WHERE document_search_fts MATCH ?
-                  AND INSTR(c.content, ?) > 0
+                FROM (
+                  SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+                  FROM document_search_fts
+                  WHERE document_search_fts MATCH ?
+                ) matched
+                JOIN document_search_content c ON c.rowid = matched.doc_rowid
+                WHERE INSTR(c.content, ?) > 0
                 ORDER BY c.path ASC
                 LIMIT ?
               `).iterate(ftsQuery, trimmed, safeLimit)
             : this.stmt(`
                 SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
-                FROM document_search_fts f
-                JOIN document_search_content c ON c.rowid = f.rowid
-                WHERE document_search_fts MATCH ?
+                FROM (
+                  SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+                  FROM document_search_fts
+                  WHERE document_search_fts MATCH ?
+                ) matched
+                JOIN document_search_content c ON c.rowid = matched.doc_rowid
                 ORDER BY c.path ASC
                 LIMIT ?
               `).iterate(ftsQuery, safeLimit)) as IterableIterator<{
@@ -955,20 +1403,26 @@ export class HavocDatabase {
         ftsIter = (caseSensitive
           ? this.stmt(`
               SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
-              FROM document_search_fts f
-              JOIN document_search_content c ON c.rowid = f.rowid
-              WHERE document_search_fts MATCH ?
-                AND INSTR(c.content, ?) > 0
+              FROM (
+                SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+                FROM document_search_fts
+                WHERE document_search_fts MATCH ?
+              ) matched
+              JOIN document_search_content c ON c.rowid = matched.doc_rowid
+              WHERE INSTR(c.content, ?) > 0
                 AND c.path NOT IN (SELECT value FROM json_each(?))
               ORDER BY c.path ASC
               LIMIT ?
             `).iterate(ftsQuery, trimmed, pendingJson, safeLimit)
           : this.stmt(`
               SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
-              FROM document_search_fts f
-              JOIN document_search_content c ON c.rowid = f.rowid
-              WHERE document_search_fts MATCH ?
-                AND c.path NOT IN (SELECT value FROM json_each(?))
+              FROM (
+                SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+                FROM document_search_fts
+                WHERE document_search_fts MATCH ?
+              ) matched
+              JOIN document_search_content c ON c.rowid = matched.doc_rowid
+              WHERE c.path NOT IN (SELECT value FROM json_each(?))
               ORDER BY c.path ASC
               LIMIT ?
             `).iterate(ftsQuery, pendingJson, safeLimit)) as IterableIterator<{
@@ -1021,7 +1475,7 @@ export class HavocDatabase {
         ): Generator<DirtyCandidateItem, void, unknown> {
           if (eligibleDirtyPaths.length === 0) return
 
-          if (caseSensitive) {
+          if (sqlFilterMode === "exact") {
             const iter = db
               .stmt(
                 `SELECT path, content, OCTET_LENGTH(content) AS byte_len
@@ -1055,7 +1509,7 @@ export class HavocDatabase {
             return
           }
 
-          if (isAsciiNeedle) {
+          if (sqlFilterMode === "ascii-lower") {
             const iter = db
               .stmt(
                 `SELECT path, content, OCTET_LENGTH(content) AS byte_len
@@ -1203,37 +1657,181 @@ export class HavocDatabase {
       }
     }
 
-    const scanIter = this.stmt(`
-      SELECT path, content, OCTET_LENGTH(content) AS byte_len
-      FROM document_search_content
-      ORDER BY path ASC
-    `).iterate() as IterableIterator<{
-      path: string
-      content: string
-      byte_len: number
-    }>
+    const pageSize =
+      options?.scanChunkSize !== undefined && options.scanChunkSize > 0
+        ? Math.floor(options.scanChunkSize)
+        : sqlFilterMode === "js-unicode-lower"
+          ? SEARCH_SCAN_UNICODE_PAGE_SIZE
+          : SEARCH_SCAN_PAGE_SIZE
 
-    try {
-      for (const row of scanIter) {
+    let lastPath: string | null = null
+    let stopped = false
+    while (!stopped && !budgetExhausted && emitted < safeLimit) {
+      const page = this.fetchSearchScanPage(
+        sqlFilterMode,
+        trimmed,
+        lastPath,
+        pageSize
+      )
+      if (page.length === 0) break
+      for (const row of page) {
+        lastPath = row.path
         const rowBytes = Number(row.byte_len)
         if (scannedBytes + rowBytes > maxScanBytes) {
           budgetExhausted = true
           break
         }
         scannedBytes += rowBytes
-        if (matchesContent(row.content)) {
+        if (
+          row.matched_content !== null &&
+          (sqlFilterMode !== "js-unicode-lower" ||
+            matchesContent(row.matched_content))
+        ) {
           emitted++
-          if (visitor({ path: row.path, content: row.content }) === false) {
+          if (
+            visitor({ path: row.path, content: row.matched_content }) === false
+          ) {
+            stopped = true
             break
           }
           if (emitted >= safeLimit) break
         }
       }
-    } finally {
-      scanIter.return?.()
+      if (page.length < pageSize) break
     }
 
     return { scannedBytes, budgetExhausted }
+  }
+
+  async forEachSearchCandidateAsync(
+    needle: string,
+    options: SearchQueryOptions | undefined,
+    visitor: (row: SearchCandidateRow) => boolean | void
+  ): Promise<{ scannedBytes: number; budgetExhausted: boolean; aborted: boolean }> {
+    const signal = options?.signal
+    if (signal?.aborted || this.closed) {
+      return {
+        scannedBytes: 0,
+        budgetExhausted: false,
+        aborted: Boolean(signal?.aborted),
+      }
+    }
+
+    const trimmed = needle.trim()
+    if (!trimmed) return { scannedBytes: 0, budgetExhausted: false, aborted: false }
+    const rawLimit = options?.limit ?? DEFAULT_SEARCH_MAX_DOCS
+    if (rawLimit <= 0) {
+      return { scannedBytes: 0, budgetExhausted: false, aborted: false }
+    }
+    const safeLimit = Math.min(Math.floor(rawLimit), MAX_SEARCH_LIMIT)
+    const maxScanBytes =
+      options?.maxScanBytes !== undefined && options.maxScanBytes > 0
+        ? Math.floor(options.maxScanBytes)
+        : DEFAULT_SEARCH_MAX_SCAN_BYTES
+    const caseSensitive = options?.caseSensitive ?? false
+    const needleCmp = caseSensitive ? trimmed : trimmed.toLowerCase()
+    const codePointCount = Array.from(trimmed).length
+    const sqlFilterMode = classifySqlFilterMode(trimmed, caseSensitive)
+
+    const matchesContent = (content: string): boolean =>
+      caseSensitive
+        ? content.includes(needleCmp)
+        : content.toLowerCase().includes(needleCmp)
+
+    const canUseFts5 =
+      this.fts5TrigramEnabled &&
+      codePointCount >= 3 &&
+      trimmed.length <= FTS_CHUNK_OVERLAP_CHARS &&
+      this.pendingFtsPaths.size <= MAX_PENDING_FTS_PATHS
+
+    if (canUseFts5) {
+      let aborted = false
+      const res = this.forEachSearchCandidate(needle, options, (row) => {
+        if (signal?.aborted) {
+          aborted = true
+          return false
+        }
+        return visitor(row)
+      })
+      return {
+        scannedBytes: res.scannedBytes,
+        budgetExhausted: res.budgetExhausted,
+        aborted: aborted || Boolean(signal?.aborted),
+      }
+    }
+
+    const pageSize =
+      options?.scanChunkSize !== undefined && options.scanChunkSize > 0
+        ? Math.floor(options.scanChunkSize)
+        : sqlFilterMode === "js-unicode-lower"
+          ? SEARCH_SCAN_UNICODE_PAGE_SIZE
+          : SEARCH_SCAN_PAGE_SIZE
+
+    let scannedBytes = 0
+    let emitted = 0
+    let budgetExhausted = false
+    let lastPath: string | null = null
+    let stopped = false
+
+    while (!stopped && !budgetExhausted && emitted < safeLimit) {
+      if (this.closed || signal?.aborted) {
+        return {
+          scannedBytes,
+          budgetExhausted,
+          aborted: Boolean(signal?.aborted),
+        }
+      }
+      const sliceStart = performance.now()
+      const page = this.fetchSearchScanPage(
+        sqlFilterMode,
+        trimmed,
+        lastPath,
+        pageSize
+      )
+      if (page.length === 0) break
+
+      for (const row of page) {
+        if (signal?.aborted) {
+          return { scannedBytes, budgetExhausted, aborted: true }
+        }
+        lastPath = row.path
+        const rowBytes = Number(row.byte_len)
+        if (scannedBytes + rowBytes > maxScanBytes) {
+          budgetExhausted = true
+          break
+        }
+        scannedBytes += rowBytes
+        if (
+          row.matched_content !== null &&
+          (sqlFilterMode !== "js-unicode-lower" ||
+            matchesContent(row.matched_content))
+        ) {
+          emitted++
+          if (
+            visitor({ path: row.path, content: row.matched_content }) === false
+          ) {
+            stopped = true
+            break
+          }
+          if (emitted >= safeLimit) break
+        }
+      }
+
+      if (stopped || budgetExhausted || emitted >= safeLimit || page.length < pageSize) {
+        break
+      }
+
+      // Yield to the event loop between materialized pages (or when slice budget is reached).
+      if (performance.now() - sliceStart >= SEARCH_SCAN_SLICE_BUDGET_MS || page.length === pageSize) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+    }
+
+    return {
+      scannedBytes,
+      budgetExhausted,
+      aborted: Boolean(signal?.aborted),
+    }
   }
 
   querySearchIndex(
@@ -1242,6 +1840,17 @@ export class HavocDatabase {
   ): SearchCandidateRow[] {
     const rows: SearchCandidateRow[] = []
     this.forEachSearchCandidate(needle, options, (row) => {
+      rows.push(row)
+    })
+    return rows
+  }
+
+  async querySearchIndexAsync(
+    needle: string,
+    options?: SearchQueryOptions
+  ): Promise<SearchCandidateRow[]> {
+    const rows: SearchCandidateRow[] = []
+    await this.forEachSearchCandidateAsync(needle, options, (row) => {
       rows.push(row)
     })
     return rows

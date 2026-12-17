@@ -8,7 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { readdir } from "node:fs/promises"
+import { readdir, writeFile } from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
 import { request as httpRequest } from "node:http"
 import { connect } from "node:net"
@@ -30,6 +30,8 @@ import { applyMinimalYTextDiff, type CollabHub } from "../collab.js"
 import { loadConfig } from "../config.js"
 import {
   computeRevisionEntryBytes,
+  FTS_CHUNK_CHARS,
+  FTS_CHUNK_OVERLAP_CHARS,
   HavocDatabase,
   MAX_AUTHOR_BYTES,
   MAX_PENDING_FTS_PATHS,
@@ -44,9 +46,11 @@ import {
   assertVaultDocumentQuotaAsync,
   buildVaultTreeAsync,
   buildVaultTreeWithMetaAsync,
+  deleteVaultDocumentLockedAsync,
   findAssetPathAsync,
   getAssetIndexStats,
   getSearchSyncStats,
+  getVaultQuotaReservationStats,
   searchVaultDocumentsAsync,
   writeVaultDocumentAsync,
   writeVaultDocumentWithQuotaAsync,
@@ -54,7 +58,11 @@ import {
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>()
-  return { ...actual, readdir: vi.fn(actual.readdir) }
+  return {
+    ...actual,
+    readdir: vi.fn(actual.readdir),
+    writeFile: vi.fn(actual.writeFile),
+  }
 })
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -2895,7 +2903,7 @@ describe("havoc server hardening", () => {
     const room = instance.collab["rooms"].get(docPath)!
     expect([...room.doc.share.keys()]).toEqual(["markdown"])
     expect(room.doc.getText("markdown").length).toBe(0)
-    await instance.collab["persistRoomAsync"](room)
+    await instance.collab["persistRoomAsync"](room, { flushSnapshot: true })
     expect(instance.db.getYjsSnapshot(docPath)).toEqual(Y.encodeStateAsUpdate(new Y.Doc()))
     expect(instance.config.maxYjsDocBytes).toBe(64 * 1024)
     expect(instance.config.maxYjsSnapshotTotalBytes).toBe(64 * 1024)
@@ -2918,7 +2926,7 @@ describe("havoc server hardening", () => {
     expect(room.doc.getText("markdown").toString()).toBe("")
     expect(Y.encodeStateAsUpdate(room.doc).byteLength).toBeGreaterThan(1024)
 
-    await instance.collab["persistRoomAsync"](room)
+    await instance.collab["persistRoomAsync"](room, { flushSnapshot: true })
     expect(instance.db.getYjsSnapshot(docPath)).toBeNull()
     expect(ws.readyState).toBe(WebSocket.OPEN)
   })
@@ -3491,7 +3499,8 @@ describe("havoc server hardening", () => {
       )
       await instance.collab["persistRoomAsync"](editRoom)
       expect(upsertDocSpy).toHaveBeenCalledTimes(1)
-      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      // Non-teardown autosave defers Yjs snapshot persistence until quiet period or teardown.
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
 
       editWs.close()
       await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
@@ -3712,8 +3721,10 @@ describe("havoc server hardening", () => {
         db.querySearchIndex("BurstToken5").map((r) => r.path)
       ).toEqual(["notes/collab-burst.md"])
 
-      // Exceeding MAX_PENDING_FTS_PATHS evicts oldest entries so pendingFtsCount stays bounded <= 32.
+      // Exceeding MAX_PENDING_FTS_PATHS stays non-blocking (no synchronous FTS eviction)
+      // while search falls back cleanly to document_search_content until drained.
       const totalDocs = MAX_PENDING_FTS_PATHS + 10
+      const rebuildsBeforeOverflow = db.ftsIndexRebuildCount
       for (let i = 0; i < totalDocs; i++) {
         db.upsertSearchContent(
           `notes/cap-${i}.md`,
@@ -3721,12 +3732,9 @@ describe("havoc server hardening", () => {
           `CapUniqueToken${String(i).padStart(2, "0")}`,
           { ftsQuietDebounceMs: 5000 }
         )
-        expect(db.pendingFtsCount).toBeLessThanOrEqual(MAX_PENDING_FTS_PATHS)
       }
-      expect(db.pendingFtsCount).toBe(MAX_PENDING_FTS_PATHS)
-      expect(db.ftsIndexRebuildCount).toBeGreaterThanOrEqual(
-        baseline + 1 + 10
-      )
+      expect(db.pendingFtsCount).toBe(totalDocs)
+      expect(db.ftsIndexRebuildCount).toBe(rebuildsBeforeOverflow)
       for (let i = 0; i < totalDocs; i++) {
         expect(
           db
@@ -4445,6 +4453,495 @@ describe("havoc server hardening", () => {
     expect(restoreRes.status).toBe(200)
     const restored = (await restoreRes.json()) as { revisionCount?: number }
     expect(restored.revisionCount).toBe(3)
+  })
+
+  test("runs chunked async SQL short searches for ASCII, CJK, and Unicode and cancels cleanly on AbortSignal", async () => {
+    const tmpVault = tempDir("havoc-chunked-search-")
+    mkdirSync(path.join(tmpVault, "chapters"), { recursive: true })
+    const db = new HavocDatabase(tmpVault)
+    cleanups.push(async () => db.close())
+
+    const entries: Array<{ path: string; mtimeMs: number; content: string }> = []
+    for (let i = 0; i < 90; i++) {
+      const idx = String(i).padStart(3, "0")
+      let content = `Line filler ${idx}\n`
+      if (i === 5) content += "Scene P1 opening\n"
+      if (i === 40) content += "Scene p1 lowercase\n"
+      if (i === 55) content += "ケイ「こちょこちょ」\n"
+      if (i === 72) content += "Vietnamese Ế uppercase accent\n"
+      if (i === 85) content += "Late P1 marker\n"
+      entries.push({ path: `chapters/doc-${idx}.md`, mtimeMs: 1000 + i, content })
+      writeFileSync(path.join(tmpVault, `chapters/doc-${idx}.md`), content)
+    }
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    // Case-insensitive 2-char ASCII short search via async SQL filtering.
+    const ciMatches = await searchVaultDocumentsAsync(tmpVault, db, "p1", {
+      caseSensitive: false,
+      scanChunkSize: 10,
+    })
+    expect(ciMatches.map((r) => r.path)).toEqual([
+      "chapters/doc-005.md",
+      "chapters/doc-040.md",
+      "chapters/doc-085.md",
+    ])
+
+    // Case-sensitive 2-char ASCII short search.
+    const csMatches = await searchVaultDocumentsAsync(tmpVault, db, "P1", {
+      caseSensitive: true,
+      scanChunkSize: 10,
+    })
+    expect(csMatches.map((r) => r.path)).toEqual([
+      "chapters/doc-005.md",
+      "chapters/doc-085.md",
+    ])
+
+    // 2-char Japanese katakana short search.
+    const cjkMatches = await searchVaultDocumentsAsync(tmpVault, db, "ケイ", {
+      caseSensitive: false,
+      scanChunkSize: 10,
+    })
+    expect(cjkMatches.map((r) => r.path)).toEqual(["chapters/doc-055.md"])
+
+    // 1-char Unicode accented letter (case-insensitive JS fallback).
+    const uniMatches = await searchVaultDocumentsAsync(tmpVault, db, "ế", {
+      caseSensitive: false,
+      scanChunkSize: 10,
+    })
+    expect(uniMatches.map((r) => r.path)).toEqual(["chapters/doc-072.md"])
+
+    // Aborting mid-scan stops before reading remaining pages.
+    const controller = new AbortController()
+    const visited: string[] = []
+    const scanResult = await db.forEachSearchCandidateAsync(
+      "p1",
+      {
+        caseSensitive: false,
+        signal: controller.signal,
+        scanChunkSize: 10,
+      },
+      (row) => {
+        visited.push(row.path)
+        controller.abort()
+      }
+    )
+    expect(scanResult.aborted).toBe(true)
+    expect(visited).toEqual(["chapters/doc-005.md"])
+
+    // Already-aborted signal returns empty immediately.
+    const alreadyAborted = new AbortController()
+    alreadyAborted.abort()
+    const emptyResults = await searchVaultDocumentsAsync(tmpVault, db, "p1", {
+      signal: alreadyAborted.signal,
+    })
+    expect(emptyResults).toEqual([])
+  })
+
+  test("defers Yjs snapshot persistence across autosaves and flushes on quiet period, byte threshold, and teardown", async () => {
+    const { instance, port, tmpVault, baseUrl } = await boot({
+      yjsSnapshotQuietMs: 250,
+      yjsSnapshotMaxAgeMs: 5_000,
+      yjsSnapshotMaxBytes: 4096,
+    })
+
+    const docPath = "notes/deferred-snapshot.md"
+    const absPath = path.join(tmpVault, docPath)
+    mkdirSync(path.dirname(absPath), { recursive: true })
+    writeFileSync(absPath, "seed\n")
+
+    const client = new Y.Doc()
+    cleanups.push(async () => client.destroy())
+    const ws = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+      client
+    )
+    await vi.waitFor(() =>
+      expect(client.getText("markdown").toString()).toBe("seed\n")
+    )
+    const room = instance.collab["rooms"].get(docPath)!
+
+    const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
+    try {
+      // Multiple active autosaves persist markdown to disk without calling saveYjsSnapshot each time.
+      client.getText("markdown").insert(5, "edit-1\n")
+      await vi.waitFor(() =>
+        expect(room.doc.getText("markdown").toString()).toBe("seed\nedit-1\n")
+      )
+      await instance.collab["persistRoomAsync"](room)
+      expect(readFileSync(absPath, "utf8")).toBe("seed\nedit-1\n")
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+
+      client.getText("markdown").insert(12, "edit-2\n")
+      await vi.waitFor(() =>
+        expect(room.doc.getText("markdown").toString()).toBe(
+          "seed\nedit-1\nedit-2\n"
+        )
+      )
+      await instance.collab["persistRoomAsync"](room)
+      expect(readFileSync(absPath, "utf8")).toBe("seed\nedit-1\nedit-2\n")
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+
+      // Waiting past yjsSnapshotQuietMs flushes the snapshot once.
+      await vi.waitFor(() => expect(saveSnapSpy).toHaveBeenCalledTimes(1), {
+        timeout: 1500,
+        interval: 25,
+      })
+
+      // External REST update into open room also defers snapshot rather than writing synchronously.
+      saveSnapSpy.mockClear()
+      const putRes = await fetch(
+        `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: "seed\nedit-1\nedit-2\nrest-edit\n" }),
+        }
+      )
+      expect(putRes.status).toBe(200)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+
+      // Exceeding yjsSnapshotMaxBytes triggers an immediate snapshot flush.
+      const largeChunk = "B".repeat(4200)
+      client
+        .getText("markdown")
+        .insert(client.getText("markdown").length, largeChunk)
+      await vi.waitFor(() => expect(saveSnapSpy).toHaveBeenCalledTimes(1), {
+        timeout: 1500,
+        interval: 25,
+      })
+
+      // Final edit followed immediately by disconnect flushes exact latest state on teardown.
+      saveSnapSpy.mockClear()
+      client
+        .getText("markdown")
+        .insert(client.getText("markdown").length, "\nFINAL_MARKER")
+      await vi.waitFor(() =>
+        expect(room.doc.getText("markdown").toString()).toContain("FINAL_MARKER")
+      )
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+
+      ws.close()
+      await vi.waitFor(() =>
+        expect(instance.collab["rooms"].has(docPath)).toBe(false)
+      )
+      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+
+      // Reopening the room reconciles the exact latest text with zero data loss.
+      const reopened = new Y.Doc()
+      cleanups.push(async () => reopened.destroy())
+      const ws2 = await connectYjsClient(
+        `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+        reopened
+      )
+      cleanups.push(async () => {
+        if (ws2.readyState === WebSocket.OPEN) ws2.close()
+      })
+      await vi.waitFor(() =>
+        expect(reopened.getText("markdown").toString()).toContain("FINAL_MARKER")
+      )
+      expect(reopened.getText("markdown").toString()).toContain(largeChunk)
+    } finally {
+      saveSnapSpy.mockRestore()
+    }
+  })
+
+  test("parallelizes distinct-path vault writes with quota reservations, releases on disk failure, and serializes same-path writes/deletes", async () => {
+    const tmpVault = tempDir("havoc-per-path-locks-")
+    mkdirSync(path.join(tmpVault, "chapters"), { recursive: true })
+    const db = new HavocDatabase(tmpVault)
+    cleanups.push(async () => db.close())
+
+    const actualFs = await vi.importActual<typeof import("node:fs/promises")>(
+      "node:fs/promises"
+    )
+    const writeFileMock = vi.mocked(writeFile)
+
+    try {
+      // 1. Concurrent writes to distinct paths run disk I/O in parallel while enforcing byte quota.
+      let inFlight = 0
+      let peakInFlight = 0
+      let releaseFirstPair!: () => void
+      let bothEntered!: () => void
+      const bothEnteredPromise = new Promise<void>((resolve) => {
+        bothEntered = resolve
+      })
+      const firstPairGate = new Promise<void>((resolve) => {
+        releaseFirstPair = resolve
+      })
+
+      writeFileMock.mockImplementation(async (filePath, data, options) => {
+        const p = String(filePath)
+        if (p.endsWith("parallel-a.md") || p.endsWith("parallel-b.md")) {
+          inFlight++
+          peakInFlight = Math.max(peakInFlight, inFlight)
+          if (inFlight === 2) bothEntered()
+          try {
+            await firstPairGate
+            return await actualFs.writeFile(filePath, data, options)
+          } finally {
+            inFlight--
+          }
+        }
+        return await actualFs.writeFile(filePath, data, options)
+      })
+
+      const limits = {
+        maxVaultDocuments: 10,
+        maxVaultAssets: 10,
+        maxVaultTotalBytes: 250,
+      }
+      const payload100 = "x".repeat(100)
+
+      const writeA = writeVaultDocumentWithQuotaAsync(
+        tmpVault,
+        db,
+        "chapters/parallel-a.md",
+        payload100,
+        limits
+      )
+      const writeB = writeVaultDocumentWithQuotaAsync(
+        tmpVault,
+        db,
+        "chapters/parallel-b.md",
+        payload100,
+        limits
+      )
+
+      // Both distinct-path writes enter writeFile concurrently!
+      await withTimeout(bothEnteredPromise, 2000)
+      expect(peakInFlight).toBe(2)
+
+      // While both 100-byte writes are reserved (200/250), a 3rd 100-byte write is rejected immediately.
+      const statsMidFlight = getVaultQuotaReservationStats(tmpVault)
+      expect(statsMidFlight.reservedDocs).toBe(2)
+      expect(statsMidFlight.reservedBytes).toBe(200)
+      expect(statsMidFlight.activeWrites).toBe(2)
+
+      await expect(
+        writeVaultDocumentWithQuotaAsync(
+          tmpVault,
+          db,
+          "chapters/parallel-c.md",
+          payload100,
+          limits
+        )
+      ).rejects.toMatchObject({ status: 507, code: "VAULT_QUOTA_EXCEEDED" })
+
+      releaseFirstPair()
+      await Promise.all([writeA, writeB])
+
+      expect(getVaultQuotaReservationStats(tmpVault)).toEqual({
+        reservedDocs: 0,
+        reservedAssets: 0,
+        reservedBytes: 0,
+        activeWrites: 0,
+      })
+
+      // 2. A failed disk write releases its reservation immediately so a subsequent write succeeds.
+      writeFileMock.mockImplementationOnce(async () => {
+        throw Object.assign(new Error("Simulated disk write failure"), {
+          code: "EIO",
+        })
+      })
+      const tightLimits = {
+        maxVaultDocuments: 3,
+        maxVaultAssets: 10,
+        maxVaultTotalBytes: 250,
+      }
+      await expect(
+        writeVaultDocumentWithQuotaAsync(
+          tmpVault,
+          db,
+          "chapters/fail-then-retry.md",
+          "y".repeat(40),
+          tightLimits
+        )
+      ).rejects.toThrow("Simulated disk write failure")
+
+      expect(getVaultQuotaReservationStats(tmpVault)).toEqual({
+        reservedDocs: 0,
+        reservedAssets: 0,
+        reservedBytes: 0,
+        activeWrites: 0,
+      })
+
+      const retryRes = await writeVaultDocumentWithQuotaAsync(
+        tmpVault,
+        db,
+        "chapters/fail-then-retry.md",
+        "y".repeat(40),
+        tightLimits
+      )
+      expect(retryRes.content).toBe("y".repeat(40))
+
+      // 3. Same-path writes and delete stay strictly serialized (no overlapping writeFile or delete).
+      let samePathActive = 0
+      let samePathPeak = 0
+      let samePathEntered!: () => void
+      let releaseSamePath!: () => void
+      const samePathEnteredPromise = new Promise<void>((resolve) => {
+        samePathEntered = resolve
+      })
+      const samePathGate = new Promise<void>((resolve) => {
+        releaseSamePath = resolve
+      })
+      let gatedOnce = false
+      writeFileMock.mockImplementation(async (filePath, data, options) => {
+        if (String(filePath).endsWith("same-path.md")) {
+          samePathActive++
+          samePathPeak = Math.max(samePathPeak, samePathActive)
+          if (!gatedOnce) {
+            gatedOnce = true
+            samePathEntered()
+            await samePathGate
+          } else {
+            await new Promise((r) => setTimeout(r, 15))
+          }
+          try {
+            return await actualFs.writeFile(filePath, data, options)
+          } finally {
+            samePathActive--
+          }
+        }
+        return await actualFs.writeFile(filePath, data, options)
+      })
+
+      const generousLimits = {
+        maxVaultDocuments: 20,
+        maxVaultAssets: 10,
+        maxVaultTotalBytes: 10_000,
+      }
+      const w1 = writeVaultDocumentWithQuotaAsync(
+        tmpVault,
+        db,
+        "chapters/same-path.md",
+        "version-1",
+        generousLimits
+      )
+      await withTimeout(samePathEnteredPromise, 2000)
+
+      let deleteFinished = false
+      const del = deleteVaultDocumentLockedAsync(
+        tmpVault,
+        db,
+        "chapters/same-path.md"
+      ).then(() => {
+        deleteFinished = true
+      })
+      await new Promise((r) => setTimeout(r, 25))
+      expect(deleteFinished).toBe(false)
+
+      releaseSamePath()
+      await Promise.all([w1, del])
+      expect(samePathPeak).toBe(1)
+      expect(deleteFinished).toBe(true)
+      expect(existsSync(path.join(tmpVault, "chapters/same-path.md"))).toBe(false)
+    } finally {
+      writeFileMock.mockImplementation(actualFs.writeFile)
+    }
+  })
+
+  test("indexes large documents incrementally by 8KB overlapping FTS5 chunks, re-indexes only changed chunks, and migrates legacy FTS5 schema", async () => {
+    const tmpVault = tempDir("havoc-chunked-fts-")
+    mkdirSync(path.join(tmpVault, ".havoc"), { recursive: true })
+    const dbPath = path.join(tmpVault, ".havoc", "havoc.db")
+
+    // 1. Seed a legacy single-row FTS5 table (path UNINDEXED, content) and verify auto-migration.
+    const legacy = new DatabaseSync(dbPath)
+    legacy.exec(`
+      CREATE TABLE document_search_content (
+        path TEXT PRIMARY KEY,
+        mtime_ms INTEGER NOT NULL,
+        content TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE document_search_fts USING fts5(
+        path UNINDEXED,
+        content,
+        tokenize='trigram'
+      );
+      INSERT INTO document_search_content (path, mtime_ms, content)
+      VALUES ('notes/legacy-migrated.md', 1000, 'LegacyMigrationTokenAlpha');
+    `)
+    legacy.close()
+
+    const db = new HavocDatabase(tmpVault)
+    cleanups.push(async () => db.close())
+    db.flushSearchIndex()
+    expect(
+      db.querySearchIndex("LegacyMigrationTokenAlpha").map((r) => r.path)
+    ).toEqual(["notes/legacy-migrated.md"])
+
+    // 2. Build a >24KB document with a unique token straddling the 8KB chunk boundary
+    //    and another token inside the 256-char overlap region (appears in two chunks).
+    const step = FTS_CHUNK_CHARS - FTS_CHUNK_OVERLAP_CHARS
+    const boundaryToken = "BOUNDARY_CROSS_TOKEN_999"
+    const overlapToken = "OVERLAP_DEDUP_TOKEN_777"
+    const tailToken = "TAIL_SECTION_TOKEN_444"
+    const filler = "a".repeat(FTS_CHUNK_CHARS * 3 + 1024)
+    const boundaryPos = FTS_CHUNK_CHARS - 10
+    const overlapPos = step + 40
+    const tailPos = FTS_CHUNK_CHARS * 3 + 100
+
+    const patchString = (base: string, at: number, insert: string): string =>
+      base.slice(0, at) + insert + base.slice(at + insert.length)
+
+    let largeDoc = patchString(filler, boundaryPos, boundaryToken)
+    largeDoc = patchString(largeDoc, overlapPos, overlapToken)
+    largeDoc = patchString(largeDoc, tailPos, tailToken)
+
+    db.upsertSearchContent("chapters/huge.md", 2000, largeDoc)
+    db.flushSearchIndex()
+
+    const initialChunkCount = db.countFtsChunks("chapters/huge.md")
+    expect(initialChunkCount).toBeGreaterThanOrEqual(4)
+
+    // Boundary-crossing term matches cleanly.
+    expect(db.querySearchIndex(boundaryToken).map((r) => r.path)).toEqual([
+      "chapters/huge.md",
+    ])
+    // Overlap term present in two chunks is deduplicated to a single candidate row.
+    expect(db.querySearchIndex(overlapToken).map((r) => r.path)).toEqual([
+      "chapters/huge.md",
+    ])
+
+    // 3. Editing only the tail chunk re-indexes only the changed chunk (not all 4+ chunks).
+    const writesBeforeEdit = db.ftsChunkWriteCount
+    const editedDoc = patchString(largeDoc, tailPos, "TAIL_SECTION_EDITED_555")
+    db.upsertSearchContent("chapters/huge.md", 2001, editedDoc)
+    db.flushSearchIndex()
+
+    const writesForTailEdit = db.ftsChunkWriteCount - writesBeforeEdit
+    expect(writesForTailEdit).toBe(1)
+    expect(
+      db.querySearchIndex("TAIL_SECTION_EDITED_555").map((r) => r.path)
+    ).toEqual(["chapters/huge.md"])
+    expect(db.querySearchIndex(tailToken)).toEqual([])
+    expect(db.querySearchIndex(boundaryToken).map((r) => r.path)).toEqual([
+      "chapters/huge.md",
+    ])
+
+    // 4. Shrinking the document deletes stale trailing chunks.
+    const deletesBeforeShrink = db.ftsChunkDeleteCount
+    db.upsertSearchContent(
+      "chapters/huge.md",
+      2002,
+      "ShortenedDocTokenOnlyOneChunk"
+    )
+    db.flushSearchIndex()
+    expect(db.countFtsChunks("chapters/huge.md")).toBe(1)
+    expect(db.ftsChunkDeleteCount - deletesBeforeShrink).toBe(
+      initialChunkCount - 1
+    )
+    expect(
+      db.querySearchIndex("ShortenedDocTokenOnlyOneChunk").map((r) => r.path)
+    ).toEqual(["chapters/huge.md"])
+    expect(db.querySearchIndex("TAIL_SECTION_EDITED_555")).toEqual([])
+
+    // 5. Deleting the document removes all FTS chunks.
+    db.deleteSearchContent("chapters/huge.md")
+    expect(db.countFtsChunks("chapters/huge.md")).toBe(0)
+    expect(db.querySearchIndex("ShortenedDocTokenOnlyOneChunk")).toEqual([])
   })
 })
 

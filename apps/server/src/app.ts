@@ -401,6 +401,9 @@ export function createApp(deps: {
         503
       )
     }
+    if (c.req.raw.signal.aborted) {
+      return c.json({ results: [] })
+    }
     inFlightSearches++
     try {
       const caseSensitive = c.req.query("caseSensitive") === "1"
@@ -410,6 +413,7 @@ export function createApp(deps: {
         trimmedQuery,
         {
           caseSensitive,
+          signal: c.req.raw.signal,
         }
       )
       return c.json({ results })

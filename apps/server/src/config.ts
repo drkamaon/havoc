@@ -116,6 +116,12 @@ export interface ServerConfig {
   maxYjsDocBytes: number
   /** Maximum aggregate bytes stored across all SQLite Yjs snapshots. */
   maxYjsSnapshotTotalBytes: number
+  /** Quiet period (ms) before persisting a dirty Yjs snapshot to SQLite. */
+  yjsSnapshotQuietMs: number
+  /** Maximum dirty age (ms) before forcing a Yjs snapshot flush during continuous editing. */
+  yjsSnapshotMaxAgeMs: number
+  /** Accumulated dirty update bytes before forcing an immediate Yjs snapshot flush. */
+  yjsSnapshotMaxBytes: number
   /** Maximum awareness client IDs tracked per WebSocket connection. */
   maxAwarenessClientsPerConn: number
   /** Maximum UTF-8 byte length of a single awareness client state JSON payload. */
@@ -215,6 +221,15 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
         envPositiveInt("HAVOC_MAX_YJS_SNAPSHOT_BYTES", 64 * MIB),
       maxVaultTotalBytes
     ),
+    yjsSnapshotQuietMs:
+      overrides.yjsSnapshotQuietMs ??
+      envPositiveInt("HAVOC_YJS_SNAPSHOT_QUIET_MS", 6_000),
+    yjsSnapshotMaxAgeMs:
+      overrides.yjsSnapshotMaxAgeMs ??
+      envPositiveInt("HAVOC_YJS_SNAPSHOT_MAX_AGE_MS", 30_000),
+    yjsSnapshotMaxBytes:
+      overrides.yjsSnapshotMaxBytes ??
+      envPositiveInt("HAVOC_YJS_SNAPSHOT_MAX_BYTES", 64 * KIB),
     maxAwarenessClientsPerConn:
       overrides.maxAwarenessClientsPerConn ??
       envPositiveInt("HAVOC_MAX_AWARENESS_CLIENTS_PER_CONN", 4),
