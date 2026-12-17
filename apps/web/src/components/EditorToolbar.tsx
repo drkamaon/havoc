@@ -50,7 +50,7 @@ import type {
   BlockType,
   InlineFormat,
   RichFormatState,
-} from "../editor/LexicalObsidianEditor"
+} from "../editor/richTypes"
 import { formatLabelInName } from "../lib/a11y"
 import * as React from "react"
 import type { EditorMode } from "./types"

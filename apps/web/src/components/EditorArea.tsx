@@ -5,10 +5,26 @@ import type {
   EditorToolbarAction,
   RichEditorHandle,
   RichFormatState,
-} from "../editor/LexicalObsidianEditor"
-import { LexicalObsidianEditor } from "../editor/LexicalObsidianEditor"
+} from "../editor/richTypes"
 import type { StoredTyperProfile } from "../lib/api"
-import { MarkdownCodeView } from "./MarkdownCodeView"
+
+const LexicalObsidianEditor = React.lazy(() =>
+  import("../editor/LexicalObsidianEditor").then((m) => ({
+    default: m.LexicalObsidianEditor,
+  }))
+)
+
+const MarkdownCodeView = React.lazy(() =>
+  import("./MarkdownCodeView").then((m) => ({
+    default: m.MarkdownCodeView,
+  }))
+)
+
+const EDITOR_FALLBACK = (
+  <div className="p-4 text-xs text-[var(--ui-muted-foreground)]">
+    Loading editor…
+  </div>
+)
 import { SplitScriptEditor } from "./SplitScriptEditor"
 import type { EditorMode } from "./types"
 
@@ -83,7 +99,7 @@ function ProofTableCard({
   )
 }
 
-export function EditorArea({
+export const EditorArea = React.memo(function EditorArea({
   openDocPaths,
   dirtyPaths,
   activeDocPath,
@@ -189,25 +205,29 @@ export function EditorArea({
         onZoomChange={onSplitZoomChange}
       />
     ) : mode === "rich" ? (
-      <LexicalObsidianEditor
-        docKey={activeDocPath}
-        markdown={markdown}
-        onChange={onChangeMarkdown}
-        onOpenWikilink={onOpenWikilink}
-        resolveAssetUrl={resolveAssetUrl}
-        enableObsidian={enableObsidian}
-        extraActions={extraActions}
-        embeddedInShell
-        shellHandleRef={richHandleRef}
-        onFormatStateChange={onRichFormatState}
-      />
+      <React.Suspense fallback={EDITOR_FALLBACK}>
+        <LexicalObsidianEditor
+          docKey={activeDocPath}
+          markdown={markdown}
+          onChange={onChangeMarkdown}
+          onOpenWikilink={onOpenWikilink}
+          resolveAssetUrl={resolveAssetUrl}
+          enableObsidian={enableObsidian}
+          extraActions={extraActions}
+          embeddedInShell
+          shellHandleRef={richHandleRef}
+          onFormatStateChange={onRichFormatState}
+        />
+      </React.Suspense>
     ) : (
-      <MarkdownCodeView
-        markdown={markdown}
-        wordWrap={wordWrap}
-        onChange={onChangeMarkdown}
-        onCursorChange={onCursorChange}
-      />
+      <React.Suspense fallback={EDITOR_FALLBACK}>
+        <MarkdownCodeView
+          markdown={markdown}
+          wordWrap={wordWrap}
+          onChange={onChangeMarkdown}
+          onCursorChange={onCursorChange}
+        />
+      </React.Suspense>
     )
   ) : null
 
@@ -321,4 +341,4 @@ export function EditorArea({
       </div>
     </main>
   )
-}
+})

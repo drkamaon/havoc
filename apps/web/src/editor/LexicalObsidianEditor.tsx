@@ -77,59 +77,24 @@ import {
 } from "./nodes/ObsidianWikilinkNode"
 import { getObsidianTransformers } from "./transformers/obsidianTransformers"
 
-export type BlockType =
-  | "paragraph"
-  | "h1"
-  | "h2"
-  | "h3"
-  | "quote"
-  | "code"
-  | "bullet"
-  | "number"
+import {
+  BLOCK_TYPE_ITEMS,
+  EMPTY_RICH_FORMAT,
+  type BlockType,
+  type EditorToolbarAction,
+  type InlineFormat,
+  type RichEditorHandle,
+  type RichFormatState,
+} from "./richTypes"
 
-export type InlineFormat = "bold" | "italic" | "strikethrough" | "code"
-
-export interface RichFormatState {
-  bold: boolean
-  italic: boolean
-  strikethrough: boolean
-  code: boolean
-  blockType: BlockType
-}
-
-export const EMPTY_RICH_FORMAT: RichFormatState = {
-  bold: false,
-  italic: false,
-  strikethrough: false,
-  code: false,
-  blockType: "paragraph",
-}
-
-/** Imperative surface the shell toolbar drives while the rich editor is mounted. */
-export interface RichEditorHandle {
-  applyFormat: (format: InlineFormat) => void
-  setBlockType: (type: string) => void
-  insert: (kind: "wikilink" | "embed" | "comment") => void
-  undo: () => void
-  redo: () => void
-  insertText: (text: string) => void
-}
-
-export const BLOCK_TYPE_ITEMS: Array<{ value: BlockType; label: string }> = [
-  { value: "paragraph", label: "Paragraph" },
-  { value: "h1", label: "Heading 1" },
-  { value: "h2", label: "Heading 2" },
-  { value: "h3", label: "Heading 3" },
-  { value: "quote", label: "Quote" },
-  { value: "code", label: "Code Block" },
-  { value: "bullet", label: "Bulleted List" },
-  { value: "number", label: "Numbered List" },
-]
-
-export interface EditorToolbarAction {
-  id: string
-  label: string
-  onRun: (editor: LexicalEditor) => void
+export {
+  BLOCK_TYPE_ITEMS,
+  EMPTY_RICH_FORMAT,
+  type BlockType,
+  type EditorToolbarAction,
+  type InlineFormat,
+  type RichEditorHandle,
+  type RichFormatState,
 }
 
 function detectBlockType(selection: RangeSelection): BlockType {
@@ -390,10 +355,12 @@ function MarkdownSyncPlugin({
   bodyMarkdown,
   transformers,
   lastEmittedBodyRef,
+  onExternalSync,
 }: {
   bodyMarkdown: string
   transformers: ReturnType<typeof getObsidianTransformers>
   lastEmittedBodyRef: React.MutableRefObject<string>
+  onExternalSync: () => void
 }) {
   const [editor] = useLexicalComposerContext()
   const initializedRef = React.useRef(false)
@@ -403,6 +370,7 @@ function MarkdownSyncPlugin({
       return
     }
     initializedRef.current = true
+    onExternalSync()
     lastEmittedBodyRef.current = bodyMarkdown
     editor.update(
       () => {
@@ -410,7 +378,7 @@ function MarkdownSyncPlugin({
       },
       { tag: "external-markdown-sync" }
     )
-  }, [bodyMarkdown, transformers, editor, lastEmittedBodyRef])
+  }, [bodyMarkdown, transformers, editor, lastEmittedBodyRef, onExternalSync])
 
   return null
 }
@@ -509,29 +477,88 @@ export function LexicalObsidianEditor({
     [docKey]
   )
 
+  const syncContextRef = React.useRef({
+    transformers,
+    onChange,
+    frontmatterPrefix,
+    fm,
+    docKey,
+  })
+  syncContextRef.current = {
+    transformers,
+    onChange,
+    frontmatterPrefix,
+    fm,
+    docKey,
+  }
+  const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  )
+  const pendingStateRef = React.useRef<EditorState | null>(null)
+
+  const cancelPendingSync = React.useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current)
+      debounceTimerRef.current = null
+    }
+    pendingStateRef.current = null
+  }, [])
+
+  const flushPendingSync = React.useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current)
+      debounceTimerRef.current = null
+    }
+    const pendingState = pendingStateRef.current
+    if (!pendingState) return
+    pendingStateRef.current = null
+    const ctx = syncContextRef.current
+    pendingState.read(() => {
+      const nextBody = $convertToMarkdownString(ctx.transformers)
+      if (nextBody === lastEmittedBodyRef.current) return
+      lastEmittedBodyRef.current = nextBody
+      const tail = nextBody.endsWith("\n") ? "" : "\n"
+      const nextMarkdown = `${ctx.frontmatterPrefix}${nextBody}${tail}`
+      // Preserve frontmatter metadata while refreshing `body` to match parseFrontmatter slicing.
+      const emittedBody =
+        ctx.fm.hasFrontmatter && !ctx.fm.error
+          ? `\n${nextBody}${tail}`
+          : `${nextBody}${tail}`
+      selfEchoRef.current = {
+        docKey: ctx.docKey,
+        markdown: nextMarkdown,
+        fm: { ...ctx.fm, body: emittedBody },
+      }
+      ctx.onChange(nextMarkdown)
+    })
+  }, [])
+
+  React.useEffect(() => {
+    cancelPendingSync()
+  }, [docKey, cancelPendingSync])
+
+  React.useEffect(() => {
+    return () => {
+      flushPendingSync()
+    }
+  }, [flushPendingSync])
+
   const handleChange = React.useCallback(
     (editorState: EditorState, _editor: LexicalEditor, tags: Set<string>) => {
-      if (tags.has("external-markdown-sync")) return
-      editorState.read(() => {
-        const nextBody = $convertToMarkdownString(transformers)
-        if (nextBody === lastEmittedBodyRef.current) return
-        lastEmittedBodyRef.current = nextBody
-        const tail = nextBody.endsWith("\n") ? "" : "\n"
-        const nextMarkdown = `${frontmatterPrefix}${nextBody}${tail}`
-        // Keep the cached metadata but refresh `body` to the emitted text,
-        // matching parseFrontmatter's exact slicing (a leading blank line
-        // follows the closing frontmatter fence).
-        const emittedBody =
-          fm.hasFrontmatter && !fm.error ? `\n${nextBody}${tail}` : `${nextBody}${tail}`
-        selfEchoRef.current = {
-          docKey,
-          markdown: nextMarkdown,
-          fm: { ...fm, body: emittedBody },
-        }
-        onChange(nextMarkdown)
-      })
+      if (tags.has("external-markdown-sync")) {
+        cancelPendingSync()
+        return
+      }
+      pendingStateRef.current = editorState
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current)
+      }
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = null
+        flushPendingSync()
+      }, 120)
     },
-    [transformers, onChange, frontmatterPrefix, fm, docKey]
+    [cancelPendingSync, flushPendingSync]
   )
 
   return (
@@ -575,6 +602,7 @@ export function LexicalObsidianEditor({
                 contentEditable={
                   <ContentEditable
                     aria-label="Rich text editor"
+                    onBlur={flushPendingSync}
                     className="havoc-lexical-root min-h-[24rem]"
                   />
                 }
@@ -588,12 +616,13 @@ export function LexicalObsidianEditor({
               <ListPlugin />
               <LinkPlugin />
               <MarkdownShortcutPlugin transformers={transformers} />
-              <OnChangePlugin onChange={handleChange} />
+              <OnChangePlugin ignoreSelectionChange onChange={handleChange} />
               <HistoryPlugin />
               <MarkdownSyncPlugin
                 bodyMarkdown={bodyMarkdown}
                 transformers={transformers}
                 lastEmittedBodyRef={lastEmittedBodyRef}
+                onExternalSync={cancelPendingSync}
               />
             </div>
           </div>

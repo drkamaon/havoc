@@ -58,7 +58,7 @@ export interface VaultSearchResult {
 
 export interface ApiClient {
   getVaultTree(): Promise<VaultTreeNode[]>
-  searchVault(query: string, caseSensitive?: boolean): Promise<VaultSearchResult[]>
+  searchVault(query: string, caseSensitive?: boolean, signal?: AbortSignal): Promise<VaultSearchResult[]>
   getDocument(docPath: string): Promise<DocumentPayload>
   createDocument(input: {
     path: string
@@ -115,10 +115,11 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
       )
       return data.tree
     },
-    async searchVault(query, caseSensitive = false) {
+    async searchVault(query, caseSensitive = false, signal) {
       if (!query.trim()) return []
       const data = await fetchJson<{ results: VaultSearchResult[] }>(
-        `${baseUrl}/api/vault/search?q=${encodeURIComponent(query)}&caseSensitive=${caseSensitive ? "1" : "0"}`
+        `${baseUrl}/api/vault/search?q=${encodeURIComponent(query)}&caseSensitive=${caseSensitive ? "1" : "0"}`,
+        signal ? { signal } : undefined
       )
       return data.results
     },
@@ -371,7 +372,10 @@ tags:
     async getVaultTree() {
       return buildTree()
     },
-    async searchVault(query, caseSensitive = false) {
+    async searchVault(query, caseSensitive = false, signal) {
+      if (signal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError")
+      }
       const needle = query.trim()
       if (!needle) return []
       const cmp = caseSensitive ? needle : needle.toLowerCase()

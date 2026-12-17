@@ -4,6 +4,41 @@ import { defineConfig } from "vite"
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "lexical",
+              test: /node_modules[\\/](@lexical|lexical)[\\/]/,
+              priority: 30,
+            },
+            {
+              name: "yjs",
+              test: /node_modules[\\/](yjs|y-websocket|lib0)[\\/]/,
+              priority: 25,
+            },
+            {
+              name: "ui-sdk",
+              test: /node_modules[\\/]@ui-sdk[\\/]/,
+              priority: 20,
+            },
+            {
+              name: "icons",
+              test: /node_modules[\\/](lucide-react|@vscode[\\/]codicons)[\\/]/,
+              priority: 15,
+            },
+            {
+              name: "react-vendor",
+              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     allowedHosts: ["imazise.tail3be15.ts.net"],

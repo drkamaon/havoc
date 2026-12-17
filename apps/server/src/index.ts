@@ -15,6 +15,8 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
 
   const collab = new CollabHub(config.vaultDir, db, {
     maxCollabRooms: config.maxCollabRooms,
+    maxConnectionsPerRoom: config.maxConnectionsPerRoom,
+    maxTotalConnections: config.maxTotalConnections,
     maxWsPayloadBytes: config.maxWsPayloadBytes,
     maxYjsDocBytes: config.maxYjsDocBytes,
     maxAwarenessClientsPerConn: config.maxAwarenessClientsPerConn,

@@ -13,10 +13,13 @@ import type { CollabHub } from "./collab.js"
 import { isOriginAllowed, resolveAllowedOrigin, type ServerConfig } from "./config.js"
 import type { HavocDatabase } from "./db.js"
 import {
+  assertVaultAssetQuotaAsync,
+  assertVaultDocumentQuotaAsync,
   buildVaultTreeAsync,
   deleteVaultDocumentAsync,
   findAssetPathAsync,
   readVaultDocumentAsync,
+  recordVaultAssetWrite,
   requireMarkdownPath,
   resolveVaultPathAsync,
   searchVaultDocumentsAsync,
@@ -65,13 +68,13 @@ type FileValidatorHeaders = Record<string, string>
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
 
 function sanitizeNodeError(err: unknown): {
-  status: 400 | 403 | 404 | 409 | 500
+  status: 400 | 403 | 404 | 409 | 500 | 507
   code: string
   message: string
 } {
   if (err instanceof VaultError) {
     return {
-      status: err.status as 400 | 403 | 404 | 409 | 500,
+      status: err.status as 400 | 403 | 404 | 409 | 500 | 507,
       code: err.code,
       message: err.message,
     }
@@ -251,6 +254,11 @@ export function createApp(deps: {
 }): Hono {
   const { config, db, collab } = deps
   const allowedPluginIds = new Set(config.allowedPluginIds)
+  const vaultQuotas = {
+    maxVaultDocuments: config.maxVaultDocuments,
+    maxVaultAssets: config.maxVaultAssets,
+    maxVaultTotalBytes: config.maxVaultTotalBytes,
+  }
   const app = new Hono()
 
   // `overwrite: false` keeps handler-authored headers such as the SVG
@@ -370,11 +378,18 @@ export function createApp(deps: {
       : `${body.path}.md`
     try {
       const targetPath = requireMarkdownPath(rawTarget)
+      const nextContent = body.content ?? ""
+      await assertVaultDocumentQuotaAsync(
+        config.vaultDir,
+        targetPath,
+        nextContent,
+        vaultQuotas
+      )
       const saved = await writeVaultDocumentAsync(
         config.vaultDir,
         db,
         targetPath,
-        body.content ?? "",
+        nextContent,
         {
           author: body.author ?? "user",
           snapshotMessage: body.snapshotMessage ?? "Created document",
@@ -407,6 +422,12 @@ export function createApp(deps: {
       return c.json({ error: "Missing string content" }, 400)
     }
     try {
+      await assertVaultDocumentQuotaAsync(
+        config.vaultDir,
+        targetPath,
+        body.content,
+        vaultQuotas
+      )
       const saved = await writeVaultDocumentAsync(
         config.vaultDir,
         db,
@@ -429,6 +450,7 @@ export function createApp(deps: {
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
     try {
       const clean = requireMarkdownPath(rawPath)
+      await collab.closeRoom(clean, { discard: true })
       await deleteVaultDocumentAsync(config.vaultDir, db, clean)
       return c.json({ ok: true })
     } catch (err) {
@@ -582,9 +604,24 @@ export function createApp(deps: {
     try {
       const relPath = `assets/${targetName}`
       const resolved = await resolveVaultPathAsync(config.vaultDir, relPath)
-      await mkdir(path.dirname(resolved.absPath), { recursive: true })
       const bytes = new Uint8Array(await file.arrayBuffer())
+      if (bytes.byteLength > config.maxAssetUploadBytes) {
+        return c.json({ error: "Asset upload is too large" }, 413)
+      }
+      await assertVaultAssetQuotaAsync(
+        config.vaultDir,
+        resolved.relPath,
+        bytes.byteLength,
+        vaultQuotas
+      )
+      await mkdir(path.dirname(resolved.absPath), { recursive: true })
       await writeFile(resolved.absPath, bytes)
+      recordVaultAssetWrite(
+        config.vaultDir,
+        resolved.relPath,
+        resolved.absPath,
+        bytes.byteLength
+      )
       return c.json({ path: resolved.relPath, name: targetName }, 201)
     } catch (err) {
       return respondWithSafeError(c, err)

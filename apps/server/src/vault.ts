@@ -53,6 +53,198 @@ const ASSET_EXTENSIONS = new Set([
 ])
 
 const DEFAULT_FS_CONCURRENCY = 8
+const DEFAULT_SEARCH_SYNC_TTL_MS = 30_000
+
+export interface VaultQuotaLimits {
+  maxVaultDocuments: number
+  maxVaultAssets: number
+  maxVaultTotalBytes: number
+}
+
+interface VaultUsageSnapshot {
+  documents: Map<string, number>
+  assets: Map<string, number>
+  otherBytes: number
+  totalBytes: number
+}
+
+interface VaultAssetIndex {
+  byBasename: Map<string, string>
+  byRelPath: Map<string, string>
+  hits: number
+  misses: number
+  walks: number
+}
+
+interface SearchSyncState {
+  lastSyncedAt: number
+  syncCount: number
+}
+
+const vaultUsageByRoot = new Map<string, VaultUsageSnapshot>()
+const assetIndexByVault = new Map<string, VaultAssetIndex>()
+const searchSyncStateByDb = new WeakMap<
+  HavocDatabase,
+  Map<string, SearchSyncState>
+>()
+
+function getOrCreateAssetIndex(rootAbs: string): VaultAssetIndex {
+  let idx = assetIndexByVault.get(rootAbs)
+  if (!idx) {
+    idx = {
+      byBasename: new Map(),
+      byRelPath: new Map(),
+      hits: 0,
+      misses: 0,
+      walks: 0,
+    }
+    assetIndexByVault.set(rootAbs, idx)
+  }
+  return idx
+}
+
+function registerAssetInIndex(
+  rootAbs: string,
+  relPath: string,
+  absPath: string,
+  overwrite = true
+): void {
+  const cleanRel = relPath.replace(/\\/g, "/")
+  const base = path.posix.basename(cleanRel)
+  if (!base || base.startsWith(".")) return
+  if (!ASSET_EXTENSIONS.has(path.extname(base).toLowerCase())) return
+  const idx = getOrCreateAssetIndex(rootAbs)
+  idx.byRelPath.set(cleanRel, absPath)
+  if (overwrite || !idx.byBasename.has(base)) {
+    idx.byBasename.set(base, absPath)
+  }
+}
+
+function removeStaleAssetFromIndex(
+  idx: VaultAssetIndex,
+  base: string,
+  normRel: string | null,
+  staleAbs: string
+): void {
+  if (normRel && idx.byRelPath.get(normRel) === staleAbs) {
+    idx.byRelPath.delete(normRel)
+  }
+  if (idx.byBasename.get(base) === staleAbs) {
+    idx.byBasename.delete(base)
+  }
+}
+
+export function registerVaultAssetPath(
+  vaultDir: string,
+  relPath: string,
+  absPath: string
+): void {
+  const rootAbs = canonicalVaultRoot(vaultDir)
+  registerAssetInIndex(rootAbs, relPath, absPath, true)
+}
+
+export function invalidateVaultAssetIndex(vaultDir: string): void {
+  const rootAbs = canonicalVaultRoot(vaultDir)
+  assetIndexByVault.delete(rootAbs)
+}
+
+export function getAssetIndexStats(vaultDir: string): {
+  hits: number
+  misses: number
+  walks: number
+  size: number
+} {
+  const rootAbs = canonicalVaultRoot(vaultDir)
+  const idx = assetIndexByVault.get(rootAbs)
+  return idx
+    ? {
+        hits: idx.hits,
+        misses: idx.misses,
+        walks: idx.walks,
+        size: idx.byRelPath.size,
+      }
+    : { hits: 0, misses: 0, walks: 0, size: 0 }
+}
+
+function getSearchSyncState(
+  db: HavocDatabase,
+  rootAbs: string
+): SearchSyncState | undefined {
+  return searchSyncStateByDb.get(db)?.get(rootAbs)
+}
+
+function recordSearchSync(
+  db: HavocDatabase,
+  rootAbs: string,
+  incrementWalkCount: boolean
+): void {
+  let byVault = searchSyncStateByDb.get(db)
+  if (!byVault) {
+    byVault = new Map()
+    searchSyncStateByDb.set(db, byVault)
+  }
+  const prev = byVault.get(rootAbs)
+  byVault.set(rootAbs, {
+    lastSyncedAt: Date.now(),
+    syncCount: (prev?.syncCount ?? 0) + (incrementWalkCount ? 1 : 0),
+  })
+}
+
+export function getSearchSyncStats(
+  vaultDir: string,
+  db: HavocDatabase
+): { lastSyncedAt: number | null; syncCount: number } {
+  const rootAbs = canonicalVaultRoot(vaultDir)
+  const state = getSearchSyncState(db, rootAbs)
+  return state
+    ? { lastSyncedAt: state.lastSyncedAt, syncCount: state.syncCount }
+    : { lastSyncedAt: null, syncCount: 0 }
+}
+
+function recordDocumentUsage(
+  rootAbs: string,
+  relPath: string,
+  nextBytes: number
+): void {
+  const usage = vaultUsageByRoot.get(rootAbs)
+  if (!usage) return
+  const prev = usage.documents.get(relPath) ?? 0
+  usage.documents.set(relPath, nextBytes)
+  usage.totalBytes = Math.max(0, usage.totalBytes - prev + nextBytes)
+}
+
+function deleteDocumentUsage(rootAbs: string, relPath: string): void {
+  const usage = vaultUsageByRoot.get(rootAbs)
+  if (!usage) return
+  const prev = usage.documents.get(relPath)
+  if (prev !== undefined) {
+    usage.documents.delete(relPath)
+    usage.totalBytes = Math.max(0, usage.totalBytes - prev)
+  }
+}
+
+function recordAssetUsage(
+  rootAbs: string,
+  relPath: string,
+  nextBytes: number
+): void {
+  const usage = vaultUsageByRoot.get(rootAbs)
+  if (!usage) return
+  const prev = usage.assets.get(relPath) ?? 0
+  usage.assets.set(relPath, nextBytes)
+  usage.totalBytes = Math.max(0, usage.totalBytes - prev + nextBytes)
+}
+
+export function recordVaultAssetWrite(
+  vaultDir: string,
+  relPath: string,
+  absPath: string,
+  bytes: number
+): void {
+  const rootAbs = canonicalVaultRoot(vaultDir)
+  recordAssetUsage(rootAbs, relPath, bytes)
+  registerAssetInIndex(rootAbs, relPath, absPath, true)
+}
 
 export class VaultError extends Error {
   readonly status: number
@@ -657,6 +849,11 @@ export function writeVaultDocument(
     author: options?.author ?? null,
   })
   db.upsertSearchContent(resolved.relPath, mtimeMs, normalized)
+  recordDocumentUsage(
+    canonicalVaultRoot(vaultDir),
+    resolved.relPath,
+    Buffer.byteLength(normalized, "utf8")
+  )
 
   if (options?.snapshotMessage) {
     db.createRevision({
@@ -721,6 +918,11 @@ export async function writeVaultDocumentAsync(
     author: options?.author ?? null,
   })
   db.upsertSearchContent(resolved.relPath, mtimeMs, normalized)
+  recordDocumentUsage(
+    await canonicalVaultRootAsync(vaultDir),
+    resolved.relPath,
+    Buffer.byteLength(normalized, "utf8")
+  )
 
   if (options?.snapshotMessage) {
     db.createRevision({
@@ -766,6 +968,7 @@ export function deleteVaultDocument(
     rmSync(resolved.absPath)
   }
   db.deleteDocument(resolved.relPath)
+  deleteDocumentUsage(canonicalVaultRoot(vaultDir), resolved.relPath)
 }
 
 export async function deleteVaultDocumentAsync(
@@ -796,6 +999,190 @@ export async function deleteVaultDocumentAsync(
     await rm(resolved.absPath)
   }
   db.deleteDocument(resolved.relPath)
+  deleteDocumentUsage(await canonicalVaultRootAsync(vaultDir), resolved.relPath)
+}
+
+async function scanVaultUsageAsync(
+  rootAbs: string
+): Promise<VaultUsageSnapshot> {
+  const documents = new Map<string, number>()
+  const assets = new Map<string, number>()
+  let otherBytes = 0
+  let totalBytes = 0
+  const runLimited = createConcurrencyLimiter(DEFAULT_FS_CONCURRENCY)
+
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    let entries: Dirent[]
+    try {
+      entries = await runLimited(() => readdir(absDir, { withFileTypes: true }))
+    } catch {
+      return
+    }
+    const subdirs: Array<{ abs: string; rel: string }> = []
+    const regularFiles: Array<{ abs: string; rel: string; name: string }> = []
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+      const abs = path.join(absDir, entry.name)
+      const kind = await classifyDirentAsync(entry, abs)
+      if (kind === "dir") {
+        subdirs.push({ abs, rel })
+      } else if (kind === "file") {
+        regularFiles.push({ abs, rel, name: entry.name })
+      }
+    }
+    if (regularFiles.length > 0) {
+      await runWithConcurrency(
+        regularFiles,
+        DEFAULT_FS_CONCURRENCY,
+        async (file) => {
+          const st = await inspectEntryStatAsync(file.abs, false)
+          if (!st || !st.isFile()) return
+          const ext = path.extname(file.name).toLowerCase()
+          if (ext === ".md") {
+            documents.set(file.rel, st.size)
+          } else if (ASSET_EXTENSIONS.has(ext)) {
+            assets.set(file.rel, st.size)
+          } else {
+            otherBytes += st.size
+          }
+          totalBytes += st.size
+        }
+      )
+    }
+    if (subdirs.length > 0) {
+      await Promise.all(subdirs.map((sub) => walk(sub.abs, sub.rel)))
+    }
+  }
+
+  await walk(rootAbs, "")
+  const snapshot: VaultUsageSnapshot = {
+    documents,
+    assets,
+    otherBytes,
+    totalBytes,
+  }
+  vaultUsageByRoot.set(rootAbs, snapshot)
+  return snapshot
+}
+
+async function getOrScanVaultUsageAsync(
+  rootAbs: string
+): Promise<VaultUsageSnapshot> {
+  const cached = vaultUsageByRoot.get(rootAbs)
+  if (cached) return cached
+  return scanVaultUsageAsync(rootAbs)
+}
+
+export async function assertVaultDocumentQuotaAsync(
+  vaultDir: string,
+  relPath: string,
+  content: string,
+  limits: VaultQuotaLimits
+): Promise<void> {
+  const resolved = await resolveVaultPathAsync(vaultDir, relPath)
+  const existing = await lstatSafeAsync(resolved.absPath)
+  if (existing.inaccessible) {
+    throw new VaultError(
+      403,
+      "PATH_NOT_ACCESSIBLE",
+      "Vault path is not accessible"
+    )
+  }
+  let existsOnDisk = false
+  let existingBytes = 0
+  if (!existing.missing) {
+    if (existing.stat!.isSymbolicLink()) {
+      throw new VaultError(
+        403,
+        "SYMLINK_FORBIDDEN",
+        "Path escapes vault directory: symbolic links are not allowed"
+      )
+    }
+    if (!existing.stat!.isFile()) {
+      throw new VaultError(400, "NOT_A_FILE", "Not a file")
+    }
+    existsOnDisk = true
+    existingBytes = existing.stat!.size
+  }
+
+  const rootAbs = await canonicalVaultRootAsync(vaultDir)
+  const usage = await getOrScanVaultUsageAsync(rootAbs)
+  const nextBytes = Buffer.byteLength(normalizeNewlines(content), "utf8")
+
+  if (!existsOnDisk && usage.documents.size + 1 > limits.maxVaultDocuments) {
+    throw new VaultError(
+      507,
+      "VAULT_QUOTA_EXCEEDED",
+      "Vault document limit exceeded"
+    )
+  }
+  const prevBytes = existsOnDisk
+    ? (usage.documents.get(resolved.relPath) ?? existingBytes)
+    : 0
+  const byteDelta = nextBytes - prevBytes
+  if (byteDelta > 0 && usage.totalBytes + byteDelta > limits.maxVaultTotalBytes) {
+    throw new VaultError(
+      507,
+      "VAULT_QUOTA_EXCEEDED",
+      "Vault storage quota exceeded"
+    )
+  }
+}
+
+export async function assertVaultAssetQuotaAsync(
+  vaultDir: string,
+  relPath: string,
+  nextBytes: number,
+  limits: VaultQuotaLimits
+): Promise<void> {
+  const resolved = await resolveVaultPathAsync(vaultDir, relPath)
+  const existing = await lstatSafeAsync(resolved.absPath)
+  if (existing.inaccessible) {
+    throw new VaultError(
+      403,
+      "PATH_NOT_ACCESSIBLE",
+      "Vault path is not accessible"
+    )
+  }
+  let existsOnDisk = false
+  let existingBytes = 0
+  if (!existing.missing) {
+    if (existing.stat!.isSymbolicLink()) {
+      throw new VaultError(
+        403,
+        "SYMLINK_FORBIDDEN",
+        "Path escapes vault directory: symbolic links are not allowed"
+      )
+    }
+    if (!existing.stat!.isFile()) {
+      throw new VaultError(400, "NOT_A_FILE", "Not a file")
+    }
+    existsOnDisk = true
+    existingBytes = existing.stat!.size
+  }
+
+  const rootAbs = await canonicalVaultRootAsync(vaultDir)
+  const usage = await getOrScanVaultUsageAsync(rootAbs)
+
+  if (!existsOnDisk && usage.assets.size + 1 > limits.maxVaultAssets) {
+    throw new VaultError(
+      507,
+      "VAULT_QUOTA_EXCEEDED",
+      "Vault asset limit exceeded"
+    )
+  }
+  const prevBytes = existsOnDisk
+    ? (usage.assets.get(resolved.relPath) ?? existingBytes)
+    : 0
+  const byteDelta = nextBytes - prevBytes
+  if (byteDelta > 0 && usage.totalBytes + byteDelta > limits.maxVaultTotalBytes) {
+    throw new VaultError(
+      507,
+      "VAULT_QUOTA_EXCEEDED",
+      "Vault storage quota exceeded"
+    )
+  }
 }
 
 export function buildVaultTree(
@@ -970,6 +1357,7 @@ export async function buildVaultTreeAsync(
         }
         files.push(node)
       } else if (ASSET_EXTENSIONS.has(ext)) {
+        registerAssetInIndex(rootAbs, relPath, absEntry, false)
         files.push({
           name: entry.name,
           path: relPath,
@@ -1044,6 +1432,8 @@ export async function buildVaultTreeAsync(
   if (deletedSearchPaths.length > 0) {
     db.deleteSearchContentsBatch(deletedSearchPaths)
   }
+  recordSearchSync(db, rootAbs, false)
+  vaultUsageByRoot.delete(rootAbs)
 
   return tree
 }
@@ -1121,68 +1511,93 @@ export async function findAssetPathAsync(
   const requestedExt = path.extname(base).toLowerCase()
   if (!ASSET_EXTENSIONS.has(requestedExt)) return null
 
-  const candidates: string[] = []
+  const rootAbs = await canonicalVaultRootAsync(vaultDir)
+  const candidates: Array<{ relPath: string; absPath: string }> = []
+  let normalizedRequested: string | null = null
   try {
-    candidates.push((await resolveVaultPathAsync(vaultDir, requested)).absPath)
+    const direct = await resolveVaultPathAsync(vaultDir, requested)
+    normalizedRequested = direct.relPath
+    candidates.push(direct)
   } catch {
-    // Fall back to assets/<base> and recursive scan.
+    // Fall back to assets/<base> and indexed/recursive lookup.
   }
   try {
-    candidates.push(
-      (await resolveVaultPathAsync(vaultDir, `assets/${base}`)).absPath
-    )
+    candidates.push(await resolveVaultPathAsync(vaultDir, `assets/${base}`))
   } catch {
-    // Fall back to recursive scan.
+    // Fall back to indexed/recursive lookup.
   }
   for (const candidate of candidates) {
-    const ext = path.extname(candidate).toLowerCase()
+    const ext = path.extname(candidate.absPath).toLowerCase()
     if (
       ASSET_EXTENSIONS.has(ext) &&
-      (await isRegularNonSymlinkFileAsync(candidate))
+      (await isRegularNonSymlinkFileAsync(candidate.absPath))
     ) {
-      return candidate
+      registerAssetInIndex(rootAbs, candidate.relPath, candidate.absPath, true)
+      return candidate.absPath
     }
   }
 
-  const visited = new Set<string>()
-  let frontier = [await canonicalVaultRootAsync(vaultDir)]
-  let found: string | null = null
+  const index = getOrCreateAssetIndex(rootAbs)
+  const cachedAbs =
+    (normalizedRequested ? index.byRelPath.get(normalizedRequested) : undefined) ??
+    index.byBasename.get(base)
+  if (cachedAbs) {
+    const stillValid =
+      isPathInside(rootAbs, cachedAbs) &&
+      !hasDotSegmentRelativeTo(rootAbs, cachedAbs) &&
+      ASSET_EXTENSIONS.has(path.extname(cachedAbs).toLowerCase()) &&
+      (await isRegularNonSymlinkFileAsync(cachedAbs))
+    if (stillValid) {
+      index.hits++
+      return cachedAbs
+    }
+    removeStaleAssetFromIndex(index, base, normalizedRequested, cachedAbs)
+  }
 
-  while (frontier.length > 0 && !found) {
+  index.misses++
+  index.walks++
+  const freshByRelPath = new Map<string, string>()
+  const freshByBasename = new Map<string, string>()
+  const visited = new Set<string>()
+  let frontier: Array<{ abs: string; rel: string }> = [
+    { abs: rootAbs, rel: "" },
+  ]
+
+  while (frontier.length > 0) {
     const currentDirs = frontier.filter((dir) => {
-      if (visited.has(dir)) return false
-      visited.add(dir)
+      if (visited.has(dir.abs)) return false
+      visited.add(dir.abs)
       return true
     })
-    const nextDirs: string[] = []
+    const nextDirs: Array<{ abs: string; rel: string }> = []
 
     await runWithConcurrency(
       currentDirs,
       DEFAULT_FS_CONCURRENCY,
-      async (dir) => {
-        if (found) return
+      async ({ abs, rel }) => {
         let entries: Dirent[]
         try {
-          entries = await readdir(dir, { withFileTypes: true })
+          entries = await readdir(abs, { withFileTypes: true })
         } catch {
           return
         }
         for (const entry of entries) {
-          if (found) return
           if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
-          const full = path.join(dir, entry.name)
+          const full = path.join(abs, entry.name)
+          const nextRel = rel ? `${rel}/${entry.name}` : entry.name
           const kind = await classifyDirentAsync(entry, full)
           if (kind === "dir") {
-            nextDirs.push(full)
+            nextDirs.push({ abs: full, rel: nextRel })
             continue
           }
           if (
             kind === "file" &&
-            entry.name === base &&
             ASSET_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
           ) {
-            found = full
-            return
+            freshByRelPath.set(nextRel, full)
+            if (!freshByBasename.has(entry.name)) {
+              freshByBasename.set(entry.name, full)
+            }
           }
         }
       }
@@ -1191,7 +1606,14 @@ export async function findAssetPathAsync(
     frontier = nextDirs
   }
 
-  return found
+  index.byRelPath = freshByRelPath
+  index.byBasename = freshByBasename
+
+  return (
+    (normalizedRequested ? freshByRelPath.get(normalizedRequested) : undefined) ??
+    freshByBasename.get(base) ??
+    null
+  )
 }
 
 export interface VaultSearchMatch {
@@ -1262,6 +1684,8 @@ export interface SearchVaultOptions {
   caseSensitive?: boolean
   maxResults?: number
   concurrency?: number
+  forceSync?: boolean
+  syncTtlMs?: number
 }
 
 function extractMatchesFromContent(
@@ -1412,8 +1836,23 @@ export async function searchVaultDocumentsAsync(
   const concurrency = Math.max(1, options?.concurrency ?? DEFAULT_FS_CONCURRENCY)
 
   if (db) {
-    await syncSearchIndexWithVaultAsync(vaultDir, db, concurrency)
-    const candidates = db.querySearchIndex(needle, { caseSensitive })
+    const rootAbs = await canonicalVaultRootAsync(vaultDir)
+    const syncTtlMs = options?.syncTtlMs ?? DEFAULT_SEARCH_SYNC_TTL_MS
+    const syncState = getSearchSyncState(db, rootAbs)
+    const now = Date.now()
+    const needsSync =
+      options?.forceSync === true ||
+      syncState === undefined ||
+      now - syncState.lastSyncedAt >= syncTtlMs ||
+      db.countSearchIndexRows() === 0
+    if (needsSync) {
+      await syncSearchIndexWithVaultAsync(vaultDir, db, concurrency)
+      recordSearchSync(db, rootAbs, true)
+    }
+    const candidates = db.querySearchIndex(needle, {
+      caseSensitive,
+      limit: maxResults,
+    })
     candidates.sort((a, b) => a.path.localeCompare(b.path))
 
     const results: VaultSearchResult[] = []

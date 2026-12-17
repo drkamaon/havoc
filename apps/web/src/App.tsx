@@ -1,8 +1,6 @@
 import {
   applyStylePrefix,
-  exportToTyperScript,
   extractComicScriptOutline,
-  extractDatasetPairs,
   isComicScript,
   parseComicScript,
   serializeComicScript,
@@ -72,7 +70,7 @@ import {
   type InlineFormat,
   type RichEditorHandle,
   type RichFormatState,
-} from "./editor/LexicalObsidianEditor"
+} from "./editor/richTypes"
 import {
   createHttpApiClient,
   type ApiClient,
@@ -235,6 +233,28 @@ function HavocWorkbench({
   activePathRef.current = activeDocPath
   const latestMarkdownRef = React.useRef(markdown)
   latestMarkdownRef.current = markdown
+  const userNameRef = React.useRef(userName)
+  userNameRef.current = userName
+  const openDocPathsRef = React.useRef(openDocPaths)
+  openDocPathsRef.current = openDocPaths
+  const dirtyPathsRef = React.useRef(dirtyPaths)
+  dirtyPathsRef.current = dirtyPaths
+  const activeBlockIdRef = React.useRef(activeBlockId)
+  activeBlockIdRef.current = activeBlockId
+  const modeRef = React.useRef(mode)
+  modeRef.current = mode
+  const splitPageIndexRef = React.useRef(splitPageIndex)
+  splitPageIndexRef.current = splitPageIndex
+  const historyBackRef = React.useRef(historyBack)
+  historyBackRef.current = historyBack
+  const historyForwardRef = React.useRef(historyForward)
+  historyForwardRef.current = historyForward
+  const treeRef = React.useRef(tree)
+  treeRef.current = tree
+  const panelLayoutRef = React.useRef(panelLayout)
+  panelLayoutRef.current = panelLayout
+  const openTabCacheRef = React.useRef<Map<string, string>>(new Map())
+  const openRequestIdRef = React.useRef(0)
 
   React.useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme)
@@ -305,37 +325,74 @@ function HavocWorkbench({
     [api]
   )
 
+  const applyLoadedDocument = React.useCallback(
+    (
+      targetPath: string,
+      content: string,
+      opts?: { recordHistory?: boolean; modeOverride?: EditorMode }
+    ) => {
+      const prevPath = activePathRef.current
+      if (opts?.recordHistory !== false && prevPath && prevPath !== targetPath) {
+        setHistoryBack((prev) => [...prev.slice(-24), prevPath])
+        setHistoryForward([])
+      }
+      setActiveDocPath(targetPath)
+      setOpenDocPaths((prev) =>
+        prev.includes(targetPath) ? prev : [...prev, targetPath]
+      )
+      setMarkdown(content)
+      setActiveBlockId(null)
+      setCursorLine(1)
+      setCursorCol(1)
+      setSplitPageIndex(0)
+      setMode(
+        opts?.modeOverride ?? (isComicScript(content) ? "split" : "rich")
+      )
+    },
+    []
+  )
+
   const openDocument = React.useCallback(
     async (
       docPath: string,
       opts?: { recordHistory?: boolean; modeOverride?: EditorMode }
     ) => {
-      try {
-        const doc = await api.getDocument(docPath)
-        const prevPath = activePathRef.current
-        if (opts?.recordHistory !== false && prevPath && prevPath !== doc.path) {
-          setHistoryBack((prev) => [...prev.slice(-24), prevPath])
-          setHistoryForward([])
+      const requestId = ++openRequestIdRef.current
+      const cached = openTabCacheRef.current.get(docPath)
+      if (cached !== undefined) {
+        applyLoadedDocument(docPath, cached, opts)
+        const [doc, revs] = await Promise.all([
+          api.getDocument(docPath).catch(() => null),
+          api.listRevisions(docPath).catch(() => [] as RevisionSummary[]),
+        ])
+        if (requestId !== openRequestIdRef.current) return
+        setRevisions(revs)
+        if (doc && !dirtyPathsRef.current.has(doc.path)) {
+          openTabCacheRef.current.set(doc.path, doc.content)
+          if (doc.content !== latestMarkdownRef.current) {
+            setMarkdown(doc.content)
+          }
         }
-        setActiveDocPath(doc.path)
-        setOpenDocPaths((prev) =>
-          prev.includes(doc.path) ? prev : [...prev, doc.path]
-        )
-        setMarkdown(doc.content)
-        setActiveBlockId(null)
-        setCursorLine(1)
-        setCursorCol(1)
-        setSplitPageIndex(0)
-        setMode(opts?.modeOverride ?? (isComicScript(doc.content) ? "split" : "rich"))
-        void loadRevisions(doc.path)
+        return
+      }
+      try {
+        const [doc, revs] = await Promise.all([
+          api.getDocument(docPath),
+          api.listRevisions(docPath).catch(() => [] as RevisionSummary[]),
+        ])
+        if (requestId !== openRequestIdRef.current) return
+        openTabCacheRef.current.set(doc.path, doc.content)
+        applyLoadedDocument(doc.path, doc.content, opts)
+        setRevisions(revs)
       } catch (err) {
+        if (requestId !== openRequestIdRef.current) return
         notify(
           "Could not open document",
           err instanceof Error ? err.message : String(err)
         )
       }
     },
-    [api, loadRevisions, notify]
+    [api, applyLoadedDocument, notify]
   )
 
   const refreshTree = React.useCallback(async () => {
@@ -353,10 +410,15 @@ function HavocWorkbench({
     docPath: activeDocPath,
     userName,
     onRemoteMarkdown: React.useCallback((nextMd: string, docPath: string) => {
+      if (openTabCacheRef.current.has(docPath)) {
+        openTabCacheRef.current.set(docPath, nextMd)
+      }
       if (docPath !== activePathRef.current) return
       setMarkdown(nextMd)
     }, []),
   })
+  const collabRef = React.useRef(collab)
+  collabRef.current = collab
 
   const schedulePersist = React.useCallback(
     (docPath: string, nextContent: string) => {
@@ -368,14 +430,20 @@ function HavocWorkbench({
         setTimeout(() => {
           timers.delete(docPath)
           api
-            .saveDocument(docPath, { content: nextContent, author: userName })
+            .saveDocument(docPath, {
+              content: nextContent,
+              author: userNameRef.current,
+            })
             .then(() => {
-              // Only clear the flag if no newer local edit landed meanwhile.
+              // Only clear dirty if no newer local edit landed meanwhile.
               if (
                 docPath === activePathRef.current &&
                 latestMarkdownRef.current !== nextContent
               ) {
                 return
+              }
+              if (openTabCacheRef.current.has(docPath)) {
+                openTabCacheRef.current.set(docPath, nextContent)
               }
               setDirtyPaths((prev) => {
                 const next = new Set(prev)
@@ -387,7 +455,7 @@ function HavocWorkbench({
         }, 400)
       )
     },
-    [api, userName]
+    [api]
   )
 
   const handleMarkdownChange = React.useCallback(
@@ -395,18 +463,19 @@ function HavocWorkbench({
       setMarkdown(nextMarkdown)
       const currentPath = activePathRef.current
       if (!currentPath) return
+      openTabCacheRef.current.set(currentPath, nextMarkdown)
       setDirtyPaths((prev) => {
         if (prev.has(currentPath)) return prev
         const next = new Set(prev)
         next.add(currentPath)
         return next
       })
-      collab.setRemoteMarkdown(nextMarkdown, "local-ui")
-      if (!collabEnabled || collab.status !== "synced") {
+      collabRef.current.setRemoteMarkdown(nextMarkdown, "local-ui")
+      if (!collabEnabled || collabRef.current.status !== "synced") {
         schedulePersist(currentPath, nextMarkdown)
       }
     },
-    [collab, collabEnabled, schedulePersist]
+    [collabEnabled, schedulePersist]
   )
 
   const handleCreateDoc = React.useCallback(
@@ -419,37 +488,47 @@ function HavocWorkbench({
       const created = await api.createDocument({
         path,
         content,
-        author: userName,
+        author: userNameRef.current,
         snapshotMessage: "Created document",
       })
-      const nextTree = await api.getVaultTree()
+      openRequestIdRef.current++
+      openTabCacheRef.current.set(created.path, created.content)
+      applyLoadedDocument(created.path, created.content)
+      const [nextTree, revs] = await Promise.all([
+        api.getVaultTree(),
+        api.listRevisions(created.path).catch(() => [] as RevisionSummary[]),
+      ])
       setTree(nextTree)
-      await openDocument(created.path)
+      if (activePathRef.current === created.path) {
+        setRevisions(revs)
+      }
       notify("Created document", created.path)
     },
-    [api, notify, openDocument, userName]
+    [api, applyLoadedDocument, notify]
   )
 
   const handleCloseDoc = React.useCallback(
     (docPath: string) => {
-      const idx = openDocPaths.indexOf(docPath)
-      const nextDocs = openDocPaths.filter((item) => item !== docPath)
+      openTabCacheRef.current.delete(docPath)
+      const currentOpen = openDocPathsRef.current
+      const idx = currentOpen.indexOf(docPath)
+      const nextDocs = currentOpen.filter((item) => item !== docPath)
       setOpenDocPaths(nextDocs)
-      if (activeDocPath === docPath) {
+      if (activePathRef.current === docPath) {
         const fallback = nextDocs[idx] ?? nextDocs[idx - 1] ?? null
         if (fallback) {
           void openDocument(fallback, { recordHistory: false })
         } else {
+          openRequestIdRef.current++
           setActiveDocPath(null)
           setMarkdown("")
           setRevisions([])
-          // Last tab closed: keep keyboard focus deterministic instead of
-          // letting it drop to <body>.
+          // Keep keyboard focus deterministic instead of dropping to <body>.
           document.getElementById("main-editor")?.focus()
         }
       }
     },
-    [activeDocPath, openDocument, openDocPaths]
+    [openDocument]
   )
 
   const handleSelectDocWithLine = React.useCallback(
@@ -463,15 +542,17 @@ function HavocWorkbench({
   const handleDeleteDoc = React.useCallback(
     async (docPath: string) => {
       await api.deleteDocument(docPath)
+      openTabCacheRef.current.delete(docPath)
       const nextTree = await api.getVaultTree()
       setTree(nextTree)
-      const nextDocs = openDocPaths.filter((item) => item !== docPath)
+      const nextDocs = openDocPathsRef.current.filter((item) => item !== docPath)
       setOpenDocPaths(nextDocs)
-      if (activeDocPath === docPath) {
+      if (activePathRef.current === docPath) {
         const next = nextDocs[0] ?? findFirstDocPath(nextTree)
         if (next) {
           await openDocument(next, { recordHistory: false })
         } else {
+          openRequestIdRef.current++
           setActiveDocPath(null)
           setMarkdown("")
           setRevisions([])
@@ -480,55 +561,68 @@ function HavocWorkbench({
       }
       notify("Deleted document", docPath)
     },
-    [activeDocPath, api, notify, openDocument, openDocPaths]
+    [api, notify, openDocument]
   )
 
   const handleCommitSnapshot = React.useCallback(
     async (message: string) => {
-      if (!activeDocPath) throw new Error("Open a document before saving a snapshot.")
-      await api.saveDocument(activeDocPath, {
-        content: markdown,
-        author: userName,
+      const currentPath = activePathRef.current
+      if (!currentPath) throw new Error("Open a document before saving a snapshot.")
+      const content = latestMarkdownRef.current
+      await api.saveDocument(currentPath, {
+        content,
+        author: userNameRef.current,
         snapshotMessage: message,
       })
+      openTabCacheRef.current.set(currentPath, content)
       setDirtyPaths((prev) => {
         const next = new Set(prev)
-        next.delete(activeDocPath)
+        next.delete(currentPath)
         return next
       })
-      await loadRevisions(activeDocPath)
+      await loadRevisions(currentPath)
       notify("Saved snapshot", message)
     },
-    [activeDocPath, api, loadRevisions, markdown, notify, userName]
+    [api, loadRevisions, notify]
   )
 
   const handleRestoreRevision = React.useCallback(
     async (revisionId: number) => {
-      if (!activeDocPath) return
-      const restored = await api.restoreRevision(revisionId, activeDocPath, userName)
+      const currentPath = activePathRef.current
+      if (!currentPath) return
+      const restored = await api.restoreRevision(
+        revisionId,
+        currentPath,
+        userNameRef.current
+      )
+      openTabCacheRef.current.set(currentPath, restored.content)
       setMarkdown(restored.content)
-      collab.setRemoteMarkdown(restored.content, "server-sync")
-      await loadRevisions(activeDocPath)
+      collabRef.current.setRemoteMarkdown(restored.content, "server-sync")
+      await loadRevisions(currentPath)
       notify("Restored revision", `#${revisionId}`)
     },
-    [activeDocPath, api, collab, loadRevisions, notify, userName]
+    [api, loadRevisions, notify]
   )
 
   const handleGoBack = React.useCallback(() => {
-    const prev = historyBack[historyBack.length - 1]
+    const back = historyBackRef.current
+    const prev = back[back.length - 1]
     if (!prev) return
     setHistoryBack((list) => list.slice(0, -1))
-    if (activeDocPath) setHistoryForward((list) => [activeDocPath, ...list])
+    const currentPath = activePathRef.current
+    if (currentPath) setHistoryForward((list) => [currentPath, ...list])
     void openDocument(prev, { recordHistory: false })
-  }, [activeDocPath, historyBack, openDocument])
+  }, [openDocument])
 
   const handleGoForward = React.useCallback(() => {
-    const next = historyForward[0]
+    const forward = historyForwardRef.current
+    const next = forward[0]
     if (!next) return
     setHistoryForward((list) => list.slice(1))
-    if (activeDocPath) setHistoryBack((list) => [...list, activeDocPath])
+    const currentPath = activePathRef.current
+    if (currentPath) setHistoryBack((list) => [...list, currentPath])
     void openDocument(next, { recordHistory: false })
-  }, [activeDocPath, historyForward, openDocument])
+  }, [openDocument])
 
   const requestNewDoc = React.useCallback((template: "script" | "note") => {
     setNewDocTemplate(template)
@@ -572,18 +666,22 @@ function HavocWorkbench({
     () => profiles.find((p) => p.active) ?? profiles[0] ?? null,
     [profiles]
   )
+  const activeProfileRef = React.useRef(activeProfile)
+  activeProfileRef.current = activeProfile
 
   const deferredMarkdown = React.useDeferredValue(markdown)
   const parsedDoc = React.useMemo(
     () => parseComicScript(deferredMarkdown),
     [deferredMarkdown]
   )
+  const parsedDocRef = React.useRef(parsedDoc)
+  parsedDocRef.current = parsedDoc
 
   const scriptStatus = String(parsedDoc.frontmatter.status ?? "draft")
 
   const handleSetStatus = React.useCallback(
     (status: string) => {
-      const doc = parseComicScript(markdown)
+      const doc = parseComicScript(latestMarkdownRef.current)
       handleMarkdownChange(
         serializeComicScript({
           ...doc,
@@ -591,7 +689,7 @@ function HavocWorkbench({
         })
       )
     },
-    [handleMarkdownChange, markdown]
+    [handleMarkdownChange]
   )
 
   const issues = React.useMemo(
@@ -623,15 +721,16 @@ function HavocWorkbench({
 
   const updateActiveBlock = React.useCallback(
     (updater: (block: ScriptBlock) => ScriptBlock) => {
-      if (!activeBlockId) {
+      const currentBlockId = activeBlockIdRef.current
+      if (!currentBlockId) {
         notify("Select a script block first", "Focus any block in Split mode")
         return
       }
-      const doc = parseComicScript(markdown)
+      const doc = parseComicScript(latestMarkdownRef.current)
       let changed = false
       const mapBlocks = (blocks: ScriptBlock[]) =>
         blocks.map((block) => {
-          if (block.id !== activeBlockId) return block
+          if (block.id !== currentBlockId) return block
           changed = true
           return updater(block)
         })
@@ -642,18 +741,18 @@ function HavocWorkbench({
       }
       if (changed) handleMarkdownChange(serializeComicScript(nextDoc))
     },
-    [activeBlockId, handleMarkdownChange, markdown, notify]
+    [handleMarkdownChange, notify]
   )
 
   const applyPrefixToActiveBlock = React.useCallback(
     (prefix: string) => {
       updateActiveBlock((block) => {
         const lines = block.tl.split("\n")
-        lines[0] = applyStylePrefix(lines[0] ?? "", prefix, activeProfile)
+        lines[0] = applyStylePrefix(lines[0] ?? "", prefix, activeProfileRef.current)
         return { ...block, tl: lines.join("\n") }
       })
     },
-    [activeProfile, updateActiveBlock]
+    [updateActiveBlock]
   )
 
   const prefixItems = React.useMemo(() => {
@@ -686,60 +785,57 @@ function HavocWorkbench({
         .flatMap((p) => p.exporters ?? []),
     [plugins, enabledIds]
   )
+  const exportersRef = React.useRef(exporters)
+  exportersRef.current = exporters
 
-  const handleExport = React.useCallback(
-    (action: string) => {
-      if (!activeDocPath) return
-      if (action === "obsidian-md" || action === "export-md") {
-        const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement("a")
-        a.href = url
-        a.download = activeDocPath.split("/").pop() || "document.md"
-        a.click()
-        URL.revokeObjectURL(url)
-        return
-      }
-      if (action === "export-typer" || action === "typer-txt") {
-        // Lazy invariant: TypeR derivation belongs to the mounted typer panel.
-        setPanelLayout((prev) => focusPanel(prev, "typer"))
-        return
-      }
-      if (action === "export-jsonl") {
-        setPanelLayout((prev) => focusPanel(prev, "dataset"))
-        return
-      }
-      const exporter = exporters.find((e) => e.id === action)
-      if (!exporter) return
-      const output = exporter.exportDocument(markdown, { docPath: activeDocPath })
-      const blob = new Blob([output], { type: `${exporter.mimeType};charset=utf-8` })
+  const handleExport = React.useCallback((action: string) => {
+    const currentPath = activePathRef.current
+    if (!currentPath) return
+    const currentMarkdown = latestMarkdownRef.current
+    if (action === "obsidian-md" || action === "export-md") {
+      const blob = new Blob([currentMarkdown], { type: "text/markdown;charset=utf-8" })
       const url = URL.createObjectURL(blob)
       const a = document.createElement("a")
       a.href = url
-      a.download = `${activeDocPath.replace(/\.md$/i, "").replace(/\//g, "_")}.${exporter.extension}`
+      a.download = currentPath.split("/").pop() || "document.md"
       a.click()
       URL.revokeObjectURL(url)
-    },
-    [activeDocPath, exporters, markdown, notify]
-  )
+      return
+    }
+    if (action === "export-typer" || action === "typer-txt") {
+      setPanelLayout((prev) => focusPanel(prev, "typer"))
+      return
+    }
+    if (action === "export-jsonl") {
+      setPanelLayout((prev) => focusPanel(prev, "dataset"))
+      return
+    }
+    const exporter = exportersRef.current.find((e) => e.id === action)
+    if (!exporter) return
+    const output = exporter.exportDocument(currentMarkdown, { docPath: currentPath })
+    const blob = new Blob([output], { type: `${exporter.mimeType};charset=utf-8` })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `${currentPath.replace(/\.md$/i, "").replace(/\//g, "_")}.${exporter.extension}`
+    a.click()
+    URL.revokeObjectURL(url)
+  }, [])
 
-  const runEditorCommand = React.useCallback(
-    (command: "undo" | "redo") => {
-      if (mode === "rich" && richHandleRef.current) {
-        if (command === "undo") richHandleRef.current.undo()
-        else richHandleRef.current.redo()
-        return
+  const runEditorCommand = React.useCallback((command: "undo" | "redo") => {
+    if (modeRef.current === "rich" && richHandleRef.current) {
+      if (command === "undo") richHandleRef.current.undo()
+      else richHandleRef.current.redo()
+      return
+    }
+    if (typeof document.execCommand === "function") {
+      try {
+        document.execCommand(command)
+      } catch {
+        // Browsers may refuse without a focused editable.
       }
-      if (typeof document.execCommand === "function") {
-        try {
-          document.execCommand(command)
-        } catch {
-          // Browsers may refuse without a focused editable; nothing to do.
-        }
-      }
-    },
-    [mode]
-  )
+    }
+  }, [])
 
   const handleCopy = React.useCallback(async () => {
     const el = document.activeElement
@@ -771,7 +867,7 @@ function HavocWorkbench({
       notify("Clipboard unavailable", "Use your browser paste shortcut")
       return
     }
-    if (mode === "rich" && richHandleRef.current) {
+    if (modeRef.current === "rich" && richHandleRef.current) {
       richHandleRef.current.insertText(text)
       return
     }
@@ -784,9 +880,9 @@ function HavocWorkbench({
       return
     }
     notify("No paste target", "Focus the editor, then paste again")
-  }, [mode, notify])
+  }, [notify])
 
-  const handleAction = React.useCallback(
+  const handleMenuAction = React.useCallback(
     (action: string) => {
       if (action.startsWith("panel:")) {
         const id = action.slice("panel:".length) as PanelId
@@ -811,6 +907,9 @@ function HavocWorkbench({
         handleExport(action)
         return
       }
+      const currentPath = activePathRef.current
+      const currentMarkdown = latestMarkdownRef.current
+      const currentOpen = openDocPathsRef.current
       switch (action) {
         case "new-script":
           requestNewDoc("script")
@@ -819,10 +918,10 @@ function HavocWorkbench({
           requestNewDoc("note")
           break
         case "save-snapshot":
-          if (activeDocPath) setSnapshotOpen(true)
+          if (currentPath) setSnapshotOpen(true)
           break
         case "delete-active-doc":
-          if (activeDocPath) setDeleteTarget(activeDocPath)
+          if (currentPath) setDeleteTarget(currentPath)
           break
         case "import-legacy":
           setPanelLayout((prev) => focusPanel(prev, "validator"))
@@ -831,15 +930,15 @@ function HavocWorkbench({
           setPanelLayout((prev) => focusPanel(prev, "search"))
           break
         case "insert-tn":
-          if (activeDocPath) {
-            handleMarkdownChange(`${markdown.trimEnd()}\n%% TN:  %%\n`)
+          if (currentPath) {
+            handleMarkdownChange(`${currentMarkdown.trimEnd()}\n%% TN:  %%\n`)
           }
           break
         case "add-block":
-          if (activeDocPath && isComicScript(markdown)) {
-            const doc = parseComicScript(markdown)
+          if (currentPath && isComicScript(currentMarkdown)) {
+            const doc = parseComicScript(currentMarkdown)
             const pageIdx = Math.min(
-              splitPageIndex,
+              splitPageIndexRef.current,
               Math.max(0, doc.pages.length - 1)
             )
             let page = doc.pages[pageIdx]
@@ -871,8 +970,8 @@ function HavocWorkbench({
           }
           break
         case "add-page":
-          if (activeDocPath) {
-            const doc = parseComicScript(markdown)
+          if (currentPath) {
+            const doc = parseComicScript(currentMarkdown)
             const nextNum =
               doc.pages.reduce((max, p) => Math.max(max, p.pageNumber ?? 0), 0) + 1
             const pLabel = String(nextNum).padStart(2, "0")
@@ -909,19 +1008,19 @@ function HavocWorkbench({
           setCommandOpen(true)
           break
         case "close-tab":
-          if (activeDocPath) handleCloseDoc(activeDocPath)
+          if (currentPath) handleCloseDoc(currentPath)
           break
         case "prev-tab":
-          if (activeDocPath && openDocPaths.length > 1) {
-            const idx = openDocPaths.indexOf(activeDocPath)
-            const next = openDocPaths[(idx - 1 + openDocPaths.length) % openDocPaths.length]
+          if (currentPath && currentOpen.length > 1) {
+            const idx = currentOpen.indexOf(currentPath)
+            const next = currentOpen[(idx - 1 + currentOpen.length) % currentOpen.length]
             if (next) void openDocument(next, { recordHistory: false })
           }
           break
         case "next-tab":
-          if (activeDocPath && openDocPaths.length > 1) {
-            const idx = openDocPaths.indexOf(activeDocPath)
-            const next = openDocPaths[(idx + 1) % openDocPaths.length]
+          if (currentPath && currentOpen.length > 1) {
+            const idx = currentOpen.indexOf(currentPath)
+            const next = currentOpen[(idx + 1) % currentOpen.length]
             if (next) void openDocument(next, { recordHistory: false })
           }
           break
@@ -939,7 +1038,7 @@ function HavocWorkbench({
           break
         case "next-page":
           setSplitPageIndex((idx) =>
-            Math.min(Math.max(0, parsedDoc.pages.length - 1), idx + 1)
+            Math.min(Math.max(0, parsedDocRef.current.pages.length - 1), idx + 1)
           )
           break
         case "undo":
@@ -972,7 +1071,6 @@ function HavocWorkbench({
       }
     },
     [
-      activeDocPath,
       handleCloseDoc,
       handleCopy,
       handleExport,
@@ -980,48 +1078,86 @@ function HavocWorkbench({
       handleGoForward,
       handleMarkdownChange,
       handlePaste,
-      markdown,
       notify,
-      openDocPaths,
       openDocument,
       requestNewDoc,
       runEditorCommand,
-      splitPageIndex,
       updateActiveBlock,
     ]
   )
 
-  const inspectorContext: PluginInspectorContext = {
-    docPath: activeDocPath,
-    markdown: deferredMarkdown,
-    parsedDoc,
-    onChangeMarkdown: handleMarkdownChange,
-    activeBlockId,
-    activeProfile,
-    profiles,
-    onSelectProfile: async (id) => {
+  const handleSelectProfile = React.useCallback(
+    async (id: string) => {
       await api.activateTyperProfile(id)
       await loadProfiles()
     },
-    onImportProfile: async (name, json) => {
+    [api, loadProfiles]
+  )
+
+  const handleImportProfile = React.useCallback(
+    async (name: string, json: unknown) => {
       await api.importTyperProfile({ name, json, activate: true })
       await loadProfiles()
     },
-    onApplyPrefixToActiveBlock: applyPrefixToActiveBlock,
-    onCreateDocumentFromImport: async (path, content) => {
+    [api, loadProfiles]
+  )
+
+  const handleCreateDocumentFromImport = React.useCallback(
+    async (path: string, content: string) => {
       const created = await api.createDocument({
         path,
         content,
-        author: userName,
+        author: userNameRef.current,
         snapshotMessage: "Imported from legacy script",
       })
-      const nextTree = await api.getVaultTree()
+      openRequestIdRef.current++
+      openTabCacheRef.current.set(created.path, created.content)
+      applyLoadedDocument(created.path, created.content)
+      const [nextTree, revs] = await Promise.all([
+        api.getVaultTree(),
+        api.listRevisions(created.path).catch(() => [] as RevisionSummary[]),
+      ])
       setTree(nextTree)
-      await openDocument(created.path)
+      if (activePathRef.current === created.path) {
+        setRevisions(revs)
+      }
       notify("Imported legacy script", created.path)
     },
-    notify,
-  }
+    [api, applyLoadedDocument, notify]
+  )
+
+  const inspectorContext = React.useMemo<PluginInspectorContext>(
+    () => ({
+      docPath: activeDocPath,
+      markdown: deferredMarkdown,
+      parsedDoc,
+      issues,
+      onChangeMarkdown: handleMarkdownChange,
+      activeBlockId,
+      activeProfile,
+      profiles,
+      onSelectProfile: handleSelectProfile,
+      onImportProfile: handleImportProfile,
+      onApplyPrefixToActiveBlock: applyPrefixToActiveBlock,
+      onCreateDocumentFromImport: handleCreateDocumentFromImport,
+      notify,
+    }),
+    [
+      activeBlockId,
+      activeDocPath,
+      activeProfile,
+      applyPrefixToActiveBlock,
+      deferredMarkdown,
+      handleCreateDocumentFromImport,
+      handleImportProfile,
+      handleMarkdownChange,
+      handleSelectProfile,
+      issues,
+      notify,
+      parsedDoc,
+      profiles,
+    ]
+  )
 
   const pluginToolbarActions = React.useMemo(
     () =>
@@ -1035,39 +1171,105 @@ function HavocWorkbench({
   const rightActive = panelLayout.right.activeId
   const leftDocked = leftActive !== null && panelLayout.left.pinned && isWide
   const rightDocked = rightActive !== null && panelLayout.right.pinned && isWide
+  const leftDockedRef = React.useRef(leftDocked)
+  leftDockedRef.current = leftDocked
 
-  const resizeDock = (side: "left" | "right", delta: number) => {
-    const layout = workbenchResize.getLayout()
-    const centerIndex = leftDocked ? 1 : 0
-    const dockIndex = side === "left" ? 0 : centerIndex + 1
-    const current = layout[dockIndex]
-    const center = layout[centerIndex]
-    if (current === undefined || center === undefined) return
-    const step = Math.min(Math.max(16 - current, delta), 38 - current, center - 36)
-    layout[dockIndex] = current + step
-    layout[centerIndex] = center - step
-    workbenchResize.setLayout(layout)
-  }
+  const resizeDock = React.useCallback(
+    (side: "left" | "right", delta: number) => {
+      const layout = workbenchResize.getLayout()
+      const centerIndex = leftDockedRef.current ? 1 : 0
+      const dockIndex = side === "left" ? 0 : centerIndex + 1
+      const current = layout[dockIndex]
+      const center = layout[centerIndex]
+      if (current === undefined || center === undefined) return
+      const step = Math.min(Math.max(16 - current, delta), 38 - current, center - 36)
+      layout[dockIndex] = current + step
+      layout[centerIndex] = center - step
+      workbenchResize.setLayout(layout)
+    },
+    [workbenchResize]
+  )
+
+  const handleResizeLeftDock = React.useCallback(
+    (delta: number) => resizeDock("left", delta),
+    [resizeDock]
+  )
+  const handleResizeRightDock = React.useCallback(
+    (delta: number) => resizeDock("right", delta),
+    [resizeDock]
+  )
+
+  const handleClosePanel = React.useCallback((side: "left" | "right") => {
+    setPanelLayout((prev) => closePanelSide(prev, side))
+  }, [])
+  const handlePinPanel = React.useCallback(
+    (side: "left" | "right", next: boolean) => {
+      setPanelLayout((prev) => setPanelPinned(prev, side, next))
+    },
+    []
+  )
+  const handleMovePanel = React.useCallback(
+    (id: PanelId, side: "left" | "right") => {
+      setPanelLayout((prev) =>
+        movePanel(prev, id, side === "left" ? "right" : "left")
+      )
+    },
+    []
+  )
+
+  const handleCloseLeftPanel = React.useCallback(
+    () => handleClosePanel("left"),
+    [handleClosePanel]
+  )
+  const handleCloseRightPanel = React.useCallback(
+    () => handleClosePanel("right"),
+    [handleClosePanel]
+  )
+  const handlePinLeftPanel = React.useCallback(
+    (next: boolean) => handlePinPanel("left", next),
+    [handlePinPanel]
+  )
+  const handlePinRightPanel = React.useCallback(
+    (next: boolean) => handlePinPanel("right", next),
+    [handlePinPanel]
+  )
+  const handleMoveLeftPanel = React.useCallback(() => {
+    const id = panelLayoutRef.current.left.activeId
+    if (id) handleMovePanel(id, "left")
+  }, [handleMovePanel])
+  const handleMoveRightPanel = React.useCallback(() => {
+    const id = panelLayoutRef.current.right.activeId
+    if (id) handleMovePanel(id, "right")
+  }, [handleMovePanel])
+
+  const handleJumpToOutline = React.useCallback((symbol: OutlineSymbol) => {
+    setCursorLine(symbol.line)
+    if (symbol.blockId) {
+      setActiveBlockId(symbol.blockId)
+      setMode("split")
+    } else {
+      setMode("markdown")
+    }
+  }, [])
 
   const renderPanel = (id: PanelId, side: "left" | "right") => {
     const pinned = side === "left" ? panelLayout.left.pinned : panelLayout.right.pinned
     const docked = pinned && isWide
+    const onResizeStep = docked
+      ? side === "left"
+        ? handleResizeLeftDock
+        : handleResizeRightDock
+      : undefined
     return (
       <PanelFrame
         panelId={id}
         side={side}
         pinned={pinned}
         floating={!docked}
-        onResizeStep={docked ? (delta) => resizeDock(side, delta) : undefined}
-        onClose={() => setPanelLayout((prev) => closePanelSide(prev, side))}
-        onTogglePin={(next) =>
-          setPanelLayout((prev) => setPanelPinned(prev, side, next))
-        }
-        onMove={() =>
-          setPanelLayout((prev) =>
-            movePanel(prev, id, side === "left" ? "right" : "left")
-          )
-        }
+        onResizeStep={onResizeStep}
+        onClose={side === "left" ? handleCloseLeftPanel : handleCloseRightPanel}
+        onTogglePin={side === "left" ? handlePinLeftPanel : handlePinRightPanel}
+        onMove={side === "left" ? handleMoveLeftPanel : handleMoveRightPanel}
       >
         <PanelBody
           panelId={id}
@@ -1094,15 +1296,7 @@ function HavocWorkbench({
           onOpenNewDoc={requestNewDoc}
           onCommitSnapshot={handleCommitSnapshot}
           onRestoreRevision={handleRestoreRevision}
-          onJumpToOutline={(symbol: OutlineSymbol) => {
-            setCursorLine(symbol.line)
-            if (symbol.blockId) {
-              setActiveBlockId(symbol.blockId)
-              setMode("split")
-            } else {
-              setMode("markdown")
-            }
-          }}
+          onJumpToOutline={handleJumpToOutline}
           onNotify={notify}
         />
       </PanelFrame>
@@ -1112,10 +1306,6 @@ function HavocWorkbench({
   const leftPanel = leftActive ? renderPanel(leftActive, "left") : null
   const rightPanel = rightActive ? renderPanel(rightActive, "right") : null
 
-  // Stable identities for the memoized shell chrome. Inline arrows here would
-  // defeat React.memo on TitleBar/EditorToolbar/PanelRail on every keystroke.
-  const collabRef = React.useRef(collab)
-  collabRef.current = collab
   const openCommandPalette = React.useCallback(() => setCommandOpen(true), [])
   const clearNotifications = React.useCallback(() => setNotifications([]), [])
   const handleTogglePanel = React.useCallback(
@@ -1178,11 +1368,11 @@ function HavocWorkbench({
   )
   const handleOpenWikilink = React.useCallback(
     (target: string) => {
-      const match = findMatchingDoc(tree, target)
+      const match = findMatchingDoc(treeRef.current, target)
       if (match) void openDocument(match)
       else notify("Target not found in vault", `[[${target}]]`)
     },
-    [tree, openDocument, notify]
+    [openDocument, notify]
   )
 
   return (
@@ -1215,7 +1405,7 @@ function HavocWorkbench({
         canGoBack={historyBack.length > 0}
         canGoForward={historyForward.length > 0}
         panelLayout={panelLayout}
-        onMenuAction={handleAction}
+        onMenuAction={handleMenuAction}
         onGoBack={handleGoBack}
         onGoForward={handleGoForward}
         onOpenQuickOpen={openCommandPalette}
@@ -1230,7 +1420,7 @@ function HavocWorkbench({
         proofOpen={leftActive === "validator" || rightActive === "validator"}
         wordWrap={wordWrap}
         onToggleWordWrap={setWordWrap}
-        onAction={handleAction}
+        onAction={handleMenuAction}
         splitPages={splitPages}
         splitPageIndex={splitPageIndex}
         onSplitPageIndexChange={setSplitPageIndex}
@@ -1532,7 +1722,7 @@ function HavocWorkbench({
         onOpenChange={setCommandOpen}
         tree={tree}
         onSelectDoc={handleSelectDocPath}
-        onRunCommand={handleAction}
+        onRunCommand={handleMenuAction}
       />
 
       <SettingsDialog

@@ -5,16 +5,19 @@ import * as React from "react"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
 
 function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
-  const issues = React.useMemo(
-    () => validateComicScript(ctx.parsedDoc, ctx.docPath ?? undefined),
-    [ctx.parsedDoc, ctx.docPath]
+  const fallbackIssues = React.useMemo(
+    () =>
+      ctx.issues !== undefined
+        ? null
+        : validateComicScript(ctx.parsedDoc, ctx.docPath ?? undefined),
+    [ctx.issues, ctx.parsedDoc, ctx.docPath]
   )
-  const dataset = React.useMemo(
-    () => extractDatasetPairs(ctx.parsedDoc, ctx.docPath ?? undefined),
-    [ctx.parsedDoc, ctx.docPath]
-  )
+  const issues = ctx.issues ?? fallbackIssues ?? []
+  const status = String(ctx.parsedDoc.frontmatter.status ?? "draft")
+  const eligible = status === "done"
 
   const downloadJsonl = () => {
+    const dataset = extractDatasetPairs(ctx.parsedDoc, ctx.docPath ?? undefined)
     const lines = dataset.pairs.map((p) => JSON.stringify(p)).join("\n")
     const blob = new Blob([`${lines}\n`], {
       type: "application/x-ndjson;charset=utf-8",
@@ -29,7 +32,7 @@ function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
   }
 
   return (
-    <div className="flex flex-col gap-4 p-3">
+    <div className="flex flex-col gap-3 p-3">
       <div className="rounded-md border border-[var(--ui-border)] bg-[var(--ui-muted)] p-3">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
@@ -37,12 +40,12 @@ function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
           </span>
           <span
             className={`inline-flex items-center gap-1 rounded border border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-2 py-0.5 text-xs font-medium ${
-              dataset.eligible
+              eligible
                 ? "text-[var(--havoc-teal)]"
                 : "text-[var(--havoc-amber)]"
             }`}
           >
-            {dataset.eligible ? (
+            {eligible ? (
               <>
                 <CheckCircle2Icon className="size-3.5" aria-hidden="true" />
                 status: done
@@ -50,53 +53,24 @@ function ValidatorInspector({ ctx }: { ctx: PluginInspectorContext }) {
             ) : (
               <>
                 <AlertTriangleIcon className="size-3.5" aria-hidden="true" />
-                status: draft
+                status: {status}
               </>
             )}
           </span>
         </div>
         <p className="mt-2 text-xs text-[var(--ui-muted-foreground)]">
-          {dataset.eligible
-            ? `${dataset.pairs.length} valid pairs ready (${dataset.skippedCount} skipped).`
+          {eligible
+            ? "Ready to export sanitized JSONL pairs."
             : "Set frontmatter status to 'done' to unlock dataset export."}
         </p>
         <Button
           className="mt-2.5 w-full"
-          disabled={!dataset.eligible || issues.length > 0}
+          disabled={!eligible || issues.length > 0}
           onClick={downloadJsonl}
         >
           <DownloadIcon className="mr-1.5 size-3.5" aria-hidden="true" />
           Export Dataset (.jsonl)
         </Button>
-      </div>
-
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold">
-            Validation ({issues.length} {issues.length === 1 ? "issue" : "issues"})
-          </span>
-        </div>
-        {issues.length === 0 ? (
-          <div className="flex items-center gap-2 rounded-md border border-[var(--havoc-teal)] bg-[var(--ui-secondary)] px-3 py-2 text-xs text-[var(--havoc-teal)]">
-            <CheckCircle2Icon className="size-4 shrink-0" aria-hidden="true" />
-            <span>Valid Obsidian Comic Script format.</span>
-          </div>
-        ) : (
-          <ul className="flex flex-col gap-1.5">
-            {issues.map((issue, idx) => (
-              <li
-                key={`${issue.line}-${issue.blockId ?? idx}`}
-                className="rounded-md border border-[var(--havoc-vermilion-ink)] bg-[var(--ui-secondary)] px-2.5 py-2 text-xs text-[var(--havoc-vermilion-ink)]"
-              >
-                <div className="font-mono font-semibold">
-                  Line {issue.line}
-                  {issue.blockId ? ` · ${issue.blockId}` : ""}
-                </div>
-                <div className="mt-0.5">{issue.message}</div>
-              </li>
-            ))}
-          </ul>
-        )}
       </div>
     </div>
   )

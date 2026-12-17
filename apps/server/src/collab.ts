@@ -21,6 +21,8 @@ const MESSAGE_SYNC = 0
 const MESSAGE_AWARENESS = 1
 
 const DEFAULT_MAX_COLLAB_ROOMS = 64
+const DEFAULT_MAX_CONNECTIONS_PER_ROOM = 16
+const DEFAULT_MAX_TOTAL_CONNECTIONS = 128
 const DEFAULT_MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_YJS_DOC_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_AWARENESS_CLIENTS_PER_CONN = 4
@@ -30,6 +32,8 @@ const YJS_CAP_PROBE_MARGIN_BYTES = 256
 
 export interface CollabHubOptions {
   maxCollabRooms?: number
+  maxConnectionsPerRoom?: number
+  maxTotalConnections?: number
   maxWsPayloadBytes?: number
   maxYjsDocBytes?: number
   maxAwarenessClientsPerConn?: number
@@ -43,11 +47,13 @@ interface RoomState {
   doc: Y.Doc
   awareness: awarenessProtocol.Awareness
   conns: Map<WebSocket, Set<number>>
+  connReleasers: Map<WebSocket, () => void>
   awarenessStateBytes: Map<number, number>
   saveTimer: NodeJS.Timeout | null
   persistPromise: Promise<void> | null
   persistPending: boolean
   destroyed: boolean
+  discarded: boolean
   lastAutoRevisionAt: number
   lastEncodedStateBytes: number
   pendingUpdateBytes: number
@@ -117,7 +123,13 @@ export class CollabHub {
   private readonly closingPersists = new Map<string, Promise<void>>()
   private readonly inflightPersists = new Set<Promise<void>>()
   private readonly pendingUpgrades = new Map<string, number>()
+  private readonly roomGenerations = new Map<string, number>()
+  private readonly discardingPaths = new Set<string>()
+  private readonly roomConnections = new Map<string, number>()
+  private totalConnections = 0
   private readonly maxCollabRooms: number
+  private readonly maxConnectionsPerRoom: number
+  private readonly maxTotalConnections: number
   private readonly maxYjsDocBytes: number
   private readonly maxAwarenessClientsPerConn: number
   private readonly maxAwarenessStateBytes: number
@@ -134,6 +146,16 @@ export class CollabHub {
       options.maxCollabRooms !== undefined && options.maxCollabRooms > 0
         ? options.maxCollabRooms
         : DEFAULT_MAX_COLLAB_ROOMS
+    this.maxConnectionsPerRoom =
+      options.maxConnectionsPerRoom !== undefined &&
+      options.maxConnectionsPerRoom > 0
+        ? options.maxConnectionsPerRoom
+        : DEFAULT_MAX_CONNECTIONS_PER_ROOM
+    this.maxTotalConnections =
+      options.maxTotalConnections !== undefined &&
+      options.maxTotalConnections > 0
+        ? options.maxTotalConnections
+        : DEFAULT_MAX_TOTAL_CONNECTIONS
     this.maxYjsDocBytes =
       options.maxYjsDocBytes !== undefined && options.maxYjsDocBytes > 0
         ? options.maxYjsDocBytes
@@ -213,6 +235,30 @@ export class CollabHub {
     return (this.pendingUpgrades.get(docPath) ?? 0) > 0
   }
 
+  private tryReserveConnectionSlot(docPath: string): (() => void) | null {
+    const roomCount = this.roomConnections.get(docPath) ?? 0
+    if (
+      this.totalConnections >= this.maxTotalConnections ||
+      roomCount >= this.maxConnectionsPerRoom
+    ) {
+      return null
+    }
+    this.totalConnections++
+    this.roomConnections.set(docPath, roomCount + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.totalConnections = Math.max(0, this.totalConnections - 1)
+      const next = (this.roomConnections.get(docPath) ?? 1) - 1
+      if (next <= 0) {
+        this.roomConnections.delete(docPath)
+      } else {
+        this.roomConnections.set(docPath, next)
+      }
+    }
+  }
+
   handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): boolean {
     let url: URL
     try {
@@ -267,6 +313,10 @@ export class CollabHub {
       this.rejectUpgrade(socket, "503 Service Unavailable")
       return
     }
+    if (this.discardingPaths.has(docPath)) {
+      this.rejectUpgrade(socket, "404 Not Found")
+      return
+    }
 
     let absPath: string
     try {
@@ -282,9 +332,17 @@ export class CollabHub {
     }
 
     if (this.closed || socket.destroyed) return
+    if (this.discardingPaths.has(docPath)) {
+      this.rejectUpgrade(socket, "404 Not Found")
+      return
+    }
 
     const kind = await this.inspectExistingPathAsync(absPath)
     if (this.closed || socket.destroyed) return
+    if (this.discardingPaths.has(docPath)) {
+      this.rejectUpgrade(socket, "404 Not Found")
+      return
+    }
 
     if (kind === "other") {
       this.rejectUpgrade(socket, "400 Bad Request")
@@ -311,6 +369,13 @@ export class CollabHub {
       return
     }
 
+    // Reserve connection slot atomically before yielding to async room open / upgrade.
+    const releaseSlot = this.tryReserveConnectionSlot(docPath)
+    if (!releaseSlot) {
+      this.rejectUpgrade(socket, "503 Service Unavailable")
+      return
+    }
+
     this.incrementPendingUpgrade(docPath)
     let decremented = false
     const releasePending = () => {
@@ -325,34 +390,71 @@ export class CollabHub {
       room = await this.getOrCreateRoomAsync(docPath)
     } catch (err) {
       releasePending()
-      console.error(
-        `[collab] Failed to open room ${docPath}: ${err instanceof Error ? err.message : String(err)}`
+      releaseSlot()
+      const isDiscarded =
+        this.discardingPaths.has(docPath) ||
+        (err instanceof Error && err.message === "Room discarded")
+      if (!isDiscarded) {
+        console.error(
+          `[collab] Failed to open room ${docPath}: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+      this.rejectUpgrade(
+        socket,
+        isDiscarded ? "404 Not Found" : "503 Service Unavailable"
       )
-      this.rejectUpgrade(socket, "503 Service Unavailable")
       return
     }
 
-    if (this.closed || socket.destroyed || room.destroyed) {
+    if (this.closed || socket.destroyed || room.destroyed || room.discarded) {
       releasePending()
+      releaseSlot()
+      if (!socket.destroyed) {
+        this.rejectUpgrade(
+          socket,
+          room.discarded ? "404 Not Found" : "503 Service Unavailable"
+        )
+      }
       this.maybeReleaseEmptyRoom(room)
       return
     }
 
+    let handedOff = false
+    const onSocketCloseBeforeUpgrade = () => {
+      if (!handedOff) {
+        handedOff = true
+        releasePending()
+        releaseSlot()
+        this.maybeReleaseEmptyRoom(room)
+      }
+    }
+    socket.once("close", onSocketCloseBeforeUpgrade)
+
     try {
       this.wss.handleUpgrade(request, socket, head, (ws) => {
+        handedOff = true
+        socket.off("close", onSocketCloseBeforeUpgrade)
         releasePending()
-        if (this.closed || room.destroyed) {
+        if (this.closed || room.destroyed || room.discarded) {
+          releaseSlot()
           try {
-            ws.terminate()
+            if (room.discarded) {
+              ws.close(1001, "Document deleted")
+            } else {
+              ws.terminate()
+            }
           } catch {
             // Already closed.
           }
           return
         }
-        this.onConnection(ws, room)
+        this.onConnection(ws, room, releaseSlot)
       })
     } catch (err) {
+      handedOff = true
+      socket.off("close", onSocketCloseBeforeUpgrade)
       releasePending()
+      releaseSlot()
       this.maybeReleaseEmptyRoom(room)
       console.error(
         `[collab] WebSocket upgrade failed: ${err instanceof Error ? err.message : String(err)}`
@@ -374,7 +476,9 @@ export class CollabHub {
 
   private getOrCreateRoomAsync(docPath: string): Promise<RoomState> {
     const existing = this.rooms.get(docPath)
-    if (existing && !existing.destroyed) return Promise.resolve(existing)
+    if (existing && !existing.destroyed && !existing.discarded) {
+      return Promise.resolve(existing)
+    }
 
     const opening = this.openingRooms.get(docPath)
     if (opening) return opening
@@ -389,16 +493,22 @@ export class CollabHub {
   }
 
   private async loadRoomAsync(docPath: string): Promise<RoomState> {
+    const gen = this.roomGenerations.get(docPath) ?? 0
+    const isCancelled = (): boolean =>
+      this.closed ||
+      this.discardingPaths.has(docPath) ||
+      (this.roomGenerations.get(docPath) ?? 0) !== gen
+
     const pendingClose = this.closingPersists.get(docPath)
     if (pendingClose) {
       await pendingClose.catch(() => undefined)
     }
 
-    if (this.closed) {
-      throw new Error("CollabHub is closed")
+    if (isCancelled()) {
+      throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
     }
     const existing = this.rooms.get(docPath)
-    if (existing && !existing.destroyed) return existing
+    if (existing && !existing.destroyed && !existing.discarded) return existing
 
     const doc = new Y.Doc()
     let snapshotMeta: YjsSnapshotRow | undefined
@@ -426,23 +536,33 @@ export class CollabHub {
           (docRow !== undefined && docRow.updated_at > snapshotMeta.updated_at)
         if (diskIsNewer) {
           const diskDoc = await readVaultDocumentAsync(this.vaultDir, docPath)
+          if (isCancelled()) {
+            doc.destroy()
+            throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
+          }
           if (diskDoc.content !== yText.toString()) {
             doc.transact(() => {
               applyMinimalYTextDiff(yText, diskDoc.content)
             }, "bootstrap")
-            if (!this.closed) {
+            if (!isCancelled()) {
               this.db.saveYjsSnapshot(docPath, Y.encodeStateAsUpdate(doc))
             }
           }
         }
       }
-    } catch {
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.message === "CollabHub is closed" || err.message === "Room discarded")
+      ) {
+        throw err
+      }
       // Keep snapshot state if disk file cannot be read.
     }
 
-    if (this.closed) {
+    if (isCancelled()) {
       doc.destroy()
-      throw new Error("CollabHub is closed")
+      throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
     }
 
     const initialEncodedBytes = Y.encodeStateAsUpdate(doc).byteLength
@@ -452,11 +572,13 @@ export class CollabHub {
       doc,
       awareness,
       conns: new Map(),
+      connReleasers: new Map(),
       awarenessStateBytes: new Map(),
       saveTimer: null,
       persistPromise: null,
       persistPending: false,
       destroyed: false,
+      discarded: false,
       lastAutoRevisionAt: Date.now(),
       lastEncodedStateBytes: initialEncodedBytes,
       pendingUpdateBytes: 0,
@@ -713,7 +835,7 @@ export class CollabHub {
   }
 
   private schedulePersist(room: RoomState): void {
-    if (this.closed || room.destroyed) return
+    if (this.closed || room.destroyed || room.discarded) return
     if (room.saveTimer) clearTimeout(room.saveTimer)
     room.saveTimer = setTimeout(() => {
       room.saveTimer = null
@@ -726,7 +848,7 @@ export class CollabHub {
     options?: { allowDuringClose?: boolean }
   ): Promise<void> {
     const allowDuringClose = options?.allowDuringClose ?? false
-    if ((this.closed && !allowDuringClose) || room.destroyed) {
+    if ((this.closed && !allowDuringClose) || room.destroyed || room.discarded) {
       return room.persistPromise ?? Promise.resolve()
     }
     if (room.persistPromise) {
@@ -737,7 +859,7 @@ export class CollabHub {
     const run = (async () => {
       do {
         room.persistPending = false
-        if ((this.closed && !allowDuringClose) || room.destroyed) break
+        if ((this.closed && !allowDuringClose) || room.destroyed || room.discarded) break
         try {
           const markdown = room.doc.getText("markdown").toString()
           const state = Y.encodeStateAsUpdate(room.doc)
@@ -759,6 +881,7 @@ export class CollabHub {
             }
           }
 
+          if (room.discarded) break
           room.lastEncodedStateBytes = state.byteLength
           room.pendingUpdateBytes = 0
           this.db.saveYjsSnapshot(room.docPath, state)
@@ -770,7 +893,8 @@ export class CollabHub {
       } while (
         room.persistPending &&
         (!this.closed || allowDuringClose) &&
-        !room.destroyed
+        !room.destroyed &&
+        !room.discarded
       )
     })().finally(() => {
       room.persistPromise = null
@@ -783,7 +907,7 @@ export class CollabHub {
   }
 
   private maybeReleaseEmptyRoom(room: RoomState): void {
-    if (room.destroyed) return
+    if (room.destroyed || room.discarded) return
     if (room.conns.size > 0 || this.hasPendingUpgrades(room.docPath)) return
     if (room.saveTimer) {
       clearTimeout(room.saveTimer)
@@ -808,9 +932,101 @@ export class CollabHub {
     this.closingPersists.set(room.docPath, flush)
   }
 
+  async closeRoom(
+    docPath: string,
+    options?: { discard?: boolean }
+  ): Promise<void> {
+    const discard = options?.discard ?? false
+    this.roomGenerations.set(
+      docPath,
+      (this.roomGenerations.get(docPath) ?? 0) + 1
+    )
+    if (discard) {
+      this.discardingPaths.add(docPath)
+    }
+
+    const teardownRoom = async (room: RoomState): Promise<void> => {
+      if (room.saveTimer) {
+        clearTimeout(room.saveTimer)
+        room.saveTimer = null
+      }
+      if (this.rooms.get(docPath) === room) {
+        this.rooms.delete(docPath)
+      }
+      if (discard) {
+        room.discarded = true
+        room.persistPending = false
+      }
+
+      const sockets = Array.from(room.conns.keys())
+      room.conns.clear()
+      for (const ws of sockets) {
+        const release = room.connReleasers.get(ws)
+        if (release) {
+          room.connReleasers.delete(ws)
+          release()
+        }
+        try {
+          ws.close(1001, discard ? "Document deleted" : "Room closed")
+        } catch {
+          try {
+            ws.terminate()
+          } catch {
+            // Socket already gone.
+          }
+        }
+      }
+
+      if (discard) {
+        if (room.persistPromise) {
+          await room.persistPromise.catch(() => undefined)
+        }
+      } else if (!room.destroyed) {
+        await this.persistRoomAsync(room, { allowDuringClose: true }).catch(
+          () => undefined
+        )
+      }
+
+      if (!room.destroyed) {
+        room.destroyed = true
+        room.awareness.destroy()
+        room.doc.destroy()
+      }
+    }
+
+    try {
+      const active = this.rooms.get(docPath)
+      if (active) {
+        await teardownRoom(active)
+      }
+
+      const opening = this.openingRooms.get(docPath)
+      if (opening) {
+        const openedRoom = await opening.catch(() => null)
+        if (openedRoom && !openedRoom.destroyed) {
+          await teardownRoom(openedRoom)
+        }
+      }
+
+      const closing = this.closingPersists.get(docPath)
+      if (closing) {
+        await closing.catch(() => undefined)
+      }
+
+      const leftover = this.rooms.get(docPath)
+      if (leftover && !leftover.destroyed) {
+        await teardownRoom(leftover)
+      }
+    } finally {
+      if (discard) {
+        this.discardingPaths.delete(docPath)
+      }
+    }
+  }
+
   pushExternalContent(docPath: string, markdown: string): void {
     const room = this.rooms.get(docPath)
-    if (!room || room.destroyed) {
+    if (!room || room.destroyed || room.discarded) {
       // Lazy disk reconciliation: avoid allocating a temporary Y.Doc or writing
       // SQLite when no collaborative room is open. The next getOrCreateRoomAsync()
       // reconciles against disk mtime/content.
@@ -835,13 +1051,18 @@ export class CollabHub {
     }
   }
 
-  private onConnection(ws: WebSocket, room: RoomState): void {
+  private onConnection(
+    ws: WebSocket,
+    room: RoomState,
+    releaseSlot: () => void
+  ): void {
     const { docPath } = room
     ws.on("error", (err) => {
       console.error(`[collab] WebSocket error for ${docPath}: ${err.message}`)
     })
 
     room.conns.set(ws, new Set())
+    room.connReleasers.set(ws, releaseSlot)
 
     const syncEncoder = encoding.createEncoder()
     encoding.writeVarUint(syncEncoder, MESSAGE_SYNC)
@@ -863,6 +1084,7 @@ export class CollabHub {
     }
 
     ws.on("message", (data: Buffer | ArrayBuffer | Buffer[]) => {
+      if (room.destroyed || room.discarded) return
       try {
         const bytes = Array.isArray(data)
           ? Buffer.concat(data)
@@ -927,6 +1149,14 @@ export class CollabHub {
     ws.on("close", () => {
       const controlled = room.conns.get(ws)
       room.conns.delete(ws)
+      const release = room.connReleasers.get(ws)
+      if (release) {
+        room.connReleasers.delete(ws)
+        release()
+      } else {
+        releaseSlot()
+      }
+      if (room.discarded) return
       try {
         if (controlled && controlled.size > 0 && !room.destroyed) {
           awarenessProtocol.removeAwarenessStates(
@@ -959,6 +1189,11 @@ export class CollabHub {
         room.saveTimer = null
       }
       for (const ws of room.conns.keys()) {
+        const release = room.connReleasers.get(ws)
+        if (release) {
+          room.connReleasers.delete(ws)
+          release()
+        }
         try {
           ws.terminate()
         } catch {
@@ -966,7 +1201,8 @@ export class CollabHub {
         }
       }
       room.conns.clear()
-      if (!room.destroyed) {
+      room.connReleasers.clear()
+      if (!room.destroyed && !room.discarded) {
         flushPromises.push(
           this.persistRoomAsync(room, { allowDuringClose: true }).finally(() => {
             if (!room.destroyed) {
@@ -976,6 +1212,10 @@ export class CollabHub {
             }
           })
         )
+      } else if (!room.destroyed) {
+        room.destroyed = true
+        room.awareness.destroy()
+        room.doc.destroy()
       }
     }
 
@@ -996,5 +1236,8 @@ export class CollabHub {
     this.openingRooms.clear()
     this.closingPersists.clear()
     this.pendingUpgrades.clear()
+    this.roomConnections.clear()
+    this.discardingPaths.clear()
+    this.totalConnections = 0
   }
 }

@@ -98,6 +98,10 @@ export interface ServerConfig {
   allowedOrigins: string[]
   /** Upper bound on concurrently open collaborative rooms. */
   maxCollabRooms: number
+  /** Maximum concurrent WebSocket connections per collaborative room. */
+  maxConnectionsPerRoom: number
+  /** Maximum concurrent WebSocket connections across the entire hub. */
+  maxTotalConnections: number
   /** WebSocket frame/payload ceiling enforced by `ws`. */
   maxWsPayloadBytes: number
   /** Cumulative Yjs document byte cap per collaborative room. */
@@ -124,6 +128,12 @@ export interface ServerConfig {
   maxRevisionsPerDoc: number
   /** Maximum retained revisions across the entire vault. */
   maxTotalRevisions: number
+  /** Maximum number of markdown documents allowed in the vault. */
+  maxVaultDocuments: number
+  /** Maximum number of asset files allowed in the vault. */
+  maxVaultAssets: number
+  /** Maximum aggregate byte size of regular files in the vault. */
+  maxVaultTotalBytes: number
 }
 
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -148,6 +158,12 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       : parseAllowedOrigins(process.env.HAVOC_ALLOWED_ORIGINS),
     maxCollabRooms:
       overrides.maxCollabRooms ?? envPositiveInt("HAVOC_MAX_COLLAB_ROOMS", 64),
+    maxConnectionsPerRoom:
+      overrides.maxConnectionsPerRoom ??
+      envPositiveInt("HAVOC_MAX_WS_CONNS_PER_ROOM", 16),
+    maxTotalConnections:
+      overrides.maxTotalConnections ??
+      envPositiveInt("HAVOC_MAX_WS_CONNS_TOTAL", 128),
     maxWsPayloadBytes:
       overrides.maxWsPayloadBytes ??
       envPositiveInt("HAVOC_MAX_WS_PAYLOAD_BYTES", 2 * MIB),
@@ -193,5 +209,14 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxTotalRevisions:
       overrides.maxTotalRevisions ??
       envPositiveInt("HAVOC_MAX_TOTAL_REVISIONS", 2000),
+    maxVaultDocuments:
+      overrides.maxVaultDocuments ??
+      envPositiveInt("HAVOC_MAX_VAULT_DOCUMENTS", 500),
+    maxVaultAssets:
+      overrides.maxVaultAssets ??
+      envPositiveInt("HAVOC_MAX_VAULT_ASSETS", 500),
+    maxVaultTotalBytes:
+      overrides.maxVaultTotalBytes ??
+      envPositiveInt("HAVOC_MAX_VAULT_BYTES", 256 * MIB),
   }
 }

@@ -76,7 +76,7 @@ test("Cutting-Mat workbench exposes named chrome and agent can drive tabs, panel
     fireEvent.click(screen.getByText("Code"))
   }
 
-  const markdownBox = screen.getByLabelText<HTMLTextAreaElement>(
+  const markdownBox = await screen.findByLabelText<HTMLTextAreaElement>(
     "Obsidian Markdown Source"
   )
   expect(markdownBox.value).toContain("status: draft")

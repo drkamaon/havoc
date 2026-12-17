@@ -1,11 +1,15 @@
 import { createHash } from "node:crypto"
 import { mkdirSync } from "node:fs"
 import path from "node:path"
-import { DatabaseSync } from "node:sqlite"
+import { DatabaseSync, type StatementSync } from "node:sqlite"
 import { parseTyperExport } from "@havoc/shared"
 
 const DEFAULT_MAX_REVISIONS_PER_DOC = 100
 const DEFAULT_MAX_TOTAL_REVISIONS = 2000
+const DEFAULT_SEARCH_LIMIT = 100
+const MAX_SEARCH_LIMIT = 500
+const FTS_DRAIN_BATCH_SIZE = 4
+const FTS_DRAIN_DELAY_MS = 15
 
 export interface HavocDatabaseOptions {
   maxRevisionsPerDoc?: number
@@ -104,6 +108,28 @@ function computeRevisionMetrics(content: string): {
   }
 }
 
+function buildShortCaseFoldVariants(needle: string): string[] {
+  const chars = Array.from(needle)
+  if (chars.length === 0 || chars.length > 2) {
+    return [needle.toLowerCase()]
+  }
+  let variants = [""]
+  for (const ch of chars) {
+    const lower = ch.toLowerCase()
+    const upper = ch.toUpperCase()
+    const forms =
+      /^[\x00-\x7f]+$/.test(ch) || lower === upper ? [lower] : [lower, upper]
+    const next: string[] = []
+    for (const prefix of variants) {
+      for (const form of forms) {
+        next.push(prefix + form)
+      }
+    }
+    variants = next
+  }
+  return variants
+}
+
 function buildTyperSummaryJson(
   id: string,
   name: string,
@@ -122,6 +148,10 @@ export class HavocDatabase {
   readonly maxRevisionsPerDoc: number
   readonly maxTotalRevisions: number
   private fts5TrigramEnabled = false
+  private readonly stmtCache = new Map<string, StatementSync>()
+  private readonly pendingFtsPaths = new Set<string>()
+  private ftsDrainTimer: NodeJS.Timeout | null = null
+  private closed = false
 
   constructor(vaultDir: string, options: HavocDatabaseOptions = {}) {
     this.maxRevisionsPerDoc =
@@ -257,16 +287,128 @@ export class HavocDatabase {
     }
   }
 
+  private stmt(sql: string): StatementSync {
+    let cached = this.stmtCache.get(sql)
+    if (!cached) {
+      cached = this.db.prepare(sql)
+      this.stmtCache.set(sql, cached)
+    }
+    return cached
+  }
+
   get hasFts5Trigram(): boolean {
     return this.fts5TrigramEnabled
   }
 
+  get pendingFtsCount(): number {
+    return this.pendingFtsPaths.size
+  }
+
+  private scheduleFtsDrain(): void {
+    if (
+      this.closed ||
+      !this.fts5TrigramEnabled ||
+      this.pendingFtsPaths.size === 0 ||
+      this.ftsDrainTimer !== null
+    ) {
+      return
+    }
+    this.ftsDrainTimer = setTimeout(() => {
+      this.ftsDrainTimer = null
+      this.drainFtsSlice()
+    }, FTS_DRAIN_DELAY_MS)
+    this.ftsDrainTimer.unref?.()
+  }
+
+  private syncFtsPaths(paths: readonly string[]): void {
+    if (paths.length === 0 || this.closed || !this.fts5TrigramEnabled) return
+    const selectRow = this.stmt(
+      `SELECT rowid, content FROM document_search_content WHERE path = ?`
+    )
+    const deleteFts = this.stmt(
+      `DELETE FROM document_search_fts WHERE rowid = ?`
+    )
+    const insertFts = this.stmt(
+      `INSERT INTO document_search_fts (rowid, path, content) VALUES (?, ?, ?)`
+    )
+    this.db.exec("BEGIN")
+    try {
+      for (const docPath of paths) {
+        const row = selectRow.get(docPath) as
+          | { rowid: number; content: string }
+          | undefined
+        if (!row) continue
+        deleteFts.run(row.rowid)
+        insertFts.run(row.rowid, docPath, row.content)
+      }
+      this.db.exec("COMMIT")
+    } catch (err) {
+      this.db.exec("ROLLBACK")
+      throw err
+    }
+  }
+
+  private drainFtsSlice(): void {
+    if (this.closed || !this.fts5TrigramEnabled || this.pendingFtsPaths.size === 0) {
+      return
+    }
+    const batch: string[] = []
+    for (const docPath of this.pendingFtsPaths) {
+      batch.push(docPath)
+      if (batch.length >= FTS_DRAIN_BATCH_SIZE) break
+    }
+    for (const docPath of batch) {
+      this.pendingFtsPaths.delete(docPath)
+    }
+    try {
+      this.syncFtsPaths(batch)
+    } catch (err) {
+      for (const docPath of batch) {
+        this.pendingFtsPaths.add(docPath)
+      }
+      console.error(
+        `[db] Failed to drain FTS5 search index slice: ${err instanceof Error ? err.message : String(err)}`
+      )
+      return
+    }
+    if (this.pendingFtsPaths.size > 0 && !this.closed) {
+      this.scheduleFtsDrain()
+    }
+  }
+
+  /** Synchronously drains all queued FTS5 trigram index updates. */
+  flushSearchIndex(): void {
+    if (this.ftsDrainTimer) {
+      clearTimeout(this.ftsDrainTimer)
+      this.ftsDrainTimer = null
+    }
+    if (this.closed || !this.fts5TrigramEnabled || this.pendingFtsPaths.size === 0) {
+      return
+    }
+    const remaining = Array.from(this.pendingFtsPaths)
+    this.pendingFtsPaths.clear()
+    this.syncFtsPaths(remaining)
+  }
+
   close(): void {
+    if (this.closed) return
+    if (this.ftsDrainTimer) {
+      clearTimeout(this.ftsDrainTimer)
+      this.ftsDrainTimer = null
+    }
+    try {
+      this.flushSearchIndex()
+    } catch {
+      // Best-effort flush on shutdown.
+    }
+    this.closed = true
+    this.pendingFtsPaths.clear()
+    this.stmtCache.clear()
     this.db.close()
   }
 
   upsertDocument(input: UpsertDocumentInput): void {
-    const stmt = this.db.prepare(`
+    const stmt = this.stmt(`
       INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
@@ -288,7 +430,7 @@ export class HavocDatabase {
 
   upsertDocumentsBatch(items: UpsertDocumentInput[]): void {
     if (items.length === 0) return
-    const stmt = this.db.prepare(`
+    const stmt = this.stmt(`
       INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
@@ -319,22 +461,21 @@ export class HavocDatabase {
   }
 
   listDocuments(): DocumentRow[] {
-    return this.db
-      .prepare(`SELECT * FROM documents`)
-      .all() as unknown as DocumentRow[]
+    return this.stmt(`SELECT * FROM documents`).all() as unknown as DocumentRow[]
   }
 
   getDocument(docPath: string): DocumentRow | undefined {
-    const stmt = this.db.prepare(`SELECT * FROM documents WHERE path = ?`)
-    return stmt.get(docPath) as DocumentRow | undefined
+    return this.stmt(`SELECT * FROM documents WHERE path = ?`).get(docPath) as
+      | DocumentRow
+      | undefined
   }
 
   deleteDocument(docPath: string): void {
     this.db.exec("BEGIN")
     try {
-      this.db.prepare(`DELETE FROM documents WHERE path = ?`).run(docPath)
-      this.db.prepare(`DELETE FROM yjs_snapshots WHERE doc_path = ?`).run(docPath)
-      this.db.prepare(`DELETE FROM revisions WHERE doc_path = ?`).run(docPath)
+      this.stmt(`DELETE FROM documents WHERE path = ?`).run(docPath)
+      this.stmt(`DELETE FROM yjs_snapshots WHERE doc_path = ?`).run(docPath)
+      this.stmt(`DELETE FROM revisions WHERE doc_path = ?`).run(docPath)
       this.deleteSearchContentRow(docPath)
       this.db.exec("COMMIT")
     } catch (err) {
@@ -344,62 +485,36 @@ export class HavocDatabase {
   }
 
   private deleteSearchContentRow(docPath: string): void {
-    const existing = this.db
-      .prepare(`SELECT rowid FROM document_search_content WHERE path = ?`)
-      .get(docPath) as { rowid: number } | undefined
+    this.pendingFtsPaths.delete(docPath)
+    const existing = this.stmt(
+      `SELECT rowid FROM document_search_content WHERE path = ?`
+    ).get(docPath) as { rowid: number } | undefined
     if (!existing) return
     if (this.fts5TrigramEnabled) {
-      this.db
-        .prepare(`DELETE FROM document_search_fts WHERE rowid = ?`)
-        .run(existing.rowid)
+      this.stmt(`DELETE FROM document_search_fts WHERE rowid = ?`).run(
+        existing.rowid
+      )
     }
-    this.db
-      .prepare(`DELETE FROM document_search_content WHERE path = ?`)
-      .run(docPath)
+    this.stmt(`DELETE FROM document_search_content WHERE path = ?`).run(docPath)
   }
 
   private upsertSearchContentRow(entry: SearchContentEntry): void {
     const mtimeMs = Math.trunc(entry.mtimeMs)
-    const existing = this.db
-      .prepare(`SELECT rowid FROM document_search_content WHERE path = ?`)
-      .get(entry.path) as { rowid: number } | undefined
-    if (existing && this.fts5TrigramEnabled) {
-      this.db
-        .prepare(`DELETE FROM document_search_fts WHERE rowid = ?`)
-        .run(existing.rowid)
-    }
-    this.db
-      .prepare(`
-        INSERT INTO document_search_content (path, mtime_ms, content)
-        VALUES (?, ?, ?)
-        ON CONFLICT(path) DO UPDATE SET
-          mtime_ms = excluded.mtime_ms,
-          content = excluded.content
-      `)
-      .run(entry.path, mtimeMs, entry.content)
+    this.stmt(`
+      INSERT INTO document_search_content (path, mtime_ms, content)
+      VALUES (?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET
+        mtime_ms = excluded.mtime_ms,
+        content = excluded.content
+    `).run(entry.path, mtimeMs, entry.content)
     if (this.fts5TrigramEnabled) {
-      const current = this.db
-        .prepare(`SELECT rowid FROM document_search_content WHERE path = ?`)
-        .get(entry.path) as { rowid: number } | undefined
-      if (current) {
-        this.db
-          .prepare(
-            `INSERT INTO document_search_fts (rowid, path, content) VALUES (?, ?, ?)`
-          )
-          .run(current.rowid, entry.path, entry.content)
-      }
+      this.pendingFtsPaths.add(entry.path)
     }
   }
 
   upsertSearchContent(docPath: string, mtimeMs: number, content: string): void {
-    this.db.exec("BEGIN")
-    try {
-      this.upsertSearchContentRow({ path: docPath, mtimeMs, content })
-      this.db.exec("COMMIT")
-    } catch (err) {
-      this.db.exec("ROLLBACK")
-      throw err
-    }
+    this.upsertSearchContentRow({ path: docPath, mtimeMs, content })
+    this.scheduleFtsDrain()
   }
 
   upsertSearchContentsBatch(entries: readonly SearchContentEntry[]): void {
@@ -414,6 +529,7 @@ export class HavocDatabase {
       this.db.exec("ROLLBACK")
       throw err
     }
+    this.scheduleFtsDrain()
   }
 
   deleteSearchContent(docPath: string): void {
@@ -442,9 +558,9 @@ export class HavocDatabase {
   }
 
   listSearchIndexMeta(): Map<string, number> {
-    const rows = this.db
-      .prepare(`SELECT path, mtime_ms FROM document_search_content`)
-      .all() as Array<{ path: string; mtime_ms: number }>
+    const rows = this.stmt(
+      `SELECT path, mtime_ms FROM document_search_content`
+    ).all() as Array<{ path: string; mtime_ms: number }>
     const map = new Map<string, number>()
     for (const row of rows) {
       map.set(row.path, Number(row.mtime_ms))
@@ -452,63 +568,123 @@ export class HavocDatabase {
     return map
   }
 
+  countSearchIndexRows(): number {
+    const row = this.stmt(
+      `SELECT COUNT(*) AS total FROM document_search_content`
+    ).get() as { total: number } | undefined
+    return Number(row?.total ?? 0)
+  }
+
   querySearchIndex(
     needle: string,
-    options?: { caseSensitive?: boolean }
+    options?: { caseSensitive?: boolean; limit?: number }
   ): SearchCandidateRow[] {
     const trimmed = needle.trim()
     if (!trimmed) return []
+    const rawLimit = options?.limit ?? DEFAULT_SEARCH_LIMIT
+    if (rawLimit <= 0) return []
+    const safeLimit = Math.min(Math.floor(rawLimit), MAX_SEARCH_LIMIT)
     const caseSensitive = options?.caseSensitive ?? false
     const codePointCount = Array.from(trimmed).length
 
     if (this.fts5TrigramEnabled && codePointCount >= 3) {
       const ftsQuery = `"${trimmed.replace(/"/g, '""')}"`
+      const pendingCount = this.pendingFtsPaths.size
+      const ftsLimit = Math.min(MAX_SEARCH_LIMIT, safeLimit + pendingCount)
       try {
-        return this.db
-          .prepare(`
-            SELECT c.path, c.content
-            FROM document_search_fts f
-            JOIN document_search_content c ON c.rowid = f.rowid
-            WHERE document_search_fts MATCH ?
-            ORDER BY c.path ASC
-          `)
-          .all(ftsQuery) as unknown as SearchCandidateRow[]
+        const ftsRows = (caseSensitive
+          ? this.stmt(`
+              SELECT c.path, c.content
+              FROM document_search_fts f
+              JOIN document_search_content c ON c.rowid = f.rowid
+              WHERE document_search_fts MATCH ?
+                AND INSTR(c.content, ?) > 0
+              ORDER BY c.path ASC
+              LIMIT ?
+            `).all(ftsQuery, trimmed, ftsLimit)
+          : this.stmt(`
+              SELECT c.path, c.content
+              FROM document_search_fts f
+              JOIN document_search_content c ON c.rowid = f.rowid
+              WHERE document_search_fts MATCH ?
+              ORDER BY c.path ASC
+              LIMIT ?
+            `).all(ftsQuery, ftsLimit)) as unknown as SearchCandidateRow[]
+
+        if (pendingCount === 0) {
+          return ftsRows.length > safeLimit
+            ? ftsRows.slice(0, safeLimit)
+            : ftsRows
+        }
+
+        const merged: SearchCandidateRow[] = []
+        for (const row of ftsRows) {
+          if (!this.pendingFtsPaths.has(row.path)) {
+            merged.push(row)
+          }
+        }
+
+        const selectContent = this.stmt(
+          `SELECT path, content FROM document_search_content WHERE path = ?`
+        )
+        const needleLower = caseSensitive ? "" : trimmed.toLowerCase()
+        for (const dirtyPath of this.pendingFtsPaths) {
+          const row = selectContent.get(dirtyPath) as
+            | SearchCandidateRow
+            | undefined
+          if (!row) continue
+          const matched = caseSensitive
+            ? row.content.includes(trimmed)
+            : row.content.toLowerCase().includes(needleLower)
+          if (matched) {
+            merged.push(row)
+          }
+        }
+
+        merged.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+        return merged.length > safeLimit ? merged.slice(0, safeLimit) : merged
       } catch {
         // Fall through to document_search_content scan if FTS5 rejects syntax.
       }
     }
 
     if (caseSensitive) {
-      return this.db
-        .prepare(`
-          SELECT path, content
-          FROM document_search_content
-          WHERE INSTR(content, ?) > 0
-          ORDER BY path ASC
-        `)
-        .all(trimmed) as unknown as SearchCandidateRow[]
-    }
-
-    // SQLite LOWER() folds ASCII only; use it for pure ASCII queries and return
-    // cached content for short non-ASCII queries so JS handles Unicode folding.
-    if (/^[\x00-\x7f]+$/.test(trimmed)) {
-      return this.db
-        .prepare(`
-          SELECT path, content
-          FROM document_search_content
-          WHERE INSTR(LOWER(content), ?) > 0
-          ORDER BY path ASC
-        `)
-        .all(trimmed.toLowerCase()) as unknown as SearchCandidateRow[]
-    }
-
-    return this.db
-      .prepare(`
+      return this.stmt(`
         SELECT path, content
         FROM document_search_content
+        WHERE INSTR(content, ?) > 0
         ORDER BY path ASC
-      `)
-      .all() as unknown as SearchCandidateRow[]
+        LIMIT ?
+      `).all(trimmed, safeLimit) as unknown as SearchCandidateRow[]
+    }
+
+    const variants = buildShortCaseFoldVariants(trimmed)
+    if (variants.length === 1) {
+      return this.stmt(`
+        SELECT path, content
+        FROM document_search_content
+        WHERE INSTR(LOWER(content), LOWER(?)) > 0
+        ORDER BY path ASC
+        LIMIT ?
+      `).all(variants[0], safeLimit) as unknown as SearchCandidateRow[]
+    }
+
+    return this.stmt(`
+      SELECT path, content
+      FROM document_search_content
+      WHERE INSTR(LOWER(content), ?) > 0
+         OR INSTR(LOWER(content), ?) > 0
+         OR INSTR(LOWER(content), ?) > 0
+         OR INSTR(LOWER(content), ?) > 0
+      ORDER BY path ASC
+      LIMIT ?
+    `).all(
+      variants[0],
+      variants[1] ?? variants[0],
+      variants[2] ?? variants[0],
+      variants[3] ?? variants[0],
+      safeLimit
+    ) as unknown as SearchCandidateRow[]
   }
 
   createRevision(input: {
@@ -524,11 +700,9 @@ export class HavocDatabase {
 
     this.db.exec("BEGIN")
     try {
-      const latest = this.db
-        .prepare(
-          `SELECT * FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1`
-        )
-        .get(input.docPath) as RevisionRow | undefined
+      const latest = this.stmt(
+        `SELECT * FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1`
+      ).get(input.docPath) as RevisionRow | undefined
 
       if (
         latest &&
@@ -545,12 +719,10 @@ export class HavocDatabase {
         }
       }
 
-      const res = this.db
-        .prepare(
-          `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at, bytes, lines)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
+      const res = this.stmt(
+        `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at, bytes, lines)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
           input.docPath,
           input.message,
           input.author,
@@ -563,26 +735,23 @@ export class HavocDatabase {
 
       const insertedId = Number(res.lastInsertRowid)
 
-      const perDocCutoff = this.db
-        .prepare(
-          `SELECT id FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1 OFFSET ?`
-        )
-        .get(input.docPath, this.maxRevisionsPerDoc - 1) as
+      const perDocCutoff = this.stmt(
+        `SELECT id FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1 OFFSET ?`
+      ).get(input.docPath, this.maxRevisionsPerDoc - 1) as
         | { id: number }
         | undefined
       if (perDocCutoff) {
-        this.db
-          .prepare(`DELETE FROM revisions WHERE doc_path = ? AND id < ?`)
-          .run(input.docPath, perDocCutoff.id)
+        this.stmt(`DELETE FROM revisions WHERE doc_path = ? AND id < ?`).run(
+          input.docPath,
+          perDocCutoff.id
+        )
       }
 
-      const totalCutoff = this.db
-        .prepare(`SELECT id FROM revisions ORDER BY id DESC LIMIT 1 OFFSET ?`)
-        .get(this.maxTotalRevisions - 1) as { id: number } | undefined
+      const totalCutoff = this.stmt(
+        `SELECT id FROM revisions ORDER BY id DESC LIMIT 1 OFFSET ?`
+      ).get(this.maxTotalRevisions - 1) as { id: number } | undefined
       if (totalCutoff) {
-        this.db
-          .prepare(`DELETE FROM revisions WHERE id < ?`)
-          .run(totalCutoff.id)
+        this.stmt(`DELETE FROM revisions WHERE id < ?`).run(totalCutoff.id)
       }
 
       const created = this.getRevision(insertedId) ?? null
@@ -597,21 +766,19 @@ export class HavocDatabase {
   listRevisions(docPath: string, limit = 50): RevisionSummaryRow[] {
     // Select precomputed metadata only so SQLite satisfies the query from
     // `idx_revisions_doc_summary` without touching the `content` column.
-    const rows = this.db
-      .prepare(
-        `SELECT id,
-                doc_path,
-                author,
-                message,
-                created_at,
-                bytes,
-                lines
-         FROM revisions
-         WHERE doc_path = ?
-         ORDER BY created_at DESC, id DESC
-         LIMIT ?`
-      )
-      .all(docPath, limit) as unknown as RevisionSummaryRow[]
+    const rows = this.stmt(
+      `SELECT id,
+              doc_path,
+              author,
+              message,
+              created_at,
+              bytes,
+              lines
+       FROM revisions
+       WHERE doc_path = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`
+    ).all(docPath, limit) as unknown as RevisionSummaryRow[]
 
     return rows.map((row) => ({
       id: row.id,
@@ -625,15 +792,15 @@ export class HavocDatabase {
   }
 
   getRevision(id: number): RevisionRow | undefined {
-    return this.db
-      .prepare(`SELECT * FROM revisions WHERE id = ?`)
-      .get(id) as RevisionRow | undefined
+    return this.stmt(`SELECT * FROM revisions WHERE id = ?`).get(id) as
+      | RevisionRow
+      | undefined
   }
 
   getYjsSnapshotWithMeta(docPath: string): YjsSnapshotRow | undefined {
-    const row = this.db
-      .prepare(`SELECT state, updated_at FROM yjs_snapshots WHERE doc_path = ?`)
-      .get(docPath) as { state: Uint8Array; updated_at: number } | undefined
+    const row = this.stmt(
+      `SELECT state, updated_at FROM yjs_snapshots WHERE doc_path = ?`
+    ).get(docPath) as { state: Uint8Array; updated_at: number } | undefined
     return row
       ? { state: new Uint8Array(row.state), updated_at: Number(row.updated_at) }
       : undefined
@@ -644,45 +811,41 @@ export class HavocDatabase {
   }
 
   saveYjsSnapshot(docPath: string, state: Uint8Array): void {
-    this.db
-      .prepare(
-        `INSERT INTO yjs_snapshots (doc_path, state, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(doc_path) DO UPDATE SET
-           state = excluded.state,
-           updated_at = excluded.updated_at`
-      )
-      .run(docPath, state, Date.now())
+    this.stmt(
+      `INSERT INTO yjs_snapshots (doc_path, state, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(doc_path) DO UPDATE SET
+         state = excluded.state,
+         updated_at = excluded.updated_at`
+    ).run(docPath, state, Date.now())
   }
 
   hasTyperProfile(id: string): boolean {
-    const row = this.db
-      .prepare(`SELECT 1 AS found FROM typer_profiles WHERE id = ?`)
-      .get(id) as { found: number } | undefined
+    const row = this.stmt(
+      `SELECT 1 AS found FROM typer_profiles WHERE id = ?`
+    ).get(id) as { found: number } | undefined
     return Boolean(row)
   }
 
   countTyperProfiles(): number {
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS total FROM typer_profiles`)
-      .get() as { total: number } | undefined
+    const row = this.stmt(
+      `SELECT COUNT(*) AS total FROM typer_profiles`
+    ).get() as { total: number } | undefined
     return Number(row?.total ?? 0)
   }
 
   listTyperProfiles(): TyperProfileRow[] {
-    return this.db
-      .prepare(`SELECT * FROM typer_profiles ORDER BY active DESC, updated_at DESC`)
-      .all() as unknown as TyperProfileRow[]
+    return this.stmt(
+      `SELECT * FROM typer_profiles ORDER BY active DESC, updated_at DESC`
+    ).all() as unknown as TyperProfileRow[]
   }
 
   listTyperProfileSummaries(): TyperProfileSummaryRow[] {
-    const rows = this.db
-      .prepare(
-        `SELECT id, name, summary_json, active, updated_at
-         FROM typer_profiles
-         ORDER BY active DESC, updated_at DESC`
-      )
-      .all() as unknown as TyperProfileSummaryRow[]
+    const rows = this.stmt(
+      `SELECT id, name, summary_json, active, updated_at
+       FROM typer_profiles
+       ORDER BY active DESC, updated_at DESC`
+    ).all() as unknown as TyperProfileSummaryRow[]
 
     const missing = rows.filter((row) => !row.summary_json)
     if (missing.length > 0) {
@@ -724,18 +887,16 @@ export class HavocDatabase {
     if (input.active) {
       this.db.exec(`UPDATE typer_profiles SET active = 0`)
     }
-    this.db
-      .prepare(
-        `INSERT INTO typer_profiles (id, name, json_data, summary_json, active, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           name = excluded.name,
-           json_data = excluded.json_data,
-           summary_json = excluded.summary_json,
-           active = CASE WHEN excluded.active = 1 THEN 1 ELSE typer_profiles.active END,
-           updated_at = excluded.updated_at`
-      )
-      .run(
+    this.stmt(
+      `INSERT INTO typer_profiles (id, name, json_data, summary_json, active, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         json_data = excluded.json_data,
+         summary_json = excluded.summary_json,
+         active = CASE WHEN excluded.active = 1 THEN 1 ELSE typer_profiles.active END,
+         updated_at = excluded.updated_at`
+    ).run(
         input.id,
         input.name,
         input.jsonData,
@@ -746,23 +907,21 @@ export class HavocDatabase {
   }
 
   activateTyperProfile(id: string): boolean {
-    const existing = this.db
-      .prepare(`SELECT id FROM typer_profiles WHERE id = ?`)
-      .get(id) as { id: string } | undefined
+    const existing = this.stmt(
+      `SELECT id FROM typer_profiles WHERE id = ?`
+    ).get(id) as { id: string } | undefined
     if (!existing) return false
     this.db.exec(`UPDATE typer_profiles SET active = 0`)
-    this.db.prepare(`UPDATE typer_profiles SET active = 1 WHERE id = ?`).run(id)
+    this.stmt(`UPDATE typer_profiles SET active = 1 WHERE id = ?`).run(id)
     return true
   }
 
   deleteTyperProfile(id: string): void {
-    this.db.prepare(`DELETE FROM typer_profiles WHERE id = ?`).run(id)
+    this.stmt(`DELETE FROM typer_profiles WHERE id = ?`).run(id)
   }
 
   listPluginConfigs(): PluginConfigRow[] {
-    return this.db
-      .prepare(`SELECT * FROM plugin_configs`)
-      .all() as unknown as PluginConfigRow[]
+    return this.stmt(`SELECT * FROM plugin_configs`).all() as unknown as PluginConfigRow[]
   }
 
   upsertPluginConfig(
@@ -770,15 +929,13 @@ export class HavocDatabase {
     enabled: boolean,
     settingsJson?: string
   ): void {
-    this.db
-      .prepare(
-        `INSERT INTO plugin_configs (plugin_id, enabled, settings_json)
-         VALUES (?, ?, ?)
-         ON CONFLICT(plugin_id) DO UPDATE SET
-           enabled = excluded.enabled,
-           settings_json = COALESCE(?, plugin_configs.settings_json)`
-      )
-      .run(
+    this.stmt(
+      `INSERT INTO plugin_configs (plugin_id, enabled, settings_json)
+       VALUES (?, ?, ?)
+       ON CONFLICT(plugin_id) DO UPDATE SET
+         enabled = excluded.enabled,
+         settings_json = COALESCE(?, plugin_configs.settings_json)`
+    ).run(
         pluginId,
         enabled ? 1 : 0,
         settingsJson ?? "{}",

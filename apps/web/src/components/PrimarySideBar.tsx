@@ -112,6 +112,90 @@ function computeLineDiff(
   return out
 }
 
+function ExplorerTreeNode({
+  node,
+  depth,
+  smallVault,
+  activeDocPath,
+  onSelectDoc,
+}: {
+  node: VaultTreeNode
+  depth: number
+  smallVault: boolean
+  activeDocPath: string | null
+  onSelectDoc: (path: string, line?: number) => void
+}) {
+  const isAncestorOfActive = Boolean(
+    activeDocPath && activeDocPath.startsWith(`${node.path}/`)
+  )
+  const [open, setOpen] = React.useState(
+    () => isAncestorOfActive || (depth === 0 && smallVault)
+  )
+
+  React.useEffect(() => {
+    if (isAncestorOfActive) setOpen(true)
+  }, [isAncestorOfActive])
+
+  if (node.kind === "folder") {
+    return (
+      <Collapsible open={open} onOpenChange={setOpen}>
+        <CollapsibleTrigger className="flex w-full items-center gap-1 rounded px-1 py-1 text-xs font-medium text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]">
+          <ChevronRightIcon
+            className="size-3.5 transition-transform in-data-open:rotate-90"
+            aria-hidden="true"
+          />
+          <FolderIcon
+            className="size-3.5 shrink-0 text-[var(--ui-primary)]"
+            aria-hidden="true"
+          />
+          <span className="truncate">{node.name}</span>
+        </CollapsibleTrigger>
+        <CollapsiblePanel className="ms-3 flex flex-col gap-0.5 border-s border-[var(--havoc-hairline)] ps-1">
+          {open
+            ? (node.children ?? []).map((child) => (
+                <ExplorerTreeNode
+                  key={child.path}
+                  node={child}
+                  depth={depth + 1}
+                  smallVault={smallVault}
+                  activeDocPath={activeDocPath}
+                  onSelectDoc={onSelectDoc}
+                />
+              ))
+            : null}
+        </CollapsiblePanel>
+      </Collapsible>
+    )
+  }
+
+  return (
+    <Button
+      aria-label={`Open ${node.path}`}
+      data-active={node.path === activeDocPath ? "" : undefined}
+      aria-current={node.path === activeDocPath ? "page" : undefined}
+      onClick={() => onSelectDoc(node.path)}
+      className={`h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
+        node.path === activeDocPath
+          ? "bg-[var(--ui-secondary)] text-[var(--ui-foreground)]"
+          : "bg-transparent text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
+      }`}
+    >
+      {node.docKind === "script" ? (
+        <ScrollTextIcon
+          className="size-3.5 shrink-0 text-[var(--ui-primary)]"
+          aria-hidden="true"
+        />
+      ) : (
+        <FileTextIcon
+          className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+          aria-hidden="true"
+        />
+      )}
+      <span className="truncate">{node.name}</span>
+    </Button>
+  )
+}
+
 function ExplorerPanel(props: PanelBodyProps) {
   const {
     tree,
@@ -127,18 +211,13 @@ function ExplorerPanel(props: PanelBodyProps) {
     onOpenNewDoc,
   } = props
 
-  const docPathSet = React.useMemo(() => {
-    const set = new Set<string>()
-    const walk = (nodes: VaultTreeNode[]) => {
-      for (const n of nodes) {
-        if (n.kind === "doc") set.add(n.path)
-        if (n.children) walk(n.children)
-      }
+  const smallVault = React.useMemo(() => {
+    let folders = 0
+    for (const n of tree) {
+      if (n.kind === "folder") folders++
     }
-    walk(tree)
-    return set
+    return folders <= 3
   }, [tree])
-  void docPathSet
 
   return (
     <div className="flex flex-col">
@@ -204,66 +283,16 @@ function ExplorerPanel(props: PanelBodyProps) {
         </CollapsibleTrigger>
         <CollapsiblePanel>
           <div aria-label="Vault Explorer" role="group" className="havoc-tree flex flex-col gap-0.5 px-1 py-1">
-        {tree.map((node) =>
-          node.kind === "folder" ? (
-            <Collapsible key={node.path} defaultOpen>
-              <CollapsibleTrigger className="flex w-full items-center gap-1 rounded px-1 py-1 text-xs font-medium text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]">
-                <ChevronRightIcon
-                  className="size-3.5 transition-transform in-data-open:rotate-90"
-                  aria-hidden="true"
-                />
-                <FolderIcon
-                  className="size-3.5 shrink-0 text-[var(--ui-primary)]"
-                  aria-hidden="true"
-                />
-                <span className="truncate">{node.name}</span>
-              </CollapsibleTrigger>
-              <CollapsiblePanel className="ms-3 flex flex-col gap-0.5 border-s border-[var(--havoc-hairline)] ps-1">
-                {(node.children ?? []).map((child) => (
-                  <Button
-                    key={child.path}
-                    aria-label={`Open ${child.path}`}
-                    data-active={child.path === activeDocPath ? "" : undefined}
-                    aria-current={child.path === activeDocPath ? "page" : undefined}
-                    onClick={() => onSelectDoc(child.path)}
-                    className={`h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
-                      child.path === activeDocPath
-                        ? "bg-[var(--ui-secondary)] text-[var(--ui-foreground)]"
-                        : "bg-transparent text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
-                    }`}
-                  >
-                    {child.docKind === "script" ? (
-                      <ScrollTextIcon
-                        className="size-3.5 shrink-0 text-[var(--ui-primary)]"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <FileTextIcon
-                        className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
-                        aria-hidden="true"
-                      />
-                    )}
-                    <span className="truncate">{child.name}</span>
-                  </Button>
-                ))}
-              </CollapsiblePanel>
-            </Collapsible>
-          ) : (
-            <Button
-              key={node.path}
-              aria-label={`Open ${node.path}`}
-              aria-current={node.path === activeDocPath ? "page" : undefined}
-              onClick={() => onSelectDoc(node.path)}
-              className="h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal"
-            >
-              <FileTextIcon
-                className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
-                aria-hidden="true"
-              />
-              <span className="truncate">{node.name}</span>
-            </Button>
-          )
-        )}
+        {tree.map((node) => (
+          <ExplorerTreeNode
+            key={node.path}
+            node={node}
+            depth={0}
+            smallVault={smallVault}
+            activeDocPath={activeDocPath}
+            onSelectDoc={onSelectDoc}
+          />
+        ))}
           </div>
         </CollapsiblePanel>
       </Collapsible>
@@ -352,24 +381,38 @@ function SearchPanel({ api, onSelectDoc }: PanelBodyProps) {
   const searchErrorId = React.useId()
 
   React.useEffect(() => {
-    let current = true
     setSearchError("")
     setSearchResults([])
     const query = searchQuery.trim()
     if (!query) return
+    const controller = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const results = await api.searchVault(query, caseSensitive)
-        if (current) setSearchResults(results)
-      } catch (err) {
-        if (current) {
-          setSearchError(err instanceof Error ? err.message : "Could not search the vault. Try again.")
+        const results = await api.searchVault(
+          query,
+          caseSensitive,
+          controller.signal
+        )
+        if (!controller.signal.aborted) {
+          setSearchResults(results)
         }
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return
+        }
+        setSearchError(
+          err instanceof Error
+            ? err.message
+            : "Could not search the vault. Try again."
+        )
       }
     }, 150)
     return () => {
-      current = false
       clearTimeout(timer)
+      controller.abort()
     }
   }, [searchQuery, caseSensitive, api])
 
@@ -750,7 +793,33 @@ function TyperPanel({ parsedDoc, activeDocPath, inspectorContext, onNotify }: Pa
   )
 }
 
+const OUTLINE_ROW_HEIGHT = 24
+const OUTLINE_OVERSCAN = 8
+const OUTLINE_FALLBACK_HEIGHT = 480
+
 function OutlinePanel({ outline, onJumpToOutline, activeBlockId }: PanelBodyProps) {
+  const scrollRef = React.useRef<HTMLDivElement>(null)
+  const [scrollTop, setScrollTop] = React.useState(0)
+  const [viewportHeight, setViewportHeight] = React.useState(
+    OUTLINE_FALLBACK_HEIGHT
+  )
+
+  React.useEffect(() => {
+    const el = scrollRef.current
+    if (!el || typeof ResizeObserver === "undefined") return
+    const update = (height: number) => {
+      if (height > 0) setViewportHeight(height)
+    }
+    update(el.clientHeight)
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        update(entry.contentRect.height)
+      }
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [outline.length])
+
   if (outline.length === 0) {
     return (
       <p className="p-3 text-xs text-[var(--ui-muted-foreground)]">
@@ -758,28 +827,64 @@ function OutlinePanel({ outline, onJumpToOutline, activeBlockId }: PanelBodyProp
       </p>
     )
   }
+
+  const maxStart = Math.max(0, outline.length - 1)
+  const startIndex = Math.min(
+    maxStart,
+    Math.max(0, Math.floor(scrollTop / OUTLINE_ROW_HEIGHT) - OUTLINE_OVERSCAN)
+  )
+  const visibleCount =
+    Math.ceil(viewportHeight / OUTLINE_ROW_HEIGHT) + OUTLINE_OVERSCAN * 2
+  const endIndex = Math.min(outline.length, startIndex + visibleCount)
+  const visibleRows = outline.slice(startIndex, endIndex)
+
   return (
-    <div className="havoc-tree flex flex-col gap-0.5 p-1">
-      {outline.map((sym) => (
-        <Button
-          key={sym.id}
-          aria-label={formatLabelInName(`${sym.label} :${sym.line}`, "Jump to outline")}
-          aria-current={
-            sym.blockId && sym.blockId === activeBlockId ? "location" : undefined
-          }
-          onClick={() => onJumpToOutline(sym)}
-          className="h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+    <div
+      ref={scrollRef}
+      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      className="havoc-tree h-full min-h-0 overflow-y-auto p-1"
+    >
+      <div
+        style={{
+          height: outline.length * OUTLINE_ROW_HEIGHT,
+          position: "relative",
+        }}
+      >
+        <div
+          className="flex flex-col"
+          style={{
+            transform: `translateY(${startIndex * OUTLINE_ROW_HEIGHT}px)`,
+          }}
         >
-          <TimelineIcon
-            className="size-3 shrink-0 text-[var(--havoc-teal)]"
-            aria-hidden="true"
-          />
-          <span className="truncate font-mono text-[11px]">{sym.label}</span>
-          <span className="ms-auto text-[10px] text-[var(--ui-muted-foreground)]">
-            :{sym.line}
-          </span>
-        </Button>
-      ))}
+          {visibleRows.map((sym) => (
+            <Button
+              key={sym.id}
+              aria-label={formatLabelInName(
+                `${sym.label} :${sym.line}`,
+                "Jump to outline"
+              )}
+              aria-current={
+                sym.blockId && sym.blockId === activeBlockId
+                  ? "location"
+                  : undefined
+              }
+              onClick={() => onJumpToOutline(sym)}
+              className="h-6 w-full justify-start gap-1.5 px-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+            >
+              <TimelineIcon
+                className="size-3 shrink-0 text-[var(--havoc-teal)]"
+                aria-hidden="true"
+              />
+              <span className="truncate font-mono text-[11px]">
+                {sym.label}
+              </span>
+              <span className="ms-auto text-[10px] text-[var(--ui-muted-foreground)]">
+                :{sym.line}
+              </span>
+            </Button>
+          ))}
+        </div>
+      </div>
     </div>
   )
 }

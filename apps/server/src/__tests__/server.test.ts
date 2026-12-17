@@ -28,7 +28,13 @@ import * as Y from "yjs"
 import { applyMinimalYTextDiff, type CollabHub } from "../collab.js"
 import { HavocDatabase } from "../db.js"
 import { startServer } from "../index.js"
-import { buildVaultTreeAsync, searchVaultDocumentsAsync } from "../vault.js"
+import {
+  buildVaultTreeAsync,
+  findAssetPathAsync,
+  getAssetIndexStats,
+  getSearchSyncStats,
+  searchVaultDocumentsAsync,
+} from "../vault.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
@@ -1933,7 +1939,8 @@ describe("havoc server hardening", () => {
     const droppedRes = await searchVaultDocumentsAsync(
       tmpVault,
       instance.db,
-      "ExternalDroppedToken"
+      "ExternalDroppedToken",
+      { forceSync: true }
     )
     expect(droppedRes).toEqual([
       {
@@ -1941,6 +1948,399 @@ describe("havoc server hardening", () => {
         matches: [{ line: 2, text: "ExternalDroppedToken テスト" }],
       },
     ])
+  })
+
+  test("DELETE /api/documents closes and discards active CollabHub room without resurrecting file", async () => {
+    const { tmpVault, port, baseUrl, instance } = await boot()
+    const docPath = "notes/delete-active-room.md"
+
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: docPath, content: "initial content\n" }),
+    })
+    expect(createRes.status).toBe(201)
+
+    const wsUrl = `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`
+    const clientDoc = new Y.Doc()
+    const ws = await connectYjsClient(wsUrl, clientDoc)
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close()
+      clientDoc.destroy()
+    })
+
+    await new Promise((r) => setTimeout(r, 80))
+    expect(clientDoc.getText("markdown").toString()).toBe("initial content\n")
+
+    // Mutate via Yjs to arm the 600ms debounced save timer.
+    clientDoc
+      .getText("markdown")
+      .insert(clientDoc.getText("markdown").length, "unsaved ghost edit\n")
+    await new Promise((r) => setTimeout(r, 60))
+
+    const closedEvent = new Promise<{ code: number; reason: string }>(
+      (resolve) => {
+        ws.once("close", (code, reason) =>
+          resolve({ code, reason: reason.toString("utf8") })
+        )
+      }
+    )
+
+    const delRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      { method: "DELETE" }
+    )
+    expect(delRes.status).toBe(200)
+
+    const closed = await withTimeout(closedEvent, 2000)
+    expect(closed.code).toBe(1001)
+    expect(closed.reason).toBe("Document deleted")
+
+    // New WS upgrade to deleted doc must fail with 404 Not Found.
+    const upgradeResp = await rawUpgradeHandshake(
+      port,
+      `/collab/${encodeURIComponent(docPath)}`
+    )
+    expect(upgradeResp).toContain("404 Not Found")
+
+    // Wait past the 600ms CollabHub save debounce to confirm no resurrection.
+    await new Promise((r) => setTimeout(r, 750))
+    expect(existsSync(path.join(tmpVault, "notes", "delete-active-room.md"))).toBe(
+      false
+    )
+    expect(instance.db.getDocument(docPath)).toBeUndefined()
+    expect(instance.db.getYjsSnapshot(docPath)).toBeNull()
+    expect(instance.db.listRevisions(docPath)).toEqual([])
+    expect(instance.db.querySearchIndex("unsaved ghost edit")).toEqual([])
+  })
+
+  test("CollabHub enforces per-room and hub-wide WebSocket connection caps atomically", async () => {
+    const { port, baseUrl } = await boot({
+      maxConnectionsPerRoom: 2,
+      maxTotalConnections: 3,
+    })
+
+    for (const docPath of ["notes/cap-room-a.md", "notes/cap-room-b.md"]) {
+      const res = await fetch(`${baseUrl}/api/documents`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: docPath, content: "hello\n" }),
+      })
+      expect(res.status).toBe(201)
+    }
+
+    const urlA = `ws://127.0.0.1:${port}/collab/${encodeURIComponent("notes/cap-room-a.md")}`
+    const urlB = `ws://127.0.0.1:${port}/collab/${encodeURIComponent("notes/cap-room-b.md")}`
+
+    const docs: Y.Doc[] = []
+    const sockets: WebSocket[] = []
+    cleanups.push(async () => {
+      for (const ws of sockets) {
+        if (ws.readyState === WebSocket.OPEN) ws.close()
+      }
+      for (const d of docs) d.destroy()
+    })
+
+    // Concurrent burst of 4 connections to room A (limit 2): exactly 2 succeed, 2 get 503.
+    const burst = await Promise.allSettled(
+      Array.from({ length: 4 }, async () => {
+        const d = new Y.Doc()
+        docs.push(d)
+        const ws = await connectYjsClient(urlA, d)
+        sockets.push(ws)
+        return ws
+      })
+    )
+    const succeededA = burst.filter((r) => r.status === "fulfilled")
+    const rejectedA = burst.filter((r) => r.status === "rejected")
+    expect(succeededA).toHaveLength(2)
+    expect(rejectedA).toHaveLength(2)
+
+    // Sequential excess to room A explicitly returns HTTP 503.
+    const excessRoomResp = await rawUpgradeHandshake(
+      port,
+      `/collab/${encodeURIComponent("notes/cap-room-a.md")}`
+    )
+    expect(excessRoomResp).toContain("503 Service Unavailable")
+
+    // Room B can take 1 connection (reaching hub total 3/3), then 2nd fails with 503.
+    const docB1 = new Y.Doc()
+    docs.push(docB1)
+    const wsB1 = await connectYjsClient(urlB, docB1)
+    sockets.push(wsB1)
+
+    const excessTotalResp = await rawUpgradeHandshake(
+      port,
+      `/collab/${encodeURIComponent("notes/cap-room-b.md")}`
+    )
+    expect(excessTotalResp).toContain("503 Service Unavailable")
+
+    // Closing one socket frees a slot so a subsequent connection succeeds.
+    const closedOne = new Promise<void>((resolve) => {
+      wsB1.once("close", () => resolve())
+      wsB1.close()
+    })
+    await withTimeout(closedOne, 2000)
+    await new Promise((r) => setTimeout(r, 60))
+
+    const docB2 = new Y.Doc()
+    docs.push(docB2)
+    const wsB2 = await connectYjsClient(urlB, docB2)
+    sockets.push(wsB2)
+    expect(wsB2.readyState).toBe(WebSocket.OPEN)
+  })
+
+  test("enforces vault document, asset, and total-byte quotas with 507 VAULT_QUOTA_EXCEEDED", async () => {
+    // Demo seed writes 2 docs + 2 assets; set tight ceilings above seeded state.
+    const { baseUrl } = await boot({
+      maxVaultDocuments: 3,
+      maxVaultAssets: 3,
+      maxVaultTotalBytes: 16 * 1024 * 1024,
+    })
+
+    // 3rd document succeeds.
+    const okDoc = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "notes/quota-1.md", content: "small\n" }),
+    })
+    expect(okDoc.status).toBe(201)
+
+    // 4th document exceeds maxVaultDocuments (3).
+    const overDoc = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "notes/quota-2.md", content: "small\n" }),
+    })
+    expect(overDoc.status).toBe(507)
+    expect(await overDoc.json()).toMatchObject({ code: "VAULT_QUOTA_EXCEEDED" })
+
+    // Overwriting an existing document still succeeds (count delta = 0).
+    const updateExisting = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/quota-1.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "updated small\n" }),
+      }
+    )
+    expect(updateExisting.status).toBe(200)
+
+    // 3rd asset succeeds, 4th asset exceeds maxVaultAssets (3).
+    const tinyPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const form1 = new FormData()
+    form1.append("file", new File([tinyPng], "q-one.png", { type: "image/png" }))
+    const okAsset = await fetch(`${baseUrl}/api/assets`, {
+      method: "POST",
+      body: form1,
+    })
+    expect(okAsset.status).toBe(201)
+
+    const form2 = new FormData()
+    form2.append("file", new File([tinyPng], "q-two.png", { type: "image/png" }))
+    const overAsset = await fetch(`${baseUrl}/api/assets`, {
+      method: "POST",
+      body: form2,
+    })
+    expect(overAsset.status).toBe(507)
+    expect(await overAsset.json()).toMatchObject({
+      code: "VAULT_QUOTA_EXCEEDED",
+    })
+
+    // Tight total-byte quota rejects oversized PUT delta while allowing shrinking.
+    const { baseUrl: tightUrl } = await boot({
+      maxVaultDocuments: 50,
+      maxVaultAssets: 50,
+      maxVaultTotalBytes: 2500,
+      specDemoDir: path.join(os.tmpdir(), "havoc-nonexistent-spec-dir-quota"),
+    })
+    const seedDoc = await fetch(`${tightUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "notes/byte-cap.md",
+        content: "a".repeat(200),
+      }),
+    })
+    expect(seedDoc.status).toBe(201)
+
+    const overBytes = await fetch(
+      `${tightUrl}/api/documents?path=${encodeURIComponent("notes/byte-cap.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "b".repeat(5000) }),
+      }
+    )
+    expect(overBytes.status).toBe(507)
+    expect(await overBytes.json()).toMatchObject({
+      code: "VAULT_QUOTA_EXCEEDED",
+    })
+
+    const shrinkBytes = await fetch(
+      `${tightUrl}/api/documents?path=${encodeURIComponent("notes/byte-cap.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "tiny" }),
+      }
+    )
+    expect(shrinkBytes.status).toBe(200)
+  })
+
+  test("steady-state search avoids disk re-walks and querySearchIndex bounds 1-2 char non-ASCII rows", async () => {
+    const { tmpVault, instance } = await boot()
+
+    // Hydrate once on first search, then subsequent searches avoid re-walking disk.
+    const first = await searchVaultDocumentsAsync(tmpVault, instance.db, "Kei")
+    expect(first.length).toBeGreaterThan(0)
+    const statsAfterFirst = getSearchSyncStats(tmpVault, instance.db)
+    expect(statsAfterFirst.syncCount).toBe(1)
+
+    // Drop a file externally without forceSync: steady-state search must NOT re-walk disk.
+    writeFileSync(
+      path.join(tmpVault, "notes", "steady-skip.md"),
+      "SteadyStateUnwalkedToken\n"
+    )
+    for (let i = 0; i < 4; i++) {
+      await searchVaultDocumentsAsync(tmpVault, instance.db, "Kei")
+    }
+    expect(getSearchSyncStats(tmpVault, instance.db).syncCount).toBe(1)
+    const skipped = await searchVaultDocumentsAsync(
+      tmpVault,
+      instance.db,
+      "SteadyStateUnwalkedToken"
+    )
+    expect(skipped).toEqual([])
+    expect(getSearchSyncStats(tmpVault, instance.db).syncCount).toBe(1)
+
+    // Populate 15 docs with 1-2 char non-ASCII text and verify SQL LIMIT bounds rows.
+    const batch = Array.from({ length: 15 }, (_, idx) => ({
+      path: `notes/cjk-${String(idx).padStart(2, "0")}.md`,
+      mtimeMs: Date.now(),
+      content: `Line ${idx} ケイ Ế text\n`,
+    }))
+    instance.db.upsertSearchContentsBatch(batch)
+    instance.db.flushSearchIndex()
+
+    const boundedCjk = instance.db.querySearchIndex("ケイ", { limit: 4 })
+    expect(boundedCjk).toHaveLength(4)
+
+    const boundedUnicodeCase = instance.db.querySearchIndex("ế", { limit: 3 })
+    expect(boundedUnicodeCase).toHaveLength(3)
+    expect(boundedUnicodeCase.every((r) => r.content.includes("Ế"))).toBe(true)
+
+    const boundedCaseSensitive = instance.db.querySearchIndex("ế", {
+      caseSensitive: true,
+      limit: 5,
+    })
+    expect(boundedCaseSensitive).toEqual([])
+  })
+
+  test("indexed asset path cache serves repeated nested lookups without re-walking and registers uploads", async () => {
+    const { tmpVault, baseUrl } = await boot()
+    const nestedDir = path.join(tmpVault, "chapters", "ch99", "panels")
+    mkdirSync(nestedDir, { recursive: true })
+    const nestedFile = path.join(nestedDir, "deep_panel.png")
+    const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0])
+    writeFileSync(nestedFile, pngBytes)
+
+    // First lookup misses cache and populates index with 1 walk.
+    const first = await findAssetPathAsync(tmpVault, "deep_panel.png")
+    expect(first).toBeTruthy()
+    const afterFirst = getAssetIndexStats(tmpVault)
+    expect(afterFirst.walks).toBe(1)
+    expect(afterFirst.misses).toBe(1)
+
+    // Repeated lookups (and HTTP 304 revalidations) hit the cache with zero extra walks.
+    for (let i = 0; i < 3; i++) {
+      const again = await findAssetPathAsync(tmpVault, "deep_panel.png")
+      expect(again).toBe(first)
+    }
+    const httpRes1 = await fetch(`${baseUrl}/api/assets/deep_panel.png`)
+    expect(httpRes1.status).toBe(200)
+    const etag = httpRes1.headers.get("etag")!
+    const httpRes304 = await fetch(`${baseUrl}/api/assets/deep_panel.png`, {
+      headers: { "If-None-Match": etag },
+    })
+    expect(httpRes304.status).toBe(304)
+
+    const afterCached = getAssetIndexStats(tmpVault)
+    expect(afterCached.walks).toBe(1)
+    expect(afterCached.hits).toBeGreaterThanOrEqual(5)
+
+    // Newly uploaded asset via POST /api/assets is immediately discoverable.
+    const form = new FormData()
+    form.append(
+      "file",
+      new File([pngBytes], "fresh_upload.png", { type: "image/png" })
+    )
+    const uploadRes = await fetch(`${baseUrl}/api/assets`, {
+      method: "POST",
+      body: form,
+    })
+    expect(uploadRes.status).toBe(201)
+    const fetchUploaded = await fetch(`${baseUrl}/api/assets/fresh_upload.png`)
+    expect(fetchUploaded.status).toBe(200)
+    expect(getAssetIndexStats(tmpVault).walks).toBe(1)
+
+    // Removing a cached file invalidates its stale entry cleanly.
+    rmSync(nestedFile)
+    expect(await findAssetPathAsync(tmpVault, "deep_panel.png")).toBeNull()
+  })
+
+  test("decoupled async FTS5 indexing keeps writes immediately searchable and flushes cleanly on close", async () => {
+    const tmpVault = mkdtempSync(path.join(os.tmpdir(), "havoc-fts-async-"))
+    cleanups.push(async () => {
+      rmSync(tmpVault, { recursive: true, force: true })
+    })
+
+    const db = new HavocDatabase(tmpVault)
+    expect(db.hasFts5Trigram).toBe(true)
+
+    // Write document -> queued in pendingFtsPaths (not blocking write with sync FTS5).
+    db.upsertSearchContent(
+      "notes/async-fts.md",
+      Date.now(),
+      "ImmediateAlphaToken content"
+    )
+    expect(db.pendingFtsCount).toBe(1)
+
+    // Immediately searchable even BEFORE flushSearchIndex() runs.
+    const immediateHits = db.querySearchIndex("ImmediateAlphaToken")
+    expect(immediateHits.map((r) => r.path)).toEqual(["notes/async-fts.md"])
+
+    // Flush populates FTS5 table cleanly.
+    db.flushSearchIndex()
+    expect(db.pendingFtsCount).toBe(0)
+    expect(
+      db.querySearchIndex("ImmediateAlphaToken").map((r) => r.path)
+    ).toEqual(["notes/async-fts.md"])
+
+    // Update content -> old token must NOT appear as stale hit while pending, new token must.
+    db.upsertSearchContent(
+      "notes/async-fts.md",
+      Date.now() + 1,
+      "UpdatedBetaToken content"
+    )
+    expect(db.pendingFtsCount).toBe(1)
+    expect(db.querySearchIndex("ImmediateAlphaToken")).toEqual([])
+    expect(db.querySearchIndex("UpdatedBetaToken").map((r) => r.path)).toEqual([
+      "notes/async-fts.md",
+    ])
+
+    // Closing with pending FTS updates flushes and closes cleanly without errors.
+    expect(() => db.close()).not.toThrow()
+
+    // Re-open DB to verify flushed FTS5 state persisted cleanly.
+    const reopened = new HavocDatabase(tmpVault)
+    try {
+      expect(
+        reopened.querySearchIndex("UpdatedBetaToken").map((r) => r.path)
+      ).toEqual(["notes/async-fts.md"])
+    } finally {
+      reopened.close()
+    }
   })
 })
 
