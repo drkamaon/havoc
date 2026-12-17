@@ -6,14 +6,33 @@ import { parseTyperExport } from "@havoc/shared"
 
 const DEFAULT_MAX_REVISIONS_PER_DOC = 100
 const DEFAULT_MAX_TOTAL_REVISIONS = 2000
-const DEFAULT_SEARCH_LIMIT = 100
+const DEFAULT_MAX_REVISION_TOTAL_BYTES = 64 * 1024 * 1024
+export const DEFAULT_SEARCH_MAX_DOCS = 50
+export const DEFAULT_SEARCH_MAX_SCAN_BYTES = 4 * 1024 * 1024
 const MAX_SEARCH_LIMIT = 500
 const FTS_DRAIN_BATCH_SIZE = 4
 const FTS_DRAIN_DELAY_MS = 15
 
+export class RevisionQuotaError extends Error {
+  readonly status = 507
+  readonly code = "REVISION_QUOTA_EXCEEDED"
+
+  constructor(message = "Revision storage quota exceeded") {
+    super(message)
+    this.name = "RevisionQuotaError"
+  }
+}
+
 export interface HavocDatabaseOptions {
   maxRevisionsPerDoc?: number
   maxTotalRevisions?: number
+  maxRevisionTotalBytes?: number
+}
+
+export interface SearchQueryOptions {
+  caseSensitive?: boolean
+  limit?: number
+  maxScanBytes?: number
 }
 
 export interface DocumentRow {
@@ -108,28 +127,6 @@ function computeRevisionMetrics(content: string): {
   }
 }
 
-function buildShortCaseFoldVariants(needle: string): string[] {
-  const chars = Array.from(needle)
-  if (chars.length === 0 || chars.length > 2) {
-    return [needle.toLowerCase()]
-  }
-  let variants = [""]
-  for (const ch of chars) {
-    const lower = ch.toLowerCase()
-    const upper = ch.toUpperCase()
-    const forms =
-      /^[\x00-\x7f]+$/.test(ch) || lower === upper ? [lower] : [lower, upper]
-    const next: string[] = []
-    for (const prefix of variants) {
-      for (const form of forms) {
-        next.push(prefix + form)
-      }
-    }
-    variants = next
-  }
-  return variants
-}
-
 function buildTyperSummaryJson(
   id: string,
   name: string,
@@ -147,6 +144,7 @@ export class HavocDatabase {
   readonly db: DatabaseSync
   readonly maxRevisionsPerDoc: number
   readonly maxTotalRevisions: number
+  readonly maxRevisionTotalBytes: number
   private fts5TrigramEnabled = false
   private readonly stmtCache = new Map<string, StatementSync>()
   private readonly pendingFtsPaths = new Set<string>()
@@ -162,6 +160,11 @@ export class HavocDatabase {
       options.maxTotalRevisions !== undefined && options.maxTotalRevisions > 0
         ? Math.floor(options.maxTotalRevisions)
         : DEFAULT_MAX_TOTAL_REVISIONS
+    this.maxRevisionTotalBytes =
+      options.maxRevisionTotalBytes !== undefined &&
+      options.maxRevisionTotalBytes > 0
+        ? Math.floor(options.maxRevisionTotalBytes)
+        : DEFAULT_MAX_REVISION_TOTAL_BYTES
 
     const metaDir = path.join(vaultDir, ".havoc")
     mkdirSync(metaDir, { recursive: true })
@@ -262,6 +265,8 @@ export class HavocDatabase {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_revisions_doc_summary
         ON revisions (doc_path, created_at DESC, id, author, message, bytes, lines);
+      CREATE INDEX IF NOT EXISTS idx_revisions_fifo
+        ON revisions (created_at ASC, id ASC);
     `)
 
     const pendingBackfill = this.db
@@ -575,116 +580,196 @@ export class HavocDatabase {
     return Number(row?.total ?? 0)
   }
 
-  querySearchIndex(
+  forEachSearchCandidate(
     needle: string,
-    options?: { caseSensitive?: boolean; limit?: number }
-  ): SearchCandidateRow[] {
+    options: SearchQueryOptions | undefined,
+    visitor: (row: SearchCandidateRow) => boolean | void
+  ): { scannedBytes: number; budgetExhausted: boolean } {
     const trimmed = needle.trim()
-    if (!trimmed) return []
-    const rawLimit = options?.limit ?? DEFAULT_SEARCH_LIMIT
-    if (rawLimit <= 0) return []
+    if (!trimmed) return { scannedBytes: 0, budgetExhausted: false }
+    const rawLimit = options?.limit ?? DEFAULT_SEARCH_MAX_DOCS
+    if (rawLimit <= 0) return { scannedBytes: 0, budgetExhausted: false }
     const safeLimit = Math.min(Math.floor(rawLimit), MAX_SEARCH_LIMIT)
+    const maxScanBytes =
+      options?.maxScanBytes !== undefined && options.maxScanBytes > 0
+        ? Math.floor(options.maxScanBytes)
+        : DEFAULT_SEARCH_MAX_SCAN_BYTES
     const caseSensitive = options?.caseSensitive ?? false
+    const needleCmp = caseSensitive ? trimmed : trimmed.toLowerCase()
     const codePointCount = Array.from(trimmed).length
+
+    const matchesContent = (content: string): boolean =>
+      caseSensitive
+        ? content.includes(needleCmp)
+        : content.toLowerCase().includes(needleCmp)
+
+    let scannedBytes = 0
+    let emitted = 0
+    let budgetExhausted = false
 
     if (this.fts5TrigramEnabled && codePointCount >= 3) {
       const ftsQuery = `"${trimmed.replace(/"/g, '""')}"`
       const pendingCount = this.pendingFtsPaths.size
       const ftsLimit = Math.min(MAX_SEARCH_LIMIT, safeLimit + pendingCount)
+      let ftsIter: IterableIterator<{
+        path: string
+        content: string
+        byte_len: number
+      }> | null = null
       try {
-        const ftsRows = (caseSensitive
+        ftsIter = (caseSensitive
           ? this.stmt(`
-              SELECT c.path, c.content
+              SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
               FROM document_search_fts f
               JOIN document_search_content c ON c.rowid = f.rowid
               WHERE document_search_fts MATCH ?
                 AND INSTR(c.content, ?) > 0
               ORDER BY c.path ASC
               LIMIT ?
-            `).all(ftsQuery, trimmed, ftsLimit)
+            `).iterate(ftsQuery, trimmed, ftsLimit)
           : this.stmt(`
-              SELECT c.path, c.content
+              SELECT c.path, c.content, OCTET_LENGTH(c.content) AS byte_len
               FROM document_search_fts f
               JOIN document_search_content c ON c.rowid = f.rowid
               WHERE document_search_fts MATCH ?
               ORDER BY c.path ASC
               LIMIT ?
-            `).all(ftsQuery, ftsLimit)) as unknown as SearchCandidateRow[]
+            `).iterate(ftsQuery, ftsLimit)) as IterableIterator<{
+          path: string
+          content: string
+          byte_len: number
+        }>
 
-        if (pendingCount === 0) {
-          return ftsRows.length > safeLimit
-            ? ftsRows.slice(0, safeLimit)
-            : ftsRows
-        }
-
-        const merged: SearchCandidateRow[] = []
-        for (const row of ftsRows) {
-          if (!this.pendingFtsPaths.has(row.path)) {
-            merged.push(row)
-          }
-        }
-
-        const selectContent = this.stmt(
+        const dirtyPaths =
+          pendingCount > 0 ? Array.from(this.pendingFtsPaths).sort() : []
+        let dirtyIdx = 0
+        const selectDirtySize = this.stmt(
+          `SELECT OCTET_LENGTH(content) AS byte_len FROM document_search_content WHERE path = ?`
+        )
+        const selectDirtyRow = this.stmt(
           `SELECT path, content FROM document_search_content WHERE path = ?`
         )
-        const needleLower = caseSensitive ? "" : trimmed.toLowerCase()
-        for (const dirtyPath of this.pendingFtsPaths) {
-          const row = selectContent.get(dirtyPath) as
-            | SearchCandidateRow
-            | undefined
-          if (!row) continue
-          const matched = caseSensitive
-            ? row.content.includes(trimmed)
-            : row.content.toLowerCase().includes(needleLower)
-          if (matched) {
-            merged.push(row)
+
+        const pullNextFts = (): SearchCandidateRow | null => {
+          while (!budgetExhausted) {
+            const step = ftsIter!.next()
+            if (step.done) return null
+            const row = step.value
+            if (this.pendingFtsPaths.has(row.path)) continue
+            const rowBytes = Number(row.byte_len)
+            if (scannedBytes + rowBytes > maxScanBytes) {
+              budgetExhausted = true
+              return null
+            }
+            scannedBytes += rowBytes
+            return { path: row.path, content: row.content }
           }
+          return null
         }
 
-        merged.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-        return merged.length > safeLimit ? merged.slice(0, safeLimit) : merged
+        const pullNextDirty = (): SearchCandidateRow | null => {
+          while (dirtyIdx < dirtyPaths.length && !budgetExhausted) {
+            const dirtyPath = dirtyPaths[dirtyIdx++]
+            const sizeRow = selectDirtySize.get(dirtyPath) as
+              | { byte_len: number }
+              | undefined
+            if (!sizeRow) continue
+            const rowBytes = Number(sizeRow.byte_len)
+            if (scannedBytes + rowBytes > maxScanBytes) {
+              budgetExhausted = true
+              return null
+            }
+            scannedBytes += rowBytes
+            const row = selectDirtyRow.get(dirtyPath) as
+              | SearchCandidateRow
+              | undefined
+            if (!row) continue
+            if (matchesContent(row.content)) {
+              return row
+            }
+          }
+          return null
+        }
+
+        let nextFts = pullNextFts()
+        let nextDirty = pullNextDirty()
+
+        while ((nextFts || nextDirty) && emitted < safeLimit) {
+          let chosen: SearchCandidateRow
+          if (
+            nextFts &&
+            (!nextDirty || nextFts.path <= nextDirty.path)
+          ) {
+            chosen = nextFts
+            nextFts = pullNextFts()
+          } else {
+            chosen = nextDirty!
+            nextDirty = pullNextDirty()
+          }
+          emitted++
+          if (visitor(chosen) === false) break
+        }
+
+        return { scannedBytes, budgetExhausted }
       } catch {
-        // Fall through to document_search_content scan if FTS5 rejects syntax.
+        // Fall through to bounded document_search_content scan if FTS5 rejects syntax.
+        scannedBytes = 0
+        emitted = 0
+        budgetExhausted = false
+      } finally {
+        ftsIter?.return?.()
       }
     }
 
-    if (caseSensitive) {
-      return this.stmt(`
-        SELECT path, content
-        FROM document_search_content
-        WHERE INSTR(content, ?) > 0
-        ORDER BY path ASC
-        LIMIT ?
-      `).all(trimmed, safeLimit) as unknown as SearchCandidateRow[]
-    }
-
-    const variants = buildShortCaseFoldVariants(trimmed)
-    if (variants.length === 1) {
-      return this.stmt(`
-        SELECT path, content
-        FROM document_search_content
-        WHERE INSTR(LOWER(content), LOWER(?)) > 0
-        ORDER BY path ASC
-        LIMIT ?
-      `).all(variants[0], safeLimit) as unknown as SearchCandidateRow[]
-    }
-
-    return this.stmt(`
-      SELECT path, content
+    const scanIter = this.stmt(`
+      SELECT path, content, OCTET_LENGTH(content) AS byte_len
       FROM document_search_content
-      WHERE INSTR(LOWER(content), ?) > 0
-         OR INSTR(LOWER(content), ?) > 0
-         OR INSTR(LOWER(content), ?) > 0
-         OR INSTR(LOWER(content), ?) > 0
       ORDER BY path ASC
-      LIMIT ?
-    `).all(
-      variants[0],
-      variants[1] ?? variants[0],
-      variants[2] ?? variants[0],
-      variants[3] ?? variants[0],
-      safeLimit
-    ) as unknown as SearchCandidateRow[]
+    `).iterate() as IterableIterator<{
+      path: string
+      content: string
+      byte_len: number
+    }>
+
+    try {
+      for (const row of scanIter) {
+        const rowBytes = Number(row.byte_len)
+        if (scannedBytes + rowBytes > maxScanBytes) {
+          budgetExhausted = true
+          break
+        }
+        scannedBytes += rowBytes
+        if (matchesContent(row.content)) {
+          emitted++
+          if (visitor({ path: row.path, content: row.content }) === false) {
+            break
+          }
+          if (emitted >= safeLimit) break
+        }
+      }
+    } finally {
+      scanIter.return?.()
+    }
+
+    return { scannedBytes, budgetExhausted }
+  }
+
+  querySearchIndex(
+    needle: string,
+    options?: SearchQueryOptions
+  ): SearchCandidateRow[] {
+    const rows: SearchCandidateRow[] = []
+    this.forEachSearchCandidate(needle, options, (row) => {
+      rows.push(row)
+    })
+    return rows
+  }
+
+  getTotalRevisionBytes(): number {
+    const row = this.stmt(
+      `SELECT COALESCE(SUM(COALESCE(bytes, OCTET_LENGTH(content))), 0) AS total_bytes FROM revisions`
+    ).get() as { total_bytes: number } | undefined
+    return Number(row?.total_bytes ?? 0)
   }
 
   createRevision(input: {
@@ -693,10 +778,22 @@ export class HavocDatabase {
     author: string
     content: string
     force?: boolean
+    maxRevisionTotalBytes?: number
   }): RevisionRow | null {
     const hash = sha256(input.content)
     const now = Date.now()
     const metrics = computeRevisionMetrics(input.content)
+    const byteQuota =
+      input.maxRevisionTotalBytes !== undefined &&
+      input.maxRevisionTotalBytes > 0
+        ? Math.floor(input.maxRevisionTotalBytes)
+        : this.maxRevisionTotalBytes
+
+    if (metrics.bytes > byteQuota) {
+      throw new RevisionQuotaError(
+        `Revision size (${metrics.bytes} bytes) exceeds revision storage quota (${byteQuota} bytes)`
+      )
+    }
 
     this.db.exec("BEGIN")
     try {
@@ -719,19 +816,42 @@ export class HavocDatabase {
         }
       }
 
+      let totalBytes = this.getTotalRevisionBytes()
+      if (totalBytes + metrics.bytes > byteQuota) {
+        const oldestIter = this.stmt(
+          `SELECT id, COALESCE(bytes, OCTET_LENGTH(content)) AS row_bytes
+           FROM revisions
+           ORDER BY created_at ASC, id ASC`
+        ).iterate() as IterableIterator<{ id: number; row_bytes: number }>
+        const idsToDelete: number[] = []
+        try {
+          for (const oldRow of oldestIter) {
+            idsToDelete.push(Number(oldRow.id))
+            totalBytes -= Number(oldRow.row_bytes)
+            if (totalBytes + metrics.bytes <= byteQuota) break
+          }
+        } finally {
+          oldestIter.return?.()
+        }
+        const delById = this.stmt(`DELETE FROM revisions WHERE id = ?`)
+        for (const oldId of idsToDelete) {
+          delById.run(oldId)
+        }
+      }
+
       const res = this.stmt(
         `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at, bytes, lines)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
-          input.docPath,
-          input.message,
-          input.author,
-          input.content,
-          hash,
-          now,
-          metrics.bytes,
-          metrics.lines
-        )
+        input.docPath,
+        input.message,
+        input.author,
+        input.content,
+        hash,
+        now,
+        metrics.bytes,
+        metrics.lines
+      )
 
       const insertedId = Number(res.lastInsertRowid)
 

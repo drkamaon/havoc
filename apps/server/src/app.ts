@@ -1,6 +1,6 @@
 import type { Stats } from "node:fs"
 import { createReadStream, existsSync } from "node:fs"
-import { lstat, mkdir, realpath, writeFile } from "node:fs/promises"
+import { lstat, realpath } from "node:fs/promises"
 import path from "node:path"
 import { Readable } from "node:stream"
 import { parseTyperExport, type TyperProfile } from "@havoc/shared"
@@ -11,20 +11,18 @@ import { cors } from "hono/cors"
 import { secureHeaders } from "hono/secure-headers"
 import type { CollabHub } from "./collab.js"
 import { isOriginAllowed, resolveAllowedOrigin, type ServerConfig } from "./config.js"
-import type { HavocDatabase } from "./db.js"
+import { RevisionQuotaError, type HavocDatabase } from "./db.js"
 import {
-  assertVaultAssetQuotaAsync,
-  assertVaultDocumentQuotaAsync,
+  assertVaultDocumentExistsAsync,
   buildVaultTreeAsync,
-  deleteVaultDocumentAsync,
+  deleteVaultDocumentLockedAsync,
   findAssetPathAsync,
   readVaultDocumentAsync,
-  recordVaultAssetWrite,
   requireMarkdownPath,
-  resolveVaultPathAsync,
   searchVaultDocumentsAsync,
   VaultError,
-  writeVaultDocumentAsync,
+  writeVaultAssetWithQuotaAsync,
+  writeVaultDocumentWithQuotaAsync,
 } from "./vault.js"
 
 const MIME_MAP: Record<string, string> = {
@@ -66,6 +64,7 @@ const HTML_CACHE_CONTROL = "no-cache"
 type FileValidatorHeaders = Record<string, string>
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
+const MAX_SEARCH_QUERY_CHARS = 256
 
 function sanitizeNodeError(err: unknown): {
   status: 400 | 403 | 404 | 409 | 500 | 507
@@ -75,6 +74,13 @@ function sanitizeNodeError(err: unknown): {
   if (err instanceof VaultError) {
     return {
       status: err.status as 400 | 403 | 404 | 409 | 500 | 507,
+      code: err.code,
+      message: err.message,
+    }
+  }
+  if (err instanceof RevisionQuotaError) {
+    return {
+      status: 507,
       code: err.code,
       message: err.message,
     }
@@ -259,6 +265,8 @@ export function createApp(deps: {
     maxVaultAssets: config.maxVaultAssets,
     maxVaultTotalBytes: config.maxVaultTotalBytes,
   }
+  const maxConcurrentSearches = Math.max(1, config.maxConcurrentSearches)
+  let inFlightSearches = 0
   const app = new Hono()
 
   // `overwrite: false` keeps handler-authored headers such as the SVG
@@ -332,15 +340,45 @@ export function createApp(deps: {
   })
 
   app.get("/api/vault/search", async (c) => {
+    const rawQuery = c.req.query("q") ?? ""
+    const trimmedQuery = rawQuery.trim()
+    if (!trimmedQuery) {
+      return c.json(
+        { error: "Missing search query", code: "INVALID_SEARCH_QUERY" },
+        400
+      )
+    }
+    if (rawQuery.length > MAX_SEARCH_QUERY_CHARS) {
+      return c.json(
+        {
+          error: `Search query exceeds maximum length of ${MAX_SEARCH_QUERY_CHARS} characters`,
+          code: "SEARCH_QUERY_TOO_LONG",
+        },
+        400
+      )
+    }
+    if (inFlightSearches >= maxConcurrentSearches) {
+      return c.json(
+        { error: "Too many concurrent searches", code: "SEARCH_BUSY" },
+        503
+      )
+    }
+    inFlightSearches++
     try {
-      const q = c.req.query("q") ?? ""
       const caseSensitive = c.req.query("caseSensitive") === "1"
-      const results = await searchVaultDocumentsAsync(config.vaultDir, db, q, {
-        caseSensitive,
-      })
+      const results = await searchVaultDocumentsAsync(
+        config.vaultDir,
+        db,
+        trimmedQuery,
+        {
+          caseSensitive,
+        }
+      )
       return c.json({ results })
     } catch (err) {
       return respondWithSafeError(c, err)
+    } finally {
+      inFlightSearches--
     }
   })
 
@@ -379,17 +417,12 @@ export function createApp(deps: {
     try {
       const targetPath = requireMarkdownPath(rawTarget)
       const nextContent = body.content ?? ""
-      await assertVaultDocumentQuotaAsync(
-        config.vaultDir,
-        targetPath,
-        nextContent,
-        vaultQuotas
-      )
-      const saved = await writeVaultDocumentAsync(
+      const saved = await writeVaultDocumentWithQuotaAsync(
         config.vaultDir,
         db,
         targetPath,
         nextContent,
+        vaultQuotas,
         {
           author: body.author ?? "user",
           snapshotMessage: body.snapshotMessage ?? "Created document",
@@ -422,17 +455,12 @@ export function createApp(deps: {
       return c.json({ error: "Missing string content" }, 400)
     }
     try {
-      await assertVaultDocumentQuotaAsync(
-        config.vaultDir,
-        targetPath,
-        body.content,
-        vaultQuotas
-      )
-      const saved = await writeVaultDocumentAsync(
+      const saved = await writeVaultDocumentWithQuotaAsync(
         config.vaultDir,
         db,
         targetPath,
         body.content,
+        vaultQuotas,
         {
           author: body.author ?? "user",
           snapshotMessage: body.snapshotMessage,
@@ -450,8 +478,9 @@ export function createApp(deps: {
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
     try {
       const clean = requireMarkdownPath(rawPath)
-      await collab.closeRoom(clean, { discard: true })
-      await deleteVaultDocumentAsync(config.vaultDir, db, clean)
+      await collab.withRoomDiscarded(clean, async () => {
+        await deleteVaultDocumentLockedAsync(config.vaultDir, db, clean)
+      })
       return c.json({ ok: true })
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -489,10 +518,27 @@ export function createApp(deps: {
       .catch(() => null)
     try {
       const clean = requireMarkdownPath(rawPath)
-      const content =
-        typeof body?.content === "string"
-          ? body.content
-          : (await readVaultDocumentAsync(config.vaultDir, clean)).content
+      let content: string
+      if (typeof body?.content === "string") {
+        await assertVaultDocumentExistsAsync(config.vaultDir, clean)
+        content = body.content
+      } else {
+        content = (await readVaultDocumentAsync(config.vaultDir, clean)).content
+      }
+      const entryBytes = Buffer.byteLength(content, "utf8")
+      const maxSingleRevisionBytes = Math.min(
+        config.maxJsonBodyBytes,
+        config.maxRevisionTotalBytes
+      )
+      if (entryBytes > maxSingleRevisionBytes) {
+        return c.json(
+          {
+            error: "Revision size exceeds storage quota",
+            code: "REVISION_QUOTA_EXCEEDED",
+          },
+          entryBytes > config.maxJsonBodyBytes ? 413 : 507
+        )
+      }
       const rev = db.createRevision({
         docPath: clean,
         message: body?.message?.trim() || "Manual snapshot",
@@ -522,11 +568,12 @@ export function createApp(deps: {
       const body = await c.req
         .json<{ author?: string }>()
         .catch(() => ({} as { author?: string }))
-      const saved = await writeVaultDocumentAsync(
+      const saved = await writeVaultDocumentWithQuotaAsync(
         config.vaultDir,
         db,
         revDocPath,
         rev.content,
+        vaultQuotas,
         {
           author: body.author ?? "user",
           snapshotMessage: `Restored from #${rev.id} (${rev.message})`,
@@ -603,24 +650,15 @@ export function createApp(deps: {
     }
     try {
       const relPath = `assets/${targetName}`
-      const resolved = await resolveVaultPathAsync(config.vaultDir, relPath)
       const bytes = new Uint8Array(await file.arrayBuffer())
       if (bytes.byteLength > config.maxAssetUploadBytes) {
         return c.json({ error: "Asset upload is too large" }, 413)
       }
-      await assertVaultAssetQuotaAsync(
+      const resolved = await writeVaultAssetWithQuotaAsync(
         config.vaultDir,
-        resolved.relPath,
-        bytes.byteLength,
+        relPath,
+        bytes,
         vaultQuotas
-      )
-      await mkdir(path.dirname(resolved.absPath), { recursive: true })
-      await writeFile(resolved.absPath, bytes)
-      recordVaultAssetWrite(
-        config.vaultDir,
-        resolved.relPath,
-        resolved.absPath,
-        bytes.byteLength
       )
       return c.json({ path: resolved.relPath, name: targetName }, 201)
     } catch (err) {

@@ -14,7 +14,8 @@ import {
   requireMarkdownPath,
   resolveVaultPathAsync,
   VaultError,
-  writeVaultDocumentAsync,
+  writeVaultDocumentWithQuotaAsync,
+  type VaultQuotaLimits,
 } from "./vault.js"
 
 const MESSAGE_SYNC = 0
@@ -28,7 +29,14 @@ const DEFAULT_MAX_YJS_DOC_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_AWARENESS_CLIENTS_PER_CONN = 4
 const DEFAULT_MAX_AWARENESS_STATE_BYTES = 4096
 const DEFAULT_MAX_ROOM_AWARENESS_BYTES = 65536
+const DEFAULT_MAX_VAULT_DOCUMENTS = 500
+const DEFAULT_MAX_VAULT_ASSETS = 500
+const DEFAULT_MAX_VAULT_TOTAL_BYTES = 256 * 1024 * 1024
 const YJS_CAP_PROBE_MARGIN_BYTES = 256
+const YJS_NEAR_CAP_RATIO = 0.9
+const YJS_STATE_REFRESH_COOLDOWN_MS = 1000
+const YJS_PROBE_RATE_WINDOW_MS = 2000
+const YJS_MAX_PROBES_PER_WINDOW = 5
 
 export interface CollabHubOptions {
   maxCollabRooms?: number
@@ -39,6 +47,9 @@ export interface CollabHubOptions {
   maxAwarenessClientsPerConn?: number
   maxAwarenessStateBytes?: number
   maxRoomAwarenessBytes?: number
+  maxVaultDocuments?: number
+  maxVaultAssets?: number
+  maxVaultTotalBytes?: number
   allowedOrigins?: readonly string[]
 }
 
@@ -48,6 +59,7 @@ interface RoomState {
   awareness: awarenessProtocol.Awareness
   conns: Map<WebSocket, Set<number>>
   connReleasers: Map<WebSocket, () => void>
+  connProbeWindows: Map<WebSocket, { windowStart: number; count: number }>
   awarenessStateBytes: Map<number, number>
   saveTimer: NodeJS.Timeout | null
   persistPromise: Promise<void> | null
@@ -55,8 +67,10 @@ interface RoomState {
   destroyed: boolean
   discarded: boolean
   lastAutoRevisionAt: number
-  lastEncodedStateBytes: number
+  textBytes: number
+  encodedStateBytes: number
   pendingUpdateBytes: number
+  lastEncodedRefreshAt: number
 }
 
 /**
@@ -124,7 +138,7 @@ export class CollabHub {
   private readonly inflightPersists = new Set<Promise<void>>()
   private readonly pendingUpgrades = new Map<string, number>()
   private readonly roomGenerations = new Map<string, number>()
-  private readonly discardingPaths = new Set<string>()
+  private readonly discardingPaths = new Map<string, number>()
   private readonly roomConnections = new Map<string, number>()
   private totalConnections = 0
   private readonly maxCollabRooms: number
@@ -134,6 +148,7 @@ export class CollabHub {
   private readonly maxAwarenessClientsPerConn: number
   private readonly maxAwarenessStateBytes: number
   private readonly maxRoomAwarenessBytes: number
+  private readonly vaultQuotas: VaultQuotaLimits
   private readonly allowedOrigins: readonly string[]
   private closed = false
 
@@ -175,6 +190,21 @@ export class CollabHub {
       options.maxRoomAwarenessBytes > 0
         ? options.maxRoomAwarenessBytes
         : DEFAULT_MAX_ROOM_AWARENESS_BYTES
+    this.vaultQuotas = {
+      maxVaultDocuments:
+        options.maxVaultDocuments !== undefined && options.maxVaultDocuments > 0
+          ? options.maxVaultDocuments
+          : DEFAULT_MAX_VAULT_DOCUMENTS,
+      maxVaultAssets:
+        options.maxVaultAssets !== undefined && options.maxVaultAssets > 0
+          ? options.maxVaultAssets
+          : DEFAULT_MAX_VAULT_ASSETS,
+      maxVaultTotalBytes:
+        options.maxVaultTotalBytes !== undefined &&
+        options.maxVaultTotalBytes > 0
+          ? options.maxVaultTotalBytes
+          : DEFAULT_MAX_VAULT_TOTAL_BYTES,
+    }
     this.allowedOrigins = options.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS
     const maxPayload =
       options.maxWsPayloadBytes !== undefined && options.maxWsPayloadBytes > 0
@@ -233,6 +263,39 @@ export class CollabHub {
 
   private hasPendingUpgrades(docPath: string): boolean {
     return (this.pendingUpgrades.get(docPath) ?? 0) > 0
+  }
+
+  private acquireDiscardGuard(docPath: string): void {
+    this.discardingPaths.set(
+      docPath,
+      (this.discardingPaths.get(docPath) ?? 0) + 1
+    )
+  }
+
+  private releaseDiscardGuard(docPath: string): void {
+    const next = (this.discardingPaths.get(docPath) ?? 1) - 1
+    if (next <= 0) {
+      this.discardingPaths.delete(docPath)
+    } else {
+      this.discardingPaths.set(docPath, next)
+    }
+  }
+
+  private isDiscarding(docPath: string): boolean {
+    return (this.discardingPaths.get(docPath) ?? 0) > 0
+  }
+
+  async withRoomDiscarded<T>(
+    docPath: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    this.acquireDiscardGuard(docPath)
+    try {
+      await this.closeRoom(docPath, { discard: true })
+      return await fn()
+    } finally {
+      this.releaseDiscardGuard(docPath)
+    }
   }
 
   private tryReserveConnectionSlot(docPath: string): (() => void) | null {
@@ -313,7 +376,7 @@ export class CollabHub {
       this.rejectUpgrade(socket, "503 Service Unavailable")
       return
     }
-    if (this.discardingPaths.has(docPath)) {
+    if (this.isDiscarding(docPath)) {
       this.rejectUpgrade(socket, "404 Not Found")
       return
     }
@@ -332,14 +395,14 @@ export class CollabHub {
     }
 
     if (this.closed || socket.destroyed) return
-    if (this.discardingPaths.has(docPath)) {
+    if (this.isDiscarding(docPath)) {
       this.rejectUpgrade(socket, "404 Not Found")
       return
     }
 
     const kind = await this.inspectExistingPathAsync(absPath)
     if (this.closed || socket.destroyed) return
-    if (this.discardingPaths.has(docPath)) {
+    if (this.isDiscarding(docPath)) {
       this.rejectUpgrade(socket, "404 Not Found")
       return
     }
@@ -392,7 +455,7 @@ export class CollabHub {
       releasePending()
       releaseSlot()
       const isDiscarded =
-        this.discardingPaths.has(docPath) ||
+        this.isDiscarding(docPath) ||
         (err instanceof Error && err.message === "Room discarded")
       if (!isDiscarded) {
         console.error(
@@ -406,13 +469,21 @@ export class CollabHub {
       return
     }
 
-    if (this.closed || socket.destroyed || room.destroyed || room.discarded) {
+    if (
+      this.closed ||
+      socket.destroyed ||
+      room.destroyed ||
+      room.discarded ||
+      this.isDiscarding(docPath)
+    ) {
       releasePending()
       releaseSlot()
       if (!socket.destroyed) {
         this.rejectUpgrade(
           socket,
-          room.discarded ? "404 Not Found" : "503 Service Unavailable"
+          room.discarded || this.isDiscarding(docPath)
+            ? "404 Not Found"
+            : "503 Service Unavailable"
         )
       }
       this.maybeReleaseEmptyRoom(room)
@@ -435,10 +506,15 @@ export class CollabHub {
         handedOff = true
         socket.off("close", onSocketCloseBeforeUpgrade)
         releasePending()
-        if (this.closed || room.destroyed || room.discarded) {
+        if (
+          this.closed ||
+          room.destroyed ||
+          room.discarded ||
+          this.isDiscarding(docPath)
+        ) {
           releaseSlot()
           try {
-            if (room.discarded) {
+            if (room.discarded || this.isDiscarding(docPath)) {
               ws.close(1001, "Document deleted")
             } else {
               ws.terminate()
@@ -496,7 +572,7 @@ export class CollabHub {
     const gen = this.roomGenerations.get(docPath) ?? 0
     const isCancelled = (): boolean =>
       this.closed ||
-      this.discardingPaths.has(docPath) ||
+      this.isDiscarding(docPath) ||
       (this.roomGenerations.get(docPath) ?? 0) !== gen
 
     const pendingClose = this.closingPersists.get(docPath)
@@ -565,6 +641,7 @@ export class CollabHub {
       throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
     }
 
+    const initialTextBytes = Buffer.byteLength(yText.toString(), "utf8")
     const initialEncodedBytes = Y.encodeStateAsUpdate(doc).byteLength
     const awareness = new awarenessProtocol.Awareness(doc)
     const room: RoomState = {
@@ -573,6 +650,7 @@ export class CollabHub {
       awareness,
       conns: new Map(),
       connReleasers: new Map(),
+      connProbeWindows: new Map(),
       awarenessStateBytes: new Map(),
       saveTimer: null,
       persistPromise: null,
@@ -580,9 +658,35 @@ export class CollabHub {
       destroyed: false,
       discarded: false,
       lastAutoRevisionAt: Date.now(),
-      lastEncodedStateBytes: initialEncodedBytes,
+      textBytes: initialTextBytes,
+      encodedStateBytes: initialEncodedBytes,
       pendingUpdateBytes: 0,
+      lastEncodedRefreshAt: 0,
     }
+
+    yText.observe((event) => {
+      let hasDeleteOrEmbed = false
+      let insertedBytes = 0
+      for (const op of event.delta) {
+        if (op.delete !== undefined) {
+          hasDeleteOrEmbed = true
+          break
+        }
+        if (op.insert !== undefined) {
+          if (typeof op.insert === "string") {
+            insertedBytes += Buffer.byteLength(op.insert, "utf8")
+          } else {
+            hasDeleteOrEmbed = true
+            break
+          }
+        }
+      }
+      if (hasDeleteOrEmbed) {
+        room.textBytes = Buffer.byteLength(yText.toString(), "utf8")
+      } else if (insertedBytes > 0) {
+        room.textBytes += insertedBytes
+      }
+    })
 
     doc.on("update", (update: Uint8Array, origin: unknown) => {
       const encoder = encoding.createEncoder()
@@ -642,58 +746,126 @@ export class CollabHub {
     return room
   }
 
+  private consumeProbeBudget(
+    room: RoomState,
+    origin: WebSocket,
+    now: number
+  ): boolean {
+    const prev = room.connProbeWindows.get(origin)
+    if (!prev || now - prev.windowStart >= YJS_PROBE_RATE_WINDOW_MS) {
+      room.connProbeWindows.set(origin, { windowStart: now, count: 1 })
+      return true
+    }
+    if (prev.count >= YJS_MAX_PROBES_PER_WINDOW) {
+      return false
+    }
+    prev.count++
+    return true
+  }
+
   private applyIncomingSyncUpdate(
     room: RoomState,
     update: Uint8Array,
     origin: WebSocket
-  ): boolean {
+  ): { ok: true } | { ok: false; closeCode: 1008 | 1009; reason: string } {
     if (update.byteLength > this.maxYjsDocBytes) {
-      return false
+      return {
+        ok: false,
+        closeCode: 1009,
+        reason: "Document size limit exceeded",
+      }
     }
 
-    const yText = room.doc.getText("markdown")
-    const needsProbe =
-      room.lastEncodedStateBytes +
-        room.pendingUpdateBytes +
-        update.byteLength +
-        YJS_CAP_PROBE_MARGIN_BYTES >
-        this.maxYjsDocBytes ||
-      yText.length * 3 + update.byteLength > this.maxYjsDocBytes
+    const estimatedEncoded =
+      room.encodedStateBytes + room.pendingUpdateBytes + update.byteLength
+    const estimatedText = room.textBytes + update.byteLength
+    const nearCapThreshold = Math.floor(
+      this.maxYjsDocBytes * YJS_NEAR_CAP_RATIO
+    )
+    const approachMargin =
+      estimatedEncoded > nearCapThreshold || estimatedText > nearCapThreshold
+        ? YJS_CAP_PROBE_MARGIN_BYTES
+        : 0
 
-    if (needsProbe) {
-      const currentState = Y.encodeStateAsUpdate(room.doc)
-      room.lastEncodedStateBytes = currentState.byteLength
-      room.pendingUpdateBytes = 0
-
-      const probe = new Y.Doc()
-      let nextStateBytes: number
-      try {
-        Y.applyUpdate(probe, currentState)
-        Y.applyUpdate(probe, update)
-        nextStateBytes = Y.encodeStateAsUpdate(probe).byteLength
-        const nextTextBytes = Buffer.byteLength(
-          probe.getText("markdown").toString(),
-          "utf8"
-        )
-        if (
-          nextStateBytes > this.maxYjsDocBytes ||
-          nextTextBytes > this.maxYjsDocBytes
-        ) {
-          return false
-        }
-      } finally {
-        probe.destroy()
-      }
-
+    if (
+      estimatedEncoded + approachMargin <= this.maxYjsDocBytes &&
+      estimatedText + approachMargin <= this.maxYjsDocBytes
+    ) {
       Y.applyUpdate(room.doc, update, origin)
-      room.lastEncodedStateBytes = nextStateBytes
+      room.pendingUpdateBytes += update.byteLength
+      return { ok: true }
+    }
+
+    const now = Date.now()
+    let currentState: Uint8Array | null = null
+    if (now - room.lastEncodedRefreshAt >= YJS_STATE_REFRESH_COOLDOWN_MS) {
+      currentState = Y.encodeStateAsUpdate(room.doc)
+      room.encodedStateBytes = currentState.byteLength
       room.pendingUpdateBytes = 0
-      return true
+      room.lastEncodedRefreshAt = now
+      if (
+        room.encodedStateBytes + update.byteLength <= this.maxYjsDocBytes &&
+        room.textBytes + update.byteLength <= this.maxYjsDocBytes
+      ) {
+        Y.applyUpdate(room.doc, update, origin)
+        room.pendingUpdateBytes += update.byteLength
+        return { ok: true }
+      }
+    }
+
+    if (!this.consumeProbeBudget(room, origin, now)) {
+      return {
+        ok: false,
+        closeCode: 1008,
+        reason: "Rate limit exceeded",
+      }
+    }
+
+    if (!currentState) {
+      currentState = Y.encodeStateAsUpdate(room.doc)
+      room.encodedStateBytes = currentState.byteLength
+      room.pendingUpdateBytes = 0
+      room.lastEncodedRefreshAt = now
+      if (
+        room.encodedStateBytes + update.byteLength <= this.maxYjsDocBytes &&
+        room.textBytes + update.byteLength <= this.maxYjsDocBytes
+      ) {
+        Y.applyUpdate(room.doc, update, origin)
+        room.pendingUpdateBytes += update.byteLength
+        return { ok: true }
+      }
+    }
+
+    const probe = new Y.Doc()
+    let nextStateBytes: number
+    let nextTextBytes: number
+    try {
+      Y.applyUpdate(probe, currentState)
+      Y.applyUpdate(probe, update)
+      nextStateBytes = Y.encodeStateAsUpdate(probe).byteLength
+      nextTextBytes = Buffer.byteLength(
+        probe.getText("markdown").toString(),
+        "utf8"
+      )
+      if (
+        nextStateBytes > this.maxYjsDocBytes ||
+        nextTextBytes > this.maxYjsDocBytes
+      ) {
+        return {
+          ok: false,
+          closeCode: 1009,
+          reason: "Document size limit exceeded",
+        }
+      }
+    } finally {
+      probe.destroy()
     }
 
     Y.applyUpdate(room.doc, update, origin)
-    room.pendingUpdateBytes += update.byteLength
-    return true
+    room.encodedStateBytes = nextStateBytes
+    room.textBytes = nextTextBytes
+    room.pendingUpdateBytes = 0
+    return { ok: true }
   }
 
   private applyIncomingAwarenessUpdate(
@@ -835,7 +1007,14 @@ export class CollabHub {
   }
 
   private schedulePersist(room: RoomState): void {
-    if (this.closed || room.destroyed || room.discarded) return
+    if (
+      this.closed ||
+      room.destroyed ||
+      room.discarded ||
+      this.isDiscarding(room.docPath)
+    ) {
+      return
+    }
     if (room.saveTimer) clearTimeout(room.saveTimer)
     room.saveTimer = setTimeout(() => {
       room.saveTimer = null
@@ -848,7 +1027,12 @@ export class CollabHub {
     options?: { allowDuringClose?: boolean }
   ): Promise<void> {
     const allowDuringClose = options?.allowDuringClose ?? false
-    if ((this.closed && !allowDuringClose) || room.destroyed || room.discarded) {
+    if (
+      (this.closed && !allowDuringClose) ||
+      room.destroyed ||
+      room.discarded ||
+      this.isDiscarding(room.docPath)
+    ) {
       return room.persistPromise ?? Promise.resolve()
     }
     if (room.persistPromise) {
@@ -859,18 +1043,27 @@ export class CollabHub {
     const run = (async () => {
       do {
         room.persistPending = false
-        if ((this.closed && !allowDuringClose) || room.destroyed || room.discarded) break
+        if (
+          (this.closed && !allowDuringClose) ||
+          room.destroyed ||
+          room.discarded ||
+          this.isDiscarding(room.docPath)
+        ) {
+          break
+        }
         try {
           const markdown = room.doc.getText("markdown").toString()
           const state = Y.encodeStateAsUpdate(room.doc)
+          const markdownBytes = Buffer.byteLength(markdown, "utf8")
           if (markdown.length > 0) {
             const now = Date.now()
             const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
-            await writeVaultDocumentAsync(
+            await writeVaultDocumentWithQuotaAsync(
               this.vaultDir,
               this.db,
               room.docPath,
               markdown,
+              this.vaultQuotas,
               {
                 author: "collab",
                 snapshotMessage: shouldSnapshot ? "Auto-checkpoint" : undefined,
@@ -881,20 +1074,29 @@ export class CollabHub {
             }
           }
 
-          if (room.discarded) break
-          room.lastEncodedStateBytes = state.byteLength
+          if (room.discarded || this.isDiscarding(room.docPath)) break
+          room.textBytes = markdownBytes
+          room.encodedStateBytes = state.byteLength
           room.pendingUpdateBytes = 0
+          room.lastEncodedRefreshAt = Date.now()
           this.db.saveYjsSnapshot(room.docPath, state)
         } catch (err) {
-          console.error(
-            `[collab] Failed to persist room ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
-          )
+          if (err instanceof VaultError && err.code === "VAULT_QUOTA_EXCEEDED") {
+            console.error(
+              `[collab] Refused to persist room ${room.docPath}: ${err.message} (${err.code})`
+            )
+          } else {
+            console.error(
+              `[collab] Failed to persist room ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
+            )
+          }
         }
       } while (
         room.persistPending &&
         (!this.closed || allowDuringClose) &&
         !room.destroyed &&
-        !room.discarded
+        !room.discarded &&
+        !this.isDiscarding(room.docPath)
       )
     })().finally(() => {
       room.persistPromise = null
@@ -942,7 +1144,7 @@ export class CollabHub {
       (this.roomGenerations.get(docPath) ?? 0) + 1
     )
     if (discard) {
-      this.discardingPaths.add(docPath)
+      this.acquireDiscardGuard(docPath)
     }
 
     const teardownRoom = async (room: RoomState): Promise<void> => {
@@ -960,6 +1162,7 @@ export class CollabHub {
 
       const sockets = Array.from(room.conns.keys())
       room.conns.clear()
+      room.connProbeWindows.clear()
       for (const ws of sockets) {
         const release = room.connReleasers.get(ws)
         if (release) {
@@ -1019,7 +1222,7 @@ export class CollabHub {
       }
     } finally {
       if (discard) {
-        this.discardingPaths.delete(docPath)
+        this.releaseDiscardGuard(docPath)
       }
     }
   }
@@ -1040,8 +1243,10 @@ export class CollabHub {
           applyMinimalYTextDiff(yText, markdown)
         }, "server-sync")
         const state = Y.encodeStateAsUpdate(room.doc)
-        room.lastEncodedStateBytes = state.byteLength
+        room.textBytes = Buffer.byteLength(markdown, "utf8")
+        room.encodedStateBytes = state.byteLength
         room.pendingUpdateBytes = 0
+        room.lastEncodedRefreshAt = Date.now()
         this.db.saveYjsSnapshot(docPath, state)
       }
     } catch (err) {
@@ -1106,10 +1311,10 @@ export class CollabHub {
             syncMessageType === syncProtocol.messageYjsUpdate
           ) {
             const update = decoding.readVarUint8Array(decoder)
-            const accepted = this.applyIncomingSyncUpdate(room, update, ws)
-            if (!accepted) {
+            const result = this.applyIncomingSyncUpdate(room, update, ws)
+            if (!result.ok) {
               try {
-                ws.close(1009, "Document size limit exceeded")
+                ws.close(result.closeCode, result.reason)
               } catch {
                 ws.terminate()
               }
@@ -1149,6 +1354,7 @@ export class CollabHub {
     ws.on("close", () => {
       const controlled = room.conns.get(ws)
       room.conns.delete(ws)
+      room.connProbeWindows.delete(ws)
       const release = room.connReleasers.get(ws)
       if (release) {
         room.connReleasers.delete(ws)
@@ -1202,6 +1408,7 @@ export class CollabHub {
       }
       room.conns.clear()
       room.connReleasers.clear()
+      room.connProbeWindows.clear()
       if (!room.destroyed && !room.discarded) {
         flushPromises.push(
           this.persistRoomAsync(room, { allowDuringClose: true }).finally(() => {

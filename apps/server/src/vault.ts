@@ -28,11 +28,14 @@ import {
   parseFrontmatter,
   parseTyperExport,
 } from "@havoc/shared"
-import type {
-  DocumentRow,
-  HavocDatabase,
-  SearchContentEntry,
-  UpsertDocumentInput,
+import {
+  DEFAULT_SEARCH_MAX_DOCS,
+  DEFAULT_SEARCH_MAX_SCAN_BYTES,
+  RevisionQuotaError,
+  type DocumentRow,
+  type HavocDatabase,
+  type SearchContentEntry,
+  type UpsertDocumentInput,
 } from "./db.js"
 
 export interface VaultTreeNode {
@@ -54,6 +57,8 @@ const ASSET_EXTENSIONS = new Set([
 
 const DEFAULT_FS_CONCURRENCY = 8
 const DEFAULT_SEARCH_SYNC_TTL_MS = 30_000
+const DEFAULT_SEARCH_MAX_MATCHES = 200
+export const ASSET_INDEX_WALK_COOLDOWN_MS = 15_000
 
 export interface VaultQuotaLimits {
   maxVaultDocuments: number
@@ -71,9 +76,12 @@ interface VaultUsageSnapshot {
 interface VaultAssetIndex {
   byBasename: Map<string, string>
   byRelPath: Map<string, string>
+  pendingDuringWalk: Map<string, string>
   hits: number
   misses: number
   walks: number
+  lastWalkAt: number
+  inFlightWalk: Promise<void> | null
 }
 
 interface SearchSyncState {
@@ -82,11 +90,40 @@ interface SearchSyncState {
 }
 
 const vaultUsageByRoot = new Map<string, VaultUsageSnapshot>()
+const vaultWriteLocks = new Map<string, Promise<void>>()
 const assetIndexByVault = new Map<string, VaultAssetIndex>()
 const searchSyncStateByDb = new WeakMap<
   HavocDatabase,
   Map<string, SearchSyncState>
 >()
+
+/**
+ * Serializes mutating vault operations (quota checks, writes, deletes, and
+ * usage-cache updates) per canonical vault root so concurrent requests cannot
+ * race past `maxVaultDocuments`, `maxVaultAssets`, or `maxVaultTotalBytes`.
+ */
+export async function withVaultWriteLock<T>(
+  vaultDir: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = await canonicalVaultRootAsync(vaultDir)
+  const prev = vaultWriteLocks.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const next = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const chained = prev.then(() => next)
+  vaultWriteLocks.set(key, chained)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (vaultWriteLocks.get(key) === chained) {
+      vaultWriteLocks.delete(key)
+    }
+  }
+}
 
 function getOrCreateAssetIndex(rootAbs: string): VaultAssetIndex {
   let idx = assetIndexByVault.get(rootAbs)
@@ -94,9 +131,12 @@ function getOrCreateAssetIndex(rootAbs: string): VaultAssetIndex {
     idx = {
       byBasename: new Map(),
       byRelPath: new Map(),
+      pendingDuringWalk: new Map(),
       hits: 0,
       misses: 0,
       walks: 0,
+      lastWalkAt: 0,
+      inFlightWalk: null,
     }
     assetIndexByVault.set(rootAbs, idx)
   }
@@ -117,6 +157,9 @@ function registerAssetInIndex(
   idx.byRelPath.set(cleanRel, absPath)
   if (overwrite || !idx.byBasename.has(base)) {
     idx.byBasename.set(base, absPath)
+  }
+  if (idx.inFlightWalk) {
+    idx.pendingDuringWalk.set(cleanRel, absPath)
   }
 }
 
@@ -767,6 +810,35 @@ export function readVaultDocument(
   }
 }
 
+export async function assertVaultDocumentExistsAsync(
+  vaultDir: string,
+  relPath: string
+): Promise<{ relPath: string; absPath: string }> {
+  const resolved = await resolveVaultPathAsync(vaultDir, relPath)
+  const { stat, missing, inaccessible } = await lstatSafeAsync(resolved.absPath)
+  if (inaccessible) {
+    throw new VaultError(
+      403,
+      "PATH_NOT_ACCESSIBLE",
+      "Vault path is not accessible"
+    )
+  }
+  if (missing) {
+    throw new VaultError(404, "DOCUMENT_NOT_FOUND", "Document not found")
+  }
+  if (stat!.isSymbolicLink()) {
+    throw new VaultError(
+      403,
+      "SYMLINK_FORBIDDEN",
+      "Path escapes vault directory: symbolic links are not allowed"
+    )
+  }
+  if (!stat!.isFile()) {
+    throw new VaultError(400, "NOT_A_FILE", "Not a file")
+  }
+  return resolved
+}
+
 export async function readVaultDocumentAsync(
   vaultDir: string,
   relPath: string
@@ -856,12 +928,16 @@ export function writeVaultDocument(
   )
 
   if (options?.snapshotMessage) {
-    db.createRevision({
-      docPath: resolved.relPath,
-      message: options.snapshotMessage,
-      author: options.author ?? "anonymous",
-      content: normalized,
-    })
+    try {
+      db.createRevision({
+        docPath: resolved.relPath,
+        message: options.snapshotMessage,
+        author: options.author ?? "anonymous",
+        content: normalized,
+      })
+    } catch (err) {
+      if (!(err instanceof RevisionQuotaError)) throw err
+    }
   }
 
   return {
@@ -925,12 +1001,16 @@ export async function writeVaultDocumentAsync(
   )
 
   if (options?.snapshotMessage) {
-    db.createRevision({
-      docPath: resolved.relPath,
-      message: options.snapshotMessage,
-      author: options.author ?? "anonymous",
-      content: normalized,
-    })
+    try {
+      db.createRevision({
+        docPath: resolved.relPath,
+        message: options.snapshotMessage,
+        author: options.author ?? "anonymous",
+        content: normalized,
+      })
+    } catch (err) {
+      if (!(err instanceof RevisionQuotaError)) throw err
+    }
   }
 
   return {
@@ -1183,6 +1263,56 @@ export async function assertVaultAssetQuotaAsync(
       "Vault storage quota exceeded"
     )
   }
+}
+
+export async function writeVaultDocumentWithQuotaAsync(
+  vaultDir: string,
+  db: HavocDatabase,
+  relPath: string,
+  content: string,
+  limits: VaultQuotaLimits,
+  options?: { author?: string; snapshotMessage?: string }
+): Promise<{ path: string; content: string; kind: "script" | "note" }> {
+  return withVaultWriteLock(vaultDir, async () => {
+    await assertVaultDocumentQuotaAsync(vaultDir, relPath, content, limits)
+    return writeVaultDocumentAsync(vaultDir, db, relPath, content, options)
+  })
+}
+
+export async function writeVaultAssetWithQuotaAsync(
+  vaultDir: string,
+  relPath: string,
+  bytes: Uint8Array,
+  limits: VaultQuotaLimits
+): Promise<{ relPath: string; absPath: string }> {
+  return withVaultWriteLock(vaultDir, async () => {
+    const resolved = await resolveVaultPathAsync(vaultDir, relPath)
+    await assertVaultAssetQuotaAsync(
+      vaultDir,
+      resolved.relPath,
+      bytes.byteLength,
+      limits
+    )
+    await mkdir(path.dirname(resolved.absPath), { recursive: true })
+    await writeFile(resolved.absPath, bytes)
+    recordVaultAssetWrite(
+      vaultDir,
+      resolved.relPath,
+      resolved.absPath,
+      bytes.byteLength
+    )
+    return resolved
+  })
+}
+
+export async function deleteVaultDocumentLockedAsync(
+  vaultDir: string,
+  db: HavocDatabase,
+  relPath: string
+): Promise<void> {
+  return withVaultWriteLock(vaultDir, async () => {
+    await deleteVaultDocumentAsync(vaultDir, db, relPath)
+  })
 }
 
 export function buildVaultTree(
@@ -1537,81 +1667,122 @@ export async function findAssetPathAsync(
     }
   }
 
-  const index = getOrCreateAssetIndex(rootAbs)
-  const cachedAbs =
-    (normalizedRequested ? index.byRelPath.get(normalizedRequested) : undefined) ??
-    index.byBasename.get(base)
-  if (cachedAbs) {
+  const lookupIndexedValid = async (): Promise<string | null> => {
+    const cachedAbs =
+      (normalizedRequested
+        ? index.byRelPath.get(normalizedRequested)
+        : undefined) ?? index.byBasename.get(base)
+    if (!cachedAbs) return null
     const stillValid =
       isPathInside(rootAbs, cachedAbs) &&
       !hasDotSegmentRelativeTo(rootAbs, cachedAbs) &&
       ASSET_EXTENSIONS.has(path.extname(cachedAbs).toLowerCase()) &&
       (await isRegularNonSymlinkFileAsync(cachedAbs))
-    if (stillValid) {
-      index.hits++
-      return cachedAbs
-    }
+    if (stillValid) return cachedAbs
     removeStaleAssetFromIndex(index, base, normalizedRequested, cachedAbs)
+    return null
+  }
+
+  const index = getOrCreateAssetIndex(rootAbs)
+  const initialHit = await lookupIndexedValid()
+  if (initialHit) {
+    index.hits++
+    return initialHit
   }
 
   index.misses++
-  index.walks++
-  const freshByRelPath = new Map<string, string>()
-  const freshByBasename = new Map<string, string>()
-  const visited = new Set<string>()
-  let frontier: Array<{ abs: string; rel: string }> = [
-    { abs: rootAbs, rel: "" },
-  ]
 
-  while (frontier.length > 0) {
-    const currentDirs = frontier.filter((dir) => {
-      if (visited.has(dir.abs)) return false
-      visited.add(dir.abs)
-      return true
-    })
-    const nextDirs: Array<{ abs: string; rel: string }> = []
+  if (index.inFlightWalk) {
+    await index.inFlightWalk
+    return lookupIndexedValid()
+  }
 
-    await runWithConcurrency(
-      currentDirs,
-      DEFAULT_FS_CONCURRENCY,
-      async ({ abs, rel }) => {
-        let entries: Dirent[]
-        try {
-          entries = await readdir(abs, { withFileTypes: true })
-        } catch {
-          return
-        }
-        for (const entry of entries) {
-          if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
-          const full = path.join(abs, entry.name)
-          const nextRel = rel ? `${rel}/${entry.name}` : entry.name
-          const kind = await classifyDirentAsync(entry, full)
-          if (kind === "dir") {
-            nextDirs.push({ abs: full, rel: nextRel })
-            continue
+  if (
+    index.lastWalkAt > 0 &&
+    Date.now() - index.lastWalkAt < ASSET_INDEX_WALK_COOLDOWN_MS
+  ) {
+    return null
+  }
+
+  const walkPromise = (async () => {
+    index.walks++
+    index.pendingDuringWalk.clear()
+    const freshByRelPath = new Map<string, string>()
+    const freshByBasename = new Map<string, string>()
+    const visited = new Set<string>()
+    let frontier: Array<{ abs: string; rel: string }> = [
+      { abs: rootAbs, rel: "" },
+    ]
+
+    while (frontier.length > 0) {
+      const currentDirs = frontier.filter((dir) => {
+        if (visited.has(dir.abs)) return false
+        visited.add(dir.abs)
+        return true
+      })
+      const nextDirs: Array<{ abs: string; rel: string }> = []
+
+      await runWithConcurrency(
+        currentDirs,
+        DEFAULT_FS_CONCURRENCY,
+        async ({ abs, rel }) => {
+          let entries: Dirent[]
+          try {
+            entries = await readdir(abs, { withFileTypes: true })
+          } catch {
+            return
           }
-          if (
-            kind === "file" &&
-            ASSET_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
-          ) {
-            freshByRelPath.set(nextRel, full)
-            if (!freshByBasename.has(entry.name)) {
-              freshByBasename.set(entry.name, full)
+          for (const entry of entries) {
+            if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
+            const full = path.join(abs, entry.name)
+            const nextRel = rel ? `${rel}/${entry.name}` : entry.name
+            const kind = await classifyDirentAsync(entry, full)
+            if (kind === "dir") {
+              nextDirs.push({ abs: full, rel: nextRel })
+              continue
+            }
+            if (
+              kind === "file" &&
+              ASSET_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+            ) {
+              freshByRelPath.set(nextRel, full)
+              if (!freshByBasename.has(entry.name)) {
+                freshByBasename.set(entry.name, full)
+              }
             }
           }
         }
+      )
+
+      frontier = nextDirs
+    }
+
+    for (const [pendingRel, pendingAbs] of index.pendingDuringWalk.entries()) {
+      const pendingBase = path.posix.basename(pendingRel)
+      freshByRelPath.set(pendingRel, pendingAbs)
+      if (pendingBase) {
+        freshByBasename.set(pendingBase, pendingAbs)
       }
-    )
+    }
 
-    frontier = nextDirs
-  }
+    index.byRelPath = freshByRelPath
+    index.byBasename = freshByBasename
+  })().finally(() => {
+    index.lastWalkAt = Date.now()
+    index.pendingDuringWalk.clear()
+    if (index.inFlightWalk === walkPromise) {
+      index.inFlightWalk = null
+    }
+  })
 
-  index.byRelPath = freshByRelPath
-  index.byBasename = freshByBasename
+  index.inFlightWalk = walkPromise
+  await walkPromise
 
   return (
-    (normalizedRequested ? freshByRelPath.get(normalizedRequested) : undefined) ??
-    freshByBasename.get(base) ??
+    (normalizedRequested
+      ? index.byRelPath.get(normalizedRequested)
+      : undefined) ??
+    index.byBasename.get(base) ??
     null
   )
 }
@@ -1683,6 +1854,8 @@ export function searchVaultDocuments(
 export interface SearchVaultOptions {
   caseSensitive?: boolean
   maxResults?: number
+  maxDocs?: number
+  maxScanBytes?: number
   concurrency?: number
   forceSync?: boolean
   syncTtlMs?: number
@@ -1694,15 +1867,58 @@ function extractMatchesFromContent(
   caseSensitive: boolean,
   limit: number
 ): VaultSearchMatch[] {
-  const lines = content.split("\n")
+  if (limit <= 0 || !content || !needleCmp) return []
   const matches: VaultSearchMatch[] = []
-  for (let i = 0; i < lines.length; i++) {
-    const lineText = lines[i]
-    const hay = caseSensitive ? lineText : lineText.toLowerCase()
-    if (hay.includes(needleCmp)) {
-      matches.push({ line: i + 1, text: lineText.trim() })
-      if (matches.length >= limit) break
+  const hay = caseSensitive ? content : content.toLowerCase()
+
+  if (caseSensitive || hay.length === content.length) {
+    let pos = 0
+    let lineNum = 1
+    let countedUpTo = 0
+    let currentLineStart = 0
+
+    while (matches.length < limit && pos <= hay.length) {
+      const hit = hay.indexOf(needleCmp, pos)
+      if (hit === -1) break
+
+      let nl = hay.indexOf("\n", countedUpTo)
+      while (nl !== -1 && nl < hit) {
+        lineNum++
+        currentLineStart = nl + 1
+        nl = hay.indexOf("\n", currentLineStart)
+      }
+
+      const lineEnd = hay.indexOf("\n", hit)
+      const endIdx = lineEnd === -1 ? content.length : lineEnd
+      matches.push({
+        line: lineNum,
+        text: content.slice(currentLineStart, endIdx).trim(),
+      })
+
+      if (lineEnd === -1) break
+      pos = lineEnd + 1
+      countedUpTo = pos
+      currentLineStart = pos
+      lineNum++
     }
+    return matches
+  }
+
+  // Fallback for rare Unicode characters whose lowercase expansion alters
+  // UTF-16 length (e.g. U+0130): scan line bounds with indexOf("\n") without
+  // allocating an array of all lines via split().
+  let lineStart = 0
+  let lineNum = 1
+  while (matches.length < limit && lineStart <= content.length) {
+    const lineEnd = content.indexOf("\n", lineStart)
+    const endIdx = lineEnd === -1 ? content.length : lineEnd
+    const lineText = content.slice(lineStart, endIdx)
+    if (lineText.toLowerCase().includes(needleCmp)) {
+      matches.push({ line: lineNum, text: lineText.trim() })
+    }
+    if (lineEnd === -1) break
+    lineStart = lineEnd + 1
+    lineNum++
   }
   return matches
 }
@@ -1831,8 +2047,16 @@ export async function searchVaultDocumentsAsync(
   if (!needle) return []
   const caseSensitive = options?.caseSensitive ?? false
   const needleCmp = caseSensitive ? needle : needle.toLowerCase()
-  const maxResults = options?.maxResults ?? 100
+  const maxResults = options?.maxResults ?? DEFAULT_SEARCH_MAX_MATCHES
   if (maxResults <= 0) return []
+  const maxDocs =
+    options?.maxDocs !== undefined && options.maxDocs > 0
+      ? Math.floor(options.maxDocs)
+      : DEFAULT_SEARCH_MAX_DOCS
+  const maxScanBytes =
+    options?.maxScanBytes !== undefined && options.maxScanBytes > 0
+      ? Math.floor(options.maxScanBytes)
+      : DEFAULT_SEARCH_MAX_SCAN_BYTES
   const concurrency = Math.max(1, options?.concurrency ?? DEFAULT_FS_CONCURRENCY)
 
   if (db) {
@@ -1849,28 +2073,33 @@ export async function searchVaultDocumentsAsync(
       await syncSearchIndexWithVaultAsync(vaultDir, db, concurrency)
       recordSearchSync(db, rootAbs, true)
     }
-    const candidates = db.querySearchIndex(needle, {
-      caseSensitive,
-      limit: maxResults,
-    })
-    candidates.sort((a, b) => a.path.localeCompare(b.path))
 
     const results: VaultSearchResult[] = []
     let totalMatches = 0
-    for (const candidate of candidates) {
-      const remaining = maxResults - totalMatches
-      if (remaining <= 0) break
-      const matches = extractMatchesFromContent(
-        candidate.content,
-        needleCmp,
+    db.forEachSearchCandidate(
+      needle,
+      {
         caseSensitive,
-        remaining
-      )
-      if (matches.length > 0) {
-        totalMatches += matches.length
-        results.push({ path: candidate.path, matches })
+        limit: maxDocs,
+        maxScanBytes,
+      },
+      (candidate) => {
+        const remaining = maxResults - totalMatches
+        if (remaining <= 0 || results.length >= maxDocs) return false
+        const matches = extractMatchesFromContent(
+          candidate.content,
+          needleCmp,
+          caseSensitive,
+          remaining
+        )
+        if (matches.length > 0) {
+          totalMatches += matches.length
+          results.push({ path: candidate.path, matches })
+        }
+        return totalMatches < maxResults && results.length < maxDocs
       }
-    }
+    )
+    results.sort((a, b) => a.path.localeCompare(b.path))
     return results
   }
 
@@ -1882,14 +2111,30 @@ export async function searchVaultDocumentsAsync(
 
   const results: VaultSearchResult[] = []
   let totalMatches = 0
+  let scannedBytes = 0
   let nextIndex = 0
 
   const workerCount = Math.min(concurrency, mdFiles.length)
   const workers = Array.from({ length: workerCount }, async () => {
-    while (totalMatches < maxResults) {
+    while (
+      totalMatches < maxResults &&
+      results.length < maxDocs &&
+      scannedBytes < maxScanBytes
+    ) {
       const idx = nextIndex++
       if (idx >= mdFiles.length) break
       const file = mdFiles[idx]
+      let fileStat: Stats
+      try {
+        fileStat = await stat(file.abs)
+      } catch {
+        continue
+      }
+      if (scannedBytes + fileStat.size > maxScanBytes) {
+        scannedBytes = maxScanBytes
+        break
+      }
+      scannedBytes += fileStat.size
       let raw: string
       try {
         raw = await readFile(file.abs, "utf8")
@@ -1897,7 +2142,7 @@ export async function searchVaultDocumentsAsync(
         continue
       }
       const remainingBeforeScan = maxResults - totalMatches
-      if (remainingBeforeScan <= 0) break
+      if (remainingBeforeScan <= 0 || results.length >= maxDocs) break
 
       const content = normalizeNewlines(raw)
       const matches = extractMatchesFromContent(
@@ -1908,7 +2153,7 @@ export async function searchVaultDocumentsAsync(
       )
       if (matches.length > 0) {
         const allowed = maxResults - totalMatches
-        if (allowed <= 0) break
+        if (allowed <= 0 || results.length >= maxDocs) break
         const capped =
           matches.length > allowed ? matches.slice(0, allowed) : matches
         totalMatches += capped.length

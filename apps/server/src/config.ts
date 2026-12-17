@@ -128,15 +128,30 @@ export interface ServerConfig {
   maxRevisionsPerDoc: number
   /** Maximum retained revisions across the entire vault. */
   maxTotalRevisions: number
+  /** Maximum aggregate UTF-8 bytes stored across all SQLite revisions. */
+  maxRevisionTotalBytes: number
   /** Maximum number of markdown documents allowed in the vault. */
   maxVaultDocuments: number
   /** Maximum number of asset files allowed in the vault. */
   maxVaultAssets: number
   /** Maximum aggregate byte size of regular files in the vault. */
   maxVaultTotalBytes: number
+  /** Maximum concurrent in-flight `/api/vault/search` requests. */
+  maxConcurrentSearches: number
 }
 
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
+  const maxVaultTotalBytes =
+    overrides.maxVaultTotalBytes ??
+    envPositiveInt("HAVOC_MAX_VAULT_BYTES", 256 * MIB)
+  const rawMaxRevisionTotalBytes =
+    overrides.maxRevisionTotalBytes ??
+    envPositiveInt("HAVOC_MAX_REVISION_BYTES", 64 * MIB)
+  const maxRevisionTotalBytes = Math.min(
+    rawMaxRevisionTotalBytes,
+    maxVaultTotalBytes
+  )
+
   return {
     port: overrides.port ?? envPositiveInt("PORT", 3001),
     host: overrides.host ?? process.env.HOST ?? "127.0.0.1",
@@ -209,14 +224,16 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxTotalRevisions:
       overrides.maxTotalRevisions ??
       envPositiveInt("HAVOC_MAX_TOTAL_REVISIONS", 2000),
+    maxRevisionTotalBytes,
     maxVaultDocuments:
       overrides.maxVaultDocuments ??
       envPositiveInt("HAVOC_MAX_VAULT_DOCUMENTS", 500),
     maxVaultAssets:
       overrides.maxVaultAssets ??
       envPositiveInt("HAVOC_MAX_VAULT_ASSETS", 500),
-    maxVaultTotalBytes:
-      overrides.maxVaultTotalBytes ??
-      envPositiveInt("HAVOC_MAX_VAULT_BYTES", 256 * MIB),
+    maxVaultTotalBytes,
+    maxConcurrentSearches:
+      overrides.maxConcurrentSearches ??
+      envPositiveInt("HAVOC_MAX_CONCURRENT_SEARCHES", 4),
   }
 }

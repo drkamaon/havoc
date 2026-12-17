@@ -10,6 +10,7 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
   const db = new HavocDatabase(config.vaultDir, {
     maxRevisionsPerDoc: config.maxRevisionsPerDoc,
     maxTotalRevisions: config.maxTotalRevisions,
+    maxRevisionTotalBytes: config.maxRevisionTotalBytes,
   })
   seedDemoVaultIfEmpty(config.vaultDir, config.specDemoDir, db)
 
@@ -22,6 +23,9 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
     maxAwarenessClientsPerConn: config.maxAwarenessClientsPerConn,
     maxAwarenessStateBytes: config.maxAwarenessStateBytes,
     maxRoomAwarenessBytes: config.maxRoomAwarenessBytes,
+    maxVaultDocuments: config.maxVaultDocuments,
+    maxVaultAssets: config.maxVaultAssets,
+    maxVaultTotalBytes: config.maxVaultTotalBytes,
     allowedOrigins: config.allowedOrigins,
   })
   const app = createApp({ config, db, collab })
