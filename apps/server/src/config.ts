@@ -108,8 +108,24 @@ export interface ServerConfig {
   maxGlobalSyncStep1PerWindow: number
   /** Maximum WebSocket upgrade attempts accepted per room per 10s window. */
   maxRoomUpgradesPerWindow: number
+  /** Maximum WebSocket upgrade attempts accepted across the hub per upgrade window. */
+  maxGlobalUpgradesPerWindow: number
   /** Maximum outbound SyncStep2 bytes sent per room per 10s window. */
   maxRoomSyncStep2BytesPerWindow: number
+  /** Sliding window duration (ms) for collaborative update and awareness rate limits. */
+  collabUpdateWindowMs: number
+  /** Maximum Yjs update/SyncStep2 frames accepted per connection per window. */
+  maxUpdatesPerConnPerWindow: number
+  /** Maximum Yjs update/SyncStep2 frames accepted per room per window. */
+  maxUpdatesPerRoomPerWindow: number
+  /** Maximum aggregate Yjs update/SyncStep2 bytes accepted per connection per window. */
+  maxUpdateBytesPerConnPerWindow: number
+  /** Maximum aggregate Yjs update/SyncStep2 bytes accepted per room per window. */
+  maxUpdateBytesPerRoomPerWindow: number
+  /** Maximum awareness frames accepted per connection per window. */
+  maxAwarenessPerConnPerWindow: number
+  /** Maximum awareness frames accepted per room per window. */
+  maxAwarenessPerRoomPerWindow: number
   /** WebSocket frame/payload ceiling enforced by `ws`. */
   maxWsPayloadBytes: number
   /** Cumulative Yjs document byte cap per collaborative room. */
@@ -122,6 +138,8 @@ export interface ServerConfig {
   yjsSnapshotMaxAgeMs: number
   /** Accumulated dirty update bytes before forcing an immediate Yjs snapshot flush. */
   yjsSnapshotMaxBytes: number
+  /** Minimum cooldown interval (ms) between automatic Yjs snapshot flushes per room. */
+  yjsSnapshotMinIntervalMs: number
   /** Maximum awareness client IDs tracked per WebSocket connection. */
   maxAwarenessClientsPerConn: number
   /** Maximum UTF-8 byte length of a single awareness client state JSON payload. */
@@ -210,9 +228,33 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxRoomUpgradesPerWindow:
       overrides.maxRoomUpgradesPerWindow ??
       envPositiveInt("HAVOC_MAX_ROOM_UPGRADES_PER_WINDOW", 32),
+    maxGlobalUpgradesPerWindow:
+      overrides.maxGlobalUpgradesPerWindow ??
+      envPositiveInt("HAVOC_MAX_GLOBAL_UPGRADES_PER_WINDOW", 120),
     maxRoomSyncStep2BytesPerWindow:
       overrides.maxRoomSyncStep2BytesPerWindow ??
       envPositiveInt("HAVOC_MAX_ROOM_SYNC_STEP2_BYTES_PER_WINDOW", 16 * MIB),
+    collabUpdateWindowMs:
+      overrides.collabUpdateWindowMs ??
+      envPositiveInt("HAVOC_COLLAB_UPDATE_WINDOW_MS", 10_000),
+    maxUpdatesPerConnPerWindow:
+      overrides.maxUpdatesPerConnPerWindow ??
+      envPositiveInt("HAVOC_MAX_UPDATES_PER_CONN_PER_WINDOW", 200),
+    maxUpdatesPerRoomPerWindow:
+      overrides.maxUpdatesPerRoomPerWindow ??
+      envPositiveInt("HAVOC_MAX_UPDATES_PER_ROOM_PER_WINDOW", 600),
+    maxUpdateBytesPerConnPerWindow:
+      overrides.maxUpdateBytesPerConnPerWindow ??
+      envPositiveInt("HAVOC_MAX_UPDATE_BYTES_PER_CONN_PER_WINDOW", 4 * MIB),
+    maxUpdateBytesPerRoomPerWindow:
+      overrides.maxUpdateBytesPerRoomPerWindow ??
+      envPositiveInt("HAVOC_MAX_UPDATE_BYTES_PER_ROOM_PER_WINDOW", 12 * MIB),
+    maxAwarenessPerConnPerWindow:
+      overrides.maxAwarenessPerConnPerWindow ??
+      envPositiveInt("HAVOC_MAX_AWARENESS_PER_CONN_PER_WINDOW", 100),
+    maxAwarenessPerRoomPerWindow:
+      overrides.maxAwarenessPerRoomPerWindow ??
+      envPositiveInt("HAVOC_MAX_AWARENESS_PER_ROOM_PER_WINDOW", 300),
     maxWsPayloadBytes:
       overrides.maxWsPayloadBytes ??
       envPositiveInt("HAVOC_MAX_WS_PAYLOAD_BYTES", 2 * MIB),
@@ -234,6 +276,9 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     yjsSnapshotMaxBytes:
       overrides.yjsSnapshotMaxBytes ??
       envPositiveInt("HAVOC_YJS_SNAPSHOT_MAX_BYTES", 64 * KIB),
+    yjsSnapshotMinIntervalMs:
+      overrides.yjsSnapshotMinIntervalMs ??
+      envPositiveInt("HAVOC_YJS_SNAPSHOT_MIN_INTERVAL_MS", 1_000),
     maxAwarenessClientsPerConn:
       overrides.maxAwarenessClientsPerConn ??
       envPositiveInt("HAVOC_MAX_AWARENESS_CLIENTS_PER_CONN", 4),

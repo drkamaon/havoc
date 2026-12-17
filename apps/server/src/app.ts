@@ -6,6 +6,7 @@ import { Readable } from "node:stream"
 import {
   MAX_TYPER_PROFILE_ID_BYTES,
   MAX_TYPER_PROFILE_NAME_BYTES,
+  normalizeNewlines,
   parseTyperExport,
   type TyperProfile,
 } from "@havoc/shared"
@@ -14,7 +15,7 @@ import { bodyLimit } from "hono/body-limit"
 import { compress } from "hono/compress"
 import { cors } from "hono/cors"
 import { secureHeaders } from "hono/secure-headers"
-import type { CollabHub } from "./collab.js"
+import { exceedsMaxYjsDocBytes, type CollabHub } from "./collab.js"
 import { isOriginAllowed, resolveAllowedOrigin, type ServerConfig } from "./config.js"
 import {
   assertValidAuthor,
@@ -467,7 +468,16 @@ export function createApp(deps: {
       assertValidAuthor(body.author)
       assertValidRevisionMessage(body.snapshotMessage)
       const targetPath = requireMarkdownPath(rawTarget)
-      const nextContent = body.content ?? ""
+      const nextContent = normalizeNewlines(body.content ?? "")
+      if (exceedsMaxYjsDocBytes(nextContent, config.maxYjsDocBytes)) {
+        return c.json(
+          {
+            error: "Document content exceeds collaborative size limit",
+            code: "DOCUMENT_TOO_LARGE",
+          },
+          413
+        )
+      }
       const saved = await writeVaultDocumentWithQuotaAsync(
         config.vaultDir,
         db,
@@ -508,11 +518,21 @@ export function createApp(deps: {
     try {
       assertValidAuthor(body.author)
       assertValidRevisionMessage(body.snapshotMessage)
+      const nextContent = normalizeNewlines(body.content)
+      if (exceedsMaxYjsDocBytes(nextContent, config.maxYjsDocBytes)) {
+        return c.json(
+          {
+            error: "Document content exceeds collaborative size limit",
+            code: "DOCUMENT_TOO_LARGE",
+          },
+          413
+        )
+      }
       const saved = await writeVaultDocumentWithQuotaAsync(
         config.vaultDir,
         db,
         targetPath,
-        body.content,
+        nextContent,
         vaultQuotas,
         {
           author: body.author ?? "user",
@@ -646,11 +666,21 @@ export function createApp(deps: {
               `Restored from #${rev.id}`,
               MAX_REVISION_MESSAGE_BYTES
             )
+      const restoreContent = normalizeNewlines(rev.content)
+      if (exceedsMaxYjsDocBytes(restoreContent, config.maxYjsDocBytes)) {
+        return c.json(
+          {
+            error: "Document content exceeds collaborative size limit",
+            code: "DOCUMENT_TOO_LARGE",
+          },
+          413
+        )
+      }
       const saved = await writeVaultDocumentWithQuotaAsync(
         config.vaultDir,
         db,
         revDocPath,
-        rev.content,
+        restoreContent,
         vaultQuotas,
         {
           author: body?.author ?? "user",

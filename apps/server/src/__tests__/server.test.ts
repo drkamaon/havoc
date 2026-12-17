@@ -2302,7 +2302,7 @@ describe("havoc server hardening", () => {
       {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: "b".repeat(5000) }),
+        body: JSON.stringify({ content: "b".repeat(2000) }),
       }
     )
     expect(overBytes.status).toBe(507)
@@ -2866,7 +2866,10 @@ describe("havoc server hardening", () => {
   }
 
   test("defers UTF-8 scans during a burst of 2500 single-character collaboration deletes", async () => {
-    const { instance, port, tmpVault } = await boot()
+    const { instance, port, tmpVault } = await boot({
+      maxUpdatesPerConnPerWindow: 3000,
+      maxUpdatesPerRoomPerWindow: 3000,
+    })
     const docPath = "delete-burst.md"
     const size = 768 * 1024
     const deletes = 2500
@@ -5967,6 +5970,379 @@ describe("havoc server hardening", () => {
     expect(peer1.awareness.getStates().get(1001)).toEqual({
       user: "AfterDisconnect",
       pad: "g".repeat(200),
+    })
+  })
+
+  test("[ed113f67] enforces maxYjsDocBytes on HTTP writes, external pushes, room bootstrap, and snapshots", async () => {
+    const maxYjsDocBytes = 2048
+    const { baseUrl, port, tmpVault, instance } = await boot({
+      maxYjsDocBytes,
+      maxJsonBodyBytes: 64 * 1024,
+      maxVaultTotalBytes: 32 * 1024 * 1024,
+    })
+
+    // 1. POST /api/documents exceeding maxYjsDocBytes returns 413 without writing disk or snapshot.
+    const postOverPath = "notes/oversized-post.md"
+    const postOver = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: postOverPath,
+        content: "P".repeat(maxYjsDocBytes + 256),
+      }),
+    })
+    expect(postOver.status).toBe(413)
+    expect(await postOver.json()).toMatchObject({ code: "DOCUMENT_TOO_LARGE" })
+    expect(existsSync(path.join(tmpVault, postOverPath))).toBe(false)
+    expect(instance.db.getYjsSnapshot(postOverPath)).toBeNull()
+
+    // 2. PUT /api/documents exceeding maxYjsDocBytes returns 413 and preserves existing file.
+    const putPath = "notes/bounded-put.md"
+    const createOk = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: putPath, content: "initial-ok\n" }),
+    })
+    expect(createOk.status).toBe(201)
+
+    const putOver = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(putPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "U".repeat(maxYjsDocBytes + 100) }),
+      }
+    )
+    expect(putOver.status).toBe(413)
+    expect(await putOver.json()).toMatchObject({ code: "DOCUMENT_TOO_LARGE" })
+    expect(readFileSync(path.join(tmpVault, putPath), "utf8")).toBe(
+      "initial-ok\n"
+    )
+
+    // 3. Revision restore exceeding maxYjsDocBytes returns 413 without mutating disk.
+    const oversizedRev = instance.db.createRevision({
+      docPath: putPath,
+      message: "legacy oversized rev",
+      author: "tester",
+      content: "R".repeat(maxYjsDocBytes + 200),
+      force: true,
+    })
+    expect(oversizedRev).not.toBeNull()
+    const restoreOver = await fetch(
+      `${baseUrl}/api/documents/revisions/${oversizedRev!.id}/restore?path=${encodeURIComponent(putPath)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ author: "tester" }),
+      }
+    )
+    expect(restoreOver.status).toBe(413)
+    expect(await restoreOver.json()).toMatchObject({ code: "DOCUMENT_TOO_LARGE" })
+    expect(readFileSync(path.join(tmpVault, putPath), "utf8")).toBe(
+      "initial-ok\n"
+    )
+
+    // 4. Repeated PUT /api/documents updates on an active room compact CRDT history to stay <= maxYjsDocBytes.
+    const compactPath = "notes/compact-put.md"
+    const seedCompact = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: compactPath,
+        content: "a".repeat(1800),
+      }),
+    })
+    expect(seedCompact.status).toBe(201)
+
+    const clientDoc = new Y.Doc()
+    cleanups.push(async () => clientDoc.destroy())
+    const ws = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(compactPath)}`,
+      clientDoc
+    )
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close()
+    })
+    await vi.waitFor(() =>
+      expect(clientDoc.getText("markdown").length).toBe(1800)
+    )
+
+    // Direct pushExternalContent with oversized content refuses cleanly without mutating room.doc.
+    const activeRoom = instance.collab["rooms"].get(compactPath)!
+    instance.collab.pushExternalContent(
+      compactPath,
+      "Z".repeat(maxYjsDocBytes + 500)
+    )
+    expect(activeRoom.doc.getText("markdown").toString()).toBe("a".repeat(1800))
+
+    // Repeated full-content replacements fragment CRDT history past 2048B unless compacted.
+    let lastContent = ""
+    for (let i = 0; i < 30; i++) {
+      const ch = String.fromCharCode(65 + (i % 26))
+      lastContent = `${String(i).padStart(2, "0")}-${ch.repeat(1800)}`
+      const res = await fetch(
+        `${baseUrl}/api/documents?path=${encodeURIComponent(compactPath)}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: lastContent }),
+        }
+      )
+      expect(res.status).toBe(200)
+      const liveRoom = instance.collab["rooms"].get(compactPath)
+      if (liveRoom && !liveRoom.destroyed) {
+        expect(Y.encodeStateAsUpdate(liveRoom.doc).byteLength).toBeLessThanOrEqual(
+          maxYjsDocBytes
+        )
+      }
+    }
+
+    // Reconnecting after compaction delivers exact latest content with bounded encoded state and snapshot.
+    const verifyDoc = new Y.Doc()
+    cleanups.push(async () => verifyDoc.destroy())
+    const verifyWs = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(compactPath)}`,
+      verifyDoc
+    )
+    cleanups.push(async () => {
+      if (verifyWs.readyState === WebSocket.OPEN) verifyWs.close()
+    })
+    await vi.waitFor(() =>
+      expect(verifyDoc.getText("markdown").toString()).toBe(lastContent)
+    )
+    const reopenedRoom = instance.collab["rooms"].get(compactPath)!
+    expect(
+      Y.encodeStateAsUpdate(reopenedRoom.doc).byteLength
+    ).toBeLessThanOrEqual(maxYjsDocBytes)
+    const savedSnap = instance.db.getYjsSnapshot(compactPath)
+    if (savedSnap) {
+      expect(savedSnap.byteLength).toBeLessThanOrEqual(maxYjsDocBytes)
+    }
+
+    // 5. Pre-seeded oversized markdown file on disk is rejected cleanly by loadRoomAsync without persisting snapshot.
+    const preseededPath = "notes/preseeded-oversized.md"
+    writeFileSync(
+      path.join(tmpVault, preseededPath),
+      "X".repeat(maxYjsDocBytes + 512),
+      "utf8"
+    )
+    const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
+    try {
+      const upgradeRes = await callHandleUpgrade(
+        instance.collab,
+        `/collab/${encodeURIComponent(preseededPath)}`
+      )
+      expect(upgradeRes.handled).toBe(true)
+      expect(upgradeRes.response).toContain("413 Payload Too Large")
+      expect(instance.collab["rooms"].has(preseededPath)).toBe(false)
+      expect(instance.db.getYjsSnapshot(preseededPath)).toBeNull()
+      expect(saveSnapSpy).not.toHaveBeenCalled()
+
+      // Defense in depth: saveRoomSnapshot also refuses snapshots > maxYjsDocBytes.
+      const savedOversized = instance.collab["saveRoomSnapshot"](
+        preseededPath,
+        new Uint8Array(maxYjsDocBytes + 1)
+      )
+      expect(savedOversized).toBe(false)
+      expect(saveSnapSpy).not.toHaveBeenCalled()
+    } finally {
+      saveSnapSpy.mockRestore()
+    }
+  })
+
+  test("[65362994] enforces global WS upgrade rate limit and never retains nonexistent paths in roomUpgradeTimes", async () => {
+    const maxGlobal = 6
+    const { instance } = await boot({
+      maxGlobalUpgradesPerWindow: maxGlobal,
+      maxRoomUpgradesPerWindow: 32,
+      maxCollabRooms: 4,
+    })
+
+    // First `maxGlobal` upgrades to distinct nonexistent paths return 404 and leave roomUpgradeTimes empty.
+    for (let i = 0; i < maxGlobal; i++) {
+      const res = await callHandleUpgrade(
+        instance.collab,
+        `/collab/${encodeURIComponent(`nonexistent-${i}.md`)}`
+      )
+      expect(res.handled).toBe(true)
+      expect(res.response).toContain("404 Not Found")
+    }
+    expect(instance.collab["roomUpgradeTimes"].size).toBe(0)
+
+    // Subsequent upgrade requests exceed the global upgrade limit and return 429 with Retry-After.
+    for (let i = maxGlobal; i < maxGlobal + 4; i++) {
+      const res = await callHandleUpgrade(
+        instance.collab,
+        `/collab/${encodeURIComponent(`nonexistent-${i}.md`)}`
+      )
+      expect(res.handled).toBe(true)
+      expect(res.response).toContain("429 Too Many Requests")
+      expect(res.response).toContain("Retry-After: 10")
+    }
+    expect(instance.collab["roomUpgradeTimes"].size).toBe(0)
+
+    // Existing-path roomUpgradeTimes map is also strictly capped at maxRoomUpgradeEntries.
+    const capHub = await boot({
+      maxGlobalUpgradesPerWindow: 200,
+      maxRoomUpgradesPerWindow: 32,
+      maxCollabRooms: 2, // maxRoomUpgradeEntries = Math.max(2 * 4, 64) = 64
+    })
+    const maxEntries = capHub.instance.collab["maxRoomUpgradeEntries"]
+    expect(maxEntries).toBe(64)
+    for (let i = 0; i < maxEntries + 6; i++) {
+      const p = `notes/cap-room-${i}.md`
+      writeFileSync(path.join(capHub.tmpVault, p), "ok\n", "utf8")
+      const ok = capHub.instance.collab["consumeRoomUpgradeBudget"](p)
+      if (i < maxEntries) {
+        expect(ok).toBe(true)
+      } else {
+        expect(ok).toBe(false)
+      }
+    }
+    expect(capHub.instance.collab["roomUpgradeTimes"].size).toBe(maxEntries)
+  })
+
+  test("[7629b276] rate-limits WS updates and awareness frames and coalesces snapshot flushes via cooldown", async () => {
+    // 1. Snapshot flush cooldown coalesces rapid 64 KiB+ update bursts into bounded SQLite writes.
+    const { instance, port, tmpVault } = await boot({
+      yjsSnapshotMaxBytes: 64 * 1024,
+      yjsSnapshotMinIntervalMs: 400,
+      yjsSnapshotQuietMs: 6_000,
+      yjsSnapshotMaxAgeMs: 30_000,
+      maxUpdatesPerConnPerWindow: 200,
+      maxUpdateBytesPerConnPerWindow: 4 * 1024 * 1024,
+    })
+
+    const burstPath = "notes/snapshot-cooldown-burst.md"
+    writeFileSync(path.join(tmpVault, burstPath), "seed\n", "utf8")
+
+    const clientDoc = new Y.Doc()
+    cleanups.push(async () => clientDoc.destroy())
+    const ws = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(burstPath)}`,
+      clientDoc
+    )
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close()
+    })
+    await vi.waitFor(() =>
+      expect(clientDoc.getText("markdown").toString()).toBe("seed\n")
+    )
+
+    const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
+    try {
+      // Send 10 rapid 66 KiB frames spaced ~25ms apart (~250ms total < 400ms cooldown).
+      const chunk = "S".repeat(66 * 1024)
+      for (let i = 0; i < 10; i++) {
+        clientDoc.transact(() => {
+          const yText = clientDoc.getText("markdown")
+          yText.insert(yText.length, `${i}:${chunk}\n`)
+        })
+        await new Promise((r) => setTimeout(r, 25))
+      }
+
+      const room = instance.collab["rooms"].get(burstPath)!
+      await vi.waitFor(() =>
+        expect(room.doc.getText("markdown").toString()).toContain("9:")
+      )
+      // Cooldown prevented synchronous snapshot flush on every 66 KiB frame.
+      expect(saveSnapSpy.mock.calls.length).toBeLessThanOrEqual(2)
+
+      // Waiting past cooldown persists the coalesced snapshot, and closing preserves exact state.
+      await vi.waitFor(
+        () => expect(saveSnapSpy.mock.calls.length).toBeGreaterThanOrEqual(1),
+        { timeout: 1500, interval: 25 }
+      )
+      const callsAfterCooldown = saveSnapSpy.mock.calls.length
+      expect(callsAfterCooldown).toBeLessThanOrEqual(2)
+
+      ws.close()
+      await vi.waitFor(() =>
+        expect(instance.collab["rooms"].has(burstPath)).toBe(false)
+      )
+
+      const reopenDoc = new Y.Doc()
+      cleanups.push(async () => reopenDoc.destroy())
+      const reopenWs = await connectYjsClient(
+        `ws://127.0.0.1:${port}/collab/${encodeURIComponent(burstPath)}`,
+        reopenDoc
+      )
+      cleanups.push(async () => {
+        if (reopenWs.readyState === WebSocket.OPEN) reopenWs.close()
+      })
+      await vi.waitFor(() =>
+        expect(reopenDoc.getText("markdown").toString()).toContain("9:")
+      )
+      expect(reopenDoc.getText("markdown").length).toBe(
+        clientDoc.getText("markdown").length
+      )
+    } finally {
+      saveSnapSpy.mockRestore()
+    }
+
+    // 2. Exceeding maxUpdatesPerConnPerWindow closes offending WebSocket with 1008 Rate limit exceeded.
+    const countCap = await boot({
+      maxUpdatesPerConnPerWindow: 5,
+      maxUpdatesPerRoomPerWindow: 20,
+      collabUpdateWindowMs: 10_000,
+    })
+    const countDoc = new Y.Doc()
+    cleanups.push(async () => countDoc.destroy())
+    const countWs = await openCollabSocket(countCap.port, "chapters/ch01.md")
+    const countClosed = collabCloseInfo(countWs)
+    for (let i = 0; i < 8; i++) {
+      const tmp = new Y.Doc()
+      tmp.getText("markdown").insert(0, `u${i}`)
+      sendCollabUpdate(countWs, Y.encodeStateAsUpdate(tmp))
+      tmp.destroy()
+    }
+    expect(await withTimeout(countClosed, 3000)).toEqual({
+      code: 1008,
+      reason: "Rate limit exceeded",
+    })
+
+    // 3. Exceeding maxUpdateBytesPerConnPerWindow closes offending WebSocket with 1008 Rate limit exceeded.
+    const bytesCap = await boot({
+      maxUpdatesPerConnPerWindow: 50,
+      maxUpdateBytesPerConnPerWindow: 1024,
+      maxUpdateBytesPerRoomPerWindow: 10 * 1024,
+      collabUpdateWindowMs: 10_000,
+    })
+    const bytesWs = await openCollabSocket(bytesCap.port, "chapters/ch01.md")
+    const bytesClosed = collabCloseInfo(bytesWs)
+    for (let i = 0; i < 4; i++) {
+      const tmp = new Y.Doc()
+      tmp.getText("markdown").insert(0, "B".repeat(400))
+      sendCollabUpdate(bytesWs, Y.encodeStateAsUpdate(tmp))
+      tmp.destroy()
+    }
+    expect(await withTimeout(bytesClosed, 3000)).toEqual({
+      code: 1008,
+      reason: "Rate limit exceeded",
+    })
+
+    // 4. Exceeding maxAwarenessPerConnPerWindow closes offending WebSocket with 1008 Rate limit exceeded.
+    const awareCap = await boot({
+      maxAwarenessPerConnPerWindow: 4,
+      maxAwarenessPerRoomPerWindow: 20,
+      collabUpdateWindowMs: 10_000,
+    })
+    const awareWs = await openCollabSocket(awareCap.port, "chapters/ch01.md")
+    const awareClosed = collabCloseInfo(awareWs)
+    for (let i = 1; i <= 7; i++) {
+      const inner = encoding.createEncoder()
+      encoding.writeVarUint(inner, 1)
+      encoding.writeVarUint(inner, 4242)
+      encoding.writeVarUint(inner, i)
+      encoding.writeVarString(inner, JSON.stringify({ cursor: i }))
+      const frame = encoding.createEncoder()
+      encoding.writeVarUint(frame, 1)
+      encoding.writeVarUint8Array(frame, encoding.toUint8Array(inner))
+      awareWs.send(encoding.toUint8Array(frame))
+    }
+    expect(await withTimeout(awareClosed, 3000)).toEqual({
+      code: 1008,
+      reason: "Rate limit exceeded",
     })
   })
 })
