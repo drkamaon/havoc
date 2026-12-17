@@ -92,6 +92,7 @@ import {
   type StoredTyperProfile,
   type VaultTreeNode,
 } from "./lib/api"
+import { normalizeBcp47Lang } from "./lib/a11y"
 import { useCollabSession } from "./lib/collab"
 import {
   closePanelSide,
@@ -1365,6 +1366,8 @@ function HavocWorkbench({
       docPath: activeDocPath,
       markdown: deferredMarkdown,
       parsedDoc: deferredParsedDoc,
+      srcLang: normalizeBcp47Lang(deferredParsedDoc.frontmatter.src),
+      tlLang: normalizeBcp47Lang(deferredParsedDoc.frontmatter.tgt),
       issues,
       onChangeMarkdown: handlePlainMarkdownChange,
       activeBlockId,
@@ -1995,6 +1998,7 @@ function HavocWorkbench({
             Choose a vault path and template for the new Markdown file.
           </DialogDescription>
           <form
+            noValidate
             className="mt-3 flex flex-col gap-3"
             onSubmit={async (event) => {
               event.preventDefault()
@@ -2022,6 +2026,7 @@ function HavocWorkbench({
               <FieldLabel>Document Path</FieldLabel>
               <Input
                 value={newDocPath}
+                required
                 readOnly={newDocSaving}
                 onValueChange={(value) => {
                   setNewDocPath(value)

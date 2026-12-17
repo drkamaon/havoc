@@ -188,7 +188,7 @@ body,
   border-radius: 3px;
   background: var(--ui-primary);
   color: var(--ui-primary-foreground);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
   text-decoration: none;
   box-shadow: var(--havoc-panel-shadow);
@@ -247,7 +247,7 @@ body,
   position: relative;
   display: flex;
   align-items: flex-end;
-  height: 16px;
+  min-height: 1rem;
   overflow: hidden;
   background-color: var(--havoc-ruler-bg);
   background-image:
@@ -273,7 +273,7 @@ body,
   padding-inline-start: 4px;
   padding-bottom: 4px;
   font-family: var(--havoc-font-mono);
-  font-size: 8.5px;
+  font-size: 0.53125rem;
   line-height: 1;
   color: var(--ui-muted-foreground);
   user-select: none;
@@ -474,15 +474,16 @@ body,
   inset-block-end: 3px;
   inset-inline-end: 3px;
   display: flex;
-  height: 14px;
-  min-width: 14px;
+  min-height: 0.875rem;
+  min-width: 0.875rem;
   align-items: center;
   justify-content: center;
   border-radius: 999px;
   background: var(--ui-primary);
   padding: 0 3px;
   font-family: var(--havoc-font-mono);
-  font-size: 9px;
+  font-size: 0.5625rem;
+  line-height: 1;
   font-weight: 700;
   color: var(--ui-primary-foreground);
 }
@@ -514,14 +515,14 @@ body,
    close button without breaking required ARIA ownership. */
 .havoc-doc-tabs [data-doc-tab] {
   display: inline-flex;
-  height: 31px;
+  min-height: 1.9375rem;
   max-width: 200px;
   align-items: center;
   gap: 4px;
   border: 0;
   background: transparent;
-  padding: 0 8px;
-  font-size: 12px;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.75rem;
   color: var(--ui-muted-foreground);
 }
 
@@ -537,10 +538,11 @@ body,
 }
 
 .havoc-tree [data-slot="tree-item-label"] {
-  height: 24px;
+  height: auto;
+  min-height: 1.5rem;
   border-radius: 3px;
-  padding: 0 6px;
-  font-size: 12.5px;
+  padding: 0.125rem 0.375rem;
+  font-size: 0.78125rem;
   color: var(--ui-foreground);
 }
 
@@ -773,18 +775,26 @@ body,
   font-family: var(--havoc-font-mono);
 }
 
-/* Keep the compact switch pill but widen its pointer target to >=24px tall
-   without changing the visible track geometry. Scoped to the script #skip
-   control so SDK switches elsewhere keep their own pseudo-element budget. */
-.havoc-skip-switch [data-slot="switch"] {
-  position: relative;
+/* Pointer/touch target floor (WCAG 2.2 SC 2.5.8): shared switches render at
+   36px x 24px with a proportionally aligned 18px thumb so every switch meets
+   the >=24px target size without fragile pseudo-element hit areas. */
+[data-slot="switch"] {
+  min-height: 24px;
+  height: 24px;
+  width: 36px;
 }
 
-.havoc-skip-switch [data-slot="switch"]::after {
-  content: "";
-  position: absolute;
-  inset-block: -3px;
-  inset-inline: 0;
+[data-slot="switch-thumb"] {
+  width: 18px;
+  height: 18px;
+}
+
+:is(label, [data-slot="label"]):has(> [data-slot="switch"]) {
+  align-items: center;
+}
+
+:is(label, [data-slot="label"]):has(> [data-slot="switch"]) > [data-slot="switch"] {
+  margin-block-start: 0;
 }
 
 .havoc-menubar-compact {

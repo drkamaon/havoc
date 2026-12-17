@@ -61,7 +61,7 @@ import {
   StrikethroughIcon,
 } from "lucide-react"
 import * as React from "react"
-import { formatLabelInName } from "../lib/a11y"
+import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import { ObsidianEditorProvider } from "./ObsidianContext"
 import {
   $createObsidianCommentNode,
@@ -383,9 +383,50 @@ function MarkdownSyncPlugin({
   return null
 }
 
+function QuoteLangPlugin({ srcLang }: { srcLang?: string }) {
+  const [editor] = useLexicalComposerContext()
+
+  React.useEffect(() => {
+    const applyToElement = (el: HTMLElement | null) => {
+      if (!el) return
+      if (srcLang) el.setAttribute("lang", srcLang)
+      else el.removeAttribute("lang")
+    }
+
+    const syncAllQuotes = (root: HTMLElement | null) => {
+      if (!root) return
+      root.querySelectorAll<HTMLElement>("blockquote").forEach(applyToElement)
+    }
+
+    syncAllQuotes(editor.getRootElement())
+
+    const unregisterRoot = editor.registerRootListener((rootElement) => {
+      syncAllQuotes(rootElement)
+    })
+    const unregisterMutation = editor.registerMutationListener(
+      QuoteNode,
+      (mutatedNodes) => {
+        for (const [nodeKey, mutation] of mutatedNodes) {
+          if (mutation === "destroyed") continue
+          applyToElement(editor.getElementByKey(nodeKey))
+        }
+      }
+    )
+
+    return () => {
+      unregisterRoot()
+      unregisterMutation()
+    }
+  }, [editor, srcLang])
+
+  return null
+}
+
 export function LexicalObsidianEditor({
   docKey,
   markdown,
+  srcLang,
+  tlLang,
   onChange,
   onOpenWikilink,
   resolveAssetUrl,
@@ -397,6 +438,8 @@ export function LexicalObsidianEditor({
 }: {
   docKey: string
   markdown: string
+  srcLang?: string
+  tlLang?: string
   onChange: (nextMarkdown: string) => void
   onOpenWikilink: (target: string) => void
   resolveAssetUrl: (ref: string) => string
@@ -428,6 +471,28 @@ export function LexicalObsidianEditor({
       selfEchoRef.current = null
     }
   }, [markdown, docKey])
+
+  const resolvedSrcLang = React.useMemo(
+    () =>
+      normalizeBcp47Lang(
+        srcLang ??
+          (typeof fm.frontmatter.src === "string"
+            ? fm.frontmatter.src
+            : undefined)
+      ),
+    [srcLang, fm.frontmatter]
+  )
+  const resolvedTlLang = React.useMemo(
+    () =>
+      normalizeBcp47Lang(
+        tlLang ??
+          (typeof fm.frontmatter.tgt === "string"
+            ? fm.frontmatter.tgt
+            : undefined)
+      ),
+    [tlLang, fm.frontmatter]
+  )
+  const contentLang = resolvedTlLang ?? resolvedSrcLang
 
   const frontmatterPrefix = React.useMemo(() => {
     if (!fm.hasFrontmatter || fm.error) return ""
@@ -602,6 +667,7 @@ export function LexicalObsidianEditor({
                 contentEditable={
                   <ContentEditable
                     aria-label="Rich text editor"
+                    lang={contentLang}
                     onBlur={flushPendingSync}
                     className="havoc-lexical-root min-h-[24rem]"
                   />
@@ -618,6 +684,7 @@ export function LexicalObsidianEditor({
               <MarkdownShortcutPlugin transformers={transformers} />
               <OnChangePlugin ignoreSelectionChange onChange={handleChange} />
               <HistoryPlugin />
+              <QuoteLangPlugin srcLang={resolvedSrcLang} />
               <MarkdownSyncPlugin
                 bodyMarkdown={bodyMarkdown}
                 transformers={transformers}

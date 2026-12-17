@@ -1,6 +1,7 @@
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { Textarea } from "@ui-sdk/react/textarea"
 import * as React from "react"
+import { normalizeBcp47Lang } from "../lib/a11y"
 
 const ROW_HEIGHT = 24
 const OVERSCAN = 10
@@ -30,14 +31,19 @@ function cursorPositionAt(text: string, pos: number): [number, number] {
 export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   markdown,
   wordWrap,
+  srcLang,
+  tlLang,
   onChange,
   onCursorChange,
 }: {
   markdown: string
   wordWrap: boolean
+  srcLang?: string
+  tlLang?: string
   onChange: (next: string) => void
   onCursorChange?: (line: number, col: number) => void
 }) {
+  const contentLang = normalizeBcp47Lang(tlLang) || normalizeBcp47Lang(srcLang)
   const lineCount = React.useMemo(() => countLines(markdown), [markdown])
   const gutterRef = React.useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = React.useState(0)
@@ -84,7 +90,7 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   )
 
   return (
-    <div className="flex h-full min-h-0 bg-[var(--havoc-sheet-bg)] font-mono text-[13px] leading-6">
+    <div className="flex h-full min-h-0 bg-[var(--havoc-sheet-bg)] font-mono text-[0.8125rem] leading-6">
       <div
         ref={gutterRef}
         aria-hidden="true"
@@ -100,6 +106,7 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
       <Field className="flex min-h-0 flex-1 flex-col">
         <FieldLabel className="sr-only">Obsidian Markdown Source</FieldLabel>
         <Textarea
+          lang={contentLang}
           value={markdown}
           onValueChange={onChange}
           onScroll={(e) => {
@@ -112,7 +119,7 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
           onKeyUp={(e) => handleCursor(e.currentTarget)}
           onClick={(e) => handleCursor(e.currentTarget)}
           wrap={wordWrap ? "soft" : "off"}
-          className="h-full min-h-0 w-full flex-1 resize-none rounded-none border-0 bg-transparent px-4 py-3 font-mono text-[13px] leading-6 text-[var(--ui-foreground)] focus:outline-none"
+          className="h-full min-h-0 w-full flex-1 resize-none rounded-none border-0 bg-transparent px-4 py-3 font-mono text-[0.8125rem] leading-6 text-[var(--ui-foreground)] focus:outline-none"
         />
       </Field>
     </div>

@@ -17,6 +17,7 @@ import {
 } from "@ui-sdk/react/select"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import * as React from "react"
+import { InlineFormError } from "./InlineFormError"
 import type { WorkbenchTheme } from "./types"
 
 const THEME_ITEMS: Array<{ value: WorkbenchTheme; label: string }> = [
@@ -44,8 +45,44 @@ export const SettingsDialog = React.memo(function SettingsDialog({
   authorName: string
   onChangeAuthorName: (name: string) => void
 }) {
+  const [authorDraft, setAuthorDraft] = React.useState(authorName)
+  const [authorError, setAuthorError] = React.useState("")
+  const authorErrorId = React.useId()
+
+  React.useEffect(() => {
+    if (!open) {
+      setAuthorDraft(authorName)
+      setAuthorError("")
+      return
+    }
+    setAuthorDraft((prev) => (prev.trim() === authorName ? prev : authorName))
+  }, [open, authorName])
+
+  const commitAuthorName = React.useCallback(
+    (raw: string) => {
+      const trimmed = raw.trim()
+      if (!trimmed) {
+        setAuthorError("Enter an author display name.")
+        return false
+      }
+      setAuthorError("")
+      onChangeAuthorName(trimmed)
+      return true
+    },
+    [onChangeAuthorName]
+  )
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) {
+          setAuthorDraft(authorName)
+          setAuthorError("")
+        }
+        onOpenChange(next)
+      }}
+    >
       <DialogBackdrop />
       <DialogContent className="max-w-md">
         <DialogTitle>Workbench Settings</DialogTitle>
@@ -81,17 +118,37 @@ export const SettingsDialog = React.memo(function SettingsDialog({
             </FieldDescription>
           </Field>
 
-          <Field>
-            <FieldLabel>Author Display Name</FieldLabel>
-            <Input
-              aria-label="Author Display Name"
-              value={authorName}
-              onValueChange={(val) => onChangeAuthorName(val || "Translator")}
-            />
-            <FieldDescription>
-              Shown to collaborators in the Co-Authoring panel.
-            </FieldDescription>
-          </Field>
+          <form
+            noValidate
+            onSubmit={(event) => {
+              event.preventDefault()
+              commitAuthorName(authorDraft)
+            }}
+          >
+            <Field invalid={Boolean(authorError)}>
+              <FieldLabel>Author Display Name</FieldLabel>
+              <Input
+                aria-label="Author Display Name"
+                value={authorDraft}
+                required
+                aria-invalid={Boolean(authorError)}
+                aria-describedby={authorError ? authorErrorId : undefined}
+                onValueChange={(val) => {
+                  setAuthorDraft(val)
+                  commitAuthorName(val)
+                }}
+                onBlur={() => {
+                  if (!authorDraft.trim()) {
+                    setAuthorError("Enter an author display name.")
+                  }
+                }}
+              />
+              <InlineFormError id={authorErrorId} message={authorError} />
+              <FieldDescription>
+                Shown to collaborators in the Co-Authoring panel.
+              </FieldDescription>
+            </Field>
+          </form>
 
           <Field
             data-variant="card"
@@ -110,7 +167,7 @@ export const SettingsDialog = React.memo(function SettingsDialog({
 
           <div className="rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] p-3 text-xs">
             <div className="mb-1.5 font-semibold">Keyboard Shortcuts</div>
-            <div className="grid grid-cols-2 gap-y-1 text-[11px]">
+            <div className="grid grid-cols-2 gap-y-1 text-[0.6875rem]">
               <span>Command Palette</span>
               <span className="text-right font-mono">Ctrl+P / Ctrl+Shift+P</span>
               <span>Toggle Explorer Panel</span>

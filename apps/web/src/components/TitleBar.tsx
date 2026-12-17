@@ -462,15 +462,16 @@ export const TitleBar = React.memo(function TitleBar({
 
         <Popover>
           <PopoverTrigger
-            aria-label={`Notifications (${notifications.length})`}
+            aria-label={
+              notifications.length > 0
+                ? formatLabelInName(String(notifications.length), "Notifications")
+                : "Notifications (0)"
+            }
             className="havoc-stamp"
           >
             <BellIcon className="size-3.5" aria-hidden="true" />
             {notifications.length > 0 ? (
-              <span
-                aria-hidden="true"
-                className="tabular-nums text-[10px] font-bold text-[var(--havoc-vermilion-ink)]"
-              >
+              <span className="tabular-nums text-[0.625rem] font-bold text-[var(--havoc-vermilion-ink)]">
                 {notifications.length}
               </span>
             ) : null}
@@ -505,7 +506,7 @@ export const TitleBar = React.memo(function TitleBar({
                   >
                     <div className="font-semibold">{entry.title}</div>
                     {entry.description ? (
-                      <div className="text-[11px] text-[var(--ui-muted-foreground)]">
+                      <div className="text-[0.6875rem] text-[var(--ui-muted-foreground)]">
                         {entry.description}
                       </div>
                     ) : null}

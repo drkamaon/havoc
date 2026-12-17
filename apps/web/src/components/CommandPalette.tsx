@@ -97,7 +97,7 @@ export const CommandPalette = React.memo(function CommandPalette({
           <CommandList className="max-h-80 overflow-y-auto p-1.5">
             {docs.length > 0 ? (
               <CommandGroup>
-                <CommandGroupLabel className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
+                <CommandGroupLabel className="px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
                   Vault Files
                 </CommandGroupLabel>
                 {docs.map((doc) => (
@@ -118,7 +118,7 @@ export const CommandPalette = React.memo(function CommandPalette({
             <CommandSeparator />
 
             <CommandGroup>
-              <CommandGroupLabel className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
+              <CommandGroupLabel className="px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
                 Workbench Commands
               </CommandGroupLabel>
               <CommandItem value="cmd:new-script" shortcut="mod+alt+n">

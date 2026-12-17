@@ -19,9 +19,15 @@ import {
 import { ChevronDownIcon, DownloadIcon, SparklesIcon, UploadIcon } from "lucide-react"
 import * as React from "react"
 import { InlineFormError } from "../components/InlineFormError"
+import { normalizeBcp47Lang } from "../lib/a11y"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
 
 function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
+  const scriptLang =
+    normalizeBcp47Lang(ctx.tlLang) ??
+    normalizeBcp47Lang(ctx.parsedDoc.frontmatter.tgt) ??
+    normalizeBcp47Lang(ctx.srcLang) ??
+    normalizeBcp47Lang(ctx.parsedDoc.frontmatter.src)
   const profileItems = React.useMemo(
     () => ctx.profiles.map((p) => ({ value: p.id, label: p.name })),
     [ctx.profiles]
@@ -211,17 +217,18 @@ function TyperStudioInspector({ ctx }: { ctx: PluginInspectorContext }) {
                           <div className="flex items-center gap-1.5">
                             {primaryPrefix ? (
                               <span
-                                className="rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold text-neutral-950"
+                                lang={scriptLang}
+                                className="rounded px-1.5 py-0.5 font-mono text-[0.6875rem] font-semibold text-neutral-950"
                                 style={{ backgroundColor: style.prefixColor }}
                               >
                                 {primaryPrefix}
                               </span>
                             ) : null}
-                            <span className="truncate text-xs font-medium">
+                            <span lang={scriptLang} className="truncate text-xs font-medium">
                               {style.name}
                             </span>
                           </div>
-                          <div className="mt-0.5 truncate text-[11px] text-[var(--ui-muted-foreground)]">
+                          <div className="mt-0.5 truncate text-[0.6875rem] text-[var(--ui-muted-foreground)]">
                             {style.fontName} · {style.fontSize}px · {style.alignment}
                           </div>
                         </div>

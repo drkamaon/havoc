@@ -11,6 +11,7 @@ import {
   type TyperProfile,
 } from "@havoc/shared"
 import type { MarkdownChangeMeta } from "./types"
+import { InlineFormError } from "./InlineFormError"
 import { Button } from "@ui-sdk/react/button"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
@@ -421,7 +422,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
         </span>
 
         <span
-          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide ${
+          className={`rounded px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold uppercase tracking-wide ${
             blockType === "bubble" ? "havoc-pill-bubble" : "havoc-pill-free"
           }`}
         >
@@ -429,7 +430,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
         </span>
 
         {skip ? (
-          <span className="havoc-pill-skip rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide">
+          <span className="havoc-pill-skip rounded px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold tracking-wide">
             #SKIP
           </span>
         ) : null}
@@ -956,8 +957,51 @@ export function SplitScriptEditor({
     [flushPendingDrafts, setSelectedPageIdx]
   )
 
+  const [frontmatterTouched, setFrontmatterTouched] = React.useState(false)
+  const chapterErrorId = React.useId()
+  const srcLangErrorId = React.useId()
+  const tgtLangErrorId = React.useId()
+  const statusErrorId = React.useId()
+
+  const toFrontmatterText = (value: unknown): string =>
+    typeof value === "string" ? value : value == null ? "" : String(value)
+
+  const showFrontmatterErrors = doc.hasFrontmatter || frontmatterTouched
+  const chapterRaw = toFrontmatterText(doc.frontmatter.chapter)
+  const srcRaw = toFrontmatterText(doc.frontmatter.src)
+  const tgtRaw = toFrontmatterText(doc.frontmatter.tgt)
+  const statusRaw = toFrontmatterText(doc.frontmatter.status)
+  const chapterValue = chapterRaw.trim()
+  const srcValue = srcRaw.trim()
+  const tgtValue = tgtRaw.trim()
+  const statusValue = statusRaw.trim()
+
+  const chapterError =
+    showFrontmatterErrors && !chapterValue
+      ? "Enter a chapter ID such as ch01."
+      : ""
+  const srcLangError = !showFrontmatterErrors
+    ? ""
+    : !srcValue
+      ? "Enter a source language tag (e.g. ja)."
+      : !normalizeBcp47Lang(doc.frontmatter.src)
+        ? "Enter a valid BCP-47 language tag (e.g. ja)."
+        : ""
+  const tgtLangError = !showFrontmatterErrors
+    ? ""
+    : !tgtValue
+      ? "Enter a target language tag (e.g. vi)."
+      : !normalizeBcp47Lang(doc.frontmatter.tgt)
+        ? "Enter a valid BCP-47 language tag (e.g. vi)."
+        : ""
+  const statusError =
+    showFrontmatterErrors && statusValue !== "draft" && statusValue !== "done"
+      ? "Select a valid script status (draft or done)."
+      : ""
+
   const updateFrontmatter = React.useCallback(
     (key: string, value: string) => {
+      setFrontmatterTouched(true)
       commitDoc((base) => ({
         ...base,
         hasFrontmatter: true,
@@ -1223,19 +1267,19 @@ export function SplitScriptEditor({
         {isCompact ? (
           <div className="border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate font-mono text-[11px] text-[var(--ui-secondary-foreground)]">
+              <span className="truncate font-mono text-[0.6875rem] text-[var(--ui-secondary-foreground)]">
                 {doc.frontmatter.chapter ?? "chapter"} · {doc.frontmatter.src ?? "ja"}→{doc.frontmatter.tgt ?? "vi"} · {doc.frontmatter.status ?? "draft"}
               </span>
               <div className="flex shrink-0 items-center gap-1">
                 <Button
                   aria-expanded={compactMetaOpen}
                   aria-controls="compact-script-meta"
-                  className="havoc-icon-btn h-6 px-2 text-[11px]"
+                  className="havoc-icon-btn h-6 px-2 text-[0.6875rem]"
                   onClick={() => setCompactMetaOpen((prev) => !prev)}
                 >
                   {compactMetaOpen ? "Hide Meta" : "Meta"}
                 </Button>
-                <Button className="h-6 px-2 text-[11px]" onClick={handleAddPage}>
+                <Button className="h-6 px-2 text-[0.6875rem]" onClick={handleAddPage}>
                   <PlusIcon className="mr-1 size-3" aria-hidden="true" />
                   Page
                 </Button>
@@ -1243,24 +1287,34 @@ export function SplitScriptEditor({
             </div>
             {compactMetaOpen ? (
               <div id="compact-script-meta" className="mt-2 grid grid-cols-2 gap-2">
-                <Field>
-                  <FieldLabel className="text-[11px]">Chapter ID</FieldLabel>
+                <Field invalid={Boolean(chapterError)}>
+                  <FieldLabel className="text-[0.6875rem]">Chapter ID</FieldLabel>
                   <Input
                     value={doc.frontmatter.chapter ?? ""}
+                    required
+                    aria-invalid={Boolean(chapterError)}
+                    aria-describedby={chapterError ? chapterErrorId : undefined}
                     onValueChange={(val) => updateFrontmatter("chapter", val)}
+                    onBlur={() => setFrontmatterTouched(true)}
                     placeholder="ch01"
                   />
+                  <InlineFormError id={chapterErrorId} message={chapterError} />
                 </Field>
-                <Field>
-                  <FieldLabel className="text-[11px]">Script Status</FieldLabel>
+                <Field invalid={Boolean(statusError)}>
+                  <FieldLabel className="text-[0.6875rem]">Script Status</FieldLabel>
                   <Select
                     items={STATUS_ITEMS}
+                    required
                     value={doc.frontmatter.status ?? "draft"}
                     onValueChange={(val) => {
                       if (typeof val === "string") updateFrontmatter("status", val)
                     }}
                   >
-                    <SelectTrigger aria-label="Script Status">
+                    <SelectTrigger
+                      aria-label="Script Status"
+                      aria-invalid={Boolean(statusError)}
+                      aria-describedby={statusError ? statusErrorId : undefined}
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -1271,62 +1325,93 @@ export function SplitScriptEditor({
                       ))}
                     </SelectContent>
                   </Select>
+                  <InlineFormError id={statusErrorId} message={statusError} />
                 </Field>
-                <Field>
-                  <FieldLabel className="text-[11px]">Source Lang</FieldLabel>
+                <Field invalid={Boolean(srcLangError)}>
+                  <FieldLabel className="text-[0.6875rem]">Source Lang</FieldLabel>
                   <Input
                     value={doc.frontmatter.src ?? ""}
+                    required
+                    aria-invalid={Boolean(srcLangError)}
+                    aria-describedby={srcLangError ? srcLangErrorId : undefined}
                     onValueChange={(val) => updateFrontmatter("src", val)}
+                    onBlur={() => setFrontmatterTouched(true)}
                     placeholder="ja"
                   />
+                  <InlineFormError id={srcLangErrorId} message={srcLangError} />
                 </Field>
-                <Field>
-                  <FieldLabel className="text-[11px]">Target Lang</FieldLabel>
+                <Field invalid={Boolean(tgtLangError)}>
+                  <FieldLabel className="text-[0.6875rem]">Target Lang</FieldLabel>
                   <Input
                     value={doc.frontmatter.tgt ?? ""}
+                    required
+                    aria-invalid={Boolean(tgtLangError)}
+                    aria-describedby={tgtLangError ? tgtLangErrorId : undefined}
                     onValueChange={(val) => updateFrontmatter("tgt", val)}
+                    onBlur={() => setFrontmatterTouched(true)}
                     placeholder="vi"
                   />
+                  <InlineFormError id={tgtLangErrorId} message={tgtLangError} />
                 </Field>
               </div>
             ) : null}
           </div>
         ) : (
-        <div className="flex flex-wrap items-end gap-3 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-4 py-2">
-          <Field className="w-28">
+        <div className="flex flex-wrap items-start gap-3 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-4 py-2">
+          <Field className="w-28" invalid={Boolean(chapterError)}>
             <FieldLabel className="whitespace-nowrap text-xs">Chapter ID</FieldLabel>
             <Input
               value={doc.frontmatter.chapter ?? ""}
+              required
+              aria-invalid={Boolean(chapterError)}
+              aria-describedby={chapterError ? chapterErrorId : undefined}
               onValueChange={(val) => updateFrontmatter("chapter", val)}
+              onBlur={() => setFrontmatterTouched(true)}
               placeholder="ch01"
             />
+            <InlineFormError id={chapterErrorId} message={chapterError} />
           </Field>
-          <Field className="w-24">
+          <Field className="w-24" invalid={Boolean(srcLangError)}>
             <FieldLabel className="whitespace-nowrap text-xs">Source Lang</FieldLabel>
             <Input
               value={doc.frontmatter.src ?? ""}
+              required
+              aria-invalid={Boolean(srcLangError)}
+              aria-describedby={srcLangError ? srcLangErrorId : undefined}
               onValueChange={(val) => updateFrontmatter("src", val)}
+              onBlur={() => setFrontmatterTouched(true)}
               placeholder="ja"
             />
+            <InlineFormError id={srcLangErrorId} message={srcLangError} />
           </Field>
-          <Field className="w-24">
+          <Field className="w-24" invalid={Boolean(tgtLangError)}>
             <FieldLabel className="whitespace-nowrap text-xs">Target Lang</FieldLabel>
             <Input
               value={doc.frontmatter.tgt ?? ""}
+              required
+              aria-invalid={Boolean(tgtLangError)}
+              aria-describedby={tgtLangError ? tgtLangErrorId : undefined}
               onValueChange={(val) => updateFrontmatter("tgt", val)}
+              onBlur={() => setFrontmatterTouched(true)}
               placeholder="vi"
             />
+            <InlineFormError id={tgtLangErrorId} message={tgtLangError} />
           </Field>
-          <Field className="w-28">
+          <Field className="w-28" invalid={Boolean(statusError)}>
             <FieldLabel className="whitespace-nowrap text-xs">Script Status</FieldLabel>
             <Select
               items={STATUS_ITEMS}
+              required
               value={doc.frontmatter.status ?? "draft"}
               onValueChange={(val) => {
                 if (typeof val === "string") updateFrontmatter("status", val)
               }}
             >
-              <SelectTrigger aria-label="Script Status">
+              <SelectTrigger
+                aria-label="Script Status"
+                aria-invalid={Boolean(statusError)}
+                aria-describedby={statusError ? statusErrorId : undefined}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -1337,9 +1422,10 @@ export function SplitScriptEditor({
                 ))}
               </SelectContent>
             </Select>
+            <InlineFormError id={statusErrorId} message={statusError} />
           </Field>
 
-          <div className="ms-auto">
+          <div className="ms-auto pt-5">
             <Button onClick={handleAddPage}>
               <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
               Add Page
@@ -1433,7 +1519,7 @@ export function SplitScriptEditor({
               Scan ({activePage?.heading ?? "Page"})
             </Button>
           </div>
-          <span className="font-mono text-[11px] text-[var(--ui-muted-foreground)] tabular-nums">
+          <span className="font-mono text-[0.6875rem] text-[var(--ui-muted-foreground)] tabular-nums">
             {clampedPageIdx + 1}/{Math.max(1, doc.pages.length)}
           </span>
         </div>

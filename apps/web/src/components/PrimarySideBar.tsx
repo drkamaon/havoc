@@ -266,7 +266,7 @@ function ExplorerTreeNode({
       data-active={node.path === activeDocPath ? "" : undefined}
       aria-current={node.path === activeDocPath ? "page" : undefined}
       onClick={() => onSelectDoc(node.path)}
-      className={`h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
+      className={`min-h-6 h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
         node.path === activeDocPath
           ? "bg-[var(--ui-secondary)] text-[var(--ui-foreground)]"
           : "bg-transparent text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
@@ -344,7 +344,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
       {activeDocPath && editorMode !== "split" ? (
         <div className="border-b border-[var(--havoc-hairline)] p-2">
           <Field>
-            <FieldLabel className="text-[11px]">Script Status</FieldLabel>
+            <FieldLabel className="text-[0.6875rem]">Script Status</FieldLabel>
             <Select
               items={STATUS_ITEMS}
               value={scriptStatus}
@@ -424,7 +424,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
                       aria-label={`Focus open editor ${tabPath}`}
                       aria-current={active ? "page" : undefined}
                       onClick={() => onSelectDoc(tabPath)}
-                      className="h-5 min-w-0 flex-1 justify-start truncate border-0 bg-transparent px-1 text-left text-xs font-normal"
+                      className="min-h-6 h-6 min-w-0 flex-1 justify-start truncate border-0 bg-transparent px-1 text-left text-xs font-normal"
                     >
                       <span className="truncate">{name}</span>
                       {isDirty ? (
@@ -437,7 +437,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
                     </Button>
                     <Button
                       aria-label={`Close open editor ${tabPath}`}
-                      className="havoc-icon-btn h-6 min-w-6 px-0"
+                      className="havoc-icon-btn min-h-6 h-6 min-w-6 px-0"
                       onClick={() => {
                         const remaining = openDocPaths.filter((_, i) => i !== idx)
                         const nextPath = remaining[idx] ?? remaining[idx - 1] ?? null
@@ -542,7 +542,7 @@ export const SearchPanel = React.memo(function SearchPanel({
           <div
             role="status"
             aria-live="polite"
-            className="text-[11px] text-[var(--ui-muted-foreground)]"
+            className="text-[0.6875rem] text-[var(--ui-muted-foreground)]"
           >
             {searchResults.reduce((sum, r) => sum + r.matches.length, 0)} matches in{" "}
             {searchResults.length} files
@@ -552,7 +552,7 @@ export const SearchPanel = React.memo(function SearchPanel({
               key={file.path}
               className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]"
             >
-              <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[11px] font-semibold">
+              <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
                 {file.path}
               </div>
               <ul className="divide-y divide-[var(--ui-border)]">
@@ -562,7 +562,7 @@ export const SearchPanel = React.memo(function SearchPanel({
                       onClick={() => onSelectDoc(file.path, m.line)}
                       className="h-auto w-full justify-start border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
                     >
-                      <span className="me-2 font-mono text-[11px] text-[var(--havoc-vermilion-ink)]">
+                      <span className="me-2 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
                         {m.line}
                       </span>
                       <span className="truncate">{m.text}</span>
@@ -667,7 +667,7 @@ export const ScmPanel = React.memo(function ScmPanel({
                 </span>
                 <Button
                   aria-label={formatLabelInName("Diff", `Inspect revision #${rev.id}`)}
-                  className="h-6 px-2 text-[11px]"
+                  className="h-6 px-2 text-[0.6875rem]"
                   onClick={async () => {
                     const detail = await api.getRevision(rev.id)
                     setSelectedRevision(detail)
@@ -676,7 +676,7 @@ export const ScmPanel = React.memo(function ScmPanel({
                   Diff
                 </Button>
               </div>
-              <div className="mt-1 text-[11px] text-[var(--ui-muted-foreground)]">
+              <div className="mt-1 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
                 {rev.author} · {rev.lines} lines ·{" "}
                 {new Date(rev.created_at).toLocaleString()}
               </div>
@@ -724,7 +724,7 @@ export const ScmPanel = React.memo(function ScmPanel({
             tabIndex={0}
             role="region"
             aria-label="Revision diff preview"
-            className="max-h-52 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-1.5 font-mono text-[11px]"
+            className="max-h-52 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-1.5 font-mono text-[0.6875rem]"
           >
             {diffRows.map((line, i) => (
                 <div
@@ -762,7 +762,7 @@ export const ExtensionsPanel = React.memo(function ExtensionsPanel() {
             <FieldLabel className="text-xs font-semibold">
               {plugin.manifest.name}
             </FieldLabel>
-            <FieldDescription className="mt-0.5 text-[11px] text-[var(--ui-muted-foreground)]">
+            <FieldDescription className="mt-0.5 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
               {plugin.manifest.description} · v{plugin.manifest.version}
             </FieldDescription>
           </div>
@@ -821,7 +821,7 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
                     Ln {issue.line}
                   </span>
                   {issue.blockId ? (
-                    <span className="rounded bg-[var(--ui-secondary)] px-1 font-mono text-[11px]">
+                    <span className="rounded bg-[var(--ui-secondary)] px-1 font-mono text-[0.6875rem]">
                       {issue.blockId}
                     </span>
                   ) : null}
@@ -840,7 +840,7 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
         ? importer.renderInspector(inspectorContext)
         : null}
       {activeBlockId ? (
-        <p className="px-3 py-2 text-[11px] text-[var(--ui-muted-foreground)]">
+        <p className="px-3 py-2 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
           Active block: <span className="font-mono">{activeBlockId}</span>
         </p>
       ) : null}
@@ -861,12 +861,27 @@ export const TyperPanel = React.memo(function TyperPanel({
     () => (activeDocPath ? exportToTyperScript(parsedDoc) : ""),
     [activeDocPath, parsedDoc]
   )
+  const typerLang = React.useMemo(
+    () =>
+      normalizeBcp47Lang(
+        inspectorContext.tlLang ??
+          parsedDoc.frontmatter.tgt ??
+          inspectorContext.srcLang ??
+          parsedDoc.frontmatter.src
+      ),
+    [
+      inspectorContext.tlLang,
+      inspectorContext.srcLang,
+      parsedDoc.frontmatter.tgt,
+      parsedDoc.frontmatter.src,
+    ]
+  )
 
   return (
     <div className="flex flex-col">
       <div className="border-b border-[var(--ui-border)] p-3">
         <div className="mb-2 flex items-center justify-between gap-2">
-          <span className="text-[11px] text-[var(--ui-muted-foreground)]">
+          <span className="text-[0.6875rem] text-[var(--ui-muted-foreground)]">
             TypeR preview (`Page N`, prefixes preserved, `#skip` omitted)
           </span>
           <Button
@@ -884,7 +899,8 @@ export const TyperPanel = React.memo(function TyperPanel({
           tabIndex={0}
           role="region"
           aria-label="TypeR export preview"
-          className="max-h-64 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap"
+          lang={typerOutput ? typerLang : undefined}
+          className="max-h-64 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[0.6875rem] whitespace-pre-wrap"
         >
           {typerOutput || "No TypeR output for this document."}
         </pre>
@@ -987,10 +1003,10 @@ export const OutlinePanel = React.memo(function OutlinePanel({
                 className="size-3 shrink-0 text-[var(--havoc-teal)]"
                 aria-hidden="true"
               />
-              <span className="truncate font-mono text-[11px]">
+              <span className="truncate font-mono text-[0.6875rem]">
                 {sym.label}
               </span>
-              <span className="ms-auto text-[10px] text-[var(--ui-muted-foreground)]">
+              <span className="ms-auto text-[0.625rem] text-[var(--ui-muted-foreground)]">
                 :{sym.line}
               </span>
             </Button>
@@ -1031,7 +1047,7 @@ export const CollabPanel = React.memo(function CollabPanel({
                 {peer.isLocal ? " (you)" : ""}
               </span>
               {peer.activeBlockId ? (
-                <span className="rounded bg-[var(--ui-secondary)] px-1.5 py-0.5 font-mono text-[10px]">
+                <span className="rounded bg-[var(--ui-secondary)] px-1.5 py-0.5 font-mono text-[0.625rem]">
                   editing {peer.activeBlockId}
                 </span>
               ) : null}
@@ -1094,7 +1110,7 @@ export const DatasetPanel = React.memo(function DatasetPanel({
         tabIndex={0}
         role="region"
         aria-label="Dataset pairs preview"
-        className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[11px] whitespace-pre-wrap"
+        className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[0.6875rem] whitespace-pre-wrap"
       >
         {dataset.pairs.length ? dataset.pairs.slice(0, 6).map((pair, index) => (
           <React.Fragment key={pair.id}>
@@ -1105,7 +1121,7 @@ export const DatasetPanel = React.memo(function DatasetPanel({
         )) : "No exportable pairs."}
       </pre>
       {dataset.pairs.length > 6 ? (
-        <p className="mt-2 text-[11px] text-[var(--ui-muted-foreground)]">
+        <p className="mt-2 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
           Showing first 6 of {dataset.pairs.length} pairs.
         </p>
       ) : null}

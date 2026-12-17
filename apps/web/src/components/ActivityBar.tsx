@@ -28,6 +28,7 @@ import {
 import { formatLabelInName } from "../lib/a11y"
 import type { CollabPeer, SyncStatus } from "../lib/collab"
 import { PANEL_META } from "../lib/panelLayout"
+import { InlineFormError } from "./InlineFormError"
 import type { PanelId, PanelSide } from "./types"
 
 const PANEL_ICONS: Record<PanelId, typeof FilesIcon> = {
@@ -79,6 +80,27 @@ export const PanelRail = React.memo(function PanelRail({
   onOpenSettings: () => void
 }) {
   const railLabel = side === "left" ? "Left Panel Rail" : "Right Panel Rail"
+  const [authorDraft, setAuthorDraft] = React.useState(userName)
+  const [authorError, setAuthorError] = React.useState("")
+  const authorErrorId = React.useId()
+
+  React.useEffect(() => {
+    setAuthorDraft((prev) => (prev.trim() === userName ? prev : userName))
+  }, [userName])
+
+  const commitAuthorName = React.useCallback(
+    (raw: string) => {
+      const trimmed = raw.trim()
+      if (!trimmed) {
+        setAuthorError("Enter an author display name.")
+        return false
+      }
+      setAuthorError("")
+      onChangeUserName(trimmed)
+      return true
+    },
+    [onChangeUserName]
+  )
 
   return (
     <aside
@@ -128,7 +150,14 @@ export const PanelRail = React.memo(function PanelRail({
 
       {side === "left" ? (
         <div className="flex flex-col items-center gap-1 pb-1">
-          <Popover>
+          <Popover
+            onOpenChange={(open) => {
+              if (!open) {
+                setAuthorDraft(userName)
+                setAuthorError("")
+              }
+            }}
+          >
             <PopoverTrigger
               aria-label="Collaborator Account"
               className="havoc-rail-btn"
@@ -136,7 +165,7 @@ export const PanelRail = React.memo(function PanelRail({
               <Avatar
                 role="img"
                 aria-label={`Account ${userName}`}
-                className="flex size-6 items-center justify-center rounded-full border border-[var(--ui-border)] bg-[var(--ui-secondary)] text-[11px] font-semibold text-[var(--ui-foreground)]"
+                className="flex size-6 items-center justify-center rounded-full border border-[var(--ui-border)] bg-[var(--ui-secondary)] text-[0.6875rem] font-semibold text-[var(--ui-foreground)]"
               >
                 <AvatarFallback aria-hidden="true">
                   {initials(userName)}
@@ -148,13 +177,32 @@ export const PanelRail = React.memo(function PanelRail({
               <PopoverDescription>
                 Sync: {syncStatus} · {peers.length} active peer(s)
               </PopoverDescription>
-              <div className="mt-2.5 flex flex-col gap-2">
-                <Field>
+              <form
+                noValidate
+                className="mt-2.5 flex flex-col gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  commitAuthorName(authorDraft)
+                }}
+              >
+                <Field invalid={Boolean(authorError)}>
                   <FieldLabel>Author Display Name</FieldLabel>
                   <Input
-                    value={userName}
-                    onValueChange={(val) => onChangeUserName(val || "Translator")}
+                    value={authorDraft}
+                    required
+                    aria-invalid={Boolean(authorError)}
+                    aria-describedby={authorError ? authorErrorId : undefined}
+                    onValueChange={(val) => {
+                      setAuthorDraft(val)
+                      commitAuthorName(val)
+                    }}
+                    onBlur={() => {
+                      if (!authorDraft.trim()) {
+                        setAuthorError("Enter an author display name.")
+                      }
+                    }}
                   />
+                  <InlineFormError id={authorErrorId} message={authorError} />
                 </Field>
                 {peers.length > 0 ? (
                   <ul className="space-y-1 rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 text-xs">
@@ -173,7 +221,7 @@ export const PanelRail = React.memo(function PanelRail({
                     ))}
                   </ul>
                 ) : null}
-              </div>
+              </form>
               <div className="mt-3 flex justify-end">
                 <PopoverClose data-variant="solid">Close Account</PopoverClose>
               </div>

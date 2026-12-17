@@ -26,10 +26,14 @@ function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
   const [srcText, setSrcText] = React.useState("")
   const [tlText, setTlText] = React.useState("")
   const [chapterError, setChapterError] = React.useState("")
+  const [srcLangError, setSrcLangError] = React.useState("")
+  const [tgtLangError, setTgtLangError] = React.useState("")
   const [sourceError, setSourceError] = React.useState("")
   const [importError, setImportError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   const chapterErrorId = React.useId()
+  const srcLangErrorId = React.useId()
+  const tgtLangErrorId = React.useId()
   const sourceErrorId = React.useId()
   const importErrorId = React.useId()
   const chapterId = chapter.trim().replace(/\.md$/i, "")
@@ -71,10 +75,28 @@ function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
 
   const handleSaveChapter = async () => {
     if (saving) return
-    setChapterError(chapterId ? "" : "Enter a chapter ID such as ch02.")
-    setSourceError(srcText.trim() ? "" : "Paste the legacy source text before importing.")
+    const nextChapterError = chapterId ? "" : "Enter a chapter ID such as ch02."
+    const nextSrcLangError = !srcLang.trim()
+      ? "Enter a source language tag (e.g. ja)."
+      : !normalizeBcp47Lang(srcLang)
+        ? "Enter a valid BCP-47 language tag (e.g. ja)."
+        : ""
+    const nextTgtLangError = !tgtLang.trim()
+      ? "Enter a target language tag (e.g. vi)."
+      : !normalizeBcp47Lang(tgtLang)
+        ? "Enter a valid BCP-47 language tag (e.g. vi)."
+        : ""
+    const nextSourceError = srcText.trim()
+      ? ""
+      : "Paste the legacy source text before importing."
+    setChapterError(nextChapterError)
+    setSrcLangError(nextSrcLangError)
+    setTgtLangError(nextTgtLangError)
+    setSourceError(nextSourceError)
     setImportError("")
-    if (!preview) return
+    if (!preview || nextChapterError || nextSrcLangError || nextTgtLangError || nextSourceError) {
+      return
+    }
     setSaving(true)
     try {
       await ctx.onCreateDocumentFromImport(`chapters/${chapterId}.md`, preview)
@@ -98,6 +120,8 @@ function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
         setOpen(next)
         if (!next) {
           setChapterError("")
+          setSrcLangError("")
+          setTgtLangError("")
           setSourceError("")
           setImportError("")
         }
@@ -118,6 +142,7 @@ function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
               <FieldLabel>Import Chapter ID</FieldLabel>
               <Input
                 value={chapter}
+                required
                 readOnly={saving}
                 onValueChange={(value) => {
                   setChapter(value)
@@ -129,13 +154,37 @@ function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
               />
               <InlineFormError id={chapterErrorId} message={chapterError} />
             </Field>
-            <Field>
+            <Field invalid={Boolean(srcLangError)}>
               <FieldLabel>Import Source Lang</FieldLabel>
-              <Input value={srcLang} onValueChange={setSrcLang} />
+              <Input
+                value={srcLang}
+                required
+                readOnly={saving}
+                onValueChange={(value) => {
+                  setSrcLang(value)
+                  setSrcLangError("")
+                  setImportError("")
+                }}
+                aria-invalid={Boolean(srcLangError)}
+                aria-describedby={srcLangError ? srcLangErrorId : undefined}
+              />
+              <InlineFormError id={srcLangErrorId} message={srcLangError} />
             </Field>
-            <Field>
+            <Field invalid={Boolean(tgtLangError)}>
               <FieldLabel>Import Target Lang</FieldLabel>
-              <Input value={tgtLang} onValueChange={setTgtLang} />
+              <Input
+                value={tgtLang}
+                required
+                readOnly={saving}
+                onValueChange={(value) => {
+                  setTgtLang(value)
+                  setTgtLangError("")
+                  setImportError("")
+                }}
+                aria-invalid={Boolean(tgtLangError)}
+                aria-describedby={tgtLangError ? tgtLangErrorId : undefined}
+              />
+              <InlineFormError id={tgtLangErrorId} message={tgtLangError} />
             </Field>
           </div>
 
@@ -145,6 +194,7 @@ function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
               <Textarea
                 rows={6}
                 value={srcText}
+                required
                 readOnly={saving}
                 lang={normalizeBcp47Lang(srcLang)}
                 onValueChange={(value) => {

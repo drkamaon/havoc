@@ -8,6 +8,10 @@ export interface PluginInspectorContext {
   markdown: string
   /** Shared deferred parse of `markdown`; inspectors reuse it instead of re-parsing YAML. */
   parsedDoc: ComicScriptDocument
+  /** Canonical BCP-47 source language tag from active frontmatter. */
+  srcLang?: string
+  /** Canonical BCP-47 target/translation language tag from active frontmatter. */
+  tlLang?: string
   issues?: ValidationIssue[]
   onChangeMarkdown: (next: string) => void
   activeBlockId: string | null

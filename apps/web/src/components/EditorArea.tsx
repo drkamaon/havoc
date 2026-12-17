@@ -8,6 +8,7 @@ import type {
   RichFormatState,
 } from "../editor/richTypes"
 import type { StoredTyperProfile } from "../lib/api"
+import { normalizeBcp47Lang } from "../lib/a11y"
 import type { EditorMode, MarkdownChangeMeta } from "./types"
 
 const SplitScriptEditor = React.lazy(() =>
@@ -81,7 +82,7 @@ function ProofTableCard({
 
   return (
     <div className="my-auto mx-auto w-full max-w-[520px] rounded-[6px] border border-[var(--ui-border)] bg-[var(--ui-card)] p-6 shadow-[var(--havoc-sheet-shadow)]">
-      <h1 className="text-[18px] leading-tight font-semibold">Proof Table Ready</h1>
+      <h1 className="text-[1.125rem] leading-tight font-semibold">Proof Table Ready</h1>
       <p className="mt-1 text-xs text-[var(--ui-muted-foreground)]">
         Open a comic script from the vault or start a new chapter sheet.
       </p>
@@ -95,7 +96,7 @@ function ProofTableCard({
             onClick={handlers[row.action]}
           >
             <span>{row.label}</span>
-            <kbd className="rounded border border-[var(--ui-border)] px-1.5 py-0.5 font-mono text-[11px]">
+            <kbd className="rounded border border-[var(--ui-border)] px-1.5 py-0.5 font-mono text-[0.6875rem]">
               {row.keys}
             </kbd>
           </Button>
@@ -203,6 +204,15 @@ export const EditorArea = React.memo(function EditorArea({
     [onCloseDoc, openDocPaths]
   )
 
+  const srcLang = React.useMemo(
+    () => normalizeBcp47Lang(parsedDoc.frontmatter.src),
+    [parsedDoc.frontmatter.src]
+  )
+  const tlLang = React.useMemo(
+    () => normalizeBcp47Lang(parsedDoc.frontmatter.tgt),
+    [parsedDoc.frontmatter.tgt]
+  )
+
   const editor = activeDocPath ? (
     mode === "split" ? (
       <React.Suspense fallback={EDITOR_FALLBACK}>
@@ -227,6 +237,8 @@ export const EditorArea = React.memo(function EditorArea({
         <LexicalObsidianEditor
           docKey={activeDocPath}
           markdown={markdown}
+          srcLang={srcLang}
+          tlLang={tlLang}
           onChange={handlePlainMarkdownChange}
           onOpenWikilink={onOpenWikilink}
           resolveAssetUrl={resolveAssetUrl}
@@ -241,6 +253,8 @@ export const EditorArea = React.memo(function EditorArea({
       <React.Suspense fallback={EDITOR_FALLBACK}>
         <MarkdownCodeView
           markdown={markdown}
+          srcLang={srcLang}
+          tlLang={tlLang}
           wordWrap={wordWrap}
           onChange={handlePlainMarkdownChange}
           onCursorChange={onCursorChange}
@@ -303,7 +317,7 @@ export const EditorArea = React.memo(function EditorArea({
             <>
               <nav
                 aria-label="Open Documents"
-                className="havoc-doc-tabs flex h-8 shrink-0 items-center border-b border-[var(--havoc-hairline)]"
+                className="havoc-doc-tabs flex min-h-8 shrink-0 items-center border-b border-[var(--havoc-hairline)]"
               >
                 <ul className="flex min-w-0 flex-1 items-center overflow-x-auto">
                   {openDocPaths.map((tabPath) => {
