@@ -1,4 +1,4 @@
-import type { Stats } from "node:fs"
+import type { Dirent, Stats } from "node:fs"
 import {
   copyFileSync,
   existsSync,
@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import {
@@ -17,6 +18,7 @@ import {
   readFile,
   realpath,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises"
 import path from "node:path"
@@ -29,6 +31,7 @@ import {
 import type {
   DocumentRow,
   HavocDatabase,
+  SearchContentEntry,
   UpsertDocumentInput,
 } from "./db.js"
 
@@ -463,9 +466,44 @@ async function inspectEntryStatAsync(
   isEntrySymlink: boolean
 ): Promise<Stats | null> {
   if (isEntrySymlink) return null
-  const { stat, missing, inaccessible } = await lstatSafeAsync(absPath)
-  if (missing || inaccessible || !stat || stat.isSymbolicLink()) return null
-  return stat
+  const { stat: entryStat, missing, inaccessible } = await lstatSafeAsync(absPath)
+  if (missing || inaccessible || !entryStat || entryStat.isSymbolicLink()) return null
+  return entryStat
+}
+
+type EntryKind = "dir" | "file" | "skip"
+
+async function classifyDirentAsync(
+  entry: Dirent,
+  absPath: string
+): Promise<EntryKind> {
+  if (entry.isSymbolicLink()) return "skip"
+  if (entry.isDirectory()) return "dir"
+  if (entry.isFile()) return "file"
+  const st = await inspectEntryStatAsync(absPath, false)
+  if (!st) return "skip"
+  if (st.isDirectory()) return "dir"
+  if (st.isFile()) return "file"
+  return "skip"
+}
+
+function createConcurrencyLimiter(limit: number) {
+  const maxActive = Math.max(1, limit)
+  let active = 0
+  const queue: Array<() => void> = []
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= maxActive) {
+      await new Promise<void>((resolve) => queue.push(resolve))
+    }
+    active++
+    try {
+      return await fn()
+    } finally {
+      active--
+      const next = queue.shift()
+      if (next) next()
+    }
+  }
 }
 
 export function ensureVaultDir(vaultDir: string): void {
@@ -603,6 +641,12 @@ export function writeVaultDocument(
   mkdirSync(path.dirname(resolved.absPath), { recursive: true })
   const normalized = normalizeNewlines(content)
   writeFileSync(resolved.absPath, normalized, "utf8")
+  let mtimeMs = Date.now()
+  try {
+    mtimeMs = statSync(resolved.absPath).mtimeMs
+  } catch {
+    // Fall back to wall clock if stat fails immediately after write.
+  }
 
   const meta = detectDocMeta(normalized, resolved.relPath)
   db.upsertDocument({
@@ -612,6 +656,7 @@ export function writeVaultDocument(
     frontmatterJson: meta.frontmatterJson,
     author: options?.author ?? null,
   })
+  db.upsertSearchContent(resolved.relPath, mtimeMs, normalized)
 
   if (options?.snapshotMessage) {
     db.createRevision({
@@ -660,6 +705,12 @@ export async function writeVaultDocumentAsync(
   await mkdir(path.dirname(resolved.absPath), { recursive: true })
   const normalized = normalizeNewlines(content)
   await writeFile(resolved.absPath, normalized, "utf8")
+  let mtimeMs = Date.now()
+  try {
+    mtimeMs = (await stat(resolved.absPath)).mtimeMs
+  } catch {
+    // Fall back to wall clock if stat fails immediately after write.
+  }
 
   const meta = detectDocMeta(normalized, resolved.relPath)
   db.upsertDocument({
@@ -669,6 +720,7 @@ export async function writeVaultDocumentAsync(
     frontmatterJson: meta.frontmatterJson,
     author: options?.author ?? null,
   })
+  db.upsertSearchContent(resolved.relPath, mtimeMs, normalized)
 
   if (options?.snapshotMessage) {
     db.createRevision({
@@ -856,51 +908,65 @@ export async function buildVaultTreeAsync(
   for (const row of db.listDocuments()) {
     existingDocs.set(row.path, row)
   }
+  const searchIndexMeta = db.listSearchIndexMeta()
+  const seenMdPaths = new Set<string>()
   const pendingUpserts: UpsertDocumentInput[] = []
-  const unindexedDocs: Array<{
+  const pendingSearchEntries: SearchContentEntry[] = []
+  const docsToHydrate: Array<{
     absEntry: string
     relPath: string
     node: VaultTreeNode
+    needsDocRow: boolean
+    needsSearchIndex: boolean
   }> = []
+
+  const runLimited = createConcurrencyLimiter(DEFAULT_FS_CONCURRENCY)
 
   const walk = async (
     absDir: string,
     relPrefix: string
   ): Promise<VaultTreeNode[]> => {
-    const entries = await readdir(absDir, { withFileTypes: true })
-    const folders: VaultTreeNode[] = []
+    let entries: Dirent[]
+    try {
+      entries = await runLimited(() => readdir(absDir, { withFileTypes: true }))
+    } catch {
+      return []
+    }
+
+    const subdirs: Array<{ name: string; relPath: string; absEntry: string }> = []
     const files: VaultTreeNode[] = []
 
     for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue
+      if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
       const absEntry = path.join(absDir, entry.name)
-      const st = await inspectEntryStatAsync(absEntry, entry.isSymbolicLink())
-      if (!st) continue
+      const kind = await classifyDirentAsync(entry, absEntry)
+      if (kind === "skip") continue
 
-      if (st.isDirectory()) {
-        folders.push({
-          name: entry.name,
-          path: relPath,
-          kind: "folder",
-          children: await walk(absEntry, relPath),
-        })
+      if (kind === "dir") {
+        subdirs.push({ name: entry.name, relPath, absEntry })
         continue
       }
 
-      if (!st.isFile()) continue
-
       const ext = path.extname(entry.name).toLowerCase()
       if (ext === ".md") {
+        seenMdPaths.add(relPath)
         const indexed = existingDocs.get(relPath)
+        const hasSearchRow = searchIndexMeta.has(relPath)
         const node: VaultTreeNode = {
           name: entry.name,
           path: relPath,
           kind: "doc",
           docKind: indexed?.kind,
         }
-        if (!indexed?.kind) {
-          unindexedDocs.push({ absEntry, relPath, node })
+        if (!indexed?.kind || !hasSearchRow) {
+          docsToHydrate.push({
+            absEntry,
+            relPath,
+            node,
+            needsDocRow: !indexed?.kind,
+            needsSearchIndex: !hasSearchRow,
+          })
         }
         files.push(node)
       } else if (ASSET_EXTENSIONS.has(ext)) {
@@ -912,6 +978,15 @@ export async function buildVaultTreeAsync(
       }
     }
 
+    const folders: VaultTreeNode[] = await Promise.all(
+      subdirs.map(async (sub) => ({
+        name: sub.name,
+        path: sub.relPath,
+        kind: "folder" as const,
+        children: await walk(sub.absEntry, sub.relPath),
+      }))
+    )
+
     folders.sort((a, b) => a.name.localeCompare(b.name))
     files.sort((a, b) => a.name.localeCompare(b.name))
     return [...folders, ...files]
@@ -919,25 +994,55 @@ export async function buildVaultTreeAsync(
 
   const tree = await walk(rootAbs, "")
 
-  if (unindexedDocs.length > 0) {
+  if (docsToHydrate.length > 0) {
     await runWithConcurrency(
-      unindexedDocs,
+      docsToHydrate,
       DEFAULT_FS_CONCURRENCY,
-      async ({ absEntry, relPath, node }) => {
-        const text = await readFile(absEntry, "utf8")
-        const meta = detectDocMeta(text, relPath)
-        node.docKind = meta.kind
-        pendingUpserts.push({
-          path: relPath,
-          title: meta.title,
-          kind: meta.kind,
-          frontmatterJson: meta.frontmatterJson,
-        })
+      async ({ absEntry, relPath, node, needsDocRow, needsSearchIndex }) => {
+        try {
+          const [raw, fileStat] = await Promise.all([
+            readFile(absEntry, "utf8"),
+            stat(absEntry),
+          ])
+          const normalized = normalizeNewlines(raw)
+          if (needsDocRow) {
+            const meta = detectDocMeta(normalized, relPath)
+            node.docKind = meta.kind
+            pendingUpserts.push({
+              path: relPath,
+              title: meta.title,
+              kind: meta.kind,
+              frontmatterJson: meta.frontmatterJson,
+            })
+          }
+          if (needsSearchIndex) {
+            pendingSearchEntries.push({
+              path: relPath,
+              mtimeMs: fileStat.mtimeMs,
+              content: normalized,
+            })
+          }
+        } catch {
+          // Skip files that disappeared or became unreadable mid-walk.
+        }
       }
     )
     if (pendingUpserts.length > 0) {
       db.upsertDocumentsBatch(pendingUpserts)
     }
+    if (pendingSearchEntries.length > 0) {
+      db.upsertSearchContentsBatch(pendingSearchEntries)
+    }
+  }
+
+  const deletedSearchPaths: string[] = []
+  for (const indexedPath of searchIndexMeta.keys()) {
+    if (!seenMdPaths.has(indexedPath)) {
+      deletedSearchPaths.push(indexedPath)
+    }
+  }
+  if (deletedSearchPaths.length > 0) {
+    db.deleteSearchContentsBatch(deletedSearchPaths)
   }
 
   return tree
@@ -1040,36 +1145,53 @@ export async function findAssetPathAsync(
   }
 
   const visited = new Set<string>()
-  const stack = [await canonicalVaultRootAsync(vaultDir)]
-  while (stack.length > 0) {
-    const dir = stack.pop()!
-    if (visited.has(dir)) continue
-    visited.add(dir)
-    let entries
-    try {
-      entries = await readdir(dir, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue
-      const full = path.join(dir, entry.name)
-      const st = await inspectEntryStatAsync(full, entry.isSymbolicLink())
-      if (!st) continue
-      if (st.isDirectory()) {
-        stack.push(full)
-        continue
+  let frontier = [await canonicalVaultRootAsync(vaultDir)]
+  let found: string | null = null
+
+  while (frontier.length > 0 && !found) {
+    const currentDirs = frontier.filter((dir) => {
+      if (visited.has(dir)) return false
+      visited.add(dir)
+      return true
+    })
+    const nextDirs: string[] = []
+
+    await runWithConcurrency(
+      currentDirs,
+      DEFAULT_FS_CONCURRENCY,
+      async (dir) => {
+        if (found) return
+        let entries: Dirent[]
+        try {
+          entries = await readdir(dir, { withFileTypes: true })
+        } catch {
+          return
+        }
+        for (const entry of entries) {
+          if (found) return
+          if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
+          const full = path.join(dir, entry.name)
+          const kind = await classifyDirentAsync(entry, full)
+          if (kind === "dir") {
+            nextDirs.push(full)
+            continue
+          }
+          if (
+            kind === "file" &&
+            entry.name === base &&
+            ASSET_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+          ) {
+            found = full
+            return
+          }
+        }
       }
-      if (
-        st.isFile() &&
-        entry.name === base &&
-        ASSET_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
-      ) {
-        return full
-      }
-    }
+    )
+
+    frontier = nextDirs
   }
-  return null
+
+  return found
 }
 
 export interface VaultSearchMatch {
@@ -1136,11 +1258,151 @@ export function searchVaultDocuments(
   return results
 }
 
+export interface SearchVaultOptions {
+  caseSensitive?: boolean
+  maxResults?: number
+  concurrency?: number
+}
+
+function extractMatchesFromContent(
+  content: string,
+  needleCmp: string,
+  caseSensitive: boolean,
+  limit: number
+): VaultSearchMatch[] {
+  const lines = content.split("\n")
+  const matches: VaultSearchMatch[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const lineText = lines[i]
+    const hay = caseSensitive ? lineText : lineText.toLowerCase()
+    if (hay.includes(needleCmp)) {
+      matches.push({ line: i + 1, text: lineText.trim() })
+      if (matches.length >= limit) break
+    }
+  }
+  return matches
+}
+
+async function collectMarkdownFilesAsync(
+  rootAbs: string,
+  concurrency: number
+): Promise<Array<{ abs: string; rel: string }>> {
+  const mdFiles: Array<{ abs: string; rel: string }> = []
+  const runLimited = createConcurrencyLimiter(concurrency)
+
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    let entries: Dirent[]
+    try {
+      entries = await runLimited(() => readdir(absDir, { withFileTypes: true }))
+    } catch {
+      return
+    }
+    const subdirs: Array<{ abs: string; rel: string }> = []
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue
+      const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+      const nextAbs = path.join(absDir, entry.name)
+      const kind = await classifyDirentAsync(entry, nextAbs)
+      if (kind === "dir") {
+        subdirs.push({ abs: nextAbs, rel: nextRel })
+      } else if (kind === "file" && entry.name.toLowerCase().endsWith(".md")) {
+        mdFiles.push({ abs: nextAbs, rel: nextRel })
+      }
+    }
+    if (subdirs.length > 0) {
+      await Promise.all(subdirs.map((sub) => walk(sub.abs, sub.rel)))
+    }
+  }
+
+  await walk(rootAbs, "")
+  return mdFiles
+}
+
+async function syncSearchIndexWithVaultAsync(
+  vaultDir: string,
+  db: HavocDatabase,
+  concurrency: number
+): Promise<void> {
+  const rootAbs = await canonicalVaultRootAsync(vaultDir)
+  const mdFiles = await collectMarkdownFilesAsync(rootAbs, concurrency)
+  const indexedMeta = db.listSearchIndexMeta()
+
+  const currentPaths = new Set<string>()
+  for (const file of mdFiles) {
+    currentPaths.add(file.rel)
+  }
+
+  const deletedPaths: string[] = []
+  for (const indexedPath of indexedMeta.keys()) {
+    if (!currentPaths.has(indexedPath)) {
+      deletedPaths.push(indexedPath)
+    }
+  }
+  if (deletedPaths.length > 0) {
+    db.deleteSearchContentsBatch(deletedPaths)
+  }
+
+  const staleEntries: SearchContentEntry[] = []
+  await runWithConcurrency(mdFiles, concurrency, async (file) => {
+    let fileStat: Stats
+    try {
+      fileStat = await stat(file.abs)
+    } catch {
+      return
+    }
+    const mtimeMs = Math.trunc(fileStat.mtimeMs)
+    const indexedMtime = indexedMeta.get(file.rel)
+    if (indexedMtime !== undefined && indexedMtime === mtimeMs) {
+      return
+    }
+    try {
+      const raw = await readFile(file.abs, "utf8")
+      staleEntries.push({
+        path: file.rel,
+        mtimeMs,
+        content: normalizeNewlines(raw),
+      })
+    } catch {
+      // Skip files that disappeared or became unreadable mid-refresh.
+    }
+  })
+
+  if (staleEntries.length > 0) {
+    db.upsertSearchContentsBatch(staleEntries)
+  }
+}
+
+export async function searchVaultDocumentsAsync(
+  vaultDir: string,
+  db: HavocDatabase,
+  query: string,
+  options?: SearchVaultOptions
+): Promise<VaultSearchResult[]>
 export async function searchVaultDocumentsAsync(
   vaultDir: string,
   query: string,
-  options?: { caseSensitive?: boolean; maxResults?: number; concurrency?: number }
+  options?: SearchVaultOptions
+): Promise<VaultSearchResult[]>
+export async function searchVaultDocumentsAsync(
+  vaultDir: string,
+  dbOrQuery: HavocDatabase | string,
+  queryOrOptions?: string | SearchVaultOptions,
+  maybeOptions?: SearchVaultOptions
 ): Promise<VaultSearchResult[]> {
+  let db: HavocDatabase | null
+  let query: string
+  let options: SearchVaultOptions | undefined
+
+  if (typeof dbOrQuery === "string") {
+    db = null
+    query = dbOrQuery
+    options = queryOrOptions as SearchVaultOptions | undefined
+  } else {
+    db = dbOrQuery
+    query = typeof queryOrOptions === "string" ? queryOrOptions : ""
+    options = maybeOptions
+  }
+
   const needle = query.trim()
   if (!needle) return []
   const caseSensitive = options?.caseSensitive ?? false
@@ -1149,35 +1411,34 @@ export async function searchVaultDocumentsAsync(
   if (maxResults <= 0) return []
   const concurrency = Math.max(1, options?.concurrency ?? DEFAULT_FS_CONCURRENCY)
 
-  const mdFiles: Array<{ abs: string; rel: string }> = []
-  const stack: Array<{ abs: string; rel: string }> = [
-    { abs: await canonicalVaultRootAsync(vaultDir), rel: "" },
-  ]
+  if (db) {
+    await syncSearchIndexWithVaultAsync(vaultDir, db, concurrency)
+    const candidates = db.querySearchIndex(needle, { caseSensitive })
+    candidates.sort((a, b) => a.path.localeCompare(b.path))
 
-  while (stack.length > 0) {
-    const { abs, rel } = stack.pop()!
-    let entries
-    try {
-      entries = await readdir(abs, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue
-      const nextRel = rel ? `${rel}/${entry.name}` : entry.name
-      const nextAbs = path.join(abs, entry.name)
-      const st = await inspectEntryStatAsync(nextAbs, entry.isSymbolicLink())
-      if (!st) continue
-      if (st.isDirectory()) {
-        stack.push({ abs: nextAbs, rel: nextRel })
-        continue
-      }
-      if (st.isFile() && entry.name.toLowerCase().endsWith(".md")) {
-        mdFiles.push({ abs: nextAbs, rel: nextRel })
+    const results: VaultSearchResult[] = []
+    let totalMatches = 0
+    for (const candidate of candidates) {
+      const remaining = maxResults - totalMatches
+      if (remaining <= 0) break
+      const matches = extractMatchesFromContent(
+        candidate.content,
+        needleCmp,
+        caseSensitive,
+        remaining
+      )
+      if (matches.length > 0) {
+        totalMatches += matches.length
+        results.push({ path: candidate.path, matches })
       }
     }
+    return results
   }
 
+  const mdFiles = await collectMarkdownFilesAsync(
+    await canonicalVaultRootAsync(vaultDir),
+    concurrency
+  )
   mdFiles.sort((a, b) => a.rel.localeCompare(b.rel))
 
   const results: VaultSearchResult[] = []
@@ -1200,16 +1461,12 @@ export async function searchVaultDocumentsAsync(
       if (remainingBeforeScan <= 0) break
 
       const content = normalizeNewlines(raw)
-      const lines = content.split("\n")
-      const matches: VaultSearchMatch[] = []
-      for (let i = 0; i < lines.length; i++) {
-        const lineText = lines[i]
-        const hay = caseSensitive ? lineText : lineText.toLowerCase()
-        if (hay.includes(needleCmp)) {
-          matches.push({ line: i + 1, text: lineText.trim() })
-          if (matches.length >= remainingBeforeScan) break
-        }
-      }
+      const matches = extractMatchesFromContent(
+        content,
+        needleCmp,
+        caseSensitive,
+        remainingBeforeScan
+      )
       if (matches.length > 0) {
         const allowed = maxResults - totalMatches
         if (allowed <= 0) break

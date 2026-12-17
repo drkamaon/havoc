@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url"
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, "../../..")
 
+const KIB = 1024
 const MIB = 1024 * 1024
 
 export const DEFAULT_ALLOWED_ORIGINS = [
@@ -11,6 +12,13 @@ export const DEFAULT_ALLOWED_ORIGINS = [
   "http://127.0.0.1:5173",
   "http://localhost:3001",
   "http://127.0.0.1:3001",
+] as const
+
+export const DEFAULT_ALLOWED_PLUGIN_IDS = [
+  "obsidian-markdown",
+  "typer-studio",
+  "script-validator",
+  "legacy-importer",
 ] as const
 
 function normalizeOrigin(raw: string): string | null {
@@ -94,10 +102,28 @@ export interface ServerConfig {
   maxWsPayloadBytes: number
   /** Cumulative Yjs document byte cap per collaborative room. */
   maxYjsDocBytes: number
+  /** Maximum awareness client IDs tracked per WebSocket connection. */
+  maxAwarenessClientsPerConn: number
+  /** Maximum UTF-8 byte length of a single awareness client state JSON payload. */
+  maxAwarenessStateBytes: number
+  /** Maximum aggregate UTF-8 byte length of all awareness states in a room. */
+  maxRoomAwarenessBytes: number
   /** Body limit for document/JSON routes. */
   maxJsonBodyBytes: number
   /** Upload cap for `POST /api/assets`. */
   maxAssetUploadBytes: number
+  /** Allowlisted built-in plugin IDs accepted by `PUT /api/plugins/:id`. */
+  allowedPluginIds: string[]
+  /** Maximum serialized UTF-8 byte size for plugin settings JSON. */
+  maxPluginSettingsBytes: number
+  /** Maximum number of TypeR profiles stored in SQLite. */
+  maxTyperProfiles: number
+  /** Maximum raw JSON UTF-8 byte size per TypeR profile. */
+  maxTyperProfileBytes: number
+  /** Maximum retained revisions per document path. */
+  maxRevisionsPerDoc: number
+  /** Maximum retained revisions across the entire vault. */
+  maxTotalRevisions: number
 }
 
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -128,11 +154,44 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     maxYjsDocBytes:
       overrides.maxYjsDocBytes ??
       envPositiveInt("HAVOC_MAX_YJS_DOC_BYTES", 4 * MIB),
+    maxAwarenessClientsPerConn:
+      overrides.maxAwarenessClientsPerConn ??
+      envPositiveInt("HAVOC_MAX_AWARENESS_CLIENTS_PER_CONN", 4),
+    maxAwarenessStateBytes:
+      overrides.maxAwarenessStateBytes ??
+      envPositiveInt("HAVOC_MAX_AWARENESS_STATE_BYTES", 4 * KIB),
+    maxRoomAwarenessBytes:
+      overrides.maxRoomAwarenessBytes ??
+      envPositiveInt("HAVOC_MAX_ROOM_AWARENESS_BYTES", 64 * KIB),
     maxJsonBodyBytes:
       overrides.maxJsonBodyBytes ??
       envPositiveInt("HAVOC_MAX_JSON_BODY_BYTES", 5 * MIB),
     maxAssetUploadBytes:
       overrides.maxAssetUploadBytes ??
       envPositiveInt("HAVOC_MAX_ASSET_UPLOAD_BYTES", 15 * MIB),
+    allowedPluginIds: overrides.allowedPluginIds
+      ? Array.from(
+          new Set(
+            overrides.allowedPluginIds
+              .map((entry) => entry.trim())
+              .filter(Boolean)
+          )
+        )
+      : [...DEFAULT_ALLOWED_PLUGIN_IDS],
+    maxPluginSettingsBytes:
+      overrides.maxPluginSettingsBytes ??
+      envPositiveInt("HAVOC_MAX_PLUGIN_SETTINGS_BYTES", 16 * KIB),
+    maxTyperProfiles:
+      overrides.maxTyperProfiles ??
+      envPositiveInt("HAVOC_MAX_TYPER_PROFILES", 25),
+    maxTyperProfileBytes:
+      overrides.maxTyperProfileBytes ??
+      envPositiveInt("HAVOC_MAX_TYPER_PROFILE_BYTES", 512 * KIB),
+    maxRevisionsPerDoc:
+      overrides.maxRevisionsPerDoc ??
+      envPositiveInt("HAVOC_MAX_REVISIONS_PER_DOC", 100),
+    maxTotalRevisions:
+      overrides.maxTotalRevisions ??
+      envPositiveInt("HAVOC_MAX_TOTAL_REVISIONS", 2000),
   }
 }

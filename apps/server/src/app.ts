@@ -1,6 +1,6 @@
 import type { Stats } from "node:fs"
 import { createReadStream, existsSync } from "node:fs"
-import { lstat, mkdir, stat, writeFile } from "node:fs/promises"
+import { lstat, mkdir, realpath, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Readable } from "node:stream"
 import { parseTyperExport, type TyperProfile } from "@havoc/shared"
@@ -111,13 +111,65 @@ function weakEtag(fileStat: Stats): string {
   return `W/"${fileStat.size.toString(16)}-${Math.trunc(fileStat.mtimeMs).toString(16)}"`
 }
 
-async function statFileAsync(absPath: string): Promise<Stats | null> {
-  try {
-    const fileStat = await stat(absPath)
-    return fileStat.isFile() ? fileStat : null
-  } catch {
-    return null
+type StaticFileResolution =
+  | { status: "ok"; absPath: string; fileStat: Stats }
+  | { status: "missing" }
+  | { status: "forbidden" }
+
+function isStrictlyInsideDir(rootDir: string, targetPath: string): boolean {
+  const rel = path.relative(rootDir, targetPath)
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel)
+}
+
+async function resolveSafeStaticFile(
+  realDistRoot: string,
+  candidate: string
+): Promise<StaticFileResolution> {
+  const rel = path.relative(realDistRoot, candidate)
+  if (rel === "") return { status: "missing" }
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    return { status: "forbidden" }
   }
+
+  const segments = rel.split(path.sep).filter(Boolean)
+  let current = realDistRoot
+  let finalStat: Stats | null = null
+
+  for (let i = 0; i < segments.length; i++) {
+    current = path.join(current, segments[i])
+    let st: Stats
+    try {
+      st = await lstat(current)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return { status: "missing" }
+      }
+      return { status: "forbidden" }
+    }
+    if (st.isSymbolicLink()) {
+      return { status: "forbidden" }
+    }
+    if (i < segments.length - 1) {
+      if (!st.isDirectory()) return { status: "missing" }
+    } else {
+      if (!st.isFile()) return { status: "missing" }
+      finalStat = st
+    }
+  }
+
+  if (!finalStat) return { status: "missing" }
+
+  let realTarget: string
+  try {
+    realTarget = await realpath(current)
+  } catch {
+    return { status: "forbidden" }
+  }
+  if (!isStrictlyInsideDir(realDistRoot, realTarget)) {
+    return { status: "forbidden" }
+  }
+  return { status: "ok", absPath: realTarget, fileStat: finalStat }
 }
 
 async function lstatRegularFileAsync(absPath: string): Promise<Stats | null> {
@@ -198,6 +250,7 @@ export function createApp(deps: {
   collab: CollabHub
 }): Hono {
   const { config, db, collab } = deps
+  const allowedPluginIds = new Set(config.allowedPluginIds)
   const app = new Hono()
 
   // `overwrite: false` keeps handler-authored headers such as the SVG
@@ -274,7 +327,7 @@ export function createApp(deps: {
     try {
       const q = c.req.query("q") ?? ""
       const caseSensitive = c.req.query("caseSensitive") === "1"
-      const results = await searchVaultDocumentsAsync(config.vaultDir, q, {
+      const results = await searchVaultDocumentsAsync(config.vaultDir, db, q, {
         caseSensitive,
       })
       return c.json({ results })
@@ -562,13 +615,36 @@ export function createApp(deps: {
       }>()
       .catch(() => null)
     if (!body?.json) return c.json({ error: "Missing json payload" }, 400)
+    let jsonStr: string
     try {
-      const jsonStr =
+      jsonStr =
         typeof body.json === "string" ? body.json : JSON.stringify(body.json)
+    } catch {
+      return c.json({ error: "Invalid TypeR profile payload" }, 400)
+    }
+    if (Buffer.byteLength(jsonStr, "utf8") > config.maxTyperProfileBytes) {
+      return c.json(
+        { error: "TypeR profile payload too large", code: "PAYLOAD_TOO_LARGE" },
+        413
+      )
+    }
+    try {
       const parsed = parseTyperExport(jsonStr, body.name)
       const id =
         parsed.id ||
         `profile_${Math.random().toString(36).slice(2, 8)}`
+      if (
+        !db.hasTyperProfile(id) &&
+        db.countTyperProfiles() >= config.maxTyperProfiles
+      ) {
+        return c.json(
+          {
+            error: "Maximum number of TypeR profiles reached",
+            code: "TYPER_PROFILE_LIMIT",
+          },
+          429
+        )
+      }
       const name = body.name?.trim() || parsed.name
       db.upsertTyperProfile({
         id,
@@ -612,6 +688,9 @@ export function createApp(deps: {
 
   app.put("/api/plugins/:id", async (c) => {
     const id = c.req.param("id")
+    if (!allowedPluginIds.has(id)) {
+      return c.json({ error: "Unknown plugin", code: "UNKNOWN_PLUGIN" }, 404)
+    }
     const body = await c.req
       .json<{
         enabled?: boolean
@@ -619,38 +698,88 @@ export function createApp(deps: {
       }>()
       .catch(() => null)
     if (!body) return c.json({ error: "Invalid JSON body" }, 400)
-    db.upsertPluginConfig(
-      id,
-      body.enabled ?? true,
-      body.settings ? JSON.stringify(body.settings) : undefined
-    )
+    let settingsJson: string | undefined
+    if (body.settings !== undefined) {
+      if (
+        typeof body.settings !== "object" ||
+        body.settings === null ||
+        Array.isArray(body.settings)
+      ) {
+        return c.json({ error: "Plugin settings must be a JSON object" }, 400)
+      }
+      settingsJson = JSON.stringify(body.settings)
+      if (Buffer.byteLength(settingsJson, "utf8") > config.maxPluginSettingsBytes) {
+        return c.json(
+          {
+            error: "Plugin settings payload too large",
+            code: "PAYLOAD_TOO_LARGE",
+          },
+          413
+        )
+      }
+    }
+    db.upsertPluginConfig(id, body.enabled ?? true, settingsJson)
     return c.json({ ok: true })
   })
 
   if (process.env.NODE_ENV === "production" && existsSync(config.webDistDir)) {
     const distRoot = path.resolve(config.webDistDir)
-    const assetsRoot = path.join(distRoot, "assets")
-    const indexHtml = path.join(distRoot, "index.html")
+    let realDistRootPromise: Promise<string | null> | null = null
+    const getRealDistRoot = (): Promise<string | null> => {
+      if (!realDistRootPromise) {
+        realDistRootPromise = realpath(distRoot).catch(() => null)
+      }
+      return realDistRootPromise
+    }
 
     app.on(["GET", "HEAD"], "*", async (c) => {
-      const reqPath = c.req.path === "/" ? "/index.html" : c.req.path
-      const candidate = path.resolve(distRoot, `.${reqPath}`)
-      const relative = path.relative(distRoot, candidate)
-      const insideDist =
-        relative === "" ||
-        (!relative.startsWith("..") && !path.isAbsolute(relative))
-      const candidateStat =
-        insideDist && candidate !== indexHtml
-          ? await statFileAsync(candidate)
-          : null
-      const target = candidateStat ? candidate : indexHtml
+      const realDistRoot = await getRealDistRoot()
+      if (!realDistRoot) return c.text("Not Found", 404)
 
-      const fileStat = candidateStat ?? (await statFileAsync(indexHtml))
-      if (!fileStat) return c.text("Not Found", 404)
+      let decodedPath: string
+      try {
+        decodedPath = decodeURIComponent(c.req.path)
+      } catch {
+        return c.text("Bad Request", 400)
+      }
+      if (decodedPath.includes("\0")) {
+        return c.text("Forbidden", 403)
+      }
 
+      const assetsRoot = path.join(realDistRoot, "assets")
+      const indexHtml = path.join(realDistRoot, "index.html")
+      const reqPath = decodedPath === "/" ? "/index.html" : decodedPath
+      const candidate = path.resolve(realDistRoot, `.${reqPath}`)
+
+      let resolved: StaticFileResolution
+      let servedCandidate = false
+      if (candidate !== indexHtml) {
+        const candidateRes = await resolveSafeStaticFile(realDistRoot, candidate)
+        if (candidateRes.status === "forbidden") {
+          return c.text("Forbidden", 403)
+        }
+        if (candidateRes.status === "ok") {
+          resolved = candidateRes
+          servedCandidate = true
+        } else {
+          resolved = await resolveSafeStaticFile(realDistRoot, indexHtml)
+        }
+      } else {
+        resolved = await resolveSafeStaticFile(realDistRoot, indexHtml)
+      }
+
+      if (resolved.status === "forbidden") {
+        return c.text("Forbidden", 403)
+      }
+      if (resolved.status !== "ok") {
+        return c.text("Not Found", 404)
+      }
+
+      const target = resolved.absPath
+      const fileStat = resolved.fileStat
       const ext = path.extname(target).toLowerCase()
       const isHashedAsset =
-        Boolean(candidateStat) &&
+        servedCandidate &&
         (target === assetsRoot || target.startsWith(`${assetsRoot}${path.sep}`))
       const headers = fileHeaders(
         fileStat,

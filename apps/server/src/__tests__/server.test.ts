@@ -1410,6 +1410,538 @@ describe("havoc server hardening", () => {
     const totalFound = limited.reduce((acc, item) => acc + item.matches.length, 0)
     expect(totalFound).toBe(3)
   })
+
+  test("production static handler blocks file and directory symlinks escaping webDistDir", async () => {
+    const distDir = tempDir("havoc-dist-symlink-")
+    const outsideDir = tempDir("havoc-dist-outside-")
+    const sentinel = "SENTINEL_OUTSIDE_SECRET_TOKEN_98765"
+    const sentinelPath = path.join(outsideDir, "sentinel.txt")
+    writeFileSync(sentinelPath, sentinel)
+    writeFileSync(path.join(distDir, "index.html"), "<!doctype html><html><body>ok</body></html>")
+
+    const dirLink = path.join(distDir, "escape-dir")
+    symlinkSync(
+      outsideDir,
+      dirLink,
+      process.platform === "win32" ? "junction" : "dir"
+    )
+
+    const fileLink = path.join(distDir, "escape-file.txt")
+    let createdFileSymlink = false
+    try {
+      symlinkSync(sentinelPath, fileLink, "file")
+      createdFileSymlink = true
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== "EPERM" && code !== "EACCES" && code !== "ENOSYS") {
+        throw err
+      }
+    }
+
+    const previousNodeEnv = process.env.NODE_ENV
+    process.env.NODE_ENV = "production"
+    let booted: Awaited<ReturnType<typeof boot>>
+    try {
+      booted = await boot({ webDistDir: distDir })
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = previousNodeEnv
+    }
+
+    const dirRes = await fetch(`${booted.baseUrl}/escape-dir/sentinel.txt`)
+    expect([403, 404]).toContain(dirRes.status)
+    const dirBody = await dirRes.text()
+    expect(dirBody).not.toContain(sentinel)
+
+    if (createdFileSymlink) {
+      const fileRes = await fetch(`${booted.baseUrl}/escape-file.txt`)
+      expect([403, 404]).toContain(fileRes.status)
+      const fileBody = await fileRes.text()
+      expect(fileBody).not.toContain(sentinel)
+    }
+
+    const okRes = await fetch(`${booted.baseUrl}/`)
+    expect(okRes.status).toBe(200)
+    expect(await okRes.text()).toContain("ok")
+  })
+
+  test("bounds CollabHub awareness state size, client count, and enforces client-ID ownership", async () => {
+    const { port } = await boot({
+      maxAwarenessClientsPerConn: 2,
+      maxAwarenessStateBytes: 256,
+      maxRoomAwarenessBytes: 400,
+    })
+
+    const wsUrl = `ws://127.0.0.1:${port}/collab/${encodeURIComponent("chapters/ch01.md")}`
+
+    function encodeRawAwarenessMessage(
+      entries: Array<{ clientID: number; clock: number; state: unknown }>
+    ): Uint8Array {
+      const inner = encoding.createEncoder()
+      encoding.writeVarUint(inner, entries.length)
+      for (const entry of entries) {
+        encoding.writeVarUint(inner, entry.clientID)
+        encoding.writeVarUint(inner, entry.clock)
+        encoding.writeVarString(inner, JSON.stringify(entry.state))
+      }
+      const outer = encoding.createEncoder()
+      encoding.writeVarUint(outer, 1)
+      encoding.writeVarUint8Array(outer, encoding.toUint8Array(inner))
+      return encoding.toUint8Array(outer)
+    }
+
+    async function connectWithAwareness(): Promise<{
+      ws: WebSocket
+      doc: Y.Doc
+      awareness: awarenessProtocol.Awareness
+    }> {
+      const doc = new Y.Doc()
+      const awareness = new awarenessProtocol.Awareness(doc)
+      const ws = await new Promise<WebSocket>((resolve, reject) => {
+        const socket = new WebSocket(wsUrl, {
+          headers: { Origin: "http://127.0.0.1:3001" },
+        })
+        socket.on("open", () => resolve(socket))
+        socket.on("error", reject)
+        socket.on("message", (raw: Buffer) => {
+          const dec = decoding.createDecoder(new Uint8Array(raw))
+          const msgType = decoding.readVarUint(dec)
+          if (msgType === 1) {
+            awarenessProtocol.applyAwarenessUpdate(
+              awareness,
+              decoding.readVarUint8Array(dec),
+              "remote"
+            )
+          }
+        })
+      })
+      cleanups.push(async () => {
+        if (ws.readyState === WebSocket.OPEN) ws.close()
+        awareness.destroy()
+        doc.destroy()
+      })
+      return { ws, doc, awareness }
+    }
+
+    // Peer A sets legitimate presence under clientID 101.
+    const peerA = await connectWithAwareness()
+    peerA.ws.send(
+      encodeRawAwarenessMessage([
+        { clientID: 101, clock: 1, state: { user: "Alice", pad: "x".repeat(120) } },
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 80))
+    expect(peerA.awareness.getStates().get(101)).toEqual({
+      user: "Alice",
+      pad: "x".repeat(120),
+    })
+
+    // (a) Oversized single awareness state (> 256 bytes) closes with 1009 without polluting room.
+    const peerOversized = await connectWithAwareness()
+    const oversizedClosed = new Promise<number>((resolve) =>
+      peerOversized.ws.on("close", (code) => resolve(code))
+    )
+    peerOversized.ws.send(
+      encodeRawAwarenessMessage([
+        { clientID: 201, clock: 1, state: { user: "Spam", blob: "z".repeat(300) } },
+      ])
+    )
+    expect(await withTimeout(oversizedClosed, 4000)).toBe(1009)
+    await new Promise((r) => setTimeout(r, 60))
+    expect(peerA.awareness.getStates().has(201)).toBe(false)
+
+    // (b) Exceeding maxAwarenessClientsPerConn (2) closes with 1008.
+    const peerMany = await connectWithAwareness()
+    const manyClosed = new Promise<number>((resolve) =>
+      peerMany.ws.on("close", (code) => resolve(code))
+    )
+    peerMany.ws.send(
+      encodeRawAwarenessMessage([
+        { clientID: 301, clock: 1, state: { u: "1" } },
+        { clientID: 302, clock: 1, state: { u: "2" } },
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 60))
+    peerMany.ws.send(
+      encodeRawAwarenessMessage([
+        { clientID: 303, clock: 1, state: { u: "3" } },
+      ])
+    )
+    expect(await withTimeout(manyClosed, 4000)).toBe(1008)
+    await new Promise((r) => setTimeout(r, 60))
+    expect(peerA.awareness.getStates().has(303)).toBe(false)
+
+    // (c) Forging peer A's clientID (101) closes offending socket with 1008 and preserves Alice's state.
+    const peerSpoof = await connectWithAwareness()
+    const spoofClosed = new Promise<number>((resolve) =>
+      peerSpoof.ws.on("close", (code) => resolve(code))
+    )
+    peerSpoof.ws.send(
+      encodeRawAwarenessMessage([
+        { clientID: 101, clock: 99, state: { user: "Mallory" } },
+      ])
+    )
+    expect(await withTimeout(spoofClosed, 4000)).toBe(1008)
+    await new Promise((r) => setTimeout(r, 60))
+    expect(peerA.awareness.getStates().get(101)).toEqual({
+      user: "Alice",
+      pad: "x".repeat(120),
+    })
+
+    // (d) Room aggregate awareness byte cap (> 400 bytes across peers) closes with 1009.
+    const peerB = await connectWithAwareness()
+    peerB.ws.send(
+      encodeRawAwarenessMessage([
+        { clientID: 401, clock: 1, state: { user: "Bob", pad: "y".repeat(150) } },
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 60))
+    const peerC = await connectWithAwareness()
+    const roomCapClosed = new Promise<number>((resolve) =>
+      peerC.ws.on("close", (code) => resolve(code))
+    )
+    peerC.ws.send(
+      encodeRawAwarenessMessage([
+        { clientID: 501, clock: 1, state: { user: "Carol", pad: "w".repeat(180) } },
+      ])
+    )
+    expect(await withTimeout(roomCapClosed, 4000)).toBe(1009)
+    expect(peerA.ws.readyState).toBe(WebSocket.OPEN)
+  })
+
+  test("bounds SQLite writes on plugins, TypeR profiles, and revisions", async () => {
+    const { baseUrl, instance } = await boot({
+      maxPluginSettingsBytes: 128,
+      maxTyperProfiles: 3,
+      maxTyperProfileBytes: 2048,
+      maxRevisionsPerDoc: 3,
+      maxTotalRevisions: 5,
+    })
+
+    // Unknown plugin ID is rejected with 404 + UNKNOWN_PLUGIN.
+    const unknownPlugin = await fetch(`${baseUrl}/api/plugins/evil-plugin`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true, settings: { a: 1 } }),
+    })
+    expect(unknownPlugin.status).toBe(404)
+    const unknownJson = (await unknownPlugin.json()) as { code?: string }
+    expect(unknownJson.code).toBe("UNKNOWN_PLUGIN")
+
+    // Allowed plugin ID succeeds with small settings, rejects oversized settings with 413.
+    const okPlugin = await fetch(`${baseUrl}/api/plugins/obsidian-markdown`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true, settings: { fold: true } }),
+    })
+    expect(okPlugin.status).toBe(200)
+
+    const bigPlugin = await fetch(`${baseUrl}/api/plugins/obsidian-markdown`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled: true,
+        settings: { payload: "x".repeat(256) },
+      }),
+    })
+    expect(bigPlugin.status).toBe(413)
+
+    // TypeR profile size cap (413) and count cap (429 for new ID, 201 for existing ID update).
+    const makeProfileJson = (name: string, extra = "") =>
+      JSON.stringify({
+        version: "3.0",
+        profileName: name,
+        folders: [{ id: "f1", name: "Main", parentId: null }],
+        styles: [
+          {
+            id: "s1",
+            name: `Normal${extra}`,
+            folder: "f1",
+            prefixes: ["[n]"],
+            prefixColor: "#ffffff",
+            textProps: {
+              layerText: {
+                textStyleRange: [{ textStyle: { fontName: "AnimeAce", size: 20 } }],
+              },
+            },
+          },
+        ],
+      })
+
+    const hugeProfile = await fetch(`${baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Huge",
+        json: makeProfileJson("Huge", "x".repeat(2500)),
+      }),
+    })
+    expect(hugeProfile.status).toBe(413)
+
+    // Demo vault seeds 2 profiles; adding a 3rd reaches maxTyperProfiles=3.
+    const thirdProfile = await fetch(`${baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Studio Three",
+        json: makeProfileJson("Studio Three"),
+      }),
+    })
+    expect(thirdProfile.status).toBe(201)
+
+    // Updating an existing profile ID is still permitted at the cap.
+    const updateExisting = await fetch(`${baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Studio Three",
+        json: makeProfileJson("Studio Three", " Updated"),
+      }),
+    })
+    expect(updateExisting.status).toBe(201)
+
+    // Adding a 4th distinct profile ID is rejected with 429.
+    const fourthProfile = await fetch(`${baseUrl}/api/typer/profiles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Studio Four",
+        json: makeProfileJson("Studio Four"),
+      }),
+    })
+    expect(fourthProfile.status).toBe(429)
+
+    // Revision deduplication: consecutive identical manual snapshots return the same revision ID.
+    const rev1 = (await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent("notes/dedup.md")}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Same snap", content: "# Same\n" }),
+      }
+    ).then((r) => r.json())) as { revision: { id: number } }
+
+    const rev2 = (await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent("notes/dedup.md")}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Same snap", content: "# Same\n" }),
+      }
+    ).then((r) => r.json())) as { revision: { id: number } }
+
+    expect(rev2.revision.id).toBe(rev1.revision.id)
+    expect(instance.db.listRevisions("notes/dedup.md")).toHaveLength(1)
+
+    // Per-doc revision cap (3) prunes oldest revisions.
+    for (let i = 1; i <= 5; i++) {
+      const res = await fetch(
+        `${baseUrl}/api/documents/revisions?path=${encodeURIComponent("notes/cap-a.md")}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: `snap-${i}`,
+            content: `content-${i}\n`,
+          }),
+        }
+      )
+      expect(res.status).toBe(201)
+    }
+    const capARevs = instance.db.listRevisions("notes/cap-a.md", 20)
+    expect(capARevs).toHaveLength(3)
+    expect(capARevs.map((r) => r.message)).toEqual(["snap-5", "snap-4", "snap-3"])
+
+    // Total vault revision cap (5) prunes oldest revisions across documents.
+    for (let i = 1; i <= 4; i++) {
+      const res = await fetch(
+        `${baseUrl}/api/documents/revisions?path=${encodeURIComponent("notes/cap-b.md")}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: `b-${i}`,
+            content: `b-content-${i}\n`,
+          }),
+        }
+      )
+      expect(res.status).toBe(201)
+    }
+    const totalCount = (
+      instance.db.db.prepare(`SELECT COUNT(*) AS cnt FROM revisions`).get() as {
+        cnt: number
+      }
+    ).cnt
+    expect(totalCount).toBeLessThanOrEqual(5)
+  })
+
+  test("CollabHub deduplicates concurrent async room opens and flushes async saves cleanly on close", async () => {
+    const { tmpVault, port, baseUrl } = await boot()
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "notes/concurrent.md", content: "initial line\n" }),
+    })
+    expect(createRes.status).toBe(201)
+
+    const wsUrl = `ws://127.0.0.1:${port}/collab/${encodeURIComponent("notes/concurrent.md")}`
+    const docA = new Y.Doc()
+    const docB = new Y.Doc()
+    const docC = new Y.Doc()
+
+    // Open three sockets simultaneously against a cold room so getOrCreateRoomAsync deduplicates.
+    const [wsA, wsB, wsC] = await Promise.all([
+      connectYjsClient(wsUrl, docA),
+      connectYjsClient(wsUrl, docB),
+      connectYjsClient(wsUrl, docC),
+    ])
+    cleanups.push(async () => {
+      for (const ws of [wsA, wsB, wsC]) {
+        if (ws.readyState === WebSocket.OPEN) ws.close()
+      }
+      docA.destroy()
+      docB.destroy()
+      docC.destroy()
+    })
+
+    await new Promise((r) => setTimeout(r, 120))
+    expect(docA.getText("markdown").toString()).toBe("initial line\n")
+    expect(docB.getText("markdown").toString()).toBe("initial line\n")
+    expect(docC.getText("markdown").toString()).toBe("initial line\n")
+
+    docA.getText("markdown").insert(docA.getText("markdown").length, "async persisted edit\n")
+    await new Promise((r) => setTimeout(r, 120))
+    expect(docC.getText("markdown").toString()).toContain("async persisted edit")
+
+    const closedAll = Promise.all(
+      [wsA, wsB, wsC].map(
+        (ws) =>
+          new Promise<void>((resolve) => {
+            ws.on("close", () => resolve())
+            ws.close()
+          })
+      )
+    )
+    await withTimeout(closedAll, 3000)
+    await new Promise((r) => setTimeout(r, 150))
+
+    expect(
+      readFileSync(path.join(tmpVault, "notes", "concurrent.md"), "utf8")
+    ).toContain("async persisted edit")
+  })
+
+  test("indexed SQLite vault search handles case sensitivity, short queries, CJK/multilingual, PUT updates, and DELETE removals", async () => {
+    const { tmpVault, baseUrl, instance } = await boot()
+    expect(instance.db.hasFts5Trigram).toBe(true)
+
+    // Seeded demo files are indexed immediately via writeVaultDocument.
+    const ciRes = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("kei-chan")}`
+    ).then((r) => r.json())) as {
+      results: Array<{ path: string; matches: Array<{ line: number; text: string }> }>
+    }
+    expect(ciRes.results.map((r) => r.path)).toContain("chapters/ch01.md")
+
+    // Case-sensitive search distinguishes "Kei-chan" vs "kei-chan".
+    const csHit = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("Kei-chan")}&caseSensitive=1`
+    ).then((r) => r.json())) as { results: Array<{ path: string }> }
+    expect(csHit.results.map((r) => r.path)).toContain("chapters/ch01.md")
+
+    const csMiss = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("kei-chan")}&caseSensitive=1`
+    ).then((r) => r.json())) as { results: Array<{ path: string }> }
+    expect(csMiss.results).toEqual([])
+
+    // CJK and Vietnamese diacritic substrings (both >=3 chars via FTS5 trigram and 1-2 char fallback).
+    const cjkTri = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("こちょこちょ")}`
+    ).then((r) => r.json())) as { results: Array<{ path: string }> }
+    expect(cjkTri.results.map((r) => r.path)).toContain("chapters/ch01.md")
+
+    const cjkShort = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("ケイ")}`
+    ).then((r) => r.json())) as { results: Array<{ path: string }> }
+    expect(cjkShort.results.map((r) => r.path)).toContain("chapters/ch01.md")
+
+    const viCi = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("tấn công")}`
+    ).then((r) => r.json())) as { results: Array<{ path: string }> }
+    expect(viCi.results.map((r) => r.path)).toContain("chapters/ch01.md")
+
+    // PUT /api/documents updates the index (new term found, replaced old term removed).
+    const put1 = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/indexed-doc.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "# Doc\nAlphaUniqueToken line\n" }),
+      }
+    )
+    expect(put1.status).toBe(200)
+
+    const foundAlpha = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("AlphaUniqueToken")}`
+    ).then((r) => r.json())) as {
+      results: Array<{ path: string; matches: Array<{ line: number; text: string }> }>
+    }
+    expect(foundAlpha.results).toEqual([
+      {
+        path: "notes/indexed-doc.md",
+        matches: [{ line: 2, text: "AlphaUniqueToken line" }],
+      },
+    ])
+
+    const put2 = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/indexed-doc.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "# Doc\nBetaReplacementToken line\n" }),
+      }
+    )
+    expect(put2.status).toBe(200)
+
+    const alphaAfterPut = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("AlphaUniqueToken")}`
+    ).then((r) => r.json())) as { results: Array<{ path: string }> }
+    expect(alphaAfterPut.results).toEqual([])
+
+    const betaAfterPut = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("BetaReplacementToken")}`
+    ).then((r) => r.json())) as { results: Array<{ path: string }> }
+    expect(betaAfterPut.results.map((r) => r.path)).toEqual(["notes/indexed-doc.md"])
+
+    // DELETE /api/documents removes the document from the search index.
+    const delRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/indexed-doc.md")}`,
+      { method: "DELETE" }
+    )
+    expect(delRes.status).toBe(200)
+
+    const betaAfterDel = (await fetch(
+      `${baseUrl}/api/vault/search?q=${encodeURIComponent("BetaReplacementToken")}`
+    ).then((r) => r.json())) as { results: Array<{ path: string }> }
+    expect(betaAfterDel.results).toEqual([])
+
+    // External disk drop is lazily indexed, while nested dirs are traversed safely.
+    mkdirSync(path.join(tmpVault, "notes", "sub", "deep"), { recursive: true })
+    writeFileSync(
+      path.join(tmpVault, "notes", "sub", "deep", "dropped.md"),
+      "line one\nExternalDroppedToken テスト\n"
+    )
+    const droppedRes = await searchVaultDocumentsAsync(
+      tmpVault,
+      instance.db,
+      "ExternalDroppedToken"
+    )
+    expect(droppedRes).toEqual([
+      {
+        path: "notes/sub/deep/dropped.md",
+        matches: [{ line: 2, text: "ExternalDroppedToken テスト" }],
+      },
+    ])
+  })
 })
 
 function directoryExists(target: string): boolean {

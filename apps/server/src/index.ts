@@ -7,13 +7,19 @@ import { seedDemoVaultIfEmpty } from "./vault.js"
 
 export function startServer(overrides: Partial<ServerConfig> = {}) {
   const config = loadConfig(overrides)
-  const db = new HavocDatabase(config.vaultDir)
+  const db = new HavocDatabase(config.vaultDir, {
+    maxRevisionsPerDoc: config.maxRevisionsPerDoc,
+    maxTotalRevisions: config.maxTotalRevisions,
+  })
   seedDemoVaultIfEmpty(config.vaultDir, config.specDemoDir, db)
 
   const collab = new CollabHub(config.vaultDir, db, {
     maxCollabRooms: config.maxCollabRooms,
     maxWsPayloadBytes: config.maxWsPayloadBytes,
     maxYjsDocBytes: config.maxYjsDocBytes,
+    maxAwarenessClientsPerConn: config.maxAwarenessClientsPerConn,
+    maxAwarenessStateBytes: config.maxAwarenessStateBytes,
+    maxRoomAwarenessBytes: config.maxRoomAwarenessBytes,
     allowedOrigins: config.allowedOrigins,
   })
   const app = createApp({ config, db, collab })
@@ -48,11 +54,10 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
     app,
     server,
     ready,
-    close: () =>
-      new Promise<void>((resolve) => {
-        collab.close()
+    close: async () => {
+      await collab.close()
+      await new Promise<void>((resolve) => {
         server.close(() => {
-          db.close()
           resolve()
         })
         if (
@@ -61,7 +66,9 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
         ) {
           server.closeAllConnections()
         }
-      }),
+      })
+      db.close()
+    },
   }
 }
 
