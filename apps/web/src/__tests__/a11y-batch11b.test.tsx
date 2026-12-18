@@ -10,6 +10,7 @@ import { defaultPanelLayout } from "../lib/panelLayout"
 
 afterEach(() => {
   document.documentElement.style.fontSize = ""
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -90,6 +91,20 @@ describe("Batch 11B-Web-A11y", () => {
     })
 
     test("EditorToolbar renders explicit explorer and validator data-panel-toggle attributes", () => {
+      vi.stubGlobal(
+        "matchMedia",
+        vi.fn().mockImplementation((query: string) => ({
+          matches: query === "(max-width: 899.98px)",
+          media: query,
+          onchange: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        }))
+      )
+
       const { container } = render(<EditorToolbar {...makeToolbarProps()} />)
 
       const toggles = Array.from(
