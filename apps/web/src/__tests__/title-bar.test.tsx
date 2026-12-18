@@ -94,13 +94,13 @@ test("TitleBar updates the cursor readout when cursor props change", () => {
     onOpenQuickOpen: () => {},
     onClearNotifications: () => {},
   }
-  const readoutBefore = screen.getByLabelText("Cursor Readout").textContent
+  const readoutBefore = screen.getByTestId("cursor-readout").textContent
   expect(readoutBefore).toContain("Ln 1, Col 1")
 
   rerender(
     <TitleBar {...props} mode="markdown" cursorLine={42} cursorCol={7} />
   )
-  expect(screen.getByLabelText("Cursor Readout").textContent).toContain(
+  expect(screen.getByTestId("cursor-readout").textContent).toContain(
     "Ln 42, Col 7"
   )
 })
@@ -168,8 +168,53 @@ test("TitleBar keeps the menubar DOM node stable while the readout updates", () 
 
   expect(screen.getByRole("menubar")).toBe(menubar)
   expect(screen.getByText("File")).toBe(trigger)
-  expect(screen.getByLabelText("Cursor Readout").textContent).toContain(
+  expect(screen.getByTestId("cursor-readout").textContent).toContain(
     "Ln 9, Col 3"
+  )
+})
+
+test("TitleBar renders cursor readout in a non-live span with sr-only prefix and omits it without an active document", () => {
+  setViewportWidth(false)
+  const { rerender } = renderTitleBar({
+    activeDocPath: null,
+    cursorLine: 2,
+    cursorCol: 5,
+  })
+  expect(screen.queryByTestId("cursor-readout")).toBeNull()
+
+  rerender(
+    <TitleBar
+      theme="cutting-mat"
+      activeDocPath="chapters/ch01.md"
+      mode="markdown"
+      cursorLine={2}
+      cursorCol={5}
+      pageIndex={0}
+      pageCount={1}
+      activeBlockId={null}
+      issueCount={0}
+      syncStatus="offline"
+      peers={[]}
+      notifications={[]}
+      canGoBack={false}
+      canGoForward={false}
+      panelLayout={defaultPanelLayout()}
+      onMenuAction={() => {}}
+      onGoBack={() => {}}
+      onGoForward={() => {}}
+      onOpenQuickOpen={() => {}}
+      onClearNotifications={() => {}}
+    />
+  )
+
+  const readout = screen.getByTestId("cursor-readout")
+  expect(readout.tagName).toBe("SPAN")
+  expect(readout.getAttribute("role")).toBeNull()
+  expect(readout.getAttribute("aria-live")).toBeNull()
+  expect(readout.getAttribute("aria-label")).toBeNull()
+  expect(readout.querySelector(".sr-only")?.textContent).toBe("Cursor position: ")
+  expect(readout.querySelector("span:not(.sr-only)")?.textContent).toBe(
+    "Ln 2, Col 5"
   )
 })
 

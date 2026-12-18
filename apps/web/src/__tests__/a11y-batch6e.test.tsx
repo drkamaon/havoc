@@ -467,7 +467,7 @@ describe("Batch 6E-Web-A11y-2", () => {
   })
 
   describe("5e19c8cb: No prohibited aria-label on generic HTML containers", () => {
-    test("TitleBar Cursor Readout uses <output>, Resizable and Accordion carry valid ARIA roles, and no generic div/span carries aria-label", async () => {
+    test("TitleBar Cursor Readout uses a non-live <span> with sr-only label, Resizable and Accordion carry valid ARIA roles, and no generic div/span carries aria-label", async () => {
       window.localStorage.clear()
       const api = createMemoryApiClient({
         docs: {
@@ -476,7 +476,8 @@ describe("Batch 6E-Web-A11y-2", () => {
       })
       const { container } = render(<App apiClient={api} collabEnabled={false} />)
 
-      // Welcome state audit
+      // Welcome state audit (no active doc -> readout omitted)
+      expect(screen.queryByTestId("cursor-readout")).toBeNull()
       assertNoProhibitedAriaLabels(container)
 
       // Open script -> Split mode + TypeR panel open
@@ -484,9 +485,18 @@ describe("Batch 6E-Web-A11y-2", () => {
       fireEvent.click(await screen.findByText("ch01.md"))
       await screen.findByLabelText("TL for p01_001")
 
-      const readout = screen.getByLabelText("Cursor Readout")
-      expect(readout.tagName).toBe("OUTPUT")
-      expect(readout.textContent).toMatch(/PG \d+\/\d+/)
+      const readout = screen.getByTestId("cursor-readout")
+      expect(readout.tagName).toBe("SPAN")
+      expect(readout.getAttribute("role")).toBeNull()
+      expect(readout.getAttribute("aria-live")).toBeNull()
+      expect(readout.getAttribute("aria-label")).toBeNull()
+      const srLabel = readout.querySelector(".sr-only")
+      expect(srLabel).toBeTruthy()
+      expect(srLabel?.textContent).toBe("Cursor position: ")
+      expect(srLabel?.getAttribute("role")).toBeNull()
+      expect(srLabel?.getAttribute("aria-live")).toBeNull()
+      expect(srLabel?.getAttribute("aria-label")).toBeNull()
+      expect(readout.textContent).toMatch(/^Cursor position: PG \d+\/\d+/)
 
       const workbenchLayout = screen.getByLabelText("Workbench Layout")
       expect(workbenchLayout.getAttribute("role")).toBe("group")
@@ -505,6 +515,12 @@ describe("Batch 6E-Web-A11y-2", () => {
       // Switch to Code mode and re-audit
       fireEvent.click(screen.getByText("Code"))
       await screen.findByLabelText("Obsidian Markdown Source")
+      const codeReadout = screen.getByTestId("cursor-readout")
+      expect(codeReadout.tagName).toBe("SPAN")
+      expect(codeReadout.getAttribute("role")).toBeNull()
+      expect(codeReadout.getAttribute("aria-live")).toBeNull()
+      expect(codeReadout.getAttribute("aria-label")).toBeNull()
+      expect(codeReadout.textContent).toMatch(/^Cursor position: Ln \d+, Col \d+$/)
       assertNoProhibitedAriaLabels(container)
 
       // Switch to Rich mode and re-audit

@@ -395,7 +395,7 @@ describe("Batch 6C-Web-Perf optimizations", () => {
     fireEvent.keyUp(codeBox)
 
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).not.toContain(
+      expect(screen.getByTestId("cursor-readout").textContent).not.toContain(
         "Ln 1, Col 1"
       )
     })
