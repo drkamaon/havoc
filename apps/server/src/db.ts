@@ -145,12 +145,15 @@ export function computeTyperProfileStoredBytes(input: {
 
 export type DocumentKind = "script" | "note"
 
+export type SqliteSynchronousMode = "NORMAL" | "FULL"
+
 export interface HavocDatabaseOptions {
   maxRevisionsPerDoc?: number
   maxTotalRevisions?: number
   maxRevisionTotalBytes?: number
   maxYjsSnapshotTotalBytes?: number
   maxTyperProfileTotalBytes?: number
+  sqliteSynchronous?: SqliteSynchronousMode
 }
 
 export interface SearchQueryOptions {
@@ -190,6 +193,27 @@ export interface UpsertDocumentInput {
   kind: DocumentKind
   frontmatterJson: string | null
   author?: string | null
+}
+
+export interface PersistDocumentSaveRevisionInput {
+  message: string
+  author: string
+  content?: string
+  force?: boolean
+  maxRevisionTotalBytes?: number
+}
+
+export interface PersistDocumentSaveInput {
+  document: UpsertDocumentInput
+  mtimeMs: number
+  content: string
+  ftsQuietDebounceMs?: number
+  revision?: PersistDocumentSaveRevisionInput
+}
+
+export interface PersistDocumentSaveResult {
+  revision: RevisionRow | null
+  revisionQuotaExceeded: boolean
 }
 
 export interface SearchContentEntry {
@@ -351,6 +375,7 @@ function buildTyperSummaryJson(
 
 export class HavocDatabase {
   readonly db: DatabaseSync
+  readonly sqliteSynchronous: SqliteSynchronousMode
   readonly maxRevisionsPerDoc: number
   readonly maxTotalRevisions: number
   readonly maxRevisionTotalBytes: number
@@ -369,6 +394,8 @@ export class HavocDatabase {
   private closed = false
 
   constructor(vaultDir: string, options: HavocDatabaseOptions = {}) {
+    this.sqliteSynchronous =
+      options.sqliteSynchronous === "FULL" ? "FULL" : "NORMAL"
     this.maxRevisionsPerDoc =
       options.maxRevisionsPerDoc !== undefined && options.maxRevisionsPerDoc > 0
         ? Math.floor(options.maxRevisionsPerDoc)
@@ -397,6 +424,7 @@ export class HavocDatabase {
     mkdirSync(metaDir, { recursive: true })
     this.db = new DatabaseSync(path.join(metaDir, "havoc.db"))
     this.db.exec("PRAGMA journal_mode = WAL;")
+    this.db.exec(`PRAGMA synchronous = ${this.sqliteSynchronous};`)
     this.migrate()
   }
 
@@ -974,11 +1002,15 @@ export class HavocDatabase {
     this.pendingFtsVersions.clear()
     this.ftsChunkProgress.clear()
     this.stmtCache.clear()
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+    } catch {
+      // Best-effort WAL truncate checkpoint on shutdown.
+    }
     this.db.close()
   }
 
-  upsertDocument(input: UpsertDocumentInput): void {
-    assertValidAuthor(input.author)
+  private upsertDocumentRow(input: UpsertDocumentInput, updatedAt: number): void {
     const stmt = this.stmt(`
       INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -994,9 +1026,14 @@ export class HavocDatabase {
       input.title,
       input.kind,
       input.frontmatterJson,
-      Date.now(),
+      updatedAt,
       input.author ?? null
     )
+  }
+
+  upsertDocument(input: UpsertDocumentInput): void {
+    assertValidAuthor(input.author)
+    this.upsertDocumentRow(input, Date.now())
   }
 
   upsertDocumentsBatch(items: UpsertDocumentInput[]): void {
@@ -1084,10 +1121,15 @@ export class HavocDatabase {
     this.stmt(`DELETE FROM document_search_content WHERE path = ?`).run(docPath)
   }
 
-  private upsertSearchContentRow(
-    entry: SearchContentEntry,
-    readyAt: number
-  ): void {
+  private resolveFtsQuietDebounceMs(ftsQuietDebounceMs?: number): number {
+    return ftsQuietDebounceMs !== undefined &&
+      Number.isFinite(ftsQuietDebounceMs) &&
+      ftsQuietDebounceMs >= 0
+      ? Math.floor(ftsQuietDebounceMs)
+      : FTS_QUIET_DEBOUNCE_MS
+  }
+
+  private upsertSearchContentSql(entry: SearchContentEntry): void {
     const mtimeMs = Math.trunc(entry.mtimeMs)
     this.stmt(`
       INSERT INTO document_search_content (path, mtime_ms, content)
@@ -1096,15 +1138,26 @@ export class HavocDatabase {
         mtime_ms = excluded.mtime_ms,
         content = excluded.content
     `).run(entry.path, mtimeMs, entry.content)
+  }
+
+  private markSearchContentDirty(docPath: string, readyAt: number): void {
     if (this.fts5TrigramEnabled) {
-      this.pendingFtsPaths.delete(entry.path)
-      this.pendingFtsPaths.set(entry.path, readyAt)
+      this.pendingFtsPaths.delete(docPath)
+      this.pendingFtsPaths.set(docPath, readyAt)
       this.pendingFtsVersions.set(
-        entry.path,
-        (this.pendingFtsVersions.get(entry.path) ?? 0) + 1
+        docPath,
+        (this.pendingFtsVersions.get(docPath) ?? 0) + 1
       )
-      this.ftsChunkProgress.delete(entry.path)
+      this.ftsChunkProgress.delete(docPath)
     }
+  }
+
+  private upsertSearchContentRow(
+    entry: SearchContentEntry,
+    readyAt: number
+  ): void {
+    this.upsertSearchContentSql(entry)
+    this.markSearchContentDirty(entry.path, readyAt)
   }
 
   promotePendingFtsPath(
@@ -1115,10 +1168,7 @@ export class HavocDatabase {
     const existing = this.pendingFtsPaths.get(docPath)
     if (existing === undefined) return
     const now = Date.now()
-    const safeDebounce =
-      Number.isFinite(debounceMs) && debounceMs >= 0
-        ? Math.floor(debounceMs)
-        : FTS_QUIET_DEBOUNCE_MS
+    const safeDebounce = this.resolveFtsQuietDebounceMs(debounceMs)
     const promotedReadyAt = Math.min(existing, now + safeDebounce)
     if (promotedReadyAt < existing) {
       this.pendingFtsPaths.set(docPath, promotedReadyAt)
@@ -1133,17 +1183,79 @@ export class HavocDatabase {
     options?: { ftsQuietDebounceMs?: number }
   ): void {
     const now = Date.now()
-    const debounceMs =
-      options?.ftsQuietDebounceMs !== undefined &&
-      Number.isFinite(options.ftsQuietDebounceMs) &&
-      options.ftsQuietDebounceMs >= 0
-        ? Math.floor(options.ftsQuietDebounceMs)
-        : FTS_QUIET_DEBOUNCE_MS
+    const debounceMs = this.resolveFtsQuietDebounceMs(
+      options?.ftsQuietDebounceMs
+    )
     this.upsertSearchContentRow(
       { path: docPath, mtimeMs, content },
       now + debounceMs
     )
     this.scheduleFtsDrain(now)
+  }
+
+  persistDocumentSave(
+    input: PersistDocumentSaveInput
+  ): PersistDocumentSaveResult {
+    assertValidAuthor(input.document.author)
+    if (input.revision) {
+      assertValidAuthor(input.revision.author)
+      assertValidRevisionMessage(input.revision.message)
+    }
+
+    const now = Date.now()
+    const debounceMs = this.resolveFtsQuietDebounceMs(input.ftsQuietDebounceMs)
+    let revision: RevisionRow | null = null
+    let revisionQuotaExceeded = false
+
+    this.db.exec("BEGIN IMMEDIATE")
+    try {
+      this.upsertDocumentRow(input.document, now)
+      this.upsertSearchContentSql({
+        path: input.document.path,
+        mtimeMs: input.mtimeMs,
+        content: input.content,
+      })
+
+      if (input.revision) {
+        this.db.exec("SAVEPOINT persist_doc_save_revision")
+        try {
+          revision = this.createRevisionInTx(
+            {
+              docPath: input.document.path,
+              message: input.revision.message,
+              author: input.revision.author,
+              content: input.revision.content ?? input.content,
+              force: input.revision.force,
+              maxRevisionTotalBytes: input.revision.maxRevisionTotalBytes,
+            },
+            now
+          )
+          this.db.exec("RELEASE SAVEPOINT persist_doc_save_revision")
+        } catch (err) {
+          if (err instanceof RevisionQuotaError) {
+            this.db.exec("ROLLBACK TO SAVEPOINT persist_doc_save_revision")
+            this.db.exec("RELEASE SAVEPOINT persist_doc_save_revision")
+            revisionQuotaExceeded = true
+          } else {
+            throw err
+          }
+        }
+      }
+
+      this.db.exec("COMMIT")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
+      throw err
+    }
+
+    this.markSearchContentDirty(input.document.path, now + debounceMs)
+    this.scheduleFtsDrain(now)
+
+    return { revision, revisionQuotaExceeded }
   }
 
   upsertSearchContentsBatch(entries: readonly SearchContentEntry[]): void {
@@ -2135,18 +2247,18 @@ export class HavocDatabase {
     return Number(row?.total_bytes ?? 0)
   }
 
-  createRevision(input: {
-    docPath: string
-    message: string
-    author: string
-    content: string
-    force?: boolean
-    maxRevisionTotalBytes?: number
-  }): RevisionRow | null {
-    assertValidAuthor(input.author)
-    assertValidRevisionMessage(input.message)
+  private createRevisionInTx(
+    input: {
+      docPath: string
+      message: string
+      author: string
+      content: string
+      force?: boolean
+      maxRevisionTotalBytes?: number
+    },
+    now: number
+  ): RevisionRow | null {
     const hash = sha256(input.content)
-    const now = Date.now()
     const metrics = computeRevisionMetrics({
       docPath: input.docPath,
       message: input.message,
@@ -2165,85 +2277,98 @@ export class HavocDatabase {
       )
     }
 
+    const latest = this.stmt(
+      `SELECT * FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1`
+    ).get(input.docPath) as RevisionRow | undefined
+
+    if (
+      latest &&
+      latest.content_hash === hash &&
+      latest.content === input.content
+    ) {
+      if (latest.message === input.message) {
+        return latest
+      }
+      if (!input.force) {
+        return null
+      }
+    }
+
+    let totalBytes = this.getTotalRevisionBytes()
+    if (totalBytes + metrics.bytes > byteQuota) {
+      const oldestIter = this.stmt(
+        `SELECT id, bytes FROM revisions INDEXED BY idx_revisions_fifo_bytes
+         ORDER BY created_at ASC, id ASC`
+      ).iterate() as IterableIterator<{ id: number; bytes: number }>
+      const idsToDelete: number[] = []
+      try {
+        for (const oldRow of oldestIter) {
+          idsToDelete.push(Number(oldRow.id))
+          totalBytes -= Number(oldRow.bytes)
+          if (totalBytes + metrics.bytes <= byteQuota) break
+        }
+      } finally {
+        oldestIter.return?.()
+      }
+      const delById = this.stmt(`DELETE FROM revisions WHERE id = ?`)
+      for (const oldId of idsToDelete) {
+        delById.run(oldId)
+      }
+    }
+
+    const res = this.stmt(
+      `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at, bytes, lines)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      input.docPath,
+      input.message,
+      input.author,
+      input.content,
+      hash,
+      now,
+      metrics.bytes,
+      metrics.lines
+    )
+
+    const insertedId = Number(res.lastInsertRowid)
+
+    const perDocCutoff = this.stmt(
+      `SELECT id FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1 OFFSET ?`
+    ).get(input.docPath, this.maxRevisionsPerDoc - 1) as
+      | { id: number }
+      | undefined
+    if (perDocCutoff) {
+      this.stmt(`DELETE FROM revisions WHERE doc_path = ? AND id < ?`).run(
+        input.docPath,
+        perDocCutoff.id
+      )
+    }
+
+    const totalCutoff = this.stmt(
+      `SELECT id FROM revisions ORDER BY id DESC LIMIT 1 OFFSET ?`
+    ).get(this.maxTotalRevisions - 1) as { id: number } | undefined
+    if (totalCutoff) {
+      this.stmt(`DELETE FROM revisions WHERE id < ?`).run(totalCutoff.id)
+    }
+
+    return this.getRevision(insertedId) ?? null
+  }
+
+  createRevision(input: {
+    docPath: string
+    message: string
+    author: string
+    content: string
+    force?: boolean
+    maxRevisionTotalBytes?: number
+  }): RevisionRow | null {
+    assertValidAuthor(input.author)
+    assertValidRevisionMessage(input.message)
+    const now = Date.now()
+
     this.db.exec("BEGIN")
     try {
-      const latest = this.stmt(
-        `SELECT * FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1`
-      ).get(input.docPath) as RevisionRow | undefined
-
-      if (
-        latest &&
-        latest.content_hash === hash &&
-        latest.content === input.content
-      ) {
-        if (latest.message === input.message) {
-          this.db.exec("COMMIT")
-          return latest
-        }
-        if (!input.force) {
-          this.db.exec("COMMIT")
-          return null
-        }
-      }
-
-      let totalBytes = this.getTotalRevisionBytes()
-      if (totalBytes + metrics.bytes > byteQuota) {
-        const oldestIter = this.stmt(
-          `SELECT id, bytes FROM revisions INDEXED BY idx_revisions_fifo_bytes
-           ORDER BY created_at ASC, id ASC`
-        ).iterate() as IterableIterator<{ id: number; bytes: number }>
-        const idsToDelete: number[] = []
-        try {
-          for (const oldRow of oldestIter) {
-            idsToDelete.push(Number(oldRow.id))
-            totalBytes -= Number(oldRow.bytes)
-            if (totalBytes + metrics.bytes <= byteQuota) break
-          }
-        } finally {
-          oldestIter.return?.()
-        }
-        const delById = this.stmt(`DELETE FROM revisions WHERE id = ?`)
-        for (const oldId of idsToDelete) {
-          delById.run(oldId)
-        }
-      }
-
-      const res = this.stmt(
-        `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at, bytes, lines)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        input.docPath,
-        input.message,
-        input.author,
-        input.content,
-        hash,
-        now,
-        metrics.bytes,
-        metrics.lines
-      )
-
-      const insertedId = Number(res.lastInsertRowid)
-
-      const perDocCutoff = this.stmt(
-        `SELECT id FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1 OFFSET ?`
-      ).get(input.docPath, this.maxRevisionsPerDoc - 1) as
-        | { id: number }
-        | undefined
-      if (perDocCutoff) {
-        this.stmt(`DELETE FROM revisions WHERE doc_path = ? AND id < ?`).run(
-          input.docPath,
-          perDocCutoff.id
-        )
-      }
-
-      const totalCutoff = this.stmt(
-        `SELECT id FROM revisions ORDER BY id DESC LIMIT 1 OFFSET ?`
-      ).get(this.maxTotalRevisions - 1) as { id: number } | undefined
-      if (totalCutoff) {
-        this.stmt(`DELETE FROM revisions WHERE id < ?`).run(totalCutoff.id)
-      }
-
-      const created = this.getRevision(insertedId) ?? null
+      const created = this.createRevisionInTx(input, now)
       this.db.exec("COMMIT")
       return created
     } catch (err) {

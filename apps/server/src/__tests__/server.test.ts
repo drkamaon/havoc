@@ -3485,6 +3485,7 @@ describe("havoc server hardening", () => {
     await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
     expect(readFileSync(absPath, "utf8")).toBe("saved seed content\n")
 
+    const persistSaveSpy = vi.spyOn(instance.db, "persistDocumentSave")
     const upsertDocSpy = vi.spyOn(instance.db, "upsertDocument")
     const upsertSearchSpy = vi.spyOn(instance.db, "upsertSearchContent")
     const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
@@ -3502,6 +3503,7 @@ describe("havoc server hardening", () => {
       )
       roWs.close()
       await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+      expect(persistSaveSpy).not.toHaveBeenCalled()
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
       expect(saveSnapSpy).not.toHaveBeenCalled()
@@ -3525,17 +3527,21 @@ describe("havoc server hardening", () => {
         )
       )
       await instance.collab["persistRoomAsync"](editRoom)
-      expect(upsertDocSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveSpy).toHaveBeenCalledTimes(1)
+      expect(upsertDocSpy).not.toHaveBeenCalled()
+      expect(upsertSearchSpy).not.toHaveBeenCalled()
       // Non-teardown autosave defers Yjs snapshot persistence until quiet period or teardown.
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
 
       editWs.close()
       await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
-      expect(upsertDocSpy).toHaveBeenCalledTimes(1)
-      expect(upsertSearchSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveSpy).toHaveBeenCalledTimes(1)
+      expect(upsertDocSpy).not.toHaveBeenCalled()
+      expect(upsertSearchSpy).not.toHaveBeenCalled()
       expect(saveSnapSpy).toHaveBeenCalledTimes(1)
 
       // 3. Type-and-undo back to saved markdown skips disk & FTS write while persisting updated CRDT state vector.
+      persistSaveSpy.mockClear()
       upsertDocSpy.mockClear()
       upsertSearchSpy.mockClear()
       saveSnapSpy.mockClear()
@@ -3565,12 +3571,14 @@ describe("havoc server hardening", () => {
       )
       undoWs.close()
       await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+      expect(persistSaveSpy).not.toHaveBeenCalled()
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
       expect(saveSnapSpy).toHaveBeenCalledTimes(1)
       expect(readFileSync(absPath, "utf8")).toBe("saved seed content\nv2\n")
 
       // 4. Real edit persists reliably on CollabHub.close().
+      persistSaveSpy.mockClear()
       upsertDocSpy.mockClear()
       saveSnapSpy.mockClear()
       const closeClient = new Y.Doc()
@@ -3593,9 +3601,10 @@ describe("havoc server hardening", () => {
       )
       await instance.collab.close()
       expect(readFileSync(absPath, "utf8")).toBe("final saved seed content\nv2\n")
-      expect(upsertDocSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveSpy).toHaveBeenCalledTimes(1)
       expect(saveSnapSpy).toHaveBeenCalledTimes(1)
     } finally {
+      persistSaveSpy.mockRestore()
       upsertDocSpy.mockRestore()
       upsertSearchSpy.mockRestore()
       saveSnapSpy.mockRestore()
@@ -7264,6 +7273,224 @@ describe("havoc server hardening", () => {
     } finally {
       raceSpy.mockRestore()
     }
+  })
+
+  test("configures SQLite WAL synchronous=NORMAL by default, supports opt-in FULL, and parses HAVOC_SQLITE_SYNCHRONOUS", async () => {
+    const defaultVault = tempDir("havoc-wal-default-")
+    const defaultDb = new HavocDatabase(defaultVault)
+    cleanups.push(async () => {
+      defaultDb.close()
+    })
+
+    const journalRow = defaultDb.db
+      .prepare("PRAGMA journal_mode")
+      .get() as { journal_mode: string }
+    const syncRow = defaultDb.db
+      .prepare("PRAGMA synchronous")
+      .get() as { synchronous: number }
+    expect(journalRow.journal_mode.toLowerCase()).toBe("wal")
+    expect(Number(syncRow.synchronous)).toBe(1)
+
+    const fullVault = tempDir("havoc-wal-full-")
+    const fullDb = new HavocDatabase(fullVault, { sqliteSynchronous: "FULL" })
+    cleanups.push(async () => {
+      fullDb.close()
+    })
+    const fullSyncRow = fullDb.db
+      .prepare("PRAGMA synchronous")
+      .get() as { synchronous: number }
+    expect(Number(fullSyncRow.synchronous)).toBe(2)
+
+    const prevEnv = process.env.HAVOC_SQLITE_SYNCHRONOUS
+    try {
+      delete process.env.HAVOC_SQLITE_SYNCHRONOUS
+      expect(loadConfig().sqliteSynchronous).toBe("NORMAL")
+
+      process.env.HAVOC_SQLITE_SYNCHRONOUS = "full"
+      expect(loadConfig().sqliteSynchronous).toBe("FULL")
+
+      process.env.HAVOC_SQLITE_SYNCHRONOUS = "FULL"
+      expect(loadConfig().sqliteSynchronous).toBe("FULL")
+
+      process.env.HAVOC_SQLITE_SYNCHRONOUS = "  Full  "
+      expect(loadConfig().sqliteSynchronous).toBe("FULL")
+
+      process.env.HAVOC_SQLITE_SYNCHRONOUS = "normal"
+      expect(loadConfig().sqliteSynchronous).toBe("NORMAL")
+
+      process.env.HAVOC_SQLITE_SYNCHRONOUS = "OFF"
+      expect(loadConfig().sqliteSynchronous).toBe("NORMAL")
+
+      process.env.HAVOC_SQLITE_SYNCHRONOUS = "invalid-mode"
+      expect(loadConfig().sqliteSynchronous).toBe("NORMAL")
+
+      process.env.HAVOC_SQLITE_SYNCHRONOUS = "full"
+      const { instance } = await boot()
+      const bootedSyncRow = instance.db.db
+        .prepare("PRAGMA synchronous")
+        .get() as { synchronous: number }
+      expect(instance.config.sqliteSynchronous).toBe("FULL")
+      expect(Number(bootedSyncRow.synchronous)).toBe(2)
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.HAVOC_SQLITE_SYNCHRONOUS
+      } else {
+        process.env.HAVOC_SQLITE_SYNCHRONOUS = prevEnv
+      }
+    }
+  })
+
+  test("persistDocumentSave commits atomically in one transaction, rolls back all writes on SQL error, and isolates RevisionQuotaError via savepoint", async () => {
+    const vaultDir = tempDir("havoc-persist-save-")
+    const db = new HavocDatabase(vaultDir, { maxRevisionTotalBytes: 200 })
+    cleanups.push(async () => {
+      db.close()
+    })
+
+    // 1. Happy path: commits documents, document_search_content, and revisions in a single outer transaction,
+    // and schedules FTS drain only after COMMIT succeeds.
+    const events: string[] = []
+    const origExec = db.db.exec.bind(db.db)
+    const execSpy = vi.spyOn(db.db, "exec").mockImplementation((sql: string) => {
+      events.push(`sql:${sql.trim()}`)
+      return origExec(sql)
+    })
+    const dbInternals = db as unknown as {
+      scheduleFtsDrain: (now?: number) => void
+    }
+    const origSchedule = dbInternals.scheduleFtsDrain.bind(db)
+    const scheduleSpy = vi
+      .spyOn(dbInternals, "scheduleFtsDrain")
+      .mockImplementation((now?: number) => {
+        events.push("scheduleFtsDrain")
+        return origSchedule(now)
+      })
+    const saved = db.persistDocumentSave({
+      document: {
+        path: "notes/atomic.md",
+        title: "atomic",
+        kind: "note",
+        frontmatterJson: null,
+        author: "alice",
+      },
+      mtimeMs: 123456,
+      content: "AlphaUniqueBody\n",
+      ftsQuietDebounceMs: 25,
+      revision: {
+        message: "initial save",
+        author: "alice",
+      },
+    })
+    execSpy.mockRestore()
+    scheduleSpy.mockRestore()
+
+    expect(events.filter((e) => e === "sql:BEGIN IMMEDIATE")).toHaveLength(1)
+    expect(events.filter((e) => e === "sql:COMMIT")).toHaveLength(1)
+    expect(events).toContain("sql:SAVEPOINT persist_doc_save_revision")
+    expect(events).toContain("sql:RELEASE SAVEPOINT persist_doc_save_revision")
+    expect(events.indexOf("scheduleFtsDrain")).toBeGreaterThan(
+      events.indexOf("sql:COMMIT")
+    )
+    expect(saved.revisionQuotaExceeded).toBe(false)
+    expect(saved.revision).not.toBeNull()
+    expect(saved.revision!.message).toBe("initial save")
+    expect(db.getDocument("notes/atomic.md")?.title).toBe("atomic")
+    expect(db.listSearchIndexMeta().get("notes/atomic.md")).toBe(123456)
+    expect(db.listRevisions("notes/atomic.md")).toHaveLength(1)
+    expect(db.pendingFtsCount).toBe(1)
+
+    db.flushSearchIndex()
+    expect(db.pendingFtsCount).toBe(0)
+    expect(db.querySearchIndex("AlphaUniqueBody").map((r) => r.path)).toEqual([
+      "notes/atomic.md",
+    ])
+
+    // 2. Unexpected SQL error during revision insert rolls back ALL THREE writes and skips FTS dirty scheduling.
+    db.db.exec(`
+      CREATE TRIGGER fail_revision_insert
+      BEFORE INSERT ON revisions
+      WHEN NEW.doc_path = 'notes/rollback.md'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated revision sql error');
+      END;
+    `)
+    expect(() =>
+      db.persistDocumentSave({
+        document: {
+          path: "notes/rollback.md",
+          title: "rollback",
+          kind: "note",
+          frontmatterJson: null,
+          author: "bob",
+        },
+        mtimeMs: 222222,
+        content: "RollbackBodyToken\n",
+        revision: {
+          message: "should fail",
+          author: "bob",
+        },
+      })
+    ).toThrow(/simulated revision sql error/)
+
+    expect(db.getDocument("notes/rollback.md")).toBeUndefined()
+    expect(db.listSearchIndexMeta().has("notes/rollback.md")).toBe(false)
+    expect(db.listRevisions("notes/rollback.md")).toHaveLength(0)
+    expect(db.pendingFtsCount).toBe(0)
+    db.db.exec(`DROP TRIGGER fail_revision_insert;`)
+
+    // 3. RevisionQuotaError rolls back ONLY the revision savepoint while committing documents & search content.
+    const oversizedBody = `QuotaPreservedToken ${"x".repeat(300)}\n`
+    const quotaExecSpy = vi.spyOn(db.db, "exec")
+    const quotaResult = db.persistDocumentSave({
+      document: {
+        path: "notes/quota-doc.md",
+        title: "quota-doc",
+        kind: "note",
+        frontmatterJson: null,
+        author: "carol",
+      },
+      mtimeMs: 333333,
+      content: oversizedBody,
+      revision: {
+        message: "too large for quota",
+        author: "carol",
+      },
+    })
+    const quotaOps = quotaExecSpy.mock.calls.map(([sql]) => String(sql).trim())
+    quotaExecSpy.mockRestore()
+    expect(quotaOps).toContain("SAVEPOINT persist_doc_save_revision")
+    expect(quotaOps).toContain("ROLLBACK TO SAVEPOINT persist_doc_save_revision")
+    expect(quotaOps).toContain("RELEASE SAVEPOINT persist_doc_save_revision")
+    expect(quotaOps).toContain("COMMIT")
+    expect(quotaOps).not.toContain("ROLLBACK")
+    expect(quotaResult.revision).toBeNull()
+    expect(quotaResult.revisionQuotaExceeded).toBe(true)
+    expect(db.getDocument("notes/quota-doc.md")?.last_author).toBe("carol")
+    expect(db.listSearchIndexMeta().get("notes/quota-doc.md")).toBe(333333)
+    expect(db.listRevisions("notes/quota-doc.md")).toHaveLength(0)
+    // Existing revision from step 1 was not evicted or corrupted.
+    expect(db.listRevisions("notes/atomic.md")).toHaveLength(1)
+    db.flushSearchIndex()
+    expect(db.querySearchIndex("QuotaPreservedToken").map((r) => r.path)).toEqual([
+      "notes/quota-doc.md",
+    ])
+
+    // 4. Graceful shutdown runs WAL truncate checkpoint cleanly and data survives reopen.
+    const closeExecSpy = vi.spyOn(db.db, "exec")
+    db.close()
+    expect(
+      closeExecSpy.mock.calls.some(([sql]) =>
+        String(sql).includes("PRAGMA wal_checkpoint(TRUNCATE)")
+      )
+    ).toBe(true)
+    closeExecSpy.mockRestore()
+
+    const reopened = new HavocDatabase(vaultDir)
+    cleanups.push(async () => {
+      reopened.close()
+    })
+    expect(reopened.getDocument("notes/quota-doc.md")?.title).toBe("quota-doc")
+    expect(reopened.listRevisions("notes/atomic.md")).toHaveLength(1)
   })
 })
 

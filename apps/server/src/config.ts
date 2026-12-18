@@ -81,6 +81,11 @@ export function isOriginAllowed(
   return resolveAllowedOrigin(originHeader, hostHeader, allowedOrigins) !== null
 }
 
+function parseSqliteSynchronous(raw: string | undefined): "NORMAL" | "FULL" {
+  if (!raw) return "NORMAL"
+  return raw.trim().toUpperCase() === "FULL" ? "FULL" : "NORMAL"
+}
+
 function envPositiveInt(name: string, fallback: number): number {
   const raw = process.env[name]
   if (!raw) return fallback
@@ -178,6 +183,8 @@ export interface ServerConfig {
   maxConcurrentSearches: number
   /** Maximum concurrent in-flight `POST /api/assets` upload requests. */
   maxConcurrentAssetUploads: number
+  /** SQLite WAL synchronous mode (`NORMAL` by default, or `FULL` for stricter power-loss durability). */
+  sqliteSynchronous: "NORMAL" | "FULL"
 }
 
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -346,5 +353,9 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       overrides.maxConcurrentAssetUploads ??
         envPositiveInt("HAVOC_MAX_CONCURRENT_ASSET_UPLOADS", 4)
     ),
+    sqliteSynchronous:
+      overrides.sqliteSynchronous !== undefined
+        ? parseSqliteSynchronous(overrides.sqliteSynchronous)
+        : parseSqliteSynchronous(process.env.HAVOC_SQLITE_SYNCHRONOUS),
   }
 }

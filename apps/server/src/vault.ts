@@ -38,7 +38,6 @@ import {
   assertValidRevisionMessage,
   DEFAULT_SEARCH_MAX_DOCS,
   DEFAULT_SEARCH_MAX_SCAN_BYTES,
-  RevisionQuotaError,
   TyperProfileQuotaError,
   type DocumentKind,
   type HavocDatabase,
@@ -1326,29 +1325,26 @@ export function writeVaultDocument(
   try {
     const prevKind = db.getDocument(resolved.relPath)?.kind
     affectsTree = !existsOnDisk || prevKind !== meta.kind
-    db.upsertDocument({
-      path: resolved.relPath,
-      title: meta.title,
-      kind: meta.kind,
-      frontmatterJson: meta.frontmatterJson,
-      author: options?.author ?? null,
+    db.persistDocumentSave({
+      document: {
+        path: resolved.relPath,
+        title: meta.title,
+        kind: meta.kind,
+        frontmatterJson: meta.frontmatterJson,
+        author: options?.author ?? null,
+      },
+      mtimeMs,
+      content: normalized,
+      revision: options?.snapshotMessage
+        ? {
+            message: options.snapshotMessage,
+            author: options.author ?? "anonymous",
+            content: normalized,
+          }
+        : undefined,
     })
   } finally {
     recordDocumentUsage(rootAbs, resolved.relPath, nextBytes, affectsTree)
-  }
-  db.upsertSearchContent(resolved.relPath, mtimeMs, normalized)
-
-  if (options?.snapshotMessage) {
-    try {
-      db.createRevision({
-        docPath: resolved.relPath,
-        message: options.snapshotMessage,
-        author: options.author ?? "anonymous",
-        content: normalized,
-      })
-    } catch (err) {
-      if (!(err instanceof RevisionQuotaError)) throw err
-    }
   }
 
   return {
@@ -1408,47 +1404,37 @@ export async function writeVaultDocumentAsync(
   const nextBytes = Buffer.byteLength(normalized, "utf8")
   const meta = detectDocMeta(normalized, cleanRel)
   await writeFile(absPath, normalized, "utf8")
-  let affectsTree = true
-  try {
-    const prevKind = db.getDocument(cleanRel)?.kind
-    affectsTree = !existsOnDisk || prevKind !== meta.kind
-    db.upsertDocument({
-      path: cleanRel,
-      title: meta.title,
-      kind: meta.kind,
-      frontmatterJson: meta.frontmatterJson,
-      author: options?.author ?? null,
-    })
-  } finally {
-    recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
-  }
   let mtimeMs = Date.now()
   try {
     mtimeMs = (await stat(absPath)).mtimeMs
   } catch {
     // Fall back to wall clock if stat fails immediately after write.
   }
-
-  db.upsertSearchContent(
-    cleanRel,
-    mtimeMs,
-    normalized,
-    options?.ftsQuietDebounceMs !== undefined
-      ? { ftsQuietDebounceMs: options.ftsQuietDebounceMs }
-      : undefined
-  )
-
-  if (options?.snapshotMessage) {
-    try {
-      db.createRevision({
-        docPath: cleanRel,
-        message: options.snapshotMessage,
-        author: options.author ?? "anonymous",
-        content: normalized,
-      })
-    } catch (err) {
-      if (!(err instanceof RevisionQuotaError)) throw err
-    }
+  let affectsTree = true
+  try {
+    const prevKind = db.getDocument(cleanRel)?.kind
+    affectsTree = !existsOnDisk || prevKind !== meta.kind
+    db.persistDocumentSave({
+      document: {
+        path: cleanRel,
+        title: meta.title,
+        kind: meta.kind,
+        frontmatterJson: meta.frontmatterJson,
+        author: options?.author ?? null,
+      },
+      mtimeMs,
+      content: normalized,
+      ftsQuietDebounceMs: options?.ftsQuietDebounceMs,
+      revision: options?.snapshotMessage
+        ? {
+            message: options.snapshotMessage,
+            author: options.author ?? "anonymous",
+            content: normalized,
+          }
+        : undefined,
+    })
+  } finally {
+    recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
   }
 
   return {
@@ -1960,16 +1946,34 @@ export async function writeVaultDocumentWithQuotaAsync(
       await mkdir(path.dirname(absPath), { recursive: true })
       recordDirectoriesUsage(rootAbs, missingDirs)
       await writeFile(absPath, normalized, "utf8")
+      let mtimeMs = Date.now()
+      try {
+        mtimeMs = (await stat(absPath)).mtimeMs
+      } catch {
+        // Fall back to wall clock if stat fails immediately after write.
+      }
       let affectsTree = true
       try {
         const prevKind = db.getDocument(cleanRel)?.kind
         affectsTree = !existsOnDisk || prevKind !== meta.kind
-        db.upsertDocument({
-          path: cleanRel,
-          title: meta.title,
-          kind: meta.kind,
-          frontmatterJson: meta.frontmatterJson,
-          author: options?.author ?? null,
+        db.persistDocumentSave({
+          document: {
+            path: cleanRel,
+            title: meta.title,
+            kind: meta.kind,
+            frontmatterJson: meta.frontmatterJson,
+            author: options?.author ?? null,
+          },
+          mtimeMs,
+          content: normalized,
+          ftsQuietDebounceMs: options?.ftsQuietDebounceMs,
+          revision: options?.snapshotMessage
+            ? {
+                message: options.snapshotMessage,
+                author: options.author ?? "anonymous",
+                content: normalized,
+              }
+            : undefined,
         })
       } finally {
         recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
@@ -1977,35 +1981,6 @@ export async function writeVaultDocumentWithQuotaAsync(
       releaseReservation()
     } finally {
       releaseReservation()
-    }
-
-    let mtimeMs = Date.now()
-    try {
-      mtimeMs = (await stat(absPath)).mtimeMs
-    } catch {
-      // Fall back to wall clock if stat fails immediately after write.
-    }
-
-    db.upsertSearchContent(
-      cleanRel,
-      mtimeMs,
-      normalized,
-      options?.ftsQuietDebounceMs !== undefined
-        ? { ftsQuietDebounceMs: options.ftsQuietDebounceMs }
-        : undefined
-    )
-
-    if (options?.snapshotMessage) {
-      try {
-        db.createRevision({
-          docPath: cleanRel,
-          message: options.snapshotMessage,
-          author: options.author ?? "anonymous",
-          content: normalized,
-        })
-      } catch (err) {
-        if (!(err instanceof RevisionQuotaError)) throw err
-      }
     }
 
     return {
