@@ -699,16 +699,20 @@ export function serializeComicScript(doc: ComicScriptDocument): string {
 const VALID_BLOCK_ID_RE = /^[A-Za-z0-9_-]+$/
 const ANY_H1_RE = /^#\s+/
 
+function isStructuralLine(line: string): boolean {
+  return (
+    ANY_H1_RE.test(line) ||
+    ANY_H2_RE.test(line) ||
+    ANY_H3_RE.test(line) ||
+    line.trimEnd() === "---"
+  )
+}
+
 function hasStructuralHeadingOrFence(text: string): boolean {
   if (text === "") return false
   const lines = text.split("\n")
   for (const line of lines) {
-    if (
-      ANY_H1_RE.test(line) ||
-      ANY_H2_RE.test(line) ||
-      ANY_H3_RE.test(line) ||
-      line.trimEnd() === "---"
-    ) {
+    if (isStructuralLine(line)) {
       return true
     }
   }
@@ -789,6 +793,128 @@ function findBlockIndexForSpan(
     }
   }
   return -1
+}
+
+function findPrecedingSpanIndex(
+  items: ReadonlyArray<{ span?: TextSpan }>,
+  offset: number
+): number {
+  let lo = 0
+  let hi = items.length - 1
+  let result = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const span = items[mid].span
+    if (!span) return -1
+    if (span.start <= offset) {
+      result = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return result
+}
+
+interface ResolvedTrailingGapTarget {
+  isOrphan: boolean
+  pageIndex: number
+  blockIndex: number
+  hasNextBoundary: boolean
+  nextBoundaryStart: number
+}
+
+function findPrecedingBlockForTrailingGap(
+  doc: ComicScriptDocument,
+  start: number,
+  oldEnd: number,
+  textLength: number
+): ResolvedTrailingGapTarget | null {
+  const prevPageIdx = findPrecedingSpanIndex(doc.pages, start)
+  const prevOrphanIdx = findPrecedingSpanIndex(doc.orphanBlocks, start)
+  if (prevPageIdx === -1 && prevOrphanIdx === -1) {
+    return null
+  }
+
+  let nextPageStart = textLength
+  if (prevPageIdx + 1 < doc.pages.length) {
+    const nextPageSpan = doc.pages[prevPageIdx + 1].span
+    if (!nextPageSpan) return null
+    nextPageStart = nextPageSpan.start
+  }
+
+  let nextOrphanStart = textLength
+  if (prevOrphanIdx + 1 < doc.orphanBlocks.length) {
+    const nextOrphanSpan = doc.orphanBlocks[prevOrphanIdx + 1].span
+    if (!nextOrphanSpan) return null
+    nextOrphanStart = nextOrphanSpan.start
+  }
+
+  const prevPageSpan =
+    prevPageIdx !== -1 ? doc.pages[prevPageIdx].span : undefined
+  const prevOrphanSpan =
+    prevOrphanIdx !== -1 ? doc.orphanBlocks[prevOrphanIdx].span : undefined
+
+  if (prevPageIdx !== -1 && !prevPageSpan) return null
+  if (prevOrphanIdx !== -1 && !prevOrphanSpan) return null
+
+  const usePage =
+    prevPageSpan !== undefined &&
+    (prevOrphanSpan === undefined ||
+      prevPageSpan.start > prevOrphanSpan.start)
+
+  if (usePage) {
+    const page = doc.pages[prevPageIdx]
+    const prevBlockIdx = findPrecedingSpanIndex(page.blocks, start)
+    if (prevBlockIdx === -1) {
+      return null
+    }
+    let nextBlockStart = textLength
+    if (prevBlockIdx + 1 < page.blocks.length) {
+      const nextBlockSpan = page.blocks[prevBlockIdx + 1].span
+      if (!nextBlockSpan) return null
+      nextBlockStart = nextBlockSpan.start
+    }
+    const nextBoundaryStart = Math.min(
+      nextBlockStart,
+      nextPageStart,
+      nextOrphanStart
+    )
+    const hasNextBoundary = nextBoundaryStart < textLength
+    if (hasNextBoundary ? oldEnd >= nextBoundaryStart : oldEnd > textLength) {
+      return null
+    }
+    return {
+      isOrphan: false,
+      pageIndex: prevPageIdx,
+      blockIndex: prevBlockIdx,
+      hasNextBoundary,
+      nextBoundaryStart,
+    }
+  }
+
+  const nextBoundaryStart = Math.min(nextPageStart, nextOrphanStart)
+  const hasNextBoundary = nextBoundaryStart < textLength
+  if (hasNextBoundary ? oldEnd >= nextBoundaryStart : oldEnd > textLength) {
+    return null
+  }
+  return {
+    isOrphan: true,
+    pageIndex: -1,
+    blockIndex: prevOrphanIdx,
+    hasNextBoundary,
+    nextBoundaryStart,
+  }
+}
+
+function isBlankGapOnly(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i)
+    if (ch !== 10 && ch !== 32 && ch !== 9) {
+      return false
+    }
+  }
+  return true
 }
 
 /**
@@ -900,9 +1026,6 @@ export function patchComicScriptBlock(
     rawNextBlock.tl.trim() === ""
       ? ""
       : trimBlankEdges(rawNextBlock.tl.split("\n")).join("\n")
-  if (rawNextBlock.tl.trim() !== "" && normalizedTl !== rawNextBlock.tl) {
-    return null
-  }
 
   const nextBlockCandidate: ScriptBlock = {
     ...rawNextBlock,
@@ -1059,7 +1182,7 @@ export function reparseComicScriptIncremental(
     }
   }
 
-  const { start, oldEnd, newEnd } = range
+  let { start, oldEnd, newEnd } = range
   const delta = newEnd - oldEnd
   if (
     start < 0 ||
@@ -1074,6 +1197,49 @@ export function reparseComicScriptIncremental(
     return fallbackFullParse()
   }
 
+  const resolveExactBlock = (s: number, oe: number) => {
+    const pIdx = findPageIndexForSpan(prevDoc.pages, s, oe)
+    if (pIdx !== -1) {
+      const bIdx = findBlockIndexForSpan(prevDoc.pages[pIdx].blocks, s, oe)
+      if (bIdx !== -1) {
+        return { isOrphan: false, pageIndex: pIdx, blockIndex: bIdx }
+      }
+      return null
+    }
+    const oIdx = findBlockIndexForSpan(prevDoc.orphanBlocks, s, oe)
+    if (oIdx !== -1) {
+      return { isOrphan: true, pageIndex: -1, blockIndex: oIdx }
+    }
+    return null
+  }
+
+  let exactMatch = resolveExactBlock(start, oldEnd)
+  const exactHitHeadingStart =
+    exactMatch !== null &&
+    (exactMatch.isOrphan
+      ? prevDoc.orphanBlocks[exactMatch.blockIndex].span?.start === start
+      : prevDoc.pages[exactMatch.pageIndex].blocks[exactMatch.blockIndex].span
+          ?.start === start)
+
+  // When a diff (such as computeSurrogateSafeDiff) slides a trailing blank-line
+  // edit onto the exact start of the next heading because both the preceding
+  // byte and the trailing byte of the edit are '\n', shift the equivalent
+  // window left by 1 byte so it resolves to the preceding block's trailing gap.
+  if (
+    (exactMatch === null || exactHitHeadingStart) &&
+    start > 0 &&
+    oldEnd > 0 &&
+    newEnd > 0 &&
+    prevMarkdown.charCodeAt(start - 1) === nextMarkdown.charCodeAt(start - 1) &&
+    prevMarkdown.charCodeAt(oldEnd - 1) === 10 &&
+    nextMarkdown.charCodeAt(newEnd - 1) === 10
+  ) {
+    start -= 1
+    oldEnd -= 1
+    newEnd -= 1
+    exactMatch = resolveExactBlock(start, oldEnd)
+  }
+
   if (prevDoc.frontmatterSpan && start <= prevDoc.frontmatterSpan.end) {
     return fallbackFullParse()
   }
@@ -1083,9 +1249,11 @@ export function reparseComicScriptIncremental(
   if (
     removed.includes("\r") ||
     inserted.includes("\r") ||
+    removed.includes("\n# ") ||
     removed.includes("\n## ") ||
     removed.includes("\n### ") ||
     removed.includes("---") ||
+    inserted.includes("\n# ") ||
     inserted.includes("\n## ") ||
     inserted.includes("\n### ") ||
     inserted.includes("---")
@@ -1093,25 +1261,31 @@ export function reparseComicScriptIncremental(
     return fallbackFullParse()
   }
 
-  let pageIndex = findPageIndexForSpan(prevDoc.pages, start, oldEnd)
+  let pageIndex = -1
   let blockIndex = -1
   let isOrphan = false
+  let hasNextBoundary = false
+  let nextBoundaryStart = prevMarkdown.length
 
-  if (pageIndex !== -1) {
-    blockIndex = findBlockIndexForSpan(
-      prevDoc.pages[pageIndex].blocks,
-      start,
-      oldEnd
-    )
+  if (exactMatch !== null) {
+    isOrphan = exactMatch.isOrphan
+    pageIndex = exactMatch.pageIndex
+    blockIndex = exactMatch.blockIndex
   } else {
-    blockIndex = findBlockIndexForSpan(prevDoc.orphanBlocks, start, oldEnd)
-    if (blockIndex !== -1) {
-      isOrphan = true
+    const gapTarget = findPrecedingBlockForTrailingGap(
+      prevDoc,
+      start,
+      oldEnd,
+      prevMarkdown.length
+    )
+    if (!gapTarget) {
+      return fallbackFullParse()
     }
-  }
-
-  if (blockIndex === -1) {
-    return fallbackFullParse()
+    isOrphan = gapTarget.isOrphan
+    pageIndex = gapTarget.pageIndex
+    blockIndex = gapTarget.blockIndex
+    hasNextBoundary = gapTarget.hasNextBoundary
+    nextBoundaryStart = gapTarget.nextBoundaryStart
   }
 
   const targetBlock = isOrphan
@@ -1142,12 +1316,31 @@ export function reparseComicScriptIncremental(
     return fallbackFullParse()
   }
 
-  const prevBlockSlice = prevMarkdown.slice(span.start, span.end)
+  let effectiveOldEnd = span.end
+  if (oldEnd > span.end) {
+    const oldEndLineBreak = prevMarkdown.indexOf("\n", oldEnd)
+    effectiveOldEnd =
+      oldEndLineBreak === -1 ? prevMarkdown.length : oldEndLineBreak
+    if (hasNextBoundary && effectiveOldEnd >= nextBoundaryStart) {
+      return fallbackFullParse()
+    }
+    if (!isBlankGapOnly(prevMarkdown.slice(span.end, effectiveOldEnd))) {
+      return fallbackFullParse()
+    }
+  }
+  if (
+    effectiveOldEnd < prevMarkdown.length &&
+    prevMarkdown.charCodeAt(effectiveOldEnd) !== 10
+  ) {
+    return fallbackFullParse()
+  }
+
+  const prevBlockSlice = prevMarkdown.slice(span.start, effectiveOldEnd)
   if (prevBlockSlice.includes("\r")) {
     return fallbackFullParse()
   }
 
-  const nextBlockRawEnd = span.end + delta
+  const nextBlockRawEnd = effectiveOldEnd + delta
   if (
     nextBlockRawEnd < headingLineEnd + 1 ||
     nextBlockRawEnd > nextMarkdown.length
@@ -1162,25 +1355,25 @@ export function reparseComicScriptIncremental(
   }
 
   const prevHeading = prevMarkdown.slice(span.start, headingLineEnd)
+  const prevBlockLines = prevBlockSlice.split("\n")
   const nextBlockRawSlice = nextMarkdown.slice(span.start, nextBlockRawEnd)
   const nextBlockLines = nextBlockRawSlice.split("\n")
   if (nextBlockLines[0] !== prevHeading) {
     return fallbackFullParse()
   }
 
+  for (let k = 1; k < prevBlockLines.length; k++) {
+    if (isStructuralLine(prevBlockLines[k])) {
+      return fallbackFullParse()
+    }
+  }
   for (let k = 1; k < nextBlockLines.length; k++) {
-    const line = nextBlockLines[k]
-    if (
-      ANY_H1_RE.test(line) ||
-      ANY_H2_RE.test(line) ||
-      ANY_H3_RE.test(line) ||
-      line.trimEnd() === "---"
-    ) {
+    if (isStructuralLine(nextBlockLines[k])) {
       return fallbackFullParse()
     }
   }
 
-  const oldBlockLinesCount = prevBlockSlice.split("\n").length
+  const oldBlockLinesCount = prevBlockLines.length
   const lineDelta = nextBlockLines.length - oldBlockLinesCount
 
   let nextBodyLines = prevDoc.bodyLines
@@ -1244,7 +1437,7 @@ export function reparseComicScriptIncremental(
     if ((delta !== 0 || lineDelta !== 0) && prevDoc.pages.length > 0) {
       let pageChanged = false
       const shifted = prevDoc.pages.map((page) => {
-        if (page.span && page.span.start >= span.end) {
+        if (page.span && page.span.start >= effectiveOldEnd) {
           pageChanged = true
           return shiftPage(page, delta, lineDelta)
         }
@@ -1294,7 +1487,7 @@ export function reparseComicScriptIncremental(
   if ((delta !== 0 || lineDelta !== 0) && prevDoc.orphanBlocks.length > 0) {
     let orphanChanged = false
     const shifted = prevDoc.orphanBlocks.map((block) => {
-      if (block.span && block.span.start >= span.end) {
+      if (block.span && block.span.start >= effectiveOldEnd) {
         orphanChanged = true
         return shiftBlock(block, delta, lineDelta)
       }

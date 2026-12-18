@@ -240,14 +240,6 @@ describe("span-indexed ComicScriptDocument & incremental patch/re-parse", () => 
       }))
     ).toBeNull()
 
-    // Trailing blank line in TL falls back cleanly
-    expect(
-      patchComicScriptBlock(MULTI_PAGE_SCRIPT, doc, 0, 0, (b) => ({
-        ...b,
-        tl: "trailing newline\n",
-      }))
-    ).toBeNull()
-
     // Missing span falls back cleanly
     const withoutSpan: ComicScriptDocument = {
       ...doc,
@@ -544,5 +536,484 @@ describe("span-indexed ComicScriptDocument & incremental patch/re-parse", () => 
     expect(gated.issues).toBe(customIssues)
     expect(gated.pairs).toEqual([])
     expect(gated.pairCount).toBe(0)
+  })
+
+  test("patchComicScriptBlock canonically normalizes leading/trailing blank lines and whitespace-only TL without falling back", () => {
+    let md = MULTI_PAGE_SCRIPT
+    let doc = parseComicScript(md)
+    const baseRev = doc.structuralRevision!
+
+    const cases: Array<{
+      name: string
+      pageIndex: number
+      blockIndex: number
+      rawTl: string
+      expectedTl: string
+    }> = [
+      {
+        name: "single trailing newline after pressing Enter",
+        pageIndex: 0,
+        blockIndex: 0,
+        rawTl: "[n]Trailing newline draft 🚀\n",
+        expectedTl: "[n]Trailing newline draft 🚀",
+      },
+      {
+        name: "multi-line TL with trailing newline and Vietnamese/CJK/emoji",
+        pageIndex: 0,
+        blockIndex: 0,
+        rawTl: "[n]Dòng đầu tiên 🇯🇵\nDòng thứ hai 👨‍👩‍👧‍👦\n\n",
+        expectedTl: "[n]Dòng đầu tiên 🇯🇵\nDòng thứ hai 👨‍👩‍👧‍👦",
+      },
+      {
+        name: "leading and trailing blank lines preserving internal blank line",
+        pageIndex: 0,
+        blockIndex: 1,
+        rawTl: "\n   \nĐoạn 1 😀\n\nĐoạn 2 🔥\n\t\n",
+        expectedTl: "Đoạn 1 😀\n\nĐoạn 2 🔥",
+      },
+      {
+        name: "untranslated last block receiving trailing-newline draft",
+        pageIndex: 0,
+        blockIndex: 2,
+        rawTl: "Ầm ầm 💥\n",
+        expectedTl: "Ầm ầm 💥",
+      },
+      {
+        name: "whitespace-only TL clears translation canonically",
+        pageIndex: 0,
+        blockIndex: 1,
+        rawTl: "   \n\t\n  ",
+        expectedTl: "",
+      },
+      {
+        name: "EOF block trailing newline draft",
+        pageIndex: 1,
+        blockIndex: 0,
+        rawTl: "[n]Trang hai 漢字\n",
+        expectedTl: "[n]Trang hai 漢字",
+      },
+    ]
+
+    for (const c of cases) {
+      const patched = patchComicScriptBlock(
+        md,
+        doc,
+        c.pageIndex,
+        c.blockIndex,
+        (b) => ({ ...b, tl: c.rawTl })
+      )
+      expect(patched, c.name).not.toBeNull()
+      expect(patched!.doc.structuralRevision, c.name).toBe(baseRev)
+      expect(
+        patched!.doc.pages[c.pageIndex].blocks[c.blockIndex].tl,
+        c.name
+      ).toBe(c.expectedTl)
+
+      const { index, remove, insert } = patched!.patch
+      expect(
+        md.slice(0, index) + insert + md.slice(index + remove),
+        c.name
+      ).toBe(patched!.markdown)
+
+      expectFullDocParity(patched!.doc, patched!.markdown)
+      md = patched!.markdown
+      doc = patched!.doc
+    }
+
+    // Structural headings or CR inside leading/trailing blank TL still safely return null
+    expect(
+      patchComicScriptBlock(md, doc, 0, 0, (b) => ({
+        ...b,
+        tl: "\n## Page 99\n",
+      }))
+    ).toBeNull()
+    expect(
+      patchComicScriptBlock(md, doc, 0, 0, (b) => ({
+        ...b,
+        tl: "\n### p99_001 `bubble`\n",
+      }))
+    ).toBeNull()
+    expect(
+      patchComicScriptBlock(md, doc, 0, 0, (b) => ({
+        ...b,
+        tl: "\n# Title\n",
+      }))
+    ).toBeNull()
+    expect(
+      patchComicScriptBlock(md, doc, 0, 0, (b) => ({
+        ...b,
+        tl: "\n---\n",
+      }))
+    ).toBeNull()
+    expect(
+      patchComicScriptBlock(md, doc, 0, 0, (b) => ({
+        ...b,
+        tl: "line\r\n",
+      }))
+    ).toBeNull()
+  })
+
+  test("reparseComicScriptIncremental preserves structuralRevision and exact parity across trailing blank-line edits", () => {
+    // 1. Post-Enter multiline typing at the end of a mid-page block (step-by-step Enter then typing)
+    let md = MULTI_PAGE_SCRIPT
+    let doc = parseComicScript(md)
+    const baseRev = doc.structuralRevision!
+
+    const b0End = doc.pages[0].blocks[0].span!.end
+    // Step 1a: Press Enter at end of block 0 TL
+    const afterEnter = md.slice(0, b0End) + "\n" + md.slice(b0End)
+    doc = reparseComicScriptIncremental(md, doc, afterEnter, {
+      start: b0End,
+      oldEnd: b0End,
+      newEnd: b0End + 1,
+    })
+    md = afterEnter
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[0].blocks[0].span!.end).toBe(b0End)
+    expectFullDocParity(doc, md)
+
+    // Step 1b: Type second line in the newly opened trailing blank line (start > block.span.end)
+    const line2Text = "Dòng thứ hai 🇯🇵👨‍👩‍👧‍👦"
+    const insertAt = b0End + 1
+    const afterLine2 = md.slice(0, insertAt) + line2Text + md.slice(insertAt)
+    doc = reparseComicScriptIncremental(md, doc, afterLine2, {
+      start: insertAt,
+      oldEnd: insertAt,
+      newEnd: insertAt + line2Text.length,
+    })
+    md = afterLine2
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[0].blocks[0].tl).toBe(
+      `[n]Mày định làm thật đấy à? 🔥\n${line2Text}`
+    )
+    expectFullDocParity(doc, md)
+
+    // Step 1c: Repeat post-Enter typing WITHOUT explicit deltaRange (computeSurrogateSafeDiff path)
+    const beforeImplicit = md
+    const afterImplicitEnter = beforeImplicit.replace(
+      `${line2Text}\n\n### p01_002`,
+      `${line2Text}\n\n\n### p01_002`
+    )
+    doc = reparseComicScriptIncremental(beforeImplicit, doc, afterImplicitEnter)
+    md = afterImplicitEnter
+    expect(doc.structuralRevision).toBe(baseRev)
+    expectFullDocParity(doc, md)
+
+    const afterImplicitType = md.replace(
+      `${line2Text}\n\n\n### p01_002`,
+      `${line2Text}\n\nDòng 3 漢字 😀\n### p01_002`
+    )
+    doc = reparseComicScriptIncremental(md, doc, afterImplicitType)
+    md = afterImplicitType
+    expect(doc.structuralRevision).toBe(baseRev)
+    expectFullDocParity(doc, md)
+
+    // 2. Starting a first translation on the blank line below `>` in an untranslated last block of Page 01
+    const lastBlockP1 = doc.pages[0].blocks[2]
+    const lastBlockP1End = lastBlockP1.span!.end
+    expect(doc.pages[0].span!.end).toBe(lastBlockP1End)
+
+    // 2a: Add a blank line in the trailing gap -> page.span.end stays anchored to lastNonBlankEnd
+    const p1BlankAt = lastBlockP1End + 1
+    const afterP1Blank = md.slice(0, p1BlankAt) + "\n" + md.slice(p1BlankAt)
+    doc = reparseComicScriptIncremental(md, doc, afterP1Blank, {
+      start: p1BlankAt,
+      oldEnd: p1BlankAt,
+      newEnd: p1BlankAt + 1,
+    })
+    md = afterP1Blank
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[0].blocks[2].span!.end).toBe(lastBlockP1End)
+    expect(doc.pages[0].span!.end).toBe(lastBlockP1End)
+    expectFullDocParity(doc, md)
+
+    // 2b: Type first translation on the blank line below `> ドゴォォン` -> block & page span grow
+    const firstTl = "RẦM!! 💥"
+    const p1TypeAt = lastBlockP1End + 2
+    const afterFirstTl = md.slice(0, p1TypeAt) + firstTl + md.slice(p1TypeAt)
+    doc = reparseComicScriptIncremental(md, doc, afterFirstTl, {
+      start: p1TypeAt,
+      oldEnd: p1TypeAt,
+      newEnd: p1TypeAt + firstTl.length,
+    })
+    md = afterFirstTl
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[0].blocks[2].tl).toBe(firstTl)
+    expect(doc.pages[0].span!.end).toBe(doc.pages[0].blocks[2].span!.end)
+    expectFullDocParity(doc, md)
+
+    // 2c: Delete that translation back to blank -> block & page span shrink back to `> ドゴォォン`
+    const afterDeleteFirstTl =
+      md.slice(0, p1TypeAt) + md.slice(p1TypeAt + firstTl.length)
+    doc = reparseComicScriptIncremental(md, doc, afterDeleteFirstTl, {
+      start: p1TypeAt,
+      oldEnd: p1TypeAt + firstTl.length,
+      newEnd: p1TypeAt,
+    })
+    md = afterDeleteFirstTl
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[0].blocks[2].tl).toBe("")
+    expect(doc.pages[0].span!.end).toBe(lastBlockP1End)
+    expectFullDocParity(doc, md)
+
+    // 2d: Untranslated block first translation WITHOUT explicit deltaRange (diff slides onto `## Page 02`)
+    const afterImplicitUntranslated = md.replace(
+      "> ドゴォォン\n\n\n## Page 02",
+      "> ドゴォォン\n\nĐùng đoàng ✨\n## Page 02"
+    )
+    doc = reparseComicScriptIncremental(md, doc, afterImplicitUntranslated)
+    md = afterImplicitUntranslated
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[0].blocks[2].tl).toBe("Đùng đoàng ✨")
+    expectFullDocParity(doc, md)
+
+    // 3. Last-block-of-page blank-line edits at EOF (typing on trailing blank line at EOF)
+    const eofPos = md.length
+    const eofText = "Dòng cuối EOF 🔥"
+    const afterEofType = md + eofText
+    doc = reparseComicScriptIncremental(md, doc, afterEofType, {
+      start: eofPos,
+      oldEnd: eofPos,
+      newEnd: eofPos + eofText.length,
+    })
+    md = afterEofType
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[1].blocks[0].tl).toBe(`[n]Trang hai\n${eofText}`)
+    expect(doc.pages[1].span!.end).toBe(doc.pages[1].blocks[0].span!.end)
+    expectFullDocParity(doc, md)
+
+    // Add trailing blank lines at EOF and delete one -> page.span.end remains anchored
+    const eofLastNonBlank = doc.pages[1].span!.end
+    const afterEofBlank = md + "\n   \t\n"
+    doc = reparseComicScriptIncremental(md, doc, afterEofBlank)
+    md = afterEofBlank
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[1].span!.end).toBe(eofLastNonBlank)
+    expectFullDocParity(doc, md)
+
+    // Type inside a space/tab trailing blank line at EOF
+    const spaceLinePos = md.lastIndexOf("\t")
+    const afterSpaceLineType =
+      md.slice(0, spaceLinePos) + "Sau khoảng trắng" + md.slice(spaceLinePos + 1)
+    doc = reparseComicScriptIncremental(md, doc, afterSpaceLineType, {
+      start: spaceLinePos,
+      oldEnd: spaceLinePos + 1,
+      newEnd: spaceLinePos + "Sau khoảng trắng".length,
+    })
+    md = afterSpaceLineType
+    expect(doc.structuralRevision).toBe(baseRev)
+    expectFullDocParity(doc, md)
+  })
+
+  test("reparseComicScriptIncremental handles orphan-block blank-line edits (mid-orphan, before Page 1, after non-page H2, and EOF)", () => {
+    const scriptWithOrphans = `---
+chapter: ch08
+src: ja
+tgt: vi
+status: done
+---
+
+### o01 \`bubble\`
+> orphan one
+
+tl one
+
+### o02 \`bubble\`
+> orphan two
+
+## Page 01
+![[p01.png]]
+
+### p01_001 \`bubble\`
+> page src
+
+page tl
+
+## Notes
+Non-page note line
+
+### o03 \`free\`
+> trailing orphan
+`
+    let md = scriptWithOrphans
+    let doc = parseComicScript(md)
+    const baseRev = doc.structuralRevision!
+
+    // 1. Mid-orphan blank-line edit (between o01 and o02)
+    const o01End = doc.orphanBlocks[0].span!.end
+    const o01InsertAt = o01End + 1
+    const next1 = md.slice(0, o01InsertAt) + "tl one line 2\n" + md.slice(o01InsertAt)
+    doc = reparseComicScriptIncremental(md, doc, next1, {
+      start: o01InsertAt,
+      oldEnd: o01InsertAt,
+      newEnd: o01InsertAt + "tl one line 2\n".length,
+    })
+    md = next1
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.orphanBlocks[0].tl).toBe("tl one\ntl one line 2")
+    expectFullDocParity(doc, md)
+
+    // 2. Last orphan before Page 01 (typing first TL in blank line below o02)
+    const o02End = doc.orphanBlocks[1].span!.end
+    const o02InsertAt = o02End + 1
+    const next2 = md.slice(0, o02InsertAt) + "orphan two tl 😀\n" + md.slice(o02InsertAt)
+    doc = reparseComicScriptIncremental(md, doc, next2, {
+      start: o02InsertAt,
+      oldEnd: o02InsertAt,
+      newEnd: o02InsertAt + "orphan two tl 😀\n".length,
+    })
+    md = next2
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.orphanBlocks[1].tl).toBe("orphan two tl 😀")
+    expectFullDocParity(doc, md)
+
+    // 3. Blank-line edit on last block of Page 01 strictly BEFORE `## Notes` stays incremental
+    const p01End = doc.pages[0].blocks[0].span!.end
+    const p01InsertAt = p01End + 1
+    const next3 = md.slice(0, p01InsertAt) + "page tl line 2\n" + md.slice(p01InsertAt)
+    doc = reparseComicScriptIncremental(md, doc, next3, {
+      start: p01InsertAt,
+      oldEnd: p01InsertAt,
+      newEnd: p01InsertAt + "page tl line 2\n".length,
+    })
+    md = next3
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.pages[0].blocks[0].tl).toBe("page tl\npage tl line 2")
+    expectFullDocParity(doc, md)
+
+    // 4. Orphan block after `## Notes` at EOF (typing on trailing blank line at EOF)
+    const o03Eof = md.length
+    const next4 = md + "trailing orphan tl 🔥\n"
+    doc = reparseComicScriptIncremental(md, doc, next4, {
+      start: o03Eof,
+      oldEnd: o03Eof,
+      newEnd: o03Eof + "trailing orphan tl 🔥\n".length,
+    })
+    md = next4
+    expect(doc.structuralRevision).toBe(baseRev)
+    expect(doc.orphanBlocks[2].tl).toBe("trailing orphan tl 🔥")
+    expectFullDocParity(doc, md)
+
+    // 5. Editing inside the non-page `## Notes` section MUST fall back to full parse (non-blank gap)
+    const notePos = md.indexOf("Non-page note line") + "Non-page note line".length
+    const nextNote = md.slice(0, notePos) + " updated" + md.slice(notePos)
+    const noteDoc = reparseComicScriptIncremental(md, doc, nextNote, {
+      start: notePos,
+      oldEnd: notePos,
+      newEnd: notePos + " updated".length,
+    })
+    expect(noteDoc.structuralRevision).toBeGreaterThan(baseRev)
+    expectFullDocParity(noteDoc, nextNote)
+  })
+
+  test("reparseComicScriptIncremental safely falls back on structural gap edits, pre-block edits, and CRLF", () => {
+    const baseDoc = parseComicScript(MULTI_PAGE_SCRIPT)
+    const baseRev = baseDoc.structuralRevision!
+    const p1LastEnd = baseDoc.pages[0].blocks[2].span!.end
+    const gapPos = p1LastEnd + 1
+
+    const structuralGapInserts = [
+      "## Page 99\n",
+      "### p01_999 `bubble`\n> hi\n",
+      "---\n",
+      "# Chapter Heading\n",
+      "line with cr\r\n",
+    ]
+
+    for (const inserted of structuralGapInserts) {
+      const nextMd =
+        MULTI_PAGE_SCRIPT.slice(0, gapPos) +
+        inserted +
+        MULTI_PAGE_SCRIPT.slice(gapPos)
+      const nextDoc = reparseComicScriptIncremental(
+        MULTI_PAGE_SCRIPT,
+        baseDoc,
+        nextMd,
+        {
+          start: gapPos,
+          oldEnd: gapPos,
+          newEnd: gapPos + inserted.length,
+        }
+      )
+      expect(nextDoc.structuralRevision, inserted).toBeGreaterThan(baseRev)
+      expectFullDocParity(nextDoc, nextMd)
+    }
+
+    // Edit strictly before the first block (preamble before Page 01 & inside empty page header)
+    const noOrphanScript = `---
+chapter: ch09
+src: ja
+tgt: vi
+status: draft
+---
+
+## Page 01
+![[p01.png]]
+
+## Page 02
+![[p02.png]]
+
+### p02_001 \`bubble\`
+> hi
+`
+    const noOrphanDoc = parseComicScript(noOrphanScript)
+    const noOrphanRev = noOrphanDoc.structuralRevision!
+
+    // Before Page 01 (preamble blank line)
+    const preamblePos = noOrphanScript.indexOf("\n## Page 01")
+    const withPreamble =
+      noOrphanScript.slice(0, preamblePos) +
+      "Preamble text\n" +
+      noOrphanScript.slice(preamblePos)
+    const preambleDoc = reparseComicScriptIncremental(
+      noOrphanScript,
+      noOrphanDoc,
+      withPreamble,
+      {
+        start: preamblePos,
+        oldEnd: preamblePos,
+        newEnd: preamblePos + "Preamble text\n".length,
+      }
+    )
+    expect(preambleDoc.structuralRevision).toBeGreaterThan(noOrphanRev)
+    expectFullDocParity(preambleDoc, withPreamble)
+
+    // Inside Page 01 (which has zero blocks)
+    const emptyPagePos = noOrphanScript.indexOf("\n## Page 02")
+    const withPage01Text =
+      noOrphanScript.slice(0, emptyPagePos) +
+      "Stray page text\n" +
+      noOrphanScript.slice(emptyPagePos)
+    const emptyPageDoc = reparseComicScriptIncremental(
+      noOrphanScript,
+      noOrphanDoc,
+      withPage01Text,
+      {
+        start: emptyPagePos,
+        oldEnd: emptyPagePos,
+        newEnd: emptyPagePos + "Stray page text\n".length,
+      }
+    )
+    expect(emptyPageDoc.structuralRevision).toBeGreaterThan(noOrphanRev)
+    expectFullDocParity(emptyPageDoc, withPage01Text)
+
+    // Inside Page 02 header before first block
+    const p2HeaderPos = noOrphanScript.indexOf("\n### p02_001")
+    const withP2HeaderText =
+      noOrphanScript.slice(0, p2HeaderPos) +
+      "Header note\n" +
+      noOrphanScript.slice(p2HeaderPos)
+    const p2HeaderDoc = reparseComicScriptIncremental(
+      noOrphanScript,
+      noOrphanDoc,
+      withP2HeaderText,
+      {
+        start: p2HeaderPos,
+        oldEnd: p2HeaderPos,
+        newEnd: p2HeaderPos + "Header note\n".length,
+      }
+    )
+    expect(p2HeaderDoc.structuralRevision).toBeGreaterThan(noOrphanRev)
+    expectFullDocParity(p2HeaderDoc, withP2HeaderText)
   })
 })
