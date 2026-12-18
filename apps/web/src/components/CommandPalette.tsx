@@ -250,6 +250,7 @@ export const CommandPalette = React.memo(function CommandPalette({
   onRunCommand: (commandId: string) => void
 }) {
   const [query, setQuery] = React.useState("")
+  const truncationNoticeId = React.useId()
 
   React.useEffect(() => {
     if (!open) setQuery("")
@@ -311,11 +312,16 @@ export const CommandPalette = React.memo(function CommandPalette({
     }
   }, [open, docs, trimmedQuery])
 
+  const isTruncated = matchedDocCount > MAX_VISIBLE_VAULT_FILES
   const totalMatches = matchedDocCount + matchedCommands.length
   const statusText =
-    trimmedQuery.length > 0 && totalMatches > 0
-      ? `${totalMatches} ${totalMatches === 1 ? "result" : "results"}`
-      : ""
+    trimmedQuery.length === 0 || totalMatches === 0
+      ? ""
+      : isTruncated
+        ? matchedCommands.length > 0
+          ? `Showing ${visibleDocs.length} of ${matchedDocCount.toLocaleString()} matching files, plus ${matchedCommands.length} ${matchedCommands.length === 1 ? "command" : "commands"}. Type to narrow.`
+          : `Showing ${visibleDocs.length} of ${matchedDocCount.toLocaleString()} matching files. Type to narrow.`
+        : `${totalMatches} ${totalMatches === 1 ? "result" : "results"}`
 
   const handleAction = React.useCallback(
     (value: string) => {
@@ -349,6 +355,7 @@ export const CommandPalette = React.memo(function CommandPalette({
               />
               <CommandInput
                 aria-label="Command Palette Input"
+                aria-describedby={isTruncated ? truncationNoticeId : undefined}
                 placeholder="Search vault files or commands…"
                 className="w-full border-0 bg-transparent text-sm outline-none"
               />
@@ -360,8 +367,11 @@ export const CommandPalette = React.memo(function CommandPalette({
             >
               {statusText}
             </CommandStatus>
-            {matchedDocCount > MAX_VISIBLE_VAULT_FILES ? (
-              <div className="border-b border-[var(--ui-border)] px-3 py-1 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
+            {isTruncated ? (
+              <div
+                id={truncationNoticeId}
+                className="border-b border-[var(--ui-border)] px-3 py-1 text-[0.6875rem] text-[var(--ui-muted-foreground)]"
+              >
                 Showing {visibleDocs.length} of{" "}
                 {matchedDocCount.toLocaleString()} files — type to narrow
               </div>
