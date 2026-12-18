@@ -1,7 +1,9 @@
-import { render, screen } from "@testing-library/react"
+import { act, render, screen, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import * as React from "react"
 import { afterEach, expect, test, vi } from "vitest"
 import { TitleBar, TitleBarMenus } from "../components/TitleBar"
+import type { NotificationEntry } from "../components/types"
 import { defaultPanelLayout } from "../lib/panelLayout"
 
 function setViewportWidth(matches: boolean) {
@@ -225,4 +227,230 @@ test("TitleBar exposes a pressed state on the Proof Validator stamp", () => {
   renderTitleBar({ panelLayout: layout, issueCount: 2 })
   const stamp = screen.getByLabelText(/2 FLAGS/i)
   expect(stamp.getAttribute("aria-pressed")).toBe("true")
+})
+
+const SAMPLE_NOTIFICATIONS: NotificationEntry[] = [
+  {
+    id: "notif-1",
+    title: "Export completed",
+    description: "TypeR script exported.",
+    timestamp: 1_700_000_000_000,
+  },
+  {
+    id: "notif-2",
+    title: "Snapshot saved",
+    timestamp: 1_700_000_005_000,
+  },
+]
+
+function StatefulNotificationsTitleBar({
+  initialNotifications,
+  onClearSpy,
+  externalPushRef,
+  externalClearRef,
+}: {
+  initialNotifications: NotificationEntry[]
+  onClearSpy?: () => void
+  externalPushRef?: React.MutableRefObject<((entry: NotificationEntry) => void) | null>
+  externalClearRef?: React.MutableRefObject<(() => void) | null>
+}) {
+  const [notifications, setNotifications] =
+    React.useState<NotificationEntry[]>(initialNotifications)
+
+  React.useEffect(() => {
+    if (externalPushRef) {
+      externalPushRef.current = (entry) =>
+        setNotifications((prev) => [entry, ...prev])
+    }
+    if (externalClearRef) {
+      externalClearRef.current = () => setNotifications([])
+    }
+    return () => {
+      if (externalPushRef) externalPushRef.current = null
+      if (externalClearRef) externalClearRef.current = null
+    }
+  }, [externalPushRef, externalClearRef])
+
+  return (
+    <TitleBar
+      theme="cutting-mat"
+      activeDocPath="chapters/ch01.md"
+      mode="markdown"
+      cursorLine={1}
+      cursorCol={1}
+      pageIndex={0}
+      pageCount={1}
+      activeBlockId={null}
+      issueCount={0}
+      syncStatus="offline"
+      peers={[]}
+      notifications={notifications}
+      canGoBack={false}
+      canGoForward={false}
+      panelLayout={defaultPanelLayout()}
+      onMenuAction={() => {}}
+      onGoBack={() => {}}
+      onGoForward={() => {}}
+      onOpenQuickOpen={() => {}}
+      onClearNotifications={() => {
+        onClearSpy?.()
+        setNotifications([])
+      }}
+    />
+  )
+}
+
+test("Notifications popover pre-mounts an empty polite status live region for both populated and empty states", async () => {
+  setViewportWidth(false)
+  const user = userEvent.setup()
+
+  const { unmount } = renderTitleBar({ notifications: SAMPLE_NOTIFICATIONS })
+  await user.click(screen.getByRole("button", { name: /2.*Notifications/i }))
+
+  const populatedDialog = screen.getByRole("dialog", { name: "Notifications" })
+  const populatedStatus = within(populatedDialog).getByRole("status")
+  expect(populatedStatus.getAttribute("aria-live")).toBe("polite")
+  expect(populatedStatus.getAttribute("aria-atomic")).toBe("true")
+  expect(populatedStatus.className).toContain("sr-only")
+  expect(populatedStatus.hasAttribute("hidden")).toBe(false)
+  expect(populatedStatus.textContent).toBe("")
+  unmount()
+
+  renderTitleBar({ notifications: [] })
+  await user.click(screen.getByRole("button", { name: "Notifications (0)" }))
+
+  const emptyDialog = screen.getByRole("dialog", { name: "Notifications" })
+  const emptyStatus = within(emptyDialog).getByRole("status")
+  expect(emptyStatus.getAttribute("aria-live")).toBe("polite")
+  expect(emptyStatus.getAttribute("aria-atomic")).toBe("true")
+  expect(emptyStatus.className).toContain("sr-only")
+  expect(emptyStatus.hasAttribute("hidden")).toBe(false)
+  expect(emptyStatus.textContent).toBe("")
+})
+
+test("Activating Clear All keeps focus on Close Notifications and announces cleared status in the pre-mounted live region", async () => {
+  setViewportWidth(false)
+  const user = userEvent.setup()
+  const onClearSpy = vi.fn()
+
+  render(
+    <StatefulNotificationsTitleBar
+      initialNotifications={SAMPLE_NOTIFICATIONS}
+      onClearSpy={onClearSpy}
+    />
+  )
+
+  await user.click(screen.getByRole("button", { name: /2.*Notifications/i }))
+  const dialog = screen.getByRole("dialog", { name: "Notifications" })
+  const statusNode = within(dialog).getByRole("status")
+  expect(statusNode.textContent).toBe("")
+
+  const clearButton = within(dialog).getByRole("button", { name: "Clear All" })
+  const closeButton = within(dialog).getByRole("button", {
+    name: "Close Notifications",
+  })
+
+  await user.click(clearButton)
+
+  expect(onClearSpy).toHaveBeenCalledTimes(1)
+  expect(within(dialog).queryByRole("button", { name: "Clear All" })).toBeNull()
+  expect(screen.getByRole("dialog", { name: "Notifications" })).toBe(dialog)
+  expect(document.activeElement).toBe(closeButton)
+  expect(document.activeElement).not.toBe(document.body)
+  expect(within(dialog).getByRole("status")).toBe(statusNode)
+  expect(statusNode.textContent).toBe(
+    "Notifications cleared. No new notifications."
+  )
+})
+
+test("Keyboard activation of Clear All transfers focus to Close Notifications and closing/reopening resets the status announcement", async () => {
+  setViewportWidth(false)
+  const user = userEvent.setup()
+
+  render(
+    <StatefulNotificationsTitleBar initialNotifications={SAMPLE_NOTIFICATIONS} />
+  )
+
+  await user.click(screen.getByRole("button", { name: /2.*Notifications/i }))
+  const dialog = screen.getByRole("dialog", { name: "Notifications" })
+  const statusNode = within(dialog).getByRole("status")
+  const clearButton = within(dialog).getByRole("button", { name: "Clear All" })
+  const closeButton = within(dialog).getByRole("button", {
+    name: "Close Notifications",
+  })
+
+  act(() => {
+    clearButton.focus()
+  })
+  await user.keyboard("{Enter}")
+
+  expect(document.activeElement).toBe(closeButton)
+  expect(statusNode.textContent).toBe(
+    "Notifications cleared. No new notifications."
+  )
+
+  // Closing and re-opening an empty popover must not replay stale clear text.
+  await user.click(closeButton)
+  expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull()
+
+  await user.click(screen.getByRole("button", { name: "Notifications (0)" }))
+  const reopenedDialog = screen.getByRole("dialog", { name: "Notifications" })
+  const reopenedStatus = within(reopenedDialog).getByRole("status")
+  expect(reopenedStatus.textContent).toBe("")
+})
+
+test("Receiving new notifications resets the cleared status announcement and external clear while closed does not move focus", async () => {
+  setViewportWidth(false)
+  const user = userEvent.setup()
+  const pushRef: React.MutableRefObject<((entry: NotificationEntry) => void) | null> =
+    { current: null }
+  const clearRef: React.MutableRefObject<(() => void) | null> = { current: null }
+
+  render(
+    <StatefulNotificationsTitleBar
+      initialNotifications={SAMPLE_NOTIFICATIONS}
+      externalPushRef={pushRef}
+      externalClearRef={clearRef}
+    />
+  )
+
+  await user.click(screen.getByRole("button", { name: /2.*Notifications/i }))
+  const dialog = screen.getByRole("dialog", { name: "Notifications" })
+  const statusNode = within(dialog).getByRole("status")
+
+  await user.click(within(dialog).getByRole("button", { name: "Clear All" }))
+  expect(statusNode.textContent).toBe(
+    "Notifications cleared. No new notifications."
+  )
+
+  act(() => {
+    pushRef.current?.({
+      id: "notif-3",
+      title: "New validation notice",
+      timestamp: 1_700_000_010_000,
+    })
+  })
+
+  expect(within(dialog).getByRole("status")).toBe(statusNode)
+  expect(statusNode.textContent).toBe("")
+  expect(within(dialog).getByRole("button", { name: "Clear All" })).toBeTruthy()
+
+  // Close popover, focus an outside control, then clear notifications externally.
+  await user.keyboard("{Escape}")
+  expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull()
+
+  const searchButton = screen.getByRole("button", {
+    name: "Open Command Palette",
+  })
+  act(() => {
+    searchButton.focus()
+  })
+  expect(document.activeElement).toBe(searchButton)
+
+  act(() => {
+    clearRef.current?.()
+  })
+
+  expect(document.activeElement).toBe(searchButton)
+  expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull()
 })
