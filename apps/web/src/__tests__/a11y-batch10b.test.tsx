@@ -156,7 +156,7 @@ describe("Batch 10B-Web-A11y", () => {
       expect(gutter?.textContent).toContain("242")
     })
 
-    test("OutlinePanel scales virtualized row height at 200% root font size and reaches final rows", () => {
+    test("OutlinePanel scales virtualized row height at 200% root font size and reaches final rows", async () => {
       document.documentElement.style.fontSize = "32px"
       const outline = Array.from({ length: 242 }, (_, i) => ({
         id: `sym-${i + 1}`,
@@ -178,6 +178,11 @@ describe("Batch 10B-Web-A11y", () => {
       expect(spacer?.style.height).toBe(`${outline.length * 48}px`)
 
       fireEvent.scroll(scroller!, { target: { scrollTop: 235 * 48 } })
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve())
+        })
+      })
 
       expect(
         screen.getByRole("button", { name: /^Section 240 :240/ })
