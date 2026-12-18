@@ -66,6 +66,7 @@ export interface VaultTreeWithMeta {
   tree: VaultTreeNode[]
   etag: string
   version: number
+  jsonBuffer: Buffer
 }
 
 export interface BuildVaultTreeOptions {
@@ -154,6 +155,8 @@ interface CachedVaultDirEntry {
   otherBytes: number
 }
 
+const EMPTY_VAULT_TREE_JSON_BUFFER = Buffer.from('{"tree":[]}', "utf8")
+
 interface VaultTreeCache {
   dirs: Map<string, CachedVaultDirEntry>
   lastWriteGen: number
@@ -163,6 +166,7 @@ interface VaultTreeCache {
   treeHash: string
   tree: VaultTreeNode[]
   etag: string
+  jsonBuffer: Buffer
   inFlight: {
     promise: Promise<VaultTreeWithMeta>
     startedWriteGen: number
@@ -2249,6 +2253,7 @@ function getOrCreateVaultTreeCache(
       treeHash: "",
       tree: [],
       etag: "",
+      jsonBuffer: EMPTY_VAULT_TREE_JSON_BUFFER,
       inFlight: null,
     }
     byVault.set(rootAbs, cache)
@@ -2400,6 +2405,7 @@ async function refreshVaultTreeCacheAsync(
         tree: cache.tree,
         etag: cache.etag,
         version: cache.treeVersion,
+        jsonBuffer: cache.jsonBuffer,
       }
     }
   }
@@ -2641,13 +2647,16 @@ async function refreshVaultTreeCacheAsync(
   getOrCreateSearchSyncState(db, rootAbs).lastSyncedAt = Date.now()
 
   const tree = buildSortedTreeFromCache(cache)
+  const serializedPayload = JSON.stringify({ tree })
+  const payloadBuffer = Buffer.from(serializedPayload, "utf8")
   const treeHash = createHash("sha1")
-    .update(JSON.stringify(tree))
+    .update(payloadBuffer)
     .digest("hex")
     .slice(0, 16)
   if (cache.treeVersion === 0 || treeHash !== cache.treeHash) {
     cache.treeVersion++
     cache.treeHash = treeHash
+    cache.jsonBuffer = payloadBuffer
   }
   cache.tree = tree
   cache.etag = `W/"${cache.treeVersion.toString(16)}-${treeHash}"`
@@ -2667,6 +2676,7 @@ async function refreshVaultTreeCacheAsync(
     tree: cache.tree,
     etag: cache.etag,
     version: cache.treeVersion,
+    jsonBuffer: cache.jsonBuffer,
   }
 }
 

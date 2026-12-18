@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -11883,6 +11884,327 @@ describe("havoc server hardening", () => {
       expect(workerRows).toEqual(fallbackRows)
       expect(workerRes).toEqual(fallbackRes)
       expect(db.pendingWorkerScanCount).toBe(0)
+    }
+  })
+
+  test("caches serialized vault tree UTF-8 jsonBuffer across warm hits and content-only edits, serves zero-re-serialization 200/304 responses, and updates on structural changes", async () => {
+    const { baseUrl, instance, tmpVault } = await boot({
+      vaultTreeStatTtlMs: 60_000,
+    })
+
+    // 1. Cold build produces a Buffer matching JSON.stringify({ tree }) byte-for-byte.
+    const cold = await buildVaultTreeWithMetaAsync(tmpVault, instance.db, {
+      statTtlMs: 60_000,
+    })
+    expect(Buffer.isBuffer(cold.jsonBuffer)).toBe(true)
+    expect(cold.jsonBuffer.toString("utf8")).toBe(
+      JSON.stringify({ tree: cold.tree })
+    )
+    expect(cold.etag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]{16}"$/)
+
+    // Prime Node's fetch dispatcher before spying on JSON.stringify so one-time
+    // Undici bootstrap serialization is excluded from route assertions.
+    const primeRes = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(primeRes.status).toBe(200)
+    expect(await primeRes.text()).toBe(cold.jsonBuffer.toString("utf8"))
+
+    // 2. Warm hit returns the exact same immutable Buffer reference without re-serializing.
+    const stringifySpy = vi.spyOn(JSON, "stringify")
+    try {
+      const warm = await buildVaultTreeWithMetaAsync(tmpVault, instance.db, {
+        statTtlMs: 60_000,
+      })
+      expect(warm.jsonBuffer).toBe(cold.jsonBuffer)
+      expect(warm.etag).toBe(cold.etag)
+      expect(stringifySpy).not.toHaveBeenCalled()
+
+      // 3. GET /api/vault/tree warm 200 & concurrent 200s + 304 never call JSON.stringify.
+      const [warmResA, warmResB] = await Promise.all([
+        fetch(`${baseUrl}/api/vault/tree`),
+        fetch(`${baseUrl}/api/vault/tree`),
+      ])
+      expect(warmResA.status).toBe(200)
+      expect(warmResB.status).toBe(200)
+      expect(warmResA.headers.get("content-type")).toMatch(
+        /^application\/json\b/i
+      )
+      expect(warmResA.headers.get("etag")).toBe(cold.etag)
+      expect(warmResA.headers.get("cache-control")).toBe("no-cache")
+      const rawTextA = await warmResA.text()
+      const rawTextB = await warmResB.text()
+      expect(rawTextA).toBe(cold.jsonBuffer.toString("utf8"))
+      expect(rawTextB).toBe(rawTextA)
+      expect(JSON.parse(rawTextA)).toEqual({ tree: cold.tree })
+
+      const notModified = await fetch(`${baseUrl}/api/vault/tree`, {
+        headers: { "If-None-Match": cold.etag },
+      })
+      expect(notModified.status).toBe(304)
+      expect(notModified.headers.get("etag")).toBe(cold.etag)
+      expect(notModified.headers.get("cache-control")).toBe("no-cache")
+      expect(await notModified.text()).toBe("")
+      expect(stringifySpy).not.toHaveBeenCalled()
+    } finally {
+      stringifySpy.mockRestore()
+    }
+
+    // 4. Content-only edit (affectsTree === false) preserves the exact same Buffer reference.
+    const putBody = JSON.stringify({
+      content: "# Havoc Workspace Guide\n\nContent-only edit preserving buffer.\n",
+      author: "Tester",
+    })
+    const contentEditRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/welcome.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: putBody,
+      }
+    )
+    expect(contentEditRes.status).toBe(200)
+
+    const afterContentSpy = vi.spyOn(JSON, "stringify")
+    try {
+      const afterContentMeta = await buildVaultTreeWithMetaAsync(
+        tmpVault,
+        instance.db,
+        { statTtlMs: 60_000 }
+      )
+      expect(afterContentMeta.jsonBuffer).toBe(cold.jsonBuffer)
+      expect(afterContentMeta.etag).toBe(cold.etag)
+      expect(afterContentSpy).not.toHaveBeenCalled()
+
+      const afterContentHttp = await fetch(`${baseUrl}/api/vault/tree`)
+      expect(afterContentHttp.status).toBe(200)
+      expect(afterContentHttp.headers.get("etag")).toBe(cold.etag)
+      expect(await afterContentHttp.text()).toBe(cold.jsonBuffer.toString("utf8"))
+      expect(afterContentSpy).not.toHaveBeenCalled()
+    } finally {
+      afterContentSpy.mockRestore()
+    }
+
+    // 5. Unchanged forced rescan keeps the exact same Buffer reference.
+    const unchangedForced = await buildVaultTreeWithMetaAsync(
+      tmpVault,
+      instance.db,
+      { statTtlMs: 60_000, forceStat: true }
+    )
+    expect(unchangedForced.jsonBuffer).toBe(cold.jsonBuffer)
+    expect(unchangedForced.etag).toBe(cold.etag)
+
+    // 6. Structural changes (create, kind change, rename, delete) each produce a fresh Buffer
+    //    and single-pass serialization on dirty HTTP rebuild.
+    const createPayload = JSON.stringify({
+      path: "notes/buffer-cache-test.md",
+      content: "# Buffer Cache Test\n",
+      author: "Tester",
+    })
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: createPayload,
+    })
+    expect(createRes.status).toBe(201)
+
+    const rebuildSpy = vi.spyOn(JSON, "stringify")
+    let afterCreateEtag: string
+    try {
+      const afterCreateHttp = await fetch(`${baseUrl}/api/vault/tree`)
+      expect(afterCreateHttp.status).toBe(200)
+      expect(afterCreateHttp.headers.get("content-type")).toMatch(
+        /^application\/json\b/i
+      )
+      afterCreateEtag = afterCreateHttp.headers.get("etag")!
+      expect(afterCreateEtag).not.toBe(cold.etag)
+      const createdBody = (await afterCreateHttp.json()) as {
+        tree: Array<{ path: string; children?: Array<{ path: string; docKind?: string }> }>
+      }
+      expect(
+        createdBody.tree
+          .find((n) => n.path === "notes")
+          ?.children?.some((c) => c.path === "notes/buffer-cache-test.md")
+      ).toBe(true)
+      // Single-pass serialization: exactly one JSON.stringify call during rebuild + 200 response.
+      expect(rebuildSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      rebuildSpy.mockRestore()
+    }
+
+    const afterCreateMeta = await buildVaultTreeWithMetaAsync(
+      tmpVault,
+      instance.db,
+      { statTtlMs: 60_000 }
+    )
+    expect(afterCreateMeta.jsonBuffer).not.toBe(cold.jsonBuffer)
+    expect(afterCreateMeta.jsonBuffer.toString("utf8")).toBe(
+      JSON.stringify({ tree: afterCreateMeta.tree })
+    )
+
+    // Kind change (note -> script).
+    const kindRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/buffer-cache-test.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: [
+            "---",
+            "chapter: ch01",
+            "src: ja",
+            "tgt: en",
+            "---",
+            "",
+            "## Page 01",
+            "",
+            "**A**: Hello",
+            "",
+          ].join("\n"),
+          author: "Tester",
+        }),
+      }
+    )
+    expect(kindRes.status).toBe(200)
+    const afterKindMeta = await buildVaultTreeWithMetaAsync(
+      tmpVault,
+      instance.db,
+      { statTtlMs: 60_000 }
+    )
+    expect(afterKindMeta.jsonBuffer).not.toBe(afterCreateMeta.jsonBuffer)
+    expect(afterKindMeta.etag).not.toBe(afterCreateEtag)
+    expect(afterKindMeta.jsonBuffer.toString("utf8")).toBe(
+      JSON.stringify({ tree: afterKindMeta.tree })
+    )
+    expect(
+      afterKindMeta.tree
+        .find((n) => n.path === "notes")
+        ?.children?.find((c) => c.path === "notes/buffer-cache-test.md")
+        ?.docKind
+    ).toBe("script")
+
+    // Rename on disk + forceStat updates buffer.
+    await new Promise((r) => setTimeout(r, 25))
+    renameSync(
+      path.join(tmpVault, "notes", "buffer-cache-test.md"),
+      path.join(tmpVault, "notes", "buffer-cache-renamed.md")
+    )
+    const afterRenameMeta = await buildVaultTreeWithMetaAsync(
+      tmpVault,
+      instance.db,
+      { statTtlMs: 60_000, forceStat: true }
+    )
+    expect(afterRenameMeta.jsonBuffer).not.toBe(afterKindMeta.jsonBuffer)
+    expect(afterRenameMeta.etag).not.toBe(afterKindMeta.etag)
+    expect(afterRenameMeta.jsonBuffer.toString("utf8")).toBe(
+      JSON.stringify({ tree: afterRenameMeta.tree })
+    )
+    expect(
+      afterRenameMeta.tree
+        .find((n) => n.path === "notes")
+        ?.children?.some((c) => c.path === "notes/buffer-cache-renamed.md")
+    ).toBe(true)
+
+    // Delete via API updates buffer.
+    const deleteRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/buffer-cache-renamed.md")}`,
+      { method: "DELETE" }
+    )
+    expect(deleteRes.status).toBe(200)
+    const afterDeleteMeta = await buildVaultTreeWithMetaAsync(
+      tmpVault,
+      instance.db,
+      { statTtlMs: 60_000 }
+    )
+    expect(afterDeleteMeta.jsonBuffer).not.toBe(afterRenameMeta.jsonBuffer)
+    expect(afterDeleteMeta.etag).not.toBe(afterRenameMeta.etag)
+    expect(afterDeleteMeta.jsonBuffer.toString("utf8")).toBe(
+      JSON.stringify({ tree: afterDeleteMeta.tree })
+    )
+    expect(
+      afterDeleteMeta.tree
+        .find((n) => n.path === "notes")
+        ?.children?.some((c) => c.path === "notes/buffer-cache-renamed.md")
+    ).toBe(false)
+  })
+
+  test("uses covering SQLite indexes for listDocumentKinds and listSearchIndexMeta query plans", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "havoc-covering-idx-"))
+    let db: HavocDatabase | null = null
+    try {
+      db = new HavocDatabase(tmpDir)
+      const largeFrontmatter = JSON.stringify({ payload: "x".repeat(4096) })
+      const largeContent = "search body ".repeat(2048)
+      db.upsertDocumentsBatch([
+        {
+          path: "notes/a.md",
+          title: "Doc A",
+          kind: "note",
+          frontmatterJson: largeFrontmatter,
+        },
+        {
+          path: "chapters/ch01.md",
+          title: "Chapter 1",
+          kind: "script",
+          frontmatterJson: largeFrontmatter,
+        },
+      ])
+      db.upsertSearchContentsBatch([
+        { path: "notes/a.md", mtimeMs: 111_000, content: largeContent },
+        { path: "chapters/ch01.md", mtimeMs: 222_000, content: largeContent },
+      ])
+
+      const docIndexes = (
+        db.db
+          .prepare(`PRAGMA index_list(documents)`)
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name)
+      expect(docIndexes).toContain("idx_documents_path_kind")
+
+      const searchIndexes = (
+        db.db
+          .prepare(`PRAGMA index_list(document_search_content)`)
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name)
+      expect(searchIndexes).toContain("idx_search_content_path_mtime")
+
+      const docKindsPlan = (
+        db.db
+          .prepare(`EXPLAIN QUERY PLAN SELECT path, kind FROM documents`)
+          .all() as Array<{ detail?: string }>
+      )
+        .map((row) => String(row.detail ?? ""))
+        .join(" ")
+      expect(docKindsPlan).toContain(
+        "USING COVERING INDEX idx_documents_path_kind"
+      )
+
+      const searchMetaPlan = (
+        db.db
+          .prepare(
+            `EXPLAIN QUERY PLAN SELECT path, mtime_ms FROM document_search_content`
+          )
+          .all() as Array<{ detail?: string }>
+      )
+        .map((row) => String(row.detail ?? ""))
+        .join(" ")
+      expect(searchMetaPlan).toContain(
+        "USING COVERING INDEX idx_search_content_path_mtime"
+      )
+
+      expect(db.listDocumentKinds()).toEqual(
+        new Map([
+          ["notes/a.md", "note"],
+          ["chapters/ch01.md", "script"],
+        ])
+      )
+      expect(db.listSearchIndexMeta()).toEqual(
+        new Map([
+          ["notes/a.md", 111_000],
+          ["chapters/ch01.md", 222_000],
+        ])
+      )
+    } finally {
+      db?.close()
+      rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 })

@@ -602,12 +602,18 @@ export class HavocDatabase {
         last_author TEXT
       );
 
+      CREATE INDEX IF NOT EXISTS idx_documents_path_kind
+        ON documents (path, kind);
+
       CREATE TABLE IF NOT EXISTS document_search_content (
         path TEXT PRIMARY KEY,
         mtime_ms INTEGER NOT NULL,
         content TEXT NOT NULL,
         content_bytes INTEGER NOT NULL DEFAULT 0
       );
+
+      CREATE INDEX IF NOT EXISTS idx_search_content_path_mtime
+        ON document_search_content (path, mtime_ms);
 
       CREATE TABLE IF NOT EXISTS document_search_fts_chunks (
         fts_rowid INTEGER PRIMARY KEY,
