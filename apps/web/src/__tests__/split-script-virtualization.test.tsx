@@ -153,6 +153,14 @@ function getSpacerHeight(
   return Number.parseFloat(spacer.style.height || "0")
 }
 
+async function flushAnimationFrame(): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => resolve())
+    })
+  })
+}
+
 afterEach(() => {
   document.documentElement.style.fontSize = ""
   vi.useRealTimers()
@@ -198,7 +206,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     ).toBeTruthy()
   })
 
-  test("virtualizes a 120-block orphan list with bounded DOM count and scroll advancement", () => {
+  test("virtualizes a 120-block orphan list with bounded DOM count and scroll advancement", async () => {
     const markdown = makeLongOrphanMarkdown(120)
     render(<Harness initialMarkdown={markdown} />)
 
@@ -211,6 +219,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     const scrollEl = getScrollContainer()
     scrollEl.scrollTop = 13_600
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
 
     const scrolledIds = getMountedBlockIds()
     expect(scrolledIds.length).toBeLessThan(25)
@@ -219,7 +228,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     expect(getSpacerHeight("top")).toBeGreaterThan(5_000)
   })
 
-  test("advances mounted window and updates top/bottom spacers on scroll", () => {
+  test("advances mounted window and updates top/bottom spacers on scroll", async () => {
     const markdown = makeLongPageMarkdown(120)
     render(<Harness initialMarkdown={markdown} />)
 
@@ -231,6 +240,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     // Mid-page scroll
     scrollEl.scrollTop = 10_200
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
 
     const midIds = getMountedBlockIds()
     expect(midIds.length).toBeLessThan(25)
@@ -243,6 +253,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     // Bottom scroll reaches p01_120
     scrollEl.scrollTop = 20_500
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
 
     const tailIds = getMountedBlockIds()
     expect(tailIds.length).toBeLessThan(25)
@@ -324,7 +335,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     expect(neighborCard?.contains(document.activeElement)).toBe(true)
   })
 
-  test("scales virtualized row height and spacer geometry at 200% root font size", () => {
+  test("scales virtualized row height and spacer geometry at 200% root font size", async () => {
     const markdown = makeLongPageMarkdown(120)
 
     document.documentElement.style.fontSize = "16px"
@@ -343,11 +354,12 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     const scrollEl = getScrollContainer()
     scrollEl.scrollTop = bottomAt200 + 4_000
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
     expect(getMountedBlockIds()).toContain("p01_120")
   })
 
-  test("pins the currently focused card while scrolling away and unmounts it after blur", () => {
-    vi.useFakeTimers()
+  test("pins the currently focused card while scrolling away and unmounts it after blur", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     const markdown = makeLongPageMarkdown(120)
     render(<Harness initialMarkdown={markdown} />)
 
@@ -361,6 +373,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     const scrollEl = getScrollContainer()
     scrollEl.scrollTop = 10_200
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
 
     // p01_001 remains mounted & focused alongside the scrolled window.
     const mountedWhileFocused = getMountedBlockIds()
@@ -380,8 +393,8 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     expect(mountedAfterBlur).toContain("p01_060")
   })
 
-  test("flushes pending unsaved draft before unmounting an unfocused card scrolled out of range", () => {
-    vi.useFakeTimers()
+  test("flushes pending unsaved draft before unmounting an unfocused card scrolled out of range", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     const emitted: string[] = []
     const markdown = makeLongPageMarkdown(120)
     render(
@@ -401,6 +414,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     const scrollEl = getScrollContainer()
     scrollEl.scrollTop = 10_200
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
 
     expect(getMountedBlockIds()).not.toContain("p01_001")
     expect(emitted.length).toBeGreaterThanOrEqual(1)
@@ -409,13 +423,14 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     // Scrolling back remounts p01_001 with the flushed text intact.
     scrollEl.scrollTop = 0
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
     const remountedTl = document.querySelector<HTMLTextAreaElement>(
       '[data-block-id="p01_001"] textarea[data-script-field="tl"]'
     )!
     expect(remountedTl.value).toBe("Flushed on unmount")
   })
 
-  test("resets cached height measurements and scroll position on chapter change", () => {
+  test("resets cached height measurements and scroll position on chapter change", async () => {
     let tallFirstBlock = true
     const origGetRect = HTMLElement.prototype.getBoundingClientRect
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
@@ -449,6 +464,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     const scrollEl = getScrollContainer()
     scrollEl.scrollTop = 10_000
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
     const ch01TotalHeight = getSpacerHeight("top")
     expect(getMountedBlockIds()).toHaveLength(0)
 
@@ -462,6 +478,7 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     // Total height drops by exactly 480px (640 - 160) because ch01's measured cache was cleared.
     scrollEl.scrollTop = 10_000
     fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
     const ch02TotalHeight = getSpacerHeight("top")
     expect(ch01TotalHeight - ch02TotalHeight).toBe(480)
   })
