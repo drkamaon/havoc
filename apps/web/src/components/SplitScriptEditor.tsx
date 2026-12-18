@@ -1353,7 +1353,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   activeBlockStore?: ActiveBlockStore
   blockById?: BlockByIdLookup
   focusRequest?: EditorFocusRequest | null
-  onFocusBlock: (blockId: string) => void
+  onFocusBlock: (blockId: string | null) => void
   embeddedInShell?: boolean
   pageIndex?: number
   onPageIndexChange?: (index: number) => void
@@ -1437,6 +1437,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   const activePage: ScriptPage | undefined = doc.pages[clampedPageIdx]
 
   const docRef = React.useRef(doc)
+  const clampedPageIdxRef = React.useRef(clampedPageIdx)
   const markdownRef = React.useRef(markdown)
   const scriptPaneRef = React.useRef<HTMLDivElement | null>(null)
   const scriptScrollRef = React.useRef<HTMLDivElement | null>(null)
@@ -1463,7 +1464,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   // Remember the target block before a delete/add commit so focus lands on it
   // once the virtualized DOM commits instead of falling back to <body>.
   const pendingBlockFocusRef = React.useRef<{
-    blockId: string
+    blockId: string | null
     preferTl?: boolean
   } | null>(null)
   const onChangeRef = React.useRef(onChange)
@@ -1474,6 +1475,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   const lastEmittedRef = React.useRef<string | null>(null)
 
   docRef.current = doc
+  clampedPageIdxRef.current = clampedPageIdx
   markdownRef.current = markdown
   onChangeRef.current = onChange
   activeProfileRef.current = activeProfile
@@ -1745,15 +1747,14 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   const handleDeleteBlock = React.useCallback(
     (blockId: string) => {
       const current = docRef.current
-      const ordered = [
-        ...current.orphanBlocks,
-        ...current.pages.flatMap((page) => page.blocks),
-      ]
+      const activePageBlocks =
+        current.pages[clampedPageIdxRef.current]?.blocks ?? []
+      const ordered = [...current.orphanBlocks, ...activePageBlocks]
       const idx = ordered.findIndex((block) => block.id === blockId)
       const neighbor =
         idx >= 0 ? (ordered[idx + 1] ?? ordered[idx - 1] ?? null) : null
       pendingBlockFocusRef.current = {
-        blockId: neighbor ? neighbor.id : "__main__",
+        blockId: neighbor ? neighbor.id : null,
       }
       commitDoc((base) => transformBlock(base, blockId, () => null))
     },
@@ -1764,8 +1765,16 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     const pending = pendingBlockFocusRef.current
     if (!pending) return
     pendingBlockFocusRef.current = null
-    if (pending.blockId === "__main__") {
-      document.getElementById("main-editor")?.focus()
+    const focusFallback = () => {
+      onFocusBlockRef.current(null)
+      const fallback =
+        scriptPaneRef.current?.querySelector<HTMLElement>("[data-add-block]") ??
+        document.getElementById("main-editor")
+      fallback?.focus()
+    }
+    const targetBlockId = pending.blockId
+    if (!targetBlockId) {
+      focusFallback()
       return
     }
     let cancelled = false
@@ -1773,15 +1782,24 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       if (cancelled) return
       const root = scriptPaneRef.current ?? document
       const card = root.querySelector<HTMLElement>(
-        `[data-block-id="${escapeAttrValue(pending.blockId)}"]`
+        `[data-block-id="${escapeAttrValue(targetBlockId)}"]`
       )
       const field = pending.preferTl
         ? (card?.querySelector<HTMLElement>('textarea[data-script-field="tl"]') ??
           card?.querySelector<HTMLElement>("textarea, input, button"))
         : card?.querySelector<HTMLElement>("textarea, input, button")
-      ;(field ?? card ?? document.getElementById("main-editor"))?.focus()
+      const target = field ?? card
+      if (target) {
+        target.focus()
+        return
+      }
+      focusFallback()
     }
-    const status = scrollBlockIntoView(pending.blockId, focusBlock)
+    const status = scrollBlockIntoView(targetBlockId, focusBlock)
+    if (status === false) {
+      focusFallback()
+      return
+    }
     if (status !== "pending") {
       focusBlock()
     }
@@ -2145,8 +2163,6 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   // Follow externally-driven block focus (Outline / Problems clicks) to the page
   // that owns the block, but never fight manual page navigation.
   const syncedBlockIdRef = React.useRef<string | null>(null)
-  const clampedPageIdxRef = React.useRef(clampedPageIdx)
-  clampedPageIdxRef.current = clampedPageIdx
   const setSelectedPageIdxRef = React.useRef(setSelectedPageIdx)
   setSelectedPageIdxRef.current = setSelectedPageIdx
 
