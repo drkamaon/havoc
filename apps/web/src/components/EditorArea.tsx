@@ -276,6 +276,7 @@ export const EditorArea = React.memo(function EditorArea({
         <LexicalObsidianEditor
           docKey={activeDocPath}
           markdown={markdown}
+          parsedDoc={parsedDoc}
           srcLang={srcLang}
           tlLang={tlLang}
           focusRequest={focusRequest}
