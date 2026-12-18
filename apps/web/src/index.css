@@ -859,3 +859,279 @@ body,
     display: none;
   }
 }
+
+/* Forced-colors / Windows High Contrast layer (WCAG 2.2 SC 1.4.11).
+   Uses CSS Color 4 system colors exclusively; forced-color-adjust: none is
+   applied only where paired with system colors so OS palettes (Aquatic,
+   Desert, Dusk, Night Sky) are preserved. */
+@media (forced-colors: active) {
+  /* 1. Switches (track + thumb, unchecked / checked / disabled) */
+  [data-slot="switch"] {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    border: 1px solid ButtonBorder;
+  }
+
+  [data-slot="switch-thumb"] {
+    forced-color-adjust: none;
+    background-color: ButtonText;
+    border: 1px solid ButtonText;
+  }
+
+  [data-slot="switch"]:is([data-checked], [aria-checked="true"], [data-state="checked"]) {
+    background-color: Highlight;
+    border-color: Highlight;
+  }
+
+  [data-slot="switch"]:is([data-checked], [aria-checked="true"], [data-state="checked"])
+    [data-slot="switch-thumb"],
+  [data-slot="switch-thumb"]:is([data-checked], [data-state="checked"]) {
+    background-color: HighlightText;
+    border-color: HighlightText;
+  }
+
+  [data-slot="switch"]:is(:disabled, [data-disabled], [aria-disabled="true"]) {
+    background-color: Canvas;
+    border-color: GrayText;
+    opacity: 1;
+  }
+
+  [data-slot="switch"]:is(:disabled, [data-disabled], [aria-disabled="true"])
+    [data-slot="switch-thumb"],
+  [data-slot="switch-thumb"][data-disabled] {
+    background-color: GrayText;
+    border-color: GrayText;
+  }
+
+  /* 2. Unsaved document dot (inherits HighlightText on active tabs/rows) */
+  .havoc-unsaved-dot {
+    forced-color-adjust: none;
+    border: 3px solid currentColor;
+    background-color: currentColor;
+  }
+
+  /* 3. Active document tabs, pressed toolbar toggles, and selected tree items */
+  .havoc-doc-tabs [data-doc-tab] {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .havoc-doc-tabs [data-doc-tab][aria-current="page"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border: 1px solid Highlight;
+    box-shadow: none;
+  }
+
+  .havoc-toolbar
+    :is([data-slot="toolbar-button"], [data-slot="toggle"]):is(
+      [data-pressed],
+      [aria-pressed="true"],
+      [data-state="on"]
+    ),
+  .havoc-toolbar
+    [data-slot="toggle-group"]
+    [data-slot="toggle"]:is(
+      [data-pressed],
+      [aria-pressed="true"],
+      [data-state="on"]
+    ),
+  [data-slot="toggle"]:is([data-pressed], [aria-pressed="true"], [data-state="on"]) {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border: 1px solid Highlight;
+    box-shadow: none;
+  }
+
+  .havoc-toolbar
+    :is([data-slot="toolbar-button"], [data-slot="toggle"]):is(
+      [data-pressed],
+      [aria-pressed="true"],
+      [data-state="on"]
+    )
+    :is(svg, span),
+  [data-slot="toggle"]:is([data-pressed], [aria-pressed="true"], [data-state="on"])
+    :is(svg, span) {
+    color: HighlightText;
+  }
+
+  .havoc-toolbar
+    :is([data-slot="toolbar-button"], [data-slot="toggle"]):is(
+      :disabled,
+      [data-disabled],
+      [aria-disabled="true"]
+    ) {
+    color: GrayText;
+    border-color: GrayText;
+    opacity: 1;
+  }
+
+  .havoc-tree [data-slot="tree-item-label"][data-selected],
+  .havoc-tree [data-slot="tree-label"]:is([data-selected], [data-current]),
+  .havoc-tree button:is([data-active], [aria-current="page"], [aria-current="location"]),
+  [data-open-editor-focus][aria-current="page"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border: 1px solid Highlight;
+  }
+
+  .havoc-tree
+    :is(
+      [data-slot="tree-item-label"][data-selected],
+      [data-slot="tree-label"]:is([data-selected], [data-current]),
+      button:is([data-active], [aria-current="page"], [aria-current="location"])
+    )
+    :is(svg, span),
+  [data-open-editor-focus][aria-current="page"] :is(svg, span) {
+    color: HighlightText;
+  }
+
+  /* 4. Active rail buttons, ::before accent bar, and rail badges */
+  .havoc-rail-btn {
+    border: 1px solid transparent;
+    color: ButtonText;
+  }
+
+  .havoc-rail-btn:is(
+    [data-pressed],
+    [aria-pressed="true"],
+    [data-active],
+    [data-active="true"]
+  ) {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border: 1px solid Highlight;
+  }
+
+  .havoc-rail[data-side="left"]
+    .havoc-rail-btn:is(
+      [data-pressed],
+      [aria-pressed="true"],
+      [data-active],
+      [data-active="true"]
+    )::before,
+  .havoc-rail[data-side="right"]
+    .havoc-rail-btn:is(
+      [data-pressed],
+      [aria-pressed="true"],
+      [data-active],
+      [data-active="true"]
+    )::before {
+    forced-color-adjust: none;
+    background: transparent;
+    border-left: 2px solid Highlight;
+  }
+
+  .havoc-rail-badge {
+    forced-color-adjust: none;
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .havoc-rail-btn:is(
+    [data-pressed],
+    [aria-pressed="true"],
+    [data-active],
+    [data-active="true"]
+  )
+    .havoc-rail-badge {
+    border-color: HighlightText;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  /* 5. Split-pane dividers & toolbar separators */
+  .havoc-workbench [data-slot="resizable-handle"]::after {
+    forced-color-adjust: none;
+    background: transparent;
+    border-left: 1px solid ButtonBorder;
+  }
+
+  .havoc-workbench [data-slot="resizable-handle"][data-orientation="vertical"]::after {
+    border-left: 0;
+    border-top: 1px solid ButtonBorder;
+  }
+
+  .havoc-workbench
+    [data-slot="resizable-handle"]:is(
+      :hover,
+      :focus-visible,
+      [data-hovering],
+      [data-dragging],
+      [data-resize-handle-state="drag"]
+    )::after {
+    background: transparent;
+    width: 2px;
+    border-left: 2px solid Highlight;
+  }
+
+  .havoc-workbench
+    [data-slot="resizable-handle"][data-orientation="vertical"]:is(
+      :hover,
+      :focus-visible,
+      [data-hovering],
+      [data-dragging],
+      [data-resize-handle-state="drag"]
+    )::after {
+    width: 100%;
+    height: 2px;
+    border-left: 0;
+    border-top: 2px solid Highlight;
+  }
+
+  .havoc-toolbar [data-slot="toolbar-separator"] {
+    background: transparent;
+    border-left: 1px solid ButtonBorder;
+  }
+
+  .havoc-toolbar [data-slot="toolbar-separator"][data-orientation="horizontal"] {
+    border-left: 0;
+    border-top: 1px solid ButtonBorder;
+  }
+
+  /* 6. Unmistakable keyboard focus rings (G195 / avoiding F78) */
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .havoc-workbench [data-slot="resizable-handle"]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
+  [data-slot="switch"]:focus-visible,
+  .havoc-doc-tabs [data-doc-tab][aria-current="page"]:focus-visible,
+  .havoc-toolbar
+    :is([data-slot="toolbar-button"], [data-slot="toggle"]):is(
+      [data-pressed],
+      [aria-pressed="true"],
+      [data-state="on"]
+    ):focus-visible,
+  [data-slot="toggle"]:is(
+    [data-pressed],
+    [aria-pressed="true"],
+    [data-state="on"]
+  ):focus-visible,
+  .havoc-rail-btn:is(
+    [data-pressed],
+    [aria-pressed="true"],
+    [data-active],
+    [data-active="true"]
+  ):focus-visible,
+  .havoc-tree [data-slot="tree-item-label"][data-selected]:focus-visible,
+  .havoc-tree [data-slot="tree-label"]:is([data-selected], [data-current]):focus-visible,
+  .havoc-tree
+    button:is([data-active], [aria-current="page"], [aria-current="location"]):focus-visible,
+  [data-open-editor-focus][aria-current="page"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+}

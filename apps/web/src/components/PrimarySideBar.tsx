@@ -524,7 +524,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
                       {isDirty ? (
                         <span
                           aria-hidden="true"
-                          className="ms-1 inline-block size-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
+                          className="havoc-unsaved-dot ms-1 inline-block size-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
                         />
                       ) : null}
                     </Button>
