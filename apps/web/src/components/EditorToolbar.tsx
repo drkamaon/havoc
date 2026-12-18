@@ -53,9 +53,127 @@ import type {
   RichFormatState,
 } from "../editor/richTypes"
 import { formatLabelInName, formatSelectTriggerName } from "../lib/a11y"
+import type { ActiveBlockStore } from "../lib/activeBlockStore"
+import type { BlockFormatByIdLookup } from "../lib/blockIndex"
 import { useMediaQuery } from "../lib/mediaQuery"
 import * as React from "react"
 import type { EditorMode } from "./types"
+
+type ActiveBlockFormatKey =
+  | "none"
+  | "bubble:0"
+  | "bubble:1"
+  | "free:0"
+  | "free:1"
+
+const NOOP_UNSUBSCRIBE = () => {}
+const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE
+
+export const SplitBlockFormatControls = React.memo(
+  function SplitBlockFormatControls({
+    activeBlockStore,
+    blockById,
+    hasActiveBlock,
+    activeBlockType,
+    activeBlockSkip,
+    prefixItems,
+    onSetBlockType,
+    onToggleBlockSkip,
+    onApplyPrefix,
+  }: {
+    activeBlockStore?: ActiveBlockStore
+    blockById?: BlockFormatByIdLookup
+    hasActiveBlock?: boolean
+    activeBlockType?: "bubble" | "free"
+    activeBlockSkip?: boolean
+    prefixItems: Array<{ value: string; label: string }>
+    onSetBlockType: (type: "bubble" | "free") => void
+    onToggleBlockSkip: (skip: boolean) => void
+    onApplyPrefix: (prefix: string) => void
+  }) {
+    const subscribe = activeBlockStore
+      ? activeBlockStore.subscribe
+      : NOOP_SUBSCRIBE
+    const getSnapshot = (): ActiveBlockFormatKey => {
+      if (!activeBlockStore) {
+        if (!hasActiveBlock) return "none"
+        return `${activeBlockType ?? "bubble"}:${activeBlockSkip ? 1 : 0}`
+      }
+      const id = activeBlockStore.getSnapshot()
+      if (!id) return "none"
+      const entry = blockById?.get(id)
+      if (!entry) return "none"
+      const type = entry.block.type ?? "bubble"
+      return `${type}:${entry.block.skip ? 1 : 0}`
+    }
+    const formatKey = React.useSyncExternalStore(
+      subscribe,
+      getSnapshot,
+      getSnapshot
+    )
+
+    const resolvedHasActiveBlock = formatKey !== "none"
+    const resolvedBlockType: "bubble" | "free" = formatKey.startsWith("free:")
+      ? "free"
+      : "bubble"
+    const resolvedBlockSkip = formatKey.endsWith(":1")
+
+    return (
+      <>
+        <ToggleGroup
+          aria-label="Active Block Region Type"
+          value={resolvedHasActiveBlock ? [resolvedBlockType] : []}
+          deselectable={false}
+          onValueChange={(value) => {
+            const next = value[0]
+            if (next === "bubble" || next === "free") onSetBlockType(next)
+          }}
+        >
+          <Toggle value="bubble" disabled={!resolvedHasActiveBlock}>
+            bubble
+          </Toggle>
+          <Toggle value="free" disabled={!resolvedHasActiveBlock}>
+            free
+          </Toggle>
+        </ToggleGroup>
+
+        <Toggle
+          aria-label="Toggle #skip"
+          pressed={resolvedBlockSkip}
+          disabled={!resolvedHasActiveBlock}
+          onPressedChange={onToggleBlockSkip}
+        >
+          #skip
+        </Toggle>
+
+        {prefixItems.length > 0 ? (
+          <Select
+            items={prefixItems}
+            value={null}
+            onValueChange={(value) => {
+              if (typeof value === "string") onApplyPrefix(value)
+            }}
+          >
+            <ToolbarButton
+              render={<SelectTrigger />}
+              aria-label="TypeR Prefix"
+              disabled={!resolvedHasActiveBlock}
+            >
+              <SelectValue placeholder="TypeR prefix" />
+            </ToolbarButton>
+            <SelectContent>
+              {prefixItems.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : null}
+      </>
+    )
+  }
+)
 
 const RICH_BLOCK_ITEMS: Array<{ value: BlockType; label: string }> = [
   { value: "paragraph", label: "Paragraph" },
@@ -92,9 +210,11 @@ export interface EditorToolbarProps {
   onSplitPageIndexChange: (index: number) => void
   splitZoom: number
   onSplitZoomChange: (zoom: number) => void
-  hasActiveBlock: boolean
-  activeBlockType: "bubble" | "free"
-  activeBlockSkip: boolean
+  activeBlockStore?: ActiveBlockStore
+  blockById?: BlockFormatByIdLookup
+  hasActiveBlock?: boolean
+  activeBlockType?: "bubble" | "free"
+  activeBlockSkip?: boolean
   prefixItems: Array<{ value: string; label: string }>
   onSetBlockType: (type: "bubble" | "free") => void
   onToggleBlockSkip: (skip: boolean) => void
@@ -119,6 +239,8 @@ export const EditorToolbar = React.memo(function EditorToolbar({
   onSplitPageIndexChange,
   splitZoom,
   onSplitZoomChange,
+  activeBlockStore,
+  blockById,
   hasActiveBlock,
   activeBlockType,
   activeBlockSkip,
@@ -290,56 +412,17 @@ export const EditorToolbar = React.memo(function EditorToolbar({
             Add Block
           </ToolbarButton>
 
-          <ToggleGroup
-            aria-label="Active Block Region Type"
-            value={hasActiveBlock ? [activeBlockType] : []}
-            deselectable={false}
-            onValueChange={(value) => {
-              const next = value[0]
-              if (next === "bubble" || next === "free") onSetBlockType(next)
-            }}
-          >
-            <Toggle value="bubble" disabled={!hasActiveBlock}>
-              bubble
-            </Toggle>
-            <Toggle value="free" disabled={!hasActiveBlock}>
-              free
-            </Toggle>
-          </ToggleGroup>
-
-          <Toggle
-            aria-label="Toggle #skip"
-            pressed={activeBlockSkip}
-            disabled={!hasActiveBlock}
-            onPressedChange={onToggleBlockSkip}
-          >
-            #skip
-          </Toggle>
-
-          {prefixItems.length > 0 ? (
-            <Select
-              items={prefixItems}
-              value={null}
-              onValueChange={(value) => {
-                if (typeof value === "string") onApplyPrefix(value)
-              }}
-            >
-              <ToolbarButton
-                render={<SelectTrigger />}
-                aria-label="TypeR Prefix"
-                disabled={!hasActiveBlock}
-              >
-                <SelectValue placeholder="TypeR prefix" />
-              </ToolbarButton>
-              <SelectContent>
-                {prefixItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : null}
+          <SplitBlockFormatControls
+            activeBlockStore={activeBlockStore}
+            blockById={blockById}
+            hasActiveBlock={hasActiveBlock}
+            activeBlockType={activeBlockType}
+            activeBlockSkip={activeBlockSkip}
+            prefixItems={prefixItems}
+            onSetBlockType={onSetBlockType}
+            onToggleBlockSkip={onToggleBlockSkip}
+            onApplyPrefix={onApplyPrefix}
+          />
 
           <ToolbarButton
             aria-label={formatLabelInName("%% TN %%", "insert TN note")}

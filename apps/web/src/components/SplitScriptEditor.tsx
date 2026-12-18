@@ -20,6 +20,11 @@ import {
   formatSelectTriggerName,
   normalizeBcp47Lang,
 } from "../lib/a11y"
+import {
+  useIsBlockActive,
+  type ActiveBlockStore,
+} from "../lib/activeBlockStore"
+import { buildBlockByIdMap, type BlockByIdLookup } from "../lib/blockIndex"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { FileInput, FileInputTrigger } from "@ui-sdk/react/file-input"
 import { Input } from "@ui-sdk/react/input"
@@ -363,6 +368,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   srcLang,
   tgtLang,
   isActive,
+  activeBlockStore,
   revision,
   prefixItems,
   matchPrefix,
@@ -382,7 +388,8 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   tl: string
   srcLang?: string
   tgtLang?: string
-  isActive: boolean
+  isActive?: boolean
+  activeBlockStore?: ActiveBlockStore
   revision: number
   prefixItems: Array<{ value: string; label: string }>
   matchPrefix: (line: string, folderId?: string | null) => PrefixMatchResult | null
@@ -395,6 +402,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   onAddNote: (blockId: string) => void
   onApplyPrefix: (blockId: string, prefix: string) => void
 }) {
+  const resolvedIsActive = useIsBlockActive(activeBlockStore, blockId, isActive)
   const handleSrcDraft = React.useCallback(
     (text: string) => onDraftChange(blockId, "src", text),
     [blockId, onDraftChange]
@@ -428,7 +436,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
       data-block-id={blockId}
       data-skipped={skip ? "" : undefined}
       className={`rounded-md border p-3 transition-colors motion-reduce:transition-none ${
-        isActive
+        resolvedIsActive
           ? "border-[var(--ui-ring-border)] bg-[var(--ui-card)]"
           : "border-[var(--havoc-hairline)] bg-[var(--ui-card)]"
       }`}
@@ -575,7 +583,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   )
 })
 
-export function SplitScriptEditor({
+export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   markdown,
   parsedDoc,
   onChange,
@@ -583,6 +591,8 @@ export function SplitScriptEditor({
   resolveAssetUrl,
   onUploadAsset,
   activeBlockId,
+  activeBlockStore,
+  blockById,
   focusRequest,
   onFocusBlock,
   embeddedInShell = false,
@@ -597,7 +607,9 @@ export function SplitScriptEditor({
   activeProfile: TyperProfile | null
   resolveAssetUrl: (ref: string) => string
   onUploadAsset: (file: File) => Promise<{ path: string; name: string }>
-  activeBlockId: string | null
+  activeBlockId?: string | null
+  activeBlockStore?: ActiveBlockStore
+  blockById?: BlockByIdLookup
   focusRequest?: EditorFocusRequest | null
   onFocusBlock: (blockId: string) => void
   embeddedInShell?: boolean
@@ -623,6 +635,16 @@ export function SplitScriptEditor({
     return parseComicScript(markdown)
   }, [markdown, parsedDoc])
   const doc = parsedDoc ?? fallbackDoc!
+  const fallbackBlockById = React.useMemo(
+    () => (blockById ? null : buildBlockByIdMap(doc)),
+    [blockById, doc]
+  )
+  const resolvedBlockById = blockById ?? fallbackBlockById!
+  const blockByIdEntryRef = React.useRef<{
+    doc: ComicScriptDocument
+    map: BlockByIdLookup
+  }>({ doc, map: resolvedBlockById })
+  blockByIdEntryRef.current = { doc, map: resolvedBlockById }
   const srcLang = normalizeBcp47Lang(doc.frontmatter.src)
   const tgtLang = normalizeBcp47Lang(doc.frontmatter.tgt)
   const [splitResize] = React.useState(createResizableController)
@@ -747,7 +769,14 @@ export function SplitScriptEditor({
 
       if (touchedBlockIds.size === 1) {
         const singleBlockId = touchedBlockIds.values().next().value!
-        const location = findBlockLocation(docRef.current, singleBlockId)
+        const entry =
+          blockByIdEntryRef.current.doc === docRef.current
+            ? blockByIdEntryRef.current.map.get(singleBlockId)
+            : undefined
+        const location =
+          entry && entry.pageIndex >= 0 && entry.blockIndex !== undefined
+            ? { pageIndex: entry.pageIndex, blockIndex: entry.blockIndex }
+            : findBlockLocation(docRef.current, singleBlockId)
         if (location !== null) {
           const nextSrc = pending.get(draftKey(singleBlockId, "src"))
           const nextTl = pending.get(draftKey(singleBlockId, "tl"))
@@ -945,9 +974,17 @@ export function SplitScriptEditor({
         ? focusRequest.pageIndex
         : null
     if (focusRequest.blockId) {
-      const loc = findBlockLocation(docRef.current, focusRequest.blockId)
-      if (loc && loc.pageIndex >= 0) {
-        targetPageIdx = loc.pageIndex
+      const entry =
+        blockByIdEntryRef.current.doc === docRef.current
+          ? blockByIdEntryRef.current.map.get(focusRequest.blockId)
+          : undefined
+      const resolvedPageIdx =
+        entry !== undefined
+          ? entry.pageIndex
+          : (findBlockLocation(docRef.current, focusRequest.blockId)
+              ?.pageIndex ?? -1)
+      if (resolvedPageIdx >= 0) {
+        targetPageIdx = resolvedPageIdx
       }
     }
     if (
@@ -978,9 +1015,16 @@ export function SplitScriptEditor({
         ? req.pageIndex
         : null
     if (req.blockId) {
-      const loc = findBlockLocation(docRef.current, req.blockId)
-      if (loc && loc.pageIndex >= 0) {
-        expectedPageIdx = loc.pageIndex
+      const entry =
+        blockByIdEntryRef.current.doc === docRef.current
+          ? blockByIdEntryRef.current.map.get(req.blockId)
+          : undefined
+      const resolvedPageIdx =
+        entry !== undefined
+          ? entry.pageIndex
+          : (findBlockLocation(docRef.current, req.blockId)?.pageIndex ?? -1)
+      if (resolvedPageIdx >= 0) {
+        expectedPageIdx = resolvedPageIdx
       }
     }
     if (
@@ -1227,19 +1271,42 @@ export function SplitScriptEditor({
   // Follow externally-driven block focus (Outline / Problems clicks) to the page
   // that owns the block, but never fight manual page navigation.
   const syncedBlockIdRef = React.useRef<string | null>(null)
+  const clampedPageIdxRef = React.useRef(clampedPageIdx)
+  clampedPageIdxRef.current = clampedPageIdx
+  const setSelectedPageIdxRef = React.useRef(setSelectedPageIdx)
+  setSelectedPageIdxRef.current = setSelectedPageIdx
+
+  const syncPageToBlock = React.useCallback(
+    (blockId: string | null | undefined) => {
+      if (!blockId) {
+        syncedBlockIdRef.current = null
+        return
+      }
+      if (syncedBlockIdRef.current === blockId) return
+      const entry = blockByIdEntryRef.current.map.get(blockId)
+      if (!entry || entry.pageIndex < 0) return
+      syncedBlockIdRef.current = blockId
+      if (entry.pageIndex !== clampedPageIdxRef.current) {
+        flushPendingDrafts()
+        setSelectedPageIdxRef.current(entry.pageIndex)
+      }
+    },
+    [flushPendingDrafts]
+  )
+
   React.useEffect(() => {
-    if (!activeBlockId) return
-    if (syncedBlockIdRef.current === activeBlockId) return
-    const targetPageIdx = doc.pages.findIndex((page) =>
-      page.blocks.some((block) => block.id === activeBlockId)
+    if (!activeBlockStore) return
+    syncPageToBlock(activeBlockStore.getSnapshot())
+    return activeBlockStore.subscribe(() => {
+      syncPageToBlock(activeBlockStore.getSnapshot())
+    })
+  }, [activeBlockStore, syncPageToBlock])
+
+  React.useEffect(() => {
+    syncPageToBlock(
+      activeBlockStore ? activeBlockStore.getSnapshot() : activeBlockId
     )
-    if (targetPageIdx === -1) return
-    syncedBlockIdRef.current = activeBlockId
-    if (targetPageIdx !== clampedPageIdx) {
-      flushPendingDrafts()
-      setSelectedPageIdx(targetPageIdx)
-    }
-  }, [activeBlockId, clampedPageIdx, doc, flushPendingDrafts])
+  }, [activeBlockId, activeBlockStore, resolvedBlockById, syncPageToBlock])
 
   const renderBlockCard = (block: ScriptBlock) => (
     <ScriptBlockCard
@@ -1251,7 +1318,8 @@ export function SplitScriptEditor({
       tl={block.tl}
       srcLang={srcLang}
       tgtLang={tgtLang}
-      isActive={activeBlockId === block.id}
+      isActive={activeBlockStore ? undefined : activeBlockId === block.id}
+      activeBlockStore={activeBlockStore}
       revision={revision}
       prefixItems={prefixItems}
       matchPrefix={matchPrefix}
@@ -1744,4 +1812,4 @@ export function SplitScriptEditor({
       </ResizablePanel>
     </Resizable>
   )
-}
+})

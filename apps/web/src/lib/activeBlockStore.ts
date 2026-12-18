@@ -52,3 +52,25 @@ export function useActiveBlockId(
     () => (store ? store.getSnapshot() : (fallback ?? null))
   )
 }
+
+export function useHasActiveBlock(
+  store?: ActiveBlockStore | null,
+  fallback?: boolean
+): boolean {
+  return React.useSyncExternalStore(
+    store ? store.subscribe : NOOP_SUBSCRIBE,
+    () => (store ? store.getSnapshot() !== null : Boolean(fallback)),
+    () => (store ? store.getSnapshot() !== null : Boolean(fallback))
+  )
+}
+
+export function useIsBlockActive(
+  store: ActiveBlockStore | null | undefined,
+  blockId: string | null | undefined,
+  fallback?: boolean
+): boolean {
+  const subscribe = store && blockId ? store.subscribe : NOOP_SUBSCRIBE
+  const getSnapshot = () =>
+    store ? Boolean(blockId) && store.getSnapshot() === blockId : Boolean(fallback)
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}

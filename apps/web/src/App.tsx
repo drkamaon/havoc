@@ -51,11 +51,18 @@ import {
   type ActiveBlockStore,
 } from "./lib/activeBlockStore"
 import {
+  buildBlockByIdMap,
+  reconcileBlockFormatMap,
+  type BlockByIdMap,
+  type BlockFormatByIdLookup,
+} from "./lib/blockIndex"
+import {
   createAwarenessPeerStore,
   useCollabPeerCount,
   type AwarenessPeerStore,
   type SyncStatus,
 } from "./lib/collabStore"
+import { createCursorStore, type CursorStore } from "./lib/cursorStore"
 import type { DocumentEngine } from "./lib/documentEngine"
 import {
   createHttpApiClient,
@@ -568,9 +575,29 @@ function inferFrontmatterField(message?: string): FrontmatterFocusField | null {
 
 function resolveJumpTarget(
   doc: ComicScriptDocument,
-  target: { blockId?: string; line?: number; message?: string }
+  target: { blockId?: string; line?: number; message?: string },
+  blockById?: BlockByIdMap
 ): Omit<EditorFocusRequest, "seq"> {
   if (target.blockId) {
+    if (blockById) {
+      const entry = blockById.get(target.blockId)
+      if (entry) {
+        return entry.pageIndex >= 0
+          ? {
+              blockId: entry.block.id,
+              pageIndex: entry.pageIndex,
+              line: target.line ?? entry.block.line,
+            }
+          : {
+              blockId: entry.block.id,
+              line: target.line ?? entry.block.line,
+            }
+      }
+      return {
+        blockId: target.blockId,
+        line: target.line ?? 1,
+      }
+    }
     for (let pageIdx = 0; pageIdx < doc.pages.length; pageIdx++) {
       const block = doc.pages[pageIdx].blocks.find(
         (b) => b.id === target.blockId
@@ -700,27 +727,21 @@ function HavocWorkbench({
   const [revisionCount, setRevisionCount] = React.useState(0)
   const [scmDiffOpen, setScmDiffOpen] = React.useState(false)
   const [profiles, setProfiles] = React.useState<StoredTyperProfile[]>([])
-  const [activeBlockId, setActiveBlockIdState] = React.useState<string | null>(
-    null
-  )
   const [activeBlockStore] = React.useState<ActiveBlockStore>(() =>
     createActiveBlockStore(null)
   )
-  const activeBlockIdRef = React.useRef<string | null>(activeBlockId)
-  activeBlockIdRef.current = activeBlockId
+  const [cursorStore] = React.useState<CursorStore>(() =>
+    createCursorStore({ line: 1, col: 1 })
+  )
   const setActiveBlockId = React.useCallback(
     (next: string | null) => {
-      activeBlockIdRef.current = next
       activeBlockStore.setActiveBlockId(next)
-      setActiveBlockIdState(next)
     },
     [activeBlockStore]
   )
   const [focusRequest, setFocusRequest] =
     React.useState<EditorFocusRequest | null>(null)
   const focusSeqRef = React.useRef(0)
-  const [cursorLine, setCursorLine] = React.useState(1)
-  const [cursorCol, setCursorCol] = React.useState(1)
   const [userName, setUserName] = React.useState("Translator")
   const [splitPageIndex, setSplitPageIndex] = React.useState(0)
   const [splitZoom, setSplitZoom] = React.useState(100)
@@ -762,6 +783,24 @@ function HavocWorkbench({
   latestMarkdownRef.current = markdown
   const parsedDocRef = React.useRef(parsedDoc)
   parsedDocRef.current = parsedDoc
+  const blockById = React.useMemo<BlockByIdMap>(
+    () => buildBlockByIdMap(parsedDoc),
+    [parsedDoc]
+  )
+  const blockByIdEntryRef = React.useRef<{
+    doc: ComicScriptDocument
+    map: BlockByIdMap
+  }>({ doc: parsedDoc, map: blockById })
+  blockByIdEntryRef.current = { doc: parsedDoc, map: blockById }
+  const prevToolbarBlockByIdRef = React.useRef<BlockFormatByIdLookup>(blockById)
+  const toolbarBlockById = React.useMemo<BlockFormatByIdLookup>(() => {
+    const next = reconcileBlockFormatMap(
+      blockById,
+      prevToolbarBlockByIdRef.current
+    )
+    prevToolbarBlockByIdRef.current = next
+    return next
+  }, [blockById])
   const userNameRef = React.useRef(userName)
   userNameRef.current = userName
   const openDocPathsRef = React.useRef(openDocPaths)
@@ -949,8 +988,7 @@ function HavocWorkbench({
       )
       syncDocumentState(content, nextDoc)
       setActiveBlockId(null)
-      setCursorLine(1)
-      setCursorCol(1)
+      cursorStore.set(1, 1)
       setSplitPageIndex(0)
       setMode(
         opts?.modeOverride ??
@@ -958,7 +996,7 @@ function HavocWorkbench({
       )
       opts?.onApplied?.(nextDoc)
     },
-    [collabEnabled, syncDocumentState]
+    [collabEnabled, cursorStore, setActiveBlockId, syncDocumentState]
   )
 
   const openDocument = React.useCallback(
@@ -1324,6 +1362,8 @@ function HavocWorkbench({
           revisionsDocPathRef.current = null
           setActiveDocPath(null)
           syncDocumentState("", EMPTY_PARSED_DOC)
+          setActiveBlockId(null)
+          cursorStore.set(1, 1)
           setRevisions([])
           setRevisionCount(0)
           // Keep keyboard focus deterministic instead of dropping to <body>.
@@ -1331,7 +1371,7 @@ function HavocWorkbench({
         }
       }
     },
-    [openDocument, syncDocumentState]
+    [cursorStore, openDocument, setActiveBlockId, syncDocumentState]
   )
 
   const requestEditorFocus = React.useCallback(
@@ -1351,10 +1391,13 @@ function HavocWorkbench({
         modeOverride?: EditorMode
       }
     ) => {
-      const resolved = resolveJumpTarget(doc, target)
+      const lookup =
+        blockByIdEntryRef.current.doc === doc
+          ? blockByIdEntryRef.current.map
+          : undefined
+      const resolved = resolveJumpTarget(doc, target, lookup)
       if (resolved.line) {
-        setCursorLine(resolved.line)
-        setCursorCol(1)
+        cursorStore.set(resolved.line, 1)
       }
       if (resolved.blockId) {
         setActiveBlockId(resolved.blockId)
@@ -1367,7 +1410,7 @@ function HavocWorkbench({
       }
       requestEditorFocus(resolved)
     },
-    [requestEditorFocus]
+    [cursorStore, requestEditorFocus, setActiveBlockId]
   )
 
   const handleSelectDocWithLine = React.useCallback(
@@ -1427,6 +1470,8 @@ function HavocWorkbench({
           revisionRequestIdRef.current++
           revisionsDocPathRef.current = null
           setActiveDocPath(null)
+          setActiveBlockId(null)
+          cursorStore.set(1, 1)
           syncDocumentState("", EMPTY_PARSED_DOC)
           setRevisions([])
           setRevisionCount(0)
@@ -1435,7 +1480,7 @@ function HavocWorkbench({
       }
       notify("Deleted document", docPath)
     },
-    [api, notify, openDocument, syncDocumentState]
+    [api, cursorStore, notify, openDocument, setActiveBlockId, syncDocumentState]
   )
 
   const handleCommitSnapshot = React.useCallback(
@@ -1696,19 +1741,9 @@ function HavocWorkbench({
     return engine.extractComicScriptOutline(deferredParsedDoc)
   }, [activeDocPath, deferredParsedDoc, outlineActive])
 
-  const activeBlock = React.useMemo<ScriptBlock | null>(() => {
-    if (!activeBlockId) return null
-    for (const page of parsedDoc.pages) {
-      for (const block of page.blocks) {
-        if (block.id === activeBlockId) return block
-      }
-    }
-    return parsedDoc.orphanBlocks.find((b) => b.id === activeBlockId) ?? null
-  }, [activeBlockId, parsedDoc])
-
   const updateActiveBlock = React.useCallback(
     (updater: (block: ScriptBlock) => ScriptBlock) => {
-      const currentBlockId = activeBlockIdRef.current
+      const currentBlockId = activeBlockStore.getSnapshot()
       if (!currentBlockId) {
         notify("Select a script block first", "Focus any block in Split mode")
         return
@@ -1717,16 +1752,15 @@ function HavocWorkbench({
       if (!engine) return
       const doc = parsedDocRef.current
       const currentMd = latestMarkdownRef.current
-      for (let p = 0; p < doc.pages.length; p++) {
-        const bIdx = doc.pages[p].blocks.findIndex(
-          (block) => block.id === currentBlockId
-        )
-        if (bIdx !== -1) {
+      if (blockByIdEntryRef.current.doc === doc) {
+        const entry = blockByIdEntryRef.current.map.get(currentBlockId)
+        if (!entry) return
+        if (entry.pageIndex >= 0) {
           const patched = engine.patchComicScriptBlock(
             currentMd,
             doc,
-            p,
-            bIdx,
+            entry.pageIndex,
+            entry.blockIndex,
             updater
           )
           if (patched) {
@@ -1736,7 +1770,29 @@ function HavocWorkbench({
             })
             return
           }
-          break
+        }
+      } else {
+        for (let p = 0; p < doc.pages.length; p++) {
+          const bIdx = doc.pages[p].blocks.findIndex(
+            (block) => block.id === currentBlockId
+          )
+          if (bIdx !== -1) {
+            const patched = engine.patchComicScriptBlock(
+              currentMd,
+              doc,
+              p,
+              bIdx,
+              updater
+            )
+            if (patched) {
+              handleMarkdownChange(patched.markdown, {
+                parsedDoc: patched.doc,
+                patch: patched.patch,
+              })
+              return
+            }
+            break
+          }
         }
       }
       let changed = false
@@ -1753,7 +1809,7 @@ function HavocWorkbench({
       }
       if (changed) handleMarkdownChange(engine.serializeComicScript(nextDoc))
     },
-    [handleMarkdownChange, notify]
+    [activeBlockStore, handleMarkdownChange, notify]
   )
 
   const applyPrefixToActiveBlock = React.useCallback(
@@ -2127,6 +2183,7 @@ function HavocWorkbench({
       requestDeleteDoc,
       requestNewDoc,
       runEditorCommand,
+      setActiveBlockId,
       togglePanelWithFocus,
       updateActiveBlock,
     ]
@@ -2209,8 +2266,8 @@ function HavocWorkbench({
   )
   const getLatestParsedDoc = React.useCallback(() => parsedDocRef.current, [])
   const getLatestActiveBlockId = React.useCallback(
-    () => activeBlockIdRef.current,
-    []
+    () => activeBlockStore.getSnapshot(),
+    [activeBlockStore]
   )
   const inspectorSrcLang = normalizeBcp47Lang(deferredParsedDoc.frontmatter.src)
   const inspectorTlLang = normalizeBcp47Lang(deferredParsedDoc.frontmatter.tgt)
@@ -2350,10 +2407,16 @@ function HavocWorkbench({
         applyJumpToDoc(doc, { blockId: symbol.blockId, line: symbol.line })
         return
       }
-      const resolved = resolveJumpTarget(doc, {
-        blockId: symbol.blockId,
-        line: symbol.line,
-      })
+      const resolved = resolveJumpTarget(
+        doc,
+        {
+          blockId: symbol.blockId,
+          line: symbol.line,
+        },
+        blockByIdEntryRef.current.doc === doc
+          ? blockByIdEntryRef.current.map
+          : undefined
+      )
       const needsMarkdown =
         !resolved.blockId &&
         resolved.pageIndex === undefined &&
@@ -2510,11 +2573,11 @@ function HavocWorkbench({
           panelProps={{
             outline,
             onJumpToOutline: handleJumpToOutline,
-            activeBlockId,
+            activeBlockStore,
           }}
         />
       ) : null,
-    [outlineOpen, outline, handleJumpToOutline, activeBlockId]
+    [outlineOpen, outline, handleJumpToOutline, activeBlockStore]
   )
 
   const collabBody = React.useMemo(
@@ -2612,10 +2675,12 @@ function HavocWorkbench({
     [handleDeleteDoc]
   )
   const handleTogglePanel = togglePanelWithFocus
-  const handleCursorChange = React.useCallback((line: number, col: number) => {
-    setCursorLine((prevLine) => (prevLine === line ? prevLine : line))
-    setCursorCol((prevCol) => (prevCol === col ? prevCol : col))
-  }, [])
+  const handleCursorChange = React.useCallback(
+    (line: number, col: number) => {
+      cursorStore.set(line, col)
+    },
+    [cursorStore]
+  )
   const handleSelectDocPath = React.useCallback(
     (path: string) => {
       void openDocument(path)
@@ -2626,10 +2691,13 @@ function HavocWorkbench({
     () => requestNewDoc("script"),
     [requestNewDoc]
   )
-  const handleFocusBlock = React.useCallback((blockId: string) => {
-    setActiveBlockId(blockId)
-    collabRef.current.setActiveBlockAwareness(blockId)
-  }, [])
+  const handleFocusBlock = React.useCallback(
+    (blockId: string) => {
+      setActiveBlockId(blockId)
+      collabRef.current.setActiveBlockAwareness(blockId)
+    },
+    [setActiveBlockId]
+  )
   const handleSetBlockType = React.useCallback(
     (type: "bubble" | "free") =>
       updateActiveBlock((block) => ({ ...block, type })),
@@ -2731,11 +2799,10 @@ function HavocWorkbench({
         theme={theme}
         activeDocPath={activeDocPath}
         mode={mode}
-        cursorLine={cursorLine}
-        cursorCol={cursorCol}
+        cursorStore={cursorStore}
         pageIndex={splitPageIndex}
         pageCount={parsedDoc.pages.length}
-        activeBlockId={activeBlockId}
+        activeBlockStore={activeBlockStore}
         issueCount={issues.length}
         syncStatus={collabStatus}
         awarenessStore={awarenessStore}
@@ -2766,9 +2833,8 @@ function HavocWorkbench({
             onSplitPageIndexChange: setSplitPageIndex,
             splitZoom,
             onSplitZoomChange: setSplitZoom,
-            hasActiveBlock: activeBlock !== null,
-            activeBlockType: activeBlock?.type ?? "bubble",
-            activeBlockSkip: activeBlock?.skip ?? false,
+            activeBlockStore,
+            blockById: toolbarBlockById,
             prefixItems,
             onSetBlockType: handleSetBlockType,
             onToggleBlockSkip: handleToggleBlockSkip,
@@ -2794,9 +2860,8 @@ function HavocWorkbench({
               onSplitPageIndexChange={setSplitPageIndex}
               splitZoom={splitZoom}
               onSplitZoomChange={setSplitZoom}
-              hasActiveBlock={activeBlock !== null}
-              activeBlockType={activeBlock?.type ?? "bubble"}
-              activeBlockSkip={activeBlock?.skip ?? false}
+              activeBlockStore={activeBlockStore}
+              blockById={toolbarBlockById}
               prefixItems={prefixItems}
               onSetBlockType={handleSetBlockType}
               onToggleBlockSkip={handleToggleBlockSkip}
@@ -2862,10 +2927,11 @@ function HavocWorkbench({
                 activeDocPath={activeDocPath}
                 markdown={markdown}
                 parsedDoc={parsedDoc}
+                blockById={blockById}
                 mode={mode}
                 wordWrap={wordWrap}
                 activeProfile={isEnabled("typer-studio") ? activeProfile : null}
-                activeBlockId={activeBlockId}
+                activeBlockStore={activeBlockStore}
                 focusRequest={focusRequest}
                 enableObsidian={isEnabled("obsidian-markdown")}
                 extraActions={pluginToolbarActions}
