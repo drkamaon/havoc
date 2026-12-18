@@ -25,6 +25,7 @@ import {
   type ActiveBlockStore,
 } from "../lib/activeBlockStore"
 import { buildBlockByIdMap, type BlockByIdLookup } from "../lib/blockIndex"
+import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { FileInput, FileInputTrigger } from "@ui-sdk/react/file-input"
 import { Input } from "@ui-sdk/react/input"
@@ -66,6 +67,137 @@ const REGION_TYPE_ITEMS = [
   { value: "bubble", label: "bubble" },
   { value: "free", label: "free" },
 ]
+
+const REGION_TYPE_LABEL_BY_VALUE = new Map<string, string>(
+  REGION_TYPE_ITEMS.map((item) => [item.value, item.label])
+)
+
+const REGION_TYPE_SELECT_ITEMS = REGION_TYPE_ITEMS.map((item) => (
+  <SelectItem key={item.value} value={item.value}>
+    {item.label}
+  </SelectItem>
+))
+
+const BLOCK_CARD_ESTIMATED_HEIGHT_REM = 10
+const BLOCK_CARD_FALLBACK_HEIGHT_PX = 160
+const BLOCK_CARD_GAP_REM = 0.75
+const BLOCK_CARD_FALLBACK_GAP_PX = 12
+const BLOCK_LIST_OVERSCAN = 5
+const BLOCK_LIST_FALLBACK_VIEWPORT_HEIGHT = 800
+
+function escapeAttrValue(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+}
+
+function measureListOffset(
+  scrollEl: HTMLElement | null,
+  listEl: HTMLElement | null
+): number {
+  if (!scrollEl || !listEl) return 0
+  const scrollRect = scrollEl.getBoundingClientRect()
+  const listRect = listEl.getBoundingClientRect()
+  // Guard against jsdom returning all-zero rects even after scrollTop advances.
+  if (
+    scrollRect.height > 0 ||
+    listRect.height > 0 ||
+    listRect.top !== 0 ||
+    scrollRect.top !== 0
+  ) {
+    return Math.max(0, listRect.top - scrollRect.top + scrollEl.scrollTop)
+  }
+  let offset = 0
+  let node: HTMLElement | null = listEl
+  while (node && node !== scrollEl) {
+    offset += node.offsetTop
+    const parent = node.offsetParent as HTMLElement | null
+    if (!parent || !scrollEl.contains(parent)) break
+    node = parent
+  }
+  return Math.max(0, offset)
+}
+
+interface BlockListLayout {
+  offsets: Float64Array
+  heights: Float64Array
+  totalHeight: number
+}
+
+function computeBlockLayout(
+  blocks: ScriptBlock[],
+  measuredHeights: ReadonlyMap<string, number>,
+  estimatedHeight: number,
+  gap: number
+): BlockListLayout {
+  const count = blocks.length
+  const offsets = new Float64Array(count)
+  const heights = new Float64Array(count)
+  let cursor = 0
+  for (let i = 0; i < count; i++) {
+    offsets[i] = cursor
+    const measured = measuredHeights.get(blocks[i].id)
+    const height =
+      measured !== undefined && measured > 0 ? measured : estimatedHeight
+    heights[i] = height
+    cursor += height + (i < count - 1 ? gap : 0)
+  }
+  return { offsets, heights, totalHeight: cursor }
+}
+
+function computeVisibleRange(
+  layout: BlockListLayout,
+  relativeScrollTop: number,
+  viewportHeight: number,
+  overscan: number,
+  estimatedStride: number
+): { startIndex: number; endIndex: number } {
+  const count = layout.heights.length
+  if (count === 0) return { startIndex: 0, endIndex: 0 }
+
+  const relativeScrollBottom = relativeScrollTop + viewportHeight
+  const overscanPx = overscan * estimatedStride
+
+  if (relativeScrollBottom + overscanPx <= 0) {
+    return { startIndex: 0, endIndex: 0 }
+  }
+  if (relativeScrollTop - overscanPx >= layout.totalHeight) {
+    return { startIndex: count, endIndex: count }
+  }
+  if (relativeScrollBottom <= 0) {
+    return { startIndex: 0, endIndex: Math.min(count, overscan) }
+  }
+  if (relativeScrollTop >= layout.totalHeight) {
+    return { startIndex: Math.max(0, count - overscan), endIndex: count }
+  }
+
+  let lo = 0
+  let hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (layout.offsets[mid] + layout.heights[mid] <= relativeScrollTop) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  const firstVisible = lo
+
+  lo = firstVisible
+  hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1
+    if (layout.offsets[mid] < relativeScrollBottom) {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  const lastVisible = lo
+
+  return {
+    startIndex: Math.max(0, firstVisible - overscan),
+    endIndex: Math.min(count, lastVisible + 1 + overscan),
+  }
+}
 
 type RegionType = "bubble" | "free"
 
@@ -371,10 +503,13 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   activeBlockStore,
   revision,
   prefixItems,
+  prefixLabelByValue,
+  prefixSelectItems,
   matchPrefix,
   onFocusBlock,
   onDraftChange,
   onFlushDrafts,
+  onFlushBlockDraft,
   onTypeChange,
   onToggleSkip,
   onDeleteBlock,
@@ -392,10 +527,13 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   activeBlockStore?: ActiveBlockStore
   revision: number
   prefixItems: Array<{ value: string; label: string }>
+  prefixLabelByValue: ReadonlyMap<string, string>
+  prefixSelectItems: React.ReactNode
   matchPrefix: (line: string, folderId?: string | null) => PrefixMatchResult | null
   onFocusBlock: (blockId: string) => void
   onDraftChange: (blockId: string, field: ScriptBlockField, text: string) => void
   onFlushDrafts: () => void
+  onFlushBlockDraft?: (blockId: string) => void
   onTypeChange: (blockId: string, type: RegionType) => void
   onToggleSkip: (blockId: string, checked: boolean) => void
   onDeleteBlock: (blockId: string) => void
@@ -421,12 +559,16 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
     []
   )
 
+  React.useEffect(() => {
+    return () => {
+      onFlushBlockDraft?.(blockId)
+    }
+  }, [blockId, onFlushBlockDraft])
+
   const activeRegionTypeLabel =
-    REGION_TYPE_ITEMS.find((item) => item.value === blockType)?.label ??
-    blockType
+    REGION_TYPE_LABEL_BY_VALUE.get(blockType) ?? blockType
   const activePrefixLabel = matched?.prefix
-    ? (prefixItems.find((item) => item.value === matched.prefix)?.label ??
-      matched.prefix)
+    ? (prefixLabelByValue.get(matched.prefix) ?? matched.prefix)
     : ""
 
   return (
@@ -478,13 +620,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
           >
             <SelectValue />
           </SelectTrigger>
-          <SelectContent>
-            {REGION_TYPE_ITEMS.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
+          <SelectContent>{REGION_TYPE_SELECT_ITEMS}</SelectContent>
         </Select>
 
         <label className="inline-flex items-center gap-1.5 text-xs">
@@ -528,13 +664,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
               >
                 <SelectValue placeholder="TypeR style…" />
               </SelectTrigger>
-              <SelectContent>
-                {prefixItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
+              <SelectContent>{prefixSelectItems}</SelectContent>
             </Select>
           ) : null}
 
@@ -579,6 +709,579 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
           onPrefixMatchChange={handlePrefixMatchChange}
         />
       </div>
+    </div>
+  )
+})
+
+interface VirtualizedBlockListHandle {
+  scrollToBlock: (
+    blockId: string,
+    onMounted?: () => void
+  ) => "mounted" | "pending" | false
+  syncScroll: () => void
+}
+
+interface VirtualizedBlockCardSharedProps {
+  srcLang?: string
+  tgtLang?: string
+  activeBlockId?: string | null
+  activeBlockStore?: ActiveBlockStore
+  revision: number
+  prefixItems: Array<{ value: string; label: string }>
+  prefixLabelByValue: ReadonlyMap<string, string>
+  prefixSelectItems: React.ReactNode
+  matchPrefix: (line: string, folderId?: string | null) => PrefixMatchResult | null
+  onFocusBlock: (blockId: string) => void
+  onDraftChange: (blockId: string, field: ScriptBlockField, text: string) => void
+  onFlushDrafts: () => void
+  onFlushBlockDraft: (blockId: string) => void
+  onTypeChange: (blockId: string, type: RegionType) => void
+  onToggleSkip: (blockId: string, checked: boolean) => void
+  onDeleteBlock: (blockId: string) => void
+  onAddNote: (blockId: string) => void
+  onApplyPrefix: (blockId: string, prefix: string) => void
+}
+
+const VirtualizedBlockItem = React.memo(function VirtualizedBlockItem({
+  block,
+  marginBottom,
+  srcLang,
+  tgtLang,
+  isActive,
+  activeBlockStore,
+  revision,
+  prefixItems,
+  prefixLabelByValue,
+  prefixSelectItems,
+  matchPrefix,
+  onFocusBlock,
+  onDraftChange,
+  onFlushDrafts,
+  onFlushBlockDraft,
+  onTypeChange,
+  onToggleSkip,
+  onDeleteBlock,
+  onAddNote,
+  onApplyPrefix,
+  onRegisterNode,
+}: Omit<VirtualizedBlockCardSharedProps, "activeBlockId"> & {
+  block: ScriptBlock
+  marginBottom: number
+  isActive?: boolean
+  onRegisterNode: (blockId: string, node: HTMLDivElement | null) => void
+}) {
+  const itemRef = React.useCallback(
+    (node: HTMLDivElement | null) => {
+      onRegisterNode(block.id, node)
+    },
+    [block.id, onRegisterNode]
+  )
+
+  return (
+    <div
+      ref={itemRef}
+      data-virtual-block-item={block.id}
+      style={marginBottom > 0 ? { marginBottom } : undefined}
+    >
+      <ScriptBlockCard
+        blockId={block.id}
+        blockType={block.type ?? "bubble"}
+        skip={block.skip}
+        src={block.src}
+        tl={block.tl}
+        srcLang={srcLang}
+        tgtLang={tgtLang}
+        isActive={isActive}
+        activeBlockStore={activeBlockStore}
+        revision={revision}
+        prefixItems={prefixItems}
+        prefixLabelByValue={prefixLabelByValue}
+        prefixSelectItems={prefixSelectItems}
+        matchPrefix={matchPrefix}
+        onFocusBlock={onFocusBlock}
+        onDraftChange={onDraftChange}
+        onFlushDrafts={onFlushDrafts}
+        onFlushBlockDraft={onFlushBlockDraft}
+        onTypeChange={onTypeChange}
+        onToggleSkip={onToggleSkip}
+        onDeleteBlock={onDeleteBlock}
+        onAddNote={onAddNote}
+        onApplyPrefix={onApplyPrefix}
+      />
+    </div>
+  )
+})
+
+const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
+  blocks,
+  scrollContainerRef,
+  scrollContentRef,
+  resetKey,
+  handleRef,
+  srcLang,
+  tgtLang,
+  activeBlockId,
+  activeBlockStore,
+  revision,
+  prefixItems,
+  prefixLabelByValue,
+  prefixSelectItems,
+  matchPrefix,
+  onFocusBlock,
+  onDraftChange,
+  onFlushDrafts,
+  onFlushBlockDraft,
+  onTypeChange,
+  onToggleSkip,
+  onDeleteBlock,
+  onAddNote,
+  onApplyPrefix,
+}: VirtualizedBlockCardSharedProps & {
+  blocks: ScriptBlock[]
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>
+  scrollContentRef: React.RefObject<HTMLDivElement | null>
+  resetKey: string
+  handleRef?: React.Ref<VirtualizedBlockListHandle>
+}) {
+  const listRef = React.useRef<HTMLDivElement | null>(null)
+  const estimatedCardHeight = useScaledRowHeight(
+    BLOCK_CARD_ESTIMATED_HEIGHT_REM,
+    BLOCK_CARD_FALLBACK_HEIGHT_PX
+  )
+  const cardGap = useScaledRowHeight(
+    BLOCK_CARD_GAP_REM,
+    BLOCK_CARD_FALLBACK_GAP_PX
+  )
+
+  const measuredHeightsRef = React.useRef(new Map<string, number>())
+  const prevResetKeyRef = React.useRef(resetKey)
+  const prevEstimatedHeightRef = React.useRef(estimatedCardHeight)
+  const [, setMeasureVersion] = React.useState(0)
+  const [, setPinVersion] = React.useState(0)
+  const [forcedBlockId, setForcedBlockId] = React.useState<string | null>(null)
+  const [viewportHeight, setViewportHeight] = React.useState(
+    BLOCK_LIST_FALLBACK_VIEWPORT_HEIGHT
+  )
+  const [scrollState, setScrollState] = React.useState(() => ({
+    scrollTop: scrollContainerRef.current?.scrollTop ?? 0,
+    listOffset: 0,
+  }))
+
+  const focusedBlockIdRef = React.useRef<string | null>(null)
+  const wasPinnedOutOfWindowRef = React.useRef(false)
+  const nodeToBlockIdRef = React.useRef(new Map<Element, string>())
+  const blockIdToNodeRef = React.useRef(new Map<string, HTMLDivElement>())
+  const itemResizeObserverRef = React.useRef<ResizeObserver | null>(null)
+  const pendingScrollFocusRef = React.useRef<{
+    blockId: string
+    onMounted: () => void
+  } | null>(null)
+
+  if (
+    prevResetKeyRef.current !== resetKey ||
+    prevEstimatedHeightRef.current !== estimatedCardHeight
+  ) {
+    prevResetKeyRef.current = resetKey
+    prevEstimatedHeightRef.current = estimatedCardHeight
+    measuredHeightsRef.current.clear()
+  }
+
+  React.useLayoutEffect(() => {
+    focusedBlockIdRef.current = null
+    wasPinnedOutOfWindowRef.current = false
+    setForcedBlockId(null)
+    const scrollEl = scrollContainerRef.current
+    const nextScrollTop = scrollEl ? scrollEl.scrollTop : 0
+    const nextListOffset = measureListOffset(scrollEl, listRef.current)
+    setScrollState((prev) =>
+      prev.scrollTop === nextScrollTop &&
+      Math.abs(prev.listOffset - nextListOffset) < 0.5
+        ? prev
+        : { scrollTop: nextScrollTop, listOffset: nextListOffset }
+    )
+  }, [resetKey, scrollContainerRef])
+
+  const layout = computeBlockLayout(
+    blocks,
+    measuredHeightsRef.current,
+    estimatedCardHeight,
+    cardGap
+  )
+  const layoutRef = React.useRef<{
+    blocks: ScriptBlock[]
+    offsets: Float64Array
+    heights: Float64Array
+    totalHeight: number
+  }>({
+    blocks,
+    offsets: layout.offsets,
+    heights: layout.heights,
+    totalHeight: layout.totalHeight,
+  })
+  layoutRef.current = {
+    blocks,
+    offsets: layout.offsets,
+    heights: layout.heights,
+    totalHeight: layout.totalHeight,
+  }
+
+  const syncScroll = React.useCallback(() => {
+    const scrollEl = scrollContainerRef.current
+    if (!scrollEl) return
+    const nextScrollTop = scrollEl.scrollTop
+    const nextListOffset = measureListOffset(scrollEl, listRef.current)
+    if (scrollEl.clientHeight > 0) {
+      setViewportHeight((prev) =>
+        Math.abs(prev - scrollEl.clientHeight) < 0.5
+          ? prev
+          : scrollEl.clientHeight
+      )
+    }
+    setScrollState((prev) =>
+      prev.scrollTop === nextScrollTop &&
+      Math.abs(prev.listOffset - nextListOffset) < 0.5
+        ? prev
+        : { scrollTop: nextScrollTop, listOffset: nextListOffset }
+    )
+  }, [scrollContainerRef])
+
+  React.useEffect(() => {
+    const scrollEl = scrollContainerRef.current
+    if (!scrollEl) return
+
+    const onScroll = () => {
+      if (pendingScrollFocusRef.current === null) {
+        setForcedBlockId((prev) => (prev !== null ? null : prev))
+      }
+      syncScroll()
+    }
+
+    syncScroll()
+    scrollEl.addEventListener("scroll", onScroll, { passive: true })
+
+    let resizeObserver: ResizeObserver | null = null
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        syncScroll()
+      })
+      resizeObserver.observe(scrollEl)
+      if (scrollContentRef.current) {
+        resizeObserver.observe(scrollContentRef.current)
+      }
+    }
+
+    return () => {
+      scrollEl.removeEventListener("scroll", onScroll)
+      resizeObserver?.disconnect()
+    }
+  }, [scrollContainerRef, scrollContentRef, syncScroll])
+
+  React.useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver((entries) => {
+      let changed = false
+      for (const entry of entries) {
+        const blockId = nodeToBlockIdRef.current.get(entry.target)
+        if (!blockId) continue
+        const borderSize = entry.borderBoxSize?.[0]?.blockSize
+        const measured =
+          typeof borderSize === "number" &&
+          Number.isFinite(borderSize) &&
+          borderSize > 0
+            ? borderSize
+            : entry.contentRect.height > 0
+              ? entry.contentRect.height
+              : entry.target.getBoundingClientRect().height
+        if (measured > 0) {
+          const prev = measuredHeightsRef.current.get(blockId)
+          if (prev === undefined || Math.abs(prev - measured) >= 1) {
+            measuredHeightsRef.current.set(blockId, measured)
+            changed = true
+          }
+        }
+      }
+      if (changed) {
+        setMeasureVersion((v) => v + 1)
+      }
+    })
+    itemResizeObserverRef.current = observer
+    for (const node of blockIdToNodeRef.current.values()) {
+      observer.observe(node)
+    }
+    return () => {
+      observer.disconnect()
+      if (itemResizeObserverRef.current === observer) {
+        itemResizeObserverRef.current = null
+      }
+    }
+  }, [])
+
+  const registerItemNode = React.useCallback(
+    (blockId: string, node: HTMLDivElement | null) => {
+      const prevNode = blockIdToNodeRef.current.get(blockId)
+      if (prevNode && prevNode !== node) {
+        itemResizeObserverRef.current?.unobserve(prevNode)
+        nodeToBlockIdRef.current.delete(prevNode)
+        blockIdToNodeRef.current.delete(blockId)
+      }
+      if (!node) return
+      blockIdToNodeRef.current.set(blockId, node)
+      nodeToBlockIdRef.current.set(node, blockId)
+      itemResizeObserverRef.current?.observe(node)
+      const measured = node.getBoundingClientRect().height
+      if (measured > 0) {
+        const prev = measuredHeightsRef.current.get(blockId)
+        if (prev === undefined || Math.abs(prev - measured) >= 1) {
+          measuredHeightsRef.current.set(blockId, measured)
+          setMeasureVersion((v) => v + 1)
+        }
+      }
+    },
+    []
+  )
+
+  const scrollToBlock = React.useCallback(
+    (
+      blockId: string,
+      onMounted?: () => void
+    ): "mounted" | "pending" | false => {
+      const { blocks: currentBlocks, offsets, heights } = layoutRef.current
+      const index = currentBlocks.findIndex((b) => b.id === blockId)
+      if (index === -1) return false
+
+      const scrollEl = scrollContainerRef.current
+      const currentListOffset = measureListOffset(scrollEl, listRef.current)
+      const targetTop = currentListOffset + offsets[index]
+      const targetBottom = targetTop + heights[index]
+      const vpHeight =
+        scrollEl && scrollEl.clientHeight > 0
+          ? scrollEl.clientHeight
+          : BLOCK_LIST_FALLBACK_VIEWPORT_HEIGHT
+      const currentScrollTop = scrollEl ? scrollEl.scrollTop : 0
+
+      let nextScrollTop = currentScrollTop
+      if (targetTop < currentScrollTop) {
+        nextScrollTop = Math.max(0, targetTop)
+      } else if (targetBottom > currentScrollTop + vpHeight) {
+        nextScrollTop = Math.max(0, targetBottom - vpHeight)
+      }
+
+      if (scrollEl && scrollEl.scrollTop !== nextScrollTop) {
+        scrollEl.scrollTop = nextScrollTop
+      }
+
+      const alreadyMounted = blockIdToNodeRef.current.has(blockId)
+      if (alreadyMounted) {
+        setScrollState((prev) =>
+          prev.scrollTop === nextScrollTop &&
+          Math.abs(prev.listOffset - currentListOffset) < 0.5
+            ? prev
+            : { scrollTop: nextScrollTop, listOffset: currentListOffset }
+        )
+        return "mounted"
+      }
+
+      pendingScrollFocusRef.current = onMounted ? { blockId, onMounted } : null
+      setForcedBlockId(blockId)
+      setScrollState((prev) =>
+        prev.scrollTop === nextScrollTop &&
+        Math.abs(prev.listOffset - currentListOffset) < 0.5
+          ? prev
+          : { scrollTop: nextScrollTop, listOffset: currentListOffset }
+      )
+      return "pending"
+    },
+    [scrollContainerRef]
+  )
+
+  React.useImperativeHandle(
+    handleRef,
+    () => ({
+      scrollToBlock,
+      syncScroll,
+    }),
+    [scrollToBlock, syncScroll]
+  )
+
+  React.useLayoutEffect(() => {
+    const pending = pendingScrollFocusRef.current
+    if (!pending) return
+    if (!blockIdToNodeRef.current.has(pending.blockId)) return
+    pendingScrollFocusRef.current = null
+    pending.onMounted()
+  })
+
+  // Keep focus tracking in refs so moving focus between already-mounted cards
+  // causes zero re-renders of VirtualizedBlockList or SplitScriptEditor.
+  const handleFocusCapture = React.useCallback(
+    (event: React.FocusEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null
+      const cardEl = target?.closest<HTMLElement>("[data-block-id]")
+      const nextId = cardEl?.getAttribute("data-block-id") ?? null
+      const prevId = focusedBlockIdRef.current
+      focusedBlockIdRef.current = nextId
+      if (wasPinnedOutOfWindowRef.current && prevId !== nextId) {
+        wasPinnedOutOfWindowRef.current = false
+        setPinVersion((v) => v + 1)
+      }
+    },
+    []
+  )
+
+  const handleBlurCapture = React.useCallback(
+    (event: React.FocusEvent<HTMLDivElement>) => {
+      const related = event.relatedTarget as HTMLElement | null
+      const nextCardEl =
+        related && listRef.current?.contains(related)
+          ? related.closest<HTMLElement>("[data-block-id]")
+          : null
+      const nextId = nextCardEl?.getAttribute("data-block-id") ?? null
+      if (nextId === focusedBlockIdRef.current) return
+      focusedBlockIdRef.current = nextId
+      if (wasPinnedOutOfWindowRef.current) {
+        wasPinnedOutOfWindowRef.current = false
+        setPinVersion((v) => v + 1)
+      }
+    },
+    []
+  )
+
+  const relativeScrollTop = scrollState.scrollTop - scrollState.listOffset
+  const { startIndex, endIndex } = computeVisibleRange(
+    layout,
+    relativeScrollTop,
+    viewportHeight,
+    BLOCK_LIST_OVERSCAN,
+    estimatedCardHeight + cardGap
+  )
+
+  const pinnedBefore: number[] = []
+  const pinnedAfter: number[] = []
+  let focusedPinnedOutOfWindow = false
+  const focusedId = focusedBlockIdRef.current
+  if (focusedId) {
+    const idx = blocks.findIndex((b) => b.id === focusedId)
+    if (idx !== -1 && (idx < startIndex || idx >= endIndex)) {
+      focusedPinnedOutOfWindow = true
+      if (idx < startIndex) pinnedBefore.push(idx)
+      else pinnedAfter.push(idx)
+    }
+  }
+  wasPinnedOutOfWindowRef.current = focusedPinnedOutOfWindow
+
+  if (forcedBlockId && forcedBlockId !== focusedId) {
+    const idx = blocks.findIndex((b) => b.id === forcedBlockId)
+    if (idx !== -1 && (idx < startIndex || idx >= endIndex)) {
+      if (idx < startIndex) pinnedBefore.push(idx)
+      else pinnedAfter.push(idx)
+    }
+  }
+
+  if (pinnedBefore.length > 1) pinnedBefore.sort((a, b) => a - b)
+  if (pinnedAfter.length > 1) pinnedAfter.sort((a, b) => a - b)
+
+  const mountedIndices: number[] = []
+  for (const idx of pinnedBefore) mountedIndices.push(idx)
+  for (let i = startIndex; i < endIndex; i++) mountedIndices.push(i)
+  for (const idx of pinnedAfter) mountedIndices.push(idx)
+
+  const children: React.ReactNode[] = []
+  if (mountedIndices.length === 0) {
+    children.push(
+      <div
+        key="__virtual-top-spacer__"
+        aria-hidden="true"
+        data-virtual-spacer="top"
+        style={{ height: layout.totalHeight, flexShrink: 0 }}
+      />,
+      <div
+        key="__virtual-bottom-spacer__"
+        aria-hidden="true"
+        data-virtual-spacer="bottom"
+        style={{ height: 0, flexShrink: 0 }}
+      />
+    )
+  } else {
+    const firstIdx = mountedIndices[0]
+    const lastIdx = mountedIndices[mountedIndices.length - 1]
+    children.push(
+      <div
+        key="__virtual-top-spacer__"
+        aria-hidden="true"
+        data-virtual-spacer="top"
+        style={{ height: layout.offsets[firstIdx], flexShrink: 0 }}
+      />
+    )
+    for (let pos = 0; pos < mountedIndices.length; pos++) {
+      const idx = mountedIndices[pos]
+      const block = blocks[idx]
+      const nextIdx =
+        pos + 1 < mountedIndices.length ? mountedIndices[pos + 1] : null
+      const adjacentToNext = nextIdx === idx + 1
+      children.push(
+        <VirtualizedBlockItem
+          key={block.id}
+          block={block}
+          marginBottom={adjacentToNext ? cardGap : 0}
+          srcLang={srcLang}
+          tgtLang={tgtLang}
+          isActive={activeBlockStore ? undefined : activeBlockId === block.id}
+          activeBlockStore={activeBlockStore}
+          revision={revision}
+          prefixItems={prefixItems}
+          prefixLabelByValue={prefixLabelByValue}
+          prefixSelectItems={prefixSelectItems}
+          matchPrefix={matchPrefix}
+          onFocusBlock={onFocusBlock}
+          onDraftChange={onDraftChange}
+          onFlushDrafts={onFlushDrafts}
+          onFlushBlockDraft={onFlushBlockDraft}
+          onTypeChange={onTypeChange}
+          onToggleSkip={onToggleSkip}
+          onDeleteBlock={onDeleteBlock}
+          onAddNote={onAddNote}
+          onApplyPrefix={onApplyPrefix}
+          onRegisterNode={registerItemNode}
+        />
+      )
+      if (nextIdx !== null && !adjacentToNext) {
+        const gapHeight = Math.max(
+          0,
+          layout.offsets[nextIdx] - (layout.offsets[idx] + layout.heights[idx])
+        )
+        children.push(
+          <div
+            key={`__virtual-gap-${idx}__`}
+            aria-hidden="true"
+            data-virtual-spacer="gap"
+            style={{ height: gapHeight, flexShrink: 0 }}
+          />
+        )
+      }
+    }
+    const bottomHeight = Math.max(
+      0,
+      layout.totalHeight - (layout.offsets[lastIdx] + layout.heights[lastIdx])
+    )
+    children.push(
+      <div
+        key="__virtual-bottom-spacer__"
+        aria-hidden="true"
+        data-virtual-spacer="bottom"
+        style={{ height: bottomHeight, flexShrink: 0 }}
+      />
+    )
+  }
+
+  return (
+    <div
+      ref={listRef}
+      data-virtual-block-list=""
+      className="flex flex-col"
+      onFocusCapture={handleFocusCapture}
+      onBlurCapture={handleBlurCapture}
+    >
+      {children}
     </div>
   )
 })
@@ -697,11 +1400,18 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   const docRef = React.useRef(doc)
   const markdownRef = React.useRef(markdown)
   const scriptPaneRef = React.useRef<HTMLDivElement | null>(null)
+  const scriptScrollRef = React.useRef<HTMLDivElement | null>(null)
+  const scriptScrollContentRef = React.useRef<HTMLDivElement | null>(null)
+  const orphanListRef = React.useRef<VirtualizedBlockListHandle | null>(null)
+  const pageListRef = React.useRef<VirtualizedBlockListHandle | null>(null)
   const lastFocusSeqRef = React.useRef<number>(0)
   const pendingJumpRef = React.useRef<EditorFocusRequest | null>(null)
-  // Block delete: remember the surviving neighbour before the commit, then
-  // focus it after the new DOM lands so focus never falls to <body>.
-  const pendingBlockFocusRef = React.useRef<string | null>(null)
+  // Remember the target block before a delete/add commit so focus lands on it
+  // once the virtualized DOM commits instead of falling back to <body>.
+  const pendingBlockFocusRef = React.useRef<{
+    blockId: string
+    preferTl?: boolean
+  } | null>(null)
   const onChangeRef = React.useRef(onChange)
   const activeProfileRef = React.useRef(activeProfile)
   const onFocusBlockRef = React.useRef(onFocusBlock)
@@ -887,11 +1597,66 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
         flushTimerRef.current = null
       }
       pendingDraftsRef.current = new Map()
+      if (scriptScrollRef.current) {
+        scriptScrollRef.current.scrollTop = 0
+      }
+      orphanListRef.current?.syncScroll()
+      pageListRef.current?.syncScroll()
       return
     }
     if (pendingDraftsRef.current.size === 0) return
     commitBlockEdit(null)
   }, [commitBlockEdit, doc.frontmatter.chapter, markdown])
+
+  const prevPageIdxRef = React.useRef(clampedPageIdx)
+  React.useLayoutEffect(() => {
+    if (prevPageIdxRef.current === clampedPageIdx) return
+    prevPageIdxRef.current = clampedPageIdx
+    if (scriptScrollRef.current) {
+      scriptScrollRef.current.scrollTop = 0
+    }
+    orphanListRef.current?.syncScroll()
+    pageListRef.current?.syncScroll()
+  }, [clampedPageIdx])
+
+  const flushBlockDraft = React.useCallback(
+    (blockId: string) => {
+      if ((docRef.current.frontmatter.chapter ?? "") !== docChapterRef.current) {
+        return
+      }
+      if (
+        !pendingDraftsRef.current.has(draftKey(blockId, "src")) &&
+        !pendingDraftsRef.current.has(draftKey(blockId, "tl"))
+      ) {
+        return
+      }
+      flushPendingDrafts()
+    },
+    [flushPendingDrafts]
+  )
+
+  const scrollBlockIntoView = React.useCallback(
+    (
+      blockId: string,
+      onMounted?: () => void
+    ): "mounted" | "pending" | false => {
+      const orphanResult = orphanListRef.current?.scrollToBlock(
+        blockId,
+        onMounted
+      )
+      if (orphanResult) {
+        pageListRef.current?.syncScroll()
+        return orphanResult
+      }
+      const pageResult = pageListRef.current?.scrollToBlock(blockId, onMounted)
+      if (pageResult) {
+        orphanListRef.current?.syncScroll()
+        return pageResult
+      }
+      return false
+    },
+    []
+  )
 
   const handleFocusBlock = React.useCallback((blockId: string) => {
     onFocusBlockRef.current(blockId)
@@ -930,26 +1695,43 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       const idx = ordered.findIndex((block) => block.id === blockId)
       const neighbor =
         idx >= 0 ? (ordered[idx + 1] ?? ordered[idx - 1] ?? null) : null
-      pendingBlockFocusRef.current = neighbor ? neighbor.id : "__main__"
+      pendingBlockFocusRef.current = {
+        blockId: neighbor ? neighbor.id : "__main__",
+      }
       commitDoc((base) => transformBlock(base, blockId, () => null))
     },
     [commitDoc]
   )
 
   React.useLayoutEffect(() => {
-    const target = pendingBlockFocusRef.current
-    if (!target) return
+    const pending = pendingBlockFocusRef.current
+    if (!pending) return
     pendingBlockFocusRef.current = null
-    if (target === "__main__") {
+    if (pending.blockId === "__main__") {
       document.getElementById("main-editor")?.focus()
       return
     }
-    const card = document.querySelector<HTMLElement>(
-      `[data-block-id="${target}"]`
-    )
-    const field = card?.querySelector<HTMLElement>("textarea, input, button")
-    ;(field ?? card ?? document.getElementById("main-editor"))?.focus()
-  }, [doc])
+    let cancelled = false
+    const focusBlock = () => {
+      if (cancelled) return
+      const root = scriptPaneRef.current ?? document
+      const card = root.querySelector<HTMLElement>(
+        `[data-block-id="${escapeAttrValue(pending.blockId)}"]`
+      )
+      const field = pending.preferTl
+        ? (card?.querySelector<HTMLElement>('textarea[data-script-field="tl"]') ??
+          card?.querySelector<HTMLElement>("textarea, input, button"))
+        : card?.querySelector<HTMLElement>("textarea, input, button")
+      ;(field ?? card ?? document.getElementById("main-editor"))?.focus()
+    }
+    const status = scrollBlockIntoView(pending.blockId, focusBlock)
+    if (status !== "pending") {
+      focusBlock()
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [doc, scrollBlockIntoView])
 
   React.useEffect(() => {
     if (
@@ -1037,15 +1819,18 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     }
 
     pendingJumpRef.current = null
+    let cancelled = false
+    let rafId: number | null = null
+
     const focusTarget = () => {
+      if (cancelled) return
       const root = scriptPaneRef.current ?? document.getElementById("main-editor")
       if (!root) return
       let targetEl: HTMLElement | null = null
 
       if (req.blockId) {
-        const escaped = req.blockId.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
         const card = root.querySelector<HTMLElement>(
-          `[data-block-id="${escaped}"]`
+          `[data-block-id="${escapeAttrValue(req.blockId)}"]`
         )
         if (card) {
           targetEl =
@@ -1088,17 +1873,31 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       }
     }
 
-    const rafId =
-      typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame(focusTarget)
-        : null
-    if (rafId === null) focusTarget()
+    const scrollStatus = req.blockId
+      ? scrollBlockIntoView(req.blockId, focusTarget)
+      : false
+    if (scrollStatus !== "pending") {
+      rafId =
+        typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame(focusTarget)
+          : null
+      if (rafId === null) focusTarget()
+    }
     return () => {
+      cancelled = true
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId)
       }
     }
-  }, [focusRequest, clampedPageIdx, compactPane, compactMetaOpen, isCompact, doc])
+  }, [
+    focusRequest,
+    clampedPageIdx,
+    compactPane,
+    compactMetaOpen,
+    isCompact,
+    doc,
+    scrollBlockIntoView,
+  ])
 
   const handleAddNote = React.useCallback(
     (blockId: string) => {
@@ -1141,7 +1940,10 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
         createdId = result.blockId
         return result.doc
       })
-      if (createdId) onFocusBlockRef.current(createdId)
+      if (createdId) {
+        pendingBlockFocusRef.current = { blockId: createdId, preferTl: true }
+        onFocusBlockRef.current(createdId)
+      }
     },
     [commitDoc]
   )
@@ -1250,6 +2052,21 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     return items
   }, [activeProfile])
 
+  const prefixLabelByValue = React.useMemo(
+    () => new Map(prefixItems.map((item) => [item.value, item.label])),
+    [prefixItems]
+  )
+
+  const prefixSelectItems = React.useMemo(
+    () =>
+      prefixItems.map((item) => (
+        <SelectItem key={item.value} value={item.value}>
+          {item.label}
+        </SelectItem>
+      )),
+    [prefixItems]
+  )
+
   const matchPrefix = React.useMemo(
     () => createPrefixMatcher(activeProfile),
     [activeProfile]
@@ -1308,31 +2125,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     )
   }, [activeBlockId, activeBlockStore, resolvedBlockById, syncPageToBlock])
 
-  const renderBlockCard = (block: ScriptBlock) => (
-    <ScriptBlockCard
-      key={block.id}
-      blockId={block.id}
-      blockType={block.type ?? "bubble"}
-      skip={block.skip}
-      src={block.src}
-      tl={block.tl}
-      srcLang={srcLang}
-      tgtLang={tgtLang}
-      isActive={activeBlockStore ? undefined : activeBlockId === block.id}
-      activeBlockStore={activeBlockStore}
-      revision={revision}
-      prefixItems={prefixItems}
-      matchPrefix={matchPrefix}
-      onFocusBlock={handleFocusBlock}
-      onDraftChange={handleDraftChange}
-      onFlushDrafts={flushPendingDrafts}
-      onTypeChange={handleTypeChange}
-      onToggleSkip={handleToggleSkip}
-      onDeleteBlock={handleDeleteBlock}
-      onAddNote={handleAddNote}
-      onApplyPrefix={handleApplyPrefix}
-    />
-  )
+  const docResetKey = String(doc.frontmatter.chapter ?? "")
 
   const resizeScan = (delta: number) => {
     const [current] = splitResize.getLayout()
@@ -1686,64 +2479,119 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
         </div>
         )}
 
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
-          {doc.pages.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[var(--ui-border)] p-6 text-center text-sm text-[var(--ui-muted-foreground)]">
-              This document has no comic script pages yet. Click <strong>Add Page</strong> to scaffold a chapter script.
-            </div>
-          ) : null}
-
-          {doc.orphanBlocks.length > 0 ? (
-            <section className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]">
-              <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-3 py-1.5">
-                <h2 className="text-sm font-semibold">
-                  Orphan blocks
-                  <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
-                    {doc.orphanBlocks.length} outside any page
-                  </span>
-                </h2>
+        <div
+          ref={scriptScrollRef}
+          data-script-scroll-container=""
+          className="relative min-h-0 flex-1 overflow-y-auto p-4"
+        >
+          <div ref={scriptScrollContentRef} className="space-y-5">
+            {doc.pages.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[var(--ui-border)] p-6 text-center text-sm text-[var(--ui-muted-foreground)]">
+                This document has no comic script pages yet. Click <strong>Add Page</strong> to scaffold a chapter script.
               </div>
-              <div className="space-y-3 p-3">
-                {doc.orphanBlocks.map((block) => renderBlockCard(block))}
-              </div>
-            </section>
-          ) : null}
+            ) : null}
 
-          {activePage ? (
-            <section
-              key={activePage.heading}
-              className="rounded border border-[var(--havoc-hairline)] bg-[var(--ui-card)]"
-            >
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
-                <h2 className="text-sm font-semibold">
-                  {activePage.heading}
-                  {activePage.imageEmbed ? (
+            {doc.orphanBlocks.length > 0 ? (
+              <section className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]">
+                <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-3 py-1.5">
+                  <h2 className="text-sm font-semibold">
+                    Orphan blocks
                     <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
-                      ![[{activePage.imageEmbed}]]
+                      {doc.orphanBlocks.length} outside any page
                     </span>
-                  ) : null}
-                </h2>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    data-add-block=""
-                    onClick={() => handleAddBlock(clampedPageIdx)}
-                  >
-                    <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
-                    Add Block
-                  </Button>
+                  </h2>
                 </div>
-              </div>
+                <div className="p-3">
+                  <VirtualizedBlockList
+                    blocks={doc.orphanBlocks}
+                    scrollContainerRef={scriptScrollRef}
+                    scrollContentRef={scriptScrollContentRef}
+                    resetKey={docResetKey}
+                    handleRef={orphanListRef}
+                    srcLang={srcLang}
+                    tgtLang={tgtLang}
+                    activeBlockId={activeBlockId}
+                    activeBlockStore={activeBlockStore}
+                    revision={revision}
+                    prefixItems={prefixItems}
+                    prefixLabelByValue={prefixLabelByValue}
+                    prefixSelectItems={prefixSelectItems}
+                    matchPrefix={matchPrefix}
+                    onFocusBlock={handleFocusBlock}
+                    onDraftChange={handleDraftChange}
+                    onFlushDrafts={flushPendingDrafts}
+                    onFlushBlockDraft={flushBlockDraft}
+                    onTypeChange={handleTypeChange}
+                    onToggleSkip={handleToggleSkip}
+                    onDeleteBlock={handleDeleteBlock}
+                    onAddNote={handleAddNote}
+                    onApplyPrefix={handleApplyPrefix}
+                  />
+                </div>
+              </section>
+            ) : null}
 
-              <div className="space-y-3 p-3">
-                {activePage.blocks.length === 0 ? (
-                  <p className="rounded border border-dashed border-[var(--ui-border)] p-3 text-center text-xs text-[var(--ui-muted-foreground)]">
-                    No blocks on {activePage.heading} yet. Use Add Block above.
-                  </p>
-                ) : null}
-                {activePage.blocks.map((block) => renderBlockCard(block))}
-              </div>
-            </section>
-          ) : null}
+            {activePage ? (
+              <section
+                key={activePage.heading}
+                className="rounded border border-[var(--havoc-hairline)] bg-[var(--ui-card)]"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
+                  <h2 className="text-sm font-semibold">
+                    {activePage.heading}
+                    {activePage.imageEmbed ? (
+                      <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
+                        ![[{activePage.imageEmbed}]]
+                      </span>
+                    ) : null}
+                  </h2>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      data-add-block=""
+                      onClick={() => handleAddBlock(clampedPageIdx)}
+                    >
+                      <PlusIcon className="mr-1 size-3.5" aria-hidden="true" />
+                      Add Block
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="p-3">
+                  {activePage.blocks.length === 0 ? (
+                    <p className="rounded border border-dashed border-[var(--ui-border)] p-3 text-center text-xs text-[var(--ui-muted-foreground)]">
+                      No blocks on {activePage.heading} yet. Use Add Block above.
+                    </p>
+                  ) : (
+                    <VirtualizedBlockList
+                      blocks={activePage.blocks}
+                      scrollContainerRef={scriptScrollRef}
+                      scrollContentRef={scriptScrollContentRef}
+                      resetKey={`${docResetKey}\u0000${clampedPageIdx}`}
+                      handleRef={pageListRef}
+                      srcLang={srcLang}
+                      tgtLang={tgtLang}
+                      activeBlockId={activeBlockId}
+                      activeBlockStore={activeBlockStore}
+                      revision={revision}
+                      prefixItems={prefixItems}
+                      prefixLabelByValue={prefixLabelByValue}
+                      prefixSelectItems={prefixSelectItems}
+                      matchPrefix={matchPrefix}
+                      onFocusBlock={handleFocusBlock}
+                      onDraftChange={handleDraftChange}
+                      onFlushDrafts={flushPendingDrafts}
+                      onFlushBlockDraft={flushBlockDraft}
+                      onTypeChange={handleTypeChange}
+                      onToggleSkip={handleToggleSkip}
+                      onDeleteBlock={handleDeleteBlock}
+                      onAddNote={handleAddNote}
+                      onApplyPrefix={handleApplyPrefix}
+                    />
+                  )}
+                </div>
+              </section>
+            ) : null}
+          </div>
         </div>
     </div>
   )
