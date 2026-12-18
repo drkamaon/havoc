@@ -97,6 +97,8 @@ const BLOCK_CARD_GAP_REM = 0.75
 const BLOCK_CARD_FALLBACK_GAP_PX = 12
 const BLOCK_LIST_OVERSCAN = 5
 const BLOCK_LIST_FALLBACK_VIEWPORT_HEIGHT = 800
+const COMPACT_FRONTMATTER_ENTER_HEIGHT = 460
+const COMPACT_FRONTMATTER_EXIT_HEIGHT = 480
 
 function escapeAttrValue(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
@@ -1839,8 +1841,10 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       ? window.matchMedia("(max-width: 899px)").matches
       : false
   )
+  const [isHeightCompact, setIsHeightCompact] = React.useState(false)
   const [compactPane, setCompactPane] = React.useState<"script" | "scan">("script")
   const [compactMetaOpen, setCompactMetaOpen] = React.useState(false)
+  const isFrontmatterCompact = isCompact || isHeightCompact
 
   React.useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -1925,6 +1929,62 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   React.useEffect(() => {
     setImgFailed(false)
   }, [activePage?.imageEmbed])
+
+  React.useEffect(() => {
+    if (typeof ResizeObserver === "undefined") {
+      return
+    }
+    const node = scriptPaneRef.current
+    if (!node) return
+
+    const updateHeightCompact = (height: number) => {
+      // Ignore 0px measurements from unlaid-out or hidden elements (e.g. jsdom).
+      if (!Number.isFinite(height) || height <= 0) return
+      setIsHeightCompact((prev) =>
+        prev
+          ? height < COMPACT_FRONTMATTER_EXIT_HEIGHT
+          : height < COMPACT_FRONTMATTER_ENTER_HEIGHT
+      )
+    }
+
+    updateHeightCompact(node.clientHeight)
+
+    const observer = new ResizeObserver((entries) => {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i]
+        if (entry.target && entry.target !== node) continue
+        const height = entry.contentRect?.height
+        if (typeof height === "number") {
+          updateHeightCompact(height)
+          break
+        }
+      }
+    })
+    observer.observe(node)
+    return () => {
+      observer.disconnect()
+    }
+  }, [isCompact, compactPane])
+
+  const prevFrontmatterLayoutRef = React.useRef({
+    compact: isFrontmatterCompact,
+    open: compactMetaOpen,
+  })
+  React.useLayoutEffect(() => {
+    const prev = prevFrontmatterLayoutRef.current
+    if (
+      prev.compact === isFrontmatterCompact &&
+      prev.open === compactMetaOpen
+    ) {
+      return
+    }
+    prevFrontmatterLayoutRef.current = {
+      compact: isFrontmatterCompact,
+      open: compactMetaOpen,
+    }
+    orphanListRef.current?.syncScroll()
+    pageListRef.current?.syncScroll()
+  }, [isFrontmatterCompact, compactMetaOpen])
 
   const commitDoc = React.useCallback(
     (transform?: (base: ComicScriptDocument) => ComicScriptDocument) => {
@@ -2263,7 +2323,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     if (isCompact && compactPane !== "script") {
       setCompactPane("script")
     }
-    if (focusRequest.frontmatterField && isCompact && !compactMetaOpen) {
+    if (focusRequest.frontmatterField && isFrontmatterCompact && !compactMetaOpen) {
       setCompactMetaOpen(true)
     }
 
@@ -2296,6 +2356,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   }, [
     focusRequest,
     isCompact,
+    isFrontmatterCompact,
     compactPane,
     compactMetaOpen,
     clampedPageIdx,
@@ -2306,7 +2367,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     const req = pendingJumpRef.current
     if (!req) return
     if (isCompact && compactPane !== "script") return
-    if (req.frontmatterField && isCompact && !compactMetaOpen) return
+    if (req.frontmatterField && isFrontmatterCompact && !compactMetaOpen) return
 
     let expectedPageIdx: number | null =
       req.pageIndex !== undefined && req.pageIndex !== null
@@ -2411,6 +2472,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     compactPane,
     compactMetaOpen,
     isCompact,
+    isFrontmatterCompact,
     doc,
     scrollBlockIntoView,
   ])
@@ -2525,6 +2587,28 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     showFrontmatterErrors && statusValue !== "draft" && statusValue !== "done"
       ? "Select a valid script status (draft or done)."
       : ""
+
+  const hasFrontmatterError = Boolean(
+    chapterError || statusError || srcLangError || tgtLangError
+  )
+  const prevFrontmatterErrorStateRef = React.useRef({
+    compact: isFrontmatterCompact,
+    hasError: hasFrontmatterError,
+  })
+  React.useEffect(() => {
+    const prev = prevFrontmatterErrorStateRef.current
+    prevFrontmatterErrorStateRef.current = {
+      compact: isFrontmatterCompact,
+      hasError: hasFrontmatterError,
+    }
+    if (
+      isFrontmatterCompact &&
+      hasFrontmatterError &&
+      (!prev.hasError || !prev.compact)
+    ) {
+      setCompactMetaOpen(true)
+    }
+  }, [isFrontmatterCompact, hasFrontmatterError])
 
   const updateFrontmatter = React.useCallback(
     (key: string, value: string) => {
@@ -2820,11 +2904,15 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   )
 
   const scriptPaneContent = (
-    <div ref={scriptPaneRef} className="flex min-h-0 flex-1 flex-col">
-        {isCompact ? (
-          <div className="border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate font-mono text-[0.6875rem] text-[var(--ui-secondary-foreground)]">
+    <div
+      ref={scriptPaneRef}
+      data-script-pane=""
+      className="flex min-h-0 flex-1 flex-col"
+    >
+        {isFrontmatterCompact ? (
+          <div className="flex max-h-[55%] shrink-0 flex-col border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <span className="min-w-0 truncate font-mono text-[0.6875rem] text-[var(--ui-secondary-foreground)]">
                 {doc.frontmatter.chapter ?? "chapter"} · {doc.frontmatter.src ?? "ja"}→{doc.frontmatter.tgt ?? "vi"} · {doc.frontmatter.status ?? "draft"}
               </span>
               <div className="flex shrink-0 items-center gap-1">
@@ -2843,7 +2931,10 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
               </div>
             </div>
             {compactMetaOpen ? (
-              <div id="compact-script-meta" className="mt-2 grid grid-cols-2 gap-2">
+              <div
+                id="compact-script-meta"
+                className="mt-2 grid min-h-0 flex-1 grid-cols-2 gap-2 overflow-y-auto p-1"
+              >
                 <Field invalid={Boolean(chapterError)}>
                   <FieldLabel className="text-[0.6875rem]">Chapter ID</FieldLabel>
                   <Input
