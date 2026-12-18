@@ -16,6 +16,9 @@ const fixtures = [
   ['muted', 'bg-[var(--ui-secondary)]', '<span class="text-[var(--ui-muted-foreground)]">Selected metadata</span>'],
   ['gutter', 'bg-[var(--havoc-sheet-bg)]', '<span class="text-[var(--ui-muted-foreground)]">12</span>'],
   ['menubar stamp', 'bg-[var(--havoc-menubar-bg)]', '<span class="text-[var(--ui-secondary-foreground)]">PG 01/12</span>'],
+  ['menubar stamp (pressed, status ok)', 'bg-[var(--havoc-menubar-bg)]', '<button type="button" class="havoc-stamp tabular-nums" aria-pressed="true"><span class="text-[var(--havoc-teal)]">0 FLAGS</span></button>'],
+  ['menubar stamp (pressed, status error)', 'bg-[var(--havoc-menubar-bg)]', '<button type="button" class="havoc-stamp tabular-nums" aria-pressed="true"><span class="text-[var(--havoc-vermilion-ink)]">2 FLAGS</span></button>'],
+  ['menubar stamp (pressed, collab label)', 'bg-[var(--havoc-menubar-bg)]', '<button type="button" class="havoc-stamp" aria-pressed="true"><span>Local</span></button>'],
   ['toolbar button', 'bg-[var(--havoc-toolbar-bg)]', '<span class="text-[var(--ui-foreground)]">Export</span>'],
   ['rail icon (pressed)', 'bg-[var(--ui-secondary)]', '<span class="text-[var(--ui-foreground)]">Explorer</span>'],
   ['status done', 'bg-[var(--ui-card)]', '<span class="text-[var(--havoc-teal)]">Done</span>'],
@@ -126,6 +129,12 @@ const nonTextChecks = [
     markup: '<button type="button" class="havoc-stamp">PG 01/12</button>',
     readColor: (rootEl) => getComputedStyle(rootEl.querySelector('.havoc-stamp')).borderTopColor,
     surfaces: ['--havoc-menubar-bg', '--ui-card', '--havoc-toolbar-bg', '--ui-background'],
+  },
+  {
+    name: 'header stamp border (pressed)',
+    markup: '<button type="button" class="havoc-stamp" aria-pressed="true"><span>0 FLAGS</span></button>',
+    readColor: (rootEl) => getComputedStyle(rootEl.querySelector('.havoc-stamp')).borderTopColor,
+    surfaces: ['--havoc-menubar-bg', '--ui-secondary'],
   },
 ]
 

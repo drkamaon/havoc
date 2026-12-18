@@ -459,3 +459,131 @@ describe("Issue #37 (0227256d): Inline SVG select/menu indicators & forced-color
     )
   })
 })
+
+describe("Issue #61 (c4fb8a8d): TitleBar .havoc-stamp panel toggle pressed state (SC 1.4.11 & SC 1.4.3)", () => {
+  test("TitleBar sets aria-pressed only on validator and collab .havoc-stamp panel toggles, leaving non-toggle stamps untouched", () => {
+    const baseLayout = defaultPanelLayout()
+    const openLayout = {
+      ...baseLayout,
+      left: { ...baseLayout.left, activeId: "validator" as const },
+      right: { ...baseLayout.right, activeId: "collab" as const },
+    }
+
+    const { container } = render(
+      <TitleBar
+        theme="cutting-mat"
+        activeDocPath="chapters/ch01.md"
+        mode="split"
+        cursorLine={1}
+        cursorCol={1}
+        pageIndex={0}
+        pageCount={3}
+        activeBlockId="p01_001"
+        issueCount={2}
+        syncStatus="synced"
+        peers={[]}
+        notifications={[]}
+        canGoBack={false}
+        canGoForward={false}
+        panelLayout={openLayout}
+        onMenuAction={vi.fn()}
+        onGoBack={vi.fn()}
+        onGoForward={vi.fn()}
+        onOpenQuickOpen={vi.fn()}
+        onClearNotifications={vi.fn()}
+      />
+    )
+
+    const validatorToggle = container.querySelector<HTMLButtonElement>(
+      '.havoc-stamp[data-panel-toggle="validator"]'
+    )
+    const collabToggle = container.querySelector<HTMLButtonElement>(
+      '.havoc-stamp[data-panel-toggle="collab"]'
+    )
+    expect(validatorToggle?.getAttribute("aria-pressed")).toBe("true")
+    expect(validatorToggle?.querySelector("span")).not.toBeNull()
+    expect(collabToggle?.getAttribute("aria-pressed")).toBe("true")
+    expect(collabToggle?.querySelector("svg")).not.toBeNull()
+    expect(collabToggle?.querySelector("span")).not.toBeNull()
+
+    const nonToggleStamps = Array.from(
+      container.querySelectorAll<HTMLElement>(".havoc-stamp")
+    ).filter((el) => !el.hasAttribute("data-panel-toggle"))
+    expect(nonToggleStamps.length).toBe(3)
+    for (const stamp of nonToggleStamps) {
+      expect(stamp.hasAttribute("aria-pressed")).toBe(false)
+      expect(stamp.hasAttribute("data-pressed")).toBe(false)
+    }
+  })
+
+  test("apps/web/src/index.css styles pressed .havoc-stamp toggles in standard themes and forced-colors mode with system colors only", async () => {
+    const css = await readIndexCss()
+    const forcedColorsStart = css.indexOf("@media (forced-colors: active)")
+    expect(forcedColorsStart).toBeGreaterThan(0)
+    const baseCss = css.slice(0, forcedColorsStart)
+
+    // Standard theme rules: pressed rule follows :hover and preserves border/inset ring on :hover without touching outline
+    const stampHoverMatch = baseCss.match(/\.havoc-stamp:hover\s*\{([^}]*)\}/s)
+    const stampPressedMatch = baseCss.match(
+      /\.havoc-stamp:is\(\[data-pressed\],\s*\[aria-pressed="true"\]\)\s*\{([^}]*)\}/s
+    )
+    const stampPressedHoverMatch = baseCss.match(
+      /\.havoc-stamp:is\(\[data-pressed\],\s*\[aria-pressed="true"\]\):hover\s*\{([^}]*)\}/s
+    )
+
+    expect(stampHoverMatch).not.toBeNull()
+    expect(stampPressedMatch).not.toBeNull()
+    expect(stampPressedHoverMatch).not.toBeNull()
+    expect(stampPressedMatch!.index!).toBeGreaterThan(stampHoverMatch!.index!)
+    expect(stampPressedHoverMatch!.index!).toBeGreaterThan(
+      stampPressedMatch!.index!
+    )
+
+    expect(stampPressedMatch?.[1]).toMatch(/\bbackground:\s*var\(--ui-secondary\);/)
+    expect(stampPressedMatch?.[1]).toMatch(/\bcolor:\s*var\(--ui-foreground\);/)
+    expect(stampPressedMatch?.[1]).toMatch(/\bborder-color:\s*var\(--ui-primary\);/)
+    expect(stampPressedMatch?.[1]).toMatch(
+      /\bbox-shadow:\s*inset 0 0 0 1px var\(--ui-primary\);/
+    )
+    expect(stampPressedMatch?.[1]).not.toMatch(/\boutline\b/)
+
+    expect(stampPressedHoverMatch?.[1]).toMatch(
+      /\bborder-color:\s*var\(--ui-primary\);/
+    )
+    expect(stampPressedHoverMatch?.[1]).toMatch(
+      /\bbox-shadow:\s*inset 0 0 0 1px var\(--ui-primary\);/
+    )
+    expect(stampPressedHoverMatch?.[1]).not.toMatch(/\boutline\b/)
+
+    // Forced-colors rules: CSS Color 4 system colors only, Highlight / HighlightText for button and svg/span children
+    const forcedColorsBlock = extractMediaBlock(
+      css,
+      "@media (forced-colors: active)"
+    )
+    const withoutComments = forcedColorsBlock.replace(/\/\*[\s\S]*?\*\//g, "")
+    expect(withoutComments).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(withoutComments).not.toMatch(
+      /\b(?:rgb|rgba|hsl|hsla|oklch|oklab|color-mix)\s*\(/i
+    )
+    expect(withoutComments).not.toMatch(/\bvar\s*\(--/)
+
+    const forcedStampPressedMatch = withoutComments.match(
+      /\.havoc-stamp:is\(\[data-pressed\],\s*\[aria-pressed="true"\]\)\s*\{([^}]*)\}/s
+    )
+    const forcedStampChildrenMatch = withoutComments.match(
+      /\.havoc-stamp:is\(\[data-pressed\],\s*\[aria-pressed="true"\]\)\s+:is\(svg,\s*span\)\s*\{([^}]*)\}/s
+    )
+
+    expect(forcedStampPressedMatch).not.toBeNull()
+    expect(forcedStampChildrenMatch).not.toBeNull()
+    expect(forcedStampPressedMatch?.[1]).toMatch(/\bforced-color-adjust:\s*none;/)
+    expect(forcedStampPressedMatch?.[1]).toMatch(/\bbackground-color:\s*Highlight;/)
+    expect(forcedStampPressedMatch?.[1]).toMatch(/\bcolor:\s*HighlightText;/)
+    expect(forcedStampPressedMatch?.[1]).toMatch(
+      /\bborder:\s*1px solid Highlight;/
+    )
+    expect(forcedStampPressedMatch?.[1]).toMatch(/\bbox-shadow:\s*none;/)
+    expect(forcedStampPressedMatch?.[1]).not.toMatch(/\boutline\b/)
+    expect(forcedStampChildrenMatch?.[1]).toMatch(/\bcolor:\s*HighlightText;/)
+  })
+})
