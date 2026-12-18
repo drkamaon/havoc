@@ -19,6 +19,7 @@ import { InlineFormError } from "../components/InlineFormError"
 import { LabeledSelectTrigger } from "../components/LabeledSelectTrigger"
 import { TypeRPrefixBadge } from "../components/TypeRPrefixBadge"
 import { WorkbenchSelectItem } from "../components/WorkbenchSelectItem"
+import { useAsyncFormFocus } from "../hooks/useAsyncFormFocus"
 import { normalizeBcp47Lang } from "../lib/a11y"
 import {
   useActiveBlockId,
@@ -91,9 +92,20 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
   const [importing, setImporting] = React.useState(false)
   const [profileError, setProfileError] = React.useState("")
   const profileErrorId = React.useId()
+  const importTriggerRef = React.useRef<HTMLButtonElement | null>(null)
+  const importStatusRef = React.useRef<HTMLParagraphElement | null>(null)
+
+  const { beginPendingFocus: beginImportPendingFocus } = useAsyncFormFocus({
+    pending: importing,
+    hasError: Boolean(importError),
+    statusRef: importStatusRef,
+    returnFocusRef: importTriggerRef,
+    errorFocusRef: importTriggerRef,
+  })
 
   const handleImportFile = async (file: File) => {
     setImportError("")
+    beginImportPendingFocus()
     setImporting(true)
     try {
       let text: string
@@ -183,6 +195,7 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
             onReject={() => setImportError("Choose a TypeR export with a .json extension.")}
           >
             <FileInputTrigger
+              ref={importTriggerRef}
               className="h-auto min-h-8 max-w-full whitespace-normal"
               aria-invalid={Boolean(importError)}
               aria-describedby={importError ? importErrorId : undefined}
@@ -200,6 +213,20 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
             Export TypeR .txt
           </Button>
         </div>
+        <p
+          ref={importStatusRef}
+          tabIndex={-1}
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          className={
+            importing
+              ? "text-xs text-[var(--ui-muted-foreground)] outline-none focus-visible:ring-1 focus-visible:ring-[var(--ui-ring)]"
+              : "sr-only outline-none"
+          }
+        >
+          {importing ? "Importing TypeR profile…" : ""}
+        </p>
         <InlineFormError id={importErrorId} message={importError} />
       </div>
 

@@ -51,6 +51,7 @@ import {
 import { InlineFormError } from "./InlineFormError"
 import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
 import { WorkbenchSelectItem } from "./WorkbenchSelectItem"
+import { useAsyncFormFocus } from "../hooks/useAsyncFormFocus"
 import type {
   ApiClient,
   RevisionDetail,
@@ -924,6 +925,18 @@ export const ScmPanel = React.memo(function ScmPanel({
   const diffButtonRefs = React.useRef<Map<number, HTMLButtonElement>>(new Map())
   const revisionsHeadingRef = React.useRef<HTMLHeadingElement>(null)
   const pendingFocusReturnRef = React.useRef<number | null>(null)
+  const commitInputRef = React.useRef<HTMLInputElement | null>(null)
+  const commitButtonRef = React.useRef<HTMLButtonElement | null>(null)
+  const commitStatusRef = React.useRef<HTMLParagraphElement | null>(null)
+
+  const { beginPendingFocus: beginCommitPendingFocus } = useAsyncFormFocus({
+    pending: committing,
+    hasError: Boolean(commitError),
+    statusRef: commitStatusRef,
+    returnFocusRef: commitButtonRef,
+    errorFocusRef: commitInputRef,
+    firstInvalidSelector: '[aria-invalid="true"]',
+  })
 
   const registerDiffButtonRef = React.useCallback(
     (id: number, node: HTMLButtonElement | null) => {
@@ -1029,6 +1042,7 @@ export const ScmPanel = React.memo(function ScmPanel({
           event.preventDefault()
           if (!activeDocPath || committing) return
           setCommitError("")
+          beginCommitPendingFocus()
           setCommitting(true)
           try {
             await onCommitSnapshot(commitMessage.trim() || "Manual checkpoint")
@@ -1043,6 +1057,7 @@ export const ScmPanel = React.memo(function ScmPanel({
         <Field className="min-w-0" invalid={Boolean(commitError)}>
           <FieldLabel className="text-xs">Commit Message</FieldLabel>
           <Input
+            ref={commitInputRef}
             value={commitMessage}
             readOnly={committing}
             onValueChange={(value) => {
@@ -1056,6 +1071,7 @@ export const ScmPanel = React.memo(function ScmPanel({
           <InlineFormError id={commitErrorId} message={commitError} />
         </Field>
         <Button
+          ref={commitButtonRef}
           type="submit"
           data-variant="solid"
           className="h-auto min-h-8 max-w-full whitespace-normal"
@@ -1064,6 +1080,20 @@ export const ScmPanel = React.memo(function ScmPanel({
           <BookmarkPlusIcon className="me-1.5 size-3.5 shrink-0" aria-hidden="true" />
           Commit Snapshot
         </Button>
+        <p
+          ref={commitStatusRef}
+          tabIndex={-1}
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          className={
+            committing
+              ? "text-xs text-[var(--ui-muted-foreground)] outline-none focus-visible:ring-1 focus-visible:ring-[var(--ui-ring)]"
+              : "sr-only outline-none"
+          }
+        >
+          {committing ? "Committing snapshot…" : ""}
+        </p>
       </form>
 
       <div className="border-t border-[var(--ui-border)] pt-2">

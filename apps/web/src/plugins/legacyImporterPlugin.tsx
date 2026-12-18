@@ -18,6 +18,7 @@ import { Textarea } from "@ui-sdk/react/textarea"
 import { FileUpIcon } from "lucide-react"
 import * as React from "react"
 import { InlineFormError } from "../components/InlineFormError"
+import { useAsyncFormFocus } from "../hooks/useAsyncFormFocus"
 import { normalizeBcp47Lang } from "../lib/a11y"
 import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
@@ -46,12 +47,31 @@ export const LegacyImporterPanel = React.memo(
       PREVIEW_DEFAULT_VIEWPORT_HEIGHT
     )
     const previewRef = React.useRef<HTMLPreElement | null>(null)
+    const chapterInputRef = React.useRef<HTMLInputElement | null>(null)
+    const srcLangInputRef = React.useRef<HTMLInputElement | null>(null)
+    const tgtLangInputRef = React.useRef<HTMLInputElement | null>(null)
+    const srcTextRef = React.useRef<HTMLTextAreaElement | null>(null)
+    const submitButtonRef = React.useRef<HTMLButtonElement | null>(null)
+    const statusRef = React.useRef<HTMLParagraphElement | null>(null)
     const chapterErrorId = React.useId()
     const srcLangErrorId = React.useId()
     const tgtLangErrorId = React.useId()
     const sourceErrorId = React.useId()
     const importErrorId = React.useId()
     const chapterId = chapter.trim().replace(/\.md$/i, "")
+
+    const hasError = Boolean(
+      chapterError || srcLangError || tgtLangError || sourceError || importError
+    )
+    const { beginPendingFocus } = useAsyncFormFocus({
+      pending: saving,
+      hasError,
+      isOpen: open,
+      statusRef,
+      returnFocusRef: submitButtonRef,
+      errorFocusRef: chapterInputRef,
+      firstInvalidSelector: '[aria-invalid="true"]',
+    })
 
     const deferredChapterId = React.useDeferredValue(chapterId)
     const deferredSrcLang = React.useDeferredValue(srcLang)
@@ -141,6 +161,14 @@ export const LegacyImporterPanel = React.memo(
         nextTgtLangError ||
         nextSourceError
       ) {
+        const firstInvalidTarget = nextChapterError
+          ? chapterInputRef.current
+          : nextSrcLangError
+            ? srcLangInputRef.current
+            : nextTgtLangError
+              ? tgtLangInputRef.current
+              : srcTextRef.current
+        firstInvalidTarget?.focus({ preventScroll: true })
         return
       }
       const liveMarkdown = importLegacyScript({
@@ -152,6 +180,7 @@ export const LegacyImporterPanel = React.memo(
         imageExt: "jpg",
       })
       if (!liveMarkdown) return
+      beginPendingFocus()
       setSaving(true)
       try {
         await ctx.onCreateDocumentFromImport(
@@ -209,6 +238,7 @@ export const LegacyImporterPanel = React.memo(
               <Field invalid={Boolean(chapterError)}>
                 <FieldLabel>Import Chapter ID</FieldLabel>
                 <Input
+                  ref={chapterInputRef}
                   value={chapter}
                   required
                   readOnly={saving}
@@ -225,6 +255,7 @@ export const LegacyImporterPanel = React.memo(
               <Field invalid={Boolean(srcLangError)}>
                 <FieldLabel>Import Source Lang</FieldLabel>
                 <Input
+                  ref={srcLangInputRef}
                   value={srcLang}
                   required
                   readOnly={saving}
@@ -241,6 +272,7 @@ export const LegacyImporterPanel = React.memo(
               <Field invalid={Boolean(tgtLangError)}>
                 <FieldLabel>Import Target Lang</FieldLabel>
                 <Input
+                  ref={tgtLangInputRef}
                   value={tgtLang}
                   required
                   readOnly={saving}
@@ -260,6 +292,7 @@ export const LegacyImporterPanel = React.memo(
               <Field invalid={Boolean(sourceError)}>
                 <FieldLabel>Legacy Source Text</FieldLabel>
                 <Textarea
+                  ref={srcTextRef}
                   rows={6}
                   value={srcText}
                   required
@@ -338,9 +371,24 @@ export const LegacyImporterPanel = React.memo(
             ) : null}
 
             <InlineFormError id={importErrorId} message={importError} />
+            <p
+              ref={statusRef}
+              tabIndex={-1}
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              className={
+                saving
+                  ? "mt-2 text-xs text-[var(--ui-muted-foreground)] outline-none focus-visible:ring-1 focus-visible:ring-[var(--ui-ring)]"
+                  : "sr-only outline-none"
+              }
+            >
+              {saving ? "Creating chapter file…" : ""}
+            </p>
             <div className="mt-4 flex justify-end gap-2">
               <DialogClose disabled={saving}>Cancel</DialogClose>
               <Button
+                ref={submitButtonRef}
                 data-variant="solid"
                 disabled={saving}
                 aria-describedby={importError ? importErrorId : undefined}
