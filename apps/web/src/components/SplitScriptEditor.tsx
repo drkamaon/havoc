@@ -1404,6 +1404,11 @@ export function SplitScriptEditor({
           role="region"
           aria-label="Page scan viewport"
         >
+          <div role="alert" aria-atomic="true" className="sr-only">
+            {imgFailed && activePage?.imageEmbed
+              ? `Could not load ![[${activePage.imageEmbed}]]`
+              : ""}
+          </div>
           {activePage?.imageEmbed && !imgFailed ? (
             <div className="flex min-h-full items-start">
               <img
@@ -1417,10 +1422,7 @@ export function SplitScriptEditor({
           ) : (
             <div className="flex h-full flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-[var(--ui-border)] bg-[var(--ui-background)] p-6 text-center">
               <ImageIcon className="size-8 text-[var(--ui-muted-foreground)]" aria-hidden="true" />
-              <p
-                role={activePage?.imageEmbed ? "alert" : undefined}
-                className="text-sm font-medium"
-              >
+              <p className="text-sm font-medium">
                 {activePage
                   ? activePage.imageEmbed
                     ? `Could not load ![[${activePage.imageEmbed}]]`

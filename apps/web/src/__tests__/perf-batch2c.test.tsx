@@ -146,7 +146,7 @@ describe("Batch 2C-Web-2 performance optimizations", () => {
         ])
       })
 
-      expect(screen.queryByRole("alert")).toBeNull()
+      expect(screen.getByRole("alert").textContent).toBe("")
       expect(screen.getByText("beta hit")).toBeTruthy()
     } finally {
       vi.useRealTimers()

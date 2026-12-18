@@ -501,14 +501,23 @@ describe("Batch 10B-Web-A11y", () => {
       })
 
       fireEvent.click(diffBtn1)
-      const alert = await screen.findByRole("alert")
-      expect(alert.textContent).toContain("Revision #1 unavailable")
+      await waitFor(() => {
+        const activeAlerts = screen
+          .getAllByRole("alert")
+          .filter((el) => (el.textContent ?? "").trim().length > 0)
+        expect(activeAlerts).toHaveLength(1)
+        expect(activeAlerts[0].textContent).toContain("Revision #1 unavailable")
+      })
 
       // Retry succeeds and clears the error.
       fireEvent.click(diffBtn1)
       await screen.findByRole("region", { name: "Revision diff preview" })
       expect(getRevisionSpy).toHaveBeenCalledTimes(2)
-      expect(screen.queryByRole("alert")).toBeNull()
+      const alertsAfterRetry = screen.getAllByRole("alert")
+      expect(alertsAfterRetry.length).toBeGreaterThan(0)
+      for (const alert of alertsAfterRetry) {
+        expect(alert.textContent).toBe("")
+      }
     })
   })
 
