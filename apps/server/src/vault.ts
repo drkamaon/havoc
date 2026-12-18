@@ -1237,39 +1237,22 @@ export function readVaultDocument(
   }
 }
 
-export async function assertVaultDocumentExistsAsync(
-  vaultDir: string,
+export interface VaultDocumentStat {
   relPath: string
-): Promise<{ relPath: string; absPath: string }> {
-  const resolved = await resolveVaultPathAsync(vaultDir, relPath)
-  const { stat, missing, inaccessible } = await lstatSafeAsync(resolved.absPath)
-  if (inaccessible) {
-    throw new VaultError(
-      403,
-      "PATH_NOT_ACCESSIBLE",
-      "Vault path is not accessible"
-    )
-  }
-  if (missing) {
-    throw new VaultError(404, "DOCUMENT_NOT_FOUND", "Document not found")
-  }
-  if (stat!.isSymbolicLink()) {
-    throw new VaultError(
-      403,
-      "SYMLINK_FORBIDDEN",
-      "Path escapes vault directory: symbolic links are not allowed"
-    )
-  }
-  if (!stat!.isFile()) {
-    throw new VaultError(400, "NOT_A_FILE", "Not a file")
-  }
-  return resolved
+  absPath: string
+  stat: Stats
 }
 
-export async function readVaultDocumentAsync(
+export interface VaultDocumentContent {
+  path: string
+  content: string
+  kind: "script" | "note"
+}
+
+export async function statVaultDocumentAsync(
   vaultDir: string,
   relPath: string
-): Promise<{ path: string; content: string; kind: "script" | "note" }> {
+): Promise<VaultDocumentStat> {
   const resolved = await resolveVaultPathAsync(vaultDir, relPath)
   const { stat, missing, inaccessible } = await lstatSafeAsync(resolved.absPath)
   if (inaccessible) {
@@ -1292,6 +1275,16 @@ export async function readVaultDocumentAsync(
   if (!stat!.isFile()) {
     throw new VaultError(400, "NOT_A_FILE", "Not a file")
   }
+  return {
+    relPath: resolved.relPath,
+    absPath: resolved.absPath,
+    stat: stat!,
+  }
+}
+
+export async function readResolvedVaultDocumentAsync(
+  resolved: Pick<VaultDocumentStat, "relPath" | "absPath">
+): Promise<VaultDocumentContent> {
   const content = normalizeNewlines(await readFile(resolved.absPath, "utf8"))
   const meta = detectDocMeta(content, resolved.relPath)
   return {
@@ -1299,6 +1292,25 @@ export async function readVaultDocumentAsync(
     content,
     kind: meta.kind,
   }
+}
+
+export async function assertVaultDocumentExistsAsync(
+  vaultDir: string,
+  relPath: string
+): Promise<{ relPath: string; absPath: string }> {
+  const { relPath: cleanRel, absPath } = await statVaultDocumentAsync(
+    vaultDir,
+    relPath
+  )
+  return { relPath: cleanRel, absPath }
+}
+
+export async function readVaultDocumentAsync(
+  vaultDir: string,
+  relPath: string
+): Promise<VaultDocumentContent> {
+  const resolved = await statVaultDocumentAsync(vaultDir, relPath)
+  return readResolvedVaultDocumentAsync(resolved)
 }
 
 export function writeVaultDocument(

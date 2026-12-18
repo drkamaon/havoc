@@ -1,9 +1,27 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
+import { readFile } from "node:fs/promises"
 import { request as httpRequest } from "node:http"
 import os from "node:os"
 import path from "node:path"
-import { afterEach, describe, expect, test } from "vitest"
+import { DatabaseSync } from "node:sqlite"
+import { afterEach, describe, expect, test, vi } from "vitest"
 import { startServer } from "../index.js"
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>()
+  return {
+    ...actual,
+    readFile: vi.fn(actual.readFile),
+  }
+})
 
 type RawResponse = {
   status: number
@@ -456,5 +474,455 @@ describe("Issue #107 (91f2dec4): mutation metadata and document ETag validation"
     expect(inactive.profile.name).toBe("Inactive Profile")
     expect(inactive.profile.active).toBe(false)
     expect(typeof inactive.profile.updatedAt).toBe("number")
+  })
+
+  test("Issue #119: GET /api/documents skips fs/promises readFile on 304 hit, and reads on initial 200 and after invalidation", async () => {
+    const { tmpVault, port, baseUrl } = await boot()
+    const mockedReadFile = vi.mocked(readFile)
+    const docPath = "notes/large-304-target.md"
+    const initialBody = `# Large document\n${"line content for etag check\n".repeat(2000)}`
+
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: docPath,
+        content: initialBody,
+        author: "BenchAuthor",
+        snapshotMessage: "Initial",
+      }),
+    })
+    expect(createRes.status).toBe(201)
+
+    // Initial 200 MUST read the file body and return the exact expected JSON shape + weak ETag.
+    mockedReadFile.mockClear()
+    const first = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(docPath)}`
+    )
+    expect(first.status).toBe(200)
+    const firstEtag = String(first.headers["etag"] ?? "")
+    expect(firstEtag).toMatch(/^W\/"[a-f0-9]{24}"$/)
+    expect(first.headers["cache-control"]).toBe("no-cache")
+    const parsedFirst = JSON.parse(first.body.toString("utf8")) as {
+      path: string
+      content: string
+      kind: string
+      updatedAt: number
+      lastAuthor: string | null
+      revisionCount: number
+    }
+    expect(parsedFirst.path).toBe(docPath)
+    expect(parsedFirst.content).toBe(initialBody)
+    expect(parsedFirst.kind).toBe("note")
+    expect(typeof parsedFirst.updatedAt).toBe("number")
+    expect(parsedFirst.lastAuthor).toBe("BenchAuthor")
+    expect(parsedFirst.revisionCount).toBe(1)
+    expect(mockedReadFile).toHaveBeenCalledTimes(1)
+
+    // 304 revalidation hit MUST NOT call readFile at all.
+    mockedReadFile.mockClear()
+    const hit = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(docPath)}`,
+      { "If-None-Match": firstEtag }
+    )
+    expect(hit.status).toBe(304)
+    expect(hit.body.byteLength).toBe(0)
+    expect(hit.headers["etag"]).toBe(firstEtag)
+    expect(hit.headers["cache-control"]).toBe("no-cache")
+    expect(mockedReadFile).not.toHaveBeenCalled()
+
+    // Raw disk file without a SQLite documents row also skips readFile on 304 hit.
+    const rawDocPath = "notes/raw-no-row-304.md"
+    writeFileSync(path.join(tmpVault, rawDocPath), "# Raw no DB row\n", "utf8")
+    mockedReadFile.mockClear()
+    const rawFirst = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(rawDocPath)}`
+    )
+    expect(rawFirst.status).toBe(200)
+    const rawEtag = String(rawFirst.headers["etag"] ?? "")
+    expect(rawEtag).toMatch(/^W\/"[a-f0-9]{24}"$/)
+    expect(mockedReadFile).toHaveBeenCalledTimes(1)
+
+    mockedReadFile.mockClear()
+    const rawHit = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(rawDocPath)}`,
+      { "If-None-Match": rawEtag }
+    )
+    expect(rawHit.status).toBe(304)
+    expect(rawHit.body.byteLength).toBe(0)
+    expect(rawHit.headers["etag"]).toBe(rawEtag)
+    expect(mockedReadFile).not.toHaveBeenCalled()
+
+    // After mutation, stale If-None-Match misses -> returns 200 and calls readFile once.
+    const updatedBody = `${initialBody}Appended line\n`
+    const putRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}&fields=metadata`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: updatedBody,
+          author: "BenchAuthor",
+        }),
+      }
+    )
+    expect(putRes.status).toBe(200)
+
+    mockedReadFile.mockClear()
+    const afterUpdate = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(docPath)}`,
+      { "If-None-Match": firstEtag }
+    )
+    expect(afterUpdate.status).toBe(200)
+    const secondEtag = String(afterUpdate.headers["etag"] ?? "")
+    expect(secondEtag).toMatch(/^W\/"[a-f0-9]{24}"$/)
+    expect(secondEtag).not.toBe(firstEtag)
+    expect(afterUpdate.headers["cache-control"]).toBe("no-cache")
+    const parsedSecond = JSON.parse(afterUpdate.body.toString("utf8")) as {
+      content: string
+    }
+    expect(parsedSecond.content).toBe(updatedBody)
+    expect(mockedReadFile).toHaveBeenCalledTimes(1)
+
+    // Revalidating with the new ETag hits 304 again with zero readFile calls.
+    mockedReadFile.mockClear()
+    const secondHit = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(docPath)}`,
+      { "If-None-Match": secondEtag }
+    )
+    expect(secondHit.status).toBe(304)
+    expect(secondHit.body.byteLength).toBe(0)
+    expect(secondHit.headers["etag"]).toBe(secondEtag)
+    expect(mockedReadFile).not.toHaveBeenCalled()
+  })
+
+  test("Issue #119: GET /api/documents invalidates ETag on external disk edits (raw and DB-tracked)", async () => {
+    const { tmpVault, port, baseUrl } = await boot()
+    const mockedReadFile = vi.mocked(readFile)
+
+    // 1. Raw disk file (no SQLite documents row) edited externally.
+    const rawRel = "notes/external-raw.md"
+    const rawAbs = path.join(tmpVault, rawRel)
+    writeFileSync(rawAbs, "# External raw v1\n", "utf8")
+
+    const raw1 = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(rawRel)}`
+    )
+    expect(raw1.status).toBe(200)
+    const rawEtag1 = String(raw1.headers["etag"] ?? "")
+    expect(rawEtag1).toMatch(/^W\/"[a-f0-9]{24}"$/)
+
+    // External edit changing byte size.
+    writeFileSync(rawAbs, "# External raw v2 with extra bytes\n", "utf8")
+    mockedReadFile.mockClear()
+    const raw2 = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(rawRel)}`,
+      { "If-None-Match": rawEtag1 }
+    )
+    expect(raw2.status).toBe(200)
+    const rawEtag2 = String(raw2.headers["etag"] ?? "")
+    expect(rawEtag2).not.toBe(rawEtag1)
+    expect(
+      (JSON.parse(raw2.body.toString("utf8")) as { content: string }).content
+    ).toBe("# External raw v2 with extra bytes\n")
+    expect(mockedReadFile).toHaveBeenCalledTimes(1)
+
+    // External edit preserving exact byte length while advancing mtimeMs.
+    const prevStat = statSync(rawAbs)
+    writeFileSync(rawAbs, "# External raw v3 with extra bytes\n", "utf8")
+    const bumpedTime = new Date(prevStat.mtimeMs + 2000)
+    utimesSync(rawAbs, bumpedTime, bumpedTime)
+    mockedReadFile.mockClear()
+    const raw3 = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(rawRel)}`,
+      { "If-None-Match": rawEtag2 }
+    )
+    expect(raw3.status).toBe(200)
+    const rawEtag3 = String(raw3.headers["etag"] ?? "")
+    expect(rawEtag3).not.toBe(rawEtag2)
+    expect(
+      (JSON.parse(raw3.body.toString("utf8")) as { content: string }).content
+    ).toBe("# External raw v3 with extra bytes\n")
+    expect(mockedReadFile).toHaveBeenCalledTimes(1)
+
+    // 2. DB-tracked document modified directly on disk without going through the API.
+    const trackedRel = "notes/external-tracked.md"
+    const trackedAbs = path.join(tmpVault, trackedRel)
+    const postRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: trackedRel,
+        content: "# Tracked v1\n",
+        author: "Tester",
+      }),
+    })
+    expect(postRes.status).toBe(201)
+
+    const tracked1 = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(trackedRel)}`
+    )
+    expect(tracked1.status).toBe(200)
+    const trackedEtag1 = String(tracked1.headers["etag"] ?? "")
+
+    writeFileSync(trackedAbs, "# Tracked modified directly on disk\n", "utf8")
+    mockedReadFile.mockClear()
+    const tracked2 = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(trackedRel)}`,
+      { "If-None-Match": trackedEtag1 }
+    )
+    expect(tracked2.status).toBe(200)
+    const trackedEtag2 = String(tracked2.headers["etag"] ?? "")
+    expect(trackedEtag2).not.toBe(trackedEtag1)
+    expect(
+      (JSON.parse(tracked2.body.toString("utf8")) as { content: string })
+        .content
+    ).toBe("# Tracked modified directly on disk\n")
+    expect(mockedReadFile).toHaveBeenCalledTimes(1)
+  })
+
+  test("Issue #119: GET /api/documents invalidates ETag when SQLite document metadata changes", async () => {
+    const { tmpVault, port, baseUrl } = await boot()
+    const mockedReadFile = vi.mocked(readFile)
+    const docPath = "notes/sqlite-meta-etag.md"
+
+    const postRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: docPath,
+        content: "# Metadata ETag target\n",
+        author: "InitialAuthor",
+      }),
+    })
+    expect(postRes.status).toBe(201)
+
+    const initial = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(docPath)}`
+    )
+    expect(initial.status).toBe(200)
+    let prevEtag = String(initial.headers["etag"] ?? "")
+    expect(prevEtag).toMatch(/^W\/"[a-f0-9]{24}"$/)
+
+    const rawDb = new DatabaseSync(path.join(tmpVault, ".havoc", "havoc.db"))
+    try {
+      const mutations: Array<{
+        label: string
+        sql: string
+        params: Array<string | number>
+        assertBody?: (body: Record<string, unknown>) => void
+      }> = [
+        {
+          label: "updated_at",
+          sql: "UPDATE documents SET updated_at = updated_at + 5000 WHERE path = ?",
+          params: [docPath],
+        },
+        {
+          label: "last_author",
+          sql: "UPDATE documents SET last_author = ? WHERE path = ?",
+          params: ["MetadataAuthor", docPath],
+          assertBody: (body) => {
+            expect(body.lastAuthor).toBe("MetadataAuthor")
+          },
+        },
+        {
+          label: "title",
+          sql: "UPDATE documents SET title = ? WHERE path = ?",
+          params: ["Updated DB Title", docPath],
+        },
+        {
+          label: "kind",
+          sql: "UPDATE documents SET kind = ? WHERE path = ?",
+          params: ["script", docPath],
+        },
+        {
+          label: "frontmatter_json",
+          sql: "UPDATE documents SET frontmatter_json = ? WHERE path = ?",
+          params: ['{"chapter":"Chapter 42"}', docPath],
+        },
+      ]
+
+      for (const mutation of mutations) {
+        rawDb.prepare(mutation.sql).run(...mutation.params)
+
+        mockedReadFile.mockClear()
+        const miss = await rawGet(
+          port,
+          `/api/documents?path=${encodeURIComponent(docPath)}`,
+          { "If-None-Match": prevEtag }
+        )
+        expect(miss.status, `mutation ${mutation.label} should invalidate ETag`).toBe(200)
+        const nextEtag = String(miss.headers["etag"] ?? "")
+        expect(nextEtag).toMatch(/^W\/"[a-f0-9]{24}"$/)
+        expect(nextEtag, `mutation ${mutation.label} should change ETag`).not.toBe(prevEtag)
+        expect(mockedReadFile).toHaveBeenCalledTimes(1)
+        if (mutation.assertBody) {
+          mutation.assertBody(
+            JSON.parse(miss.body.toString("utf8")) as Record<string, unknown>
+          )
+        }
+
+        mockedReadFile.mockClear()
+        const hit = await rawGet(
+          port,
+          `/api/documents?path=${encodeURIComponent(docPath)}`,
+          { "If-None-Match": nextEtag }
+        )
+        expect(hit.status).toBe(304)
+        expect(hit.body.byteLength).toBe(0)
+        expect(hit.headers["etag"]).toBe(nextEtag)
+        expect(mockedReadFile).not.toHaveBeenCalled()
+        prevEtag = nextEtag
+      }
+    } finally {
+      rawDb.close()
+    }
+  })
+
+  test("Issue #119: missing, symlink, directory, and invalid paths return 404/403/400 before DB or 304 check even with If-None-Match", async () => {
+    const { instance, tmpVault, port, baseUrl } = await boot()
+    const mockedReadFile = vi.mocked(readFile)
+    const getDocumentSpy = vi.spyOn(instance.db, "getDocument")
+    const countRevisionsSpy = vi.spyOn(instance.db, "countRevisions")
+
+    // Seed a valid document, capture its ETag, then remove it from disk.
+    const deletedRel = "notes/soon-missing.md"
+    const postRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: deletedRel,
+        content: "# Temporary doc\n",
+        author: "Tester",
+      }),
+    })
+    expect(postRes.status).toBe(201)
+    const initial = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(deletedRel)}`
+    )
+    expect(initial.status).toBe(200)
+    const validEtag = String(initial.headers["etag"] ?? "")
+    rmSync(path.join(tmpVault, deletedRel), { force: true })
+
+    // 1. Missing file (both deleted with stale ETag and never-existed with wildcard) -> 404 before DB or 304.
+    mockedReadFile.mockClear()
+    getDocumentSpy.mockClear()
+    countRevisionsSpy.mockClear()
+    const deletedRes = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent(deletedRel)}`,
+      { "If-None-Match": validEtag }
+    )
+    expect(deletedRes.status).toBe(404)
+    expect(JSON.parse(deletedRes.body.toString("utf8"))).toEqual(
+      expect.objectContaining({ code: "DOCUMENT_NOT_FOUND" })
+    )
+    expect(getDocumentSpy).not.toHaveBeenCalled()
+    expect(countRevisionsSpy).not.toHaveBeenCalled()
+    expect(mockedReadFile).not.toHaveBeenCalled()
+
+    const missingWildcard = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent("notes/never-existed.md")}`,
+      { "If-None-Match": "*" }
+    )
+    expect(missingWildcard.status).toBe(404)
+    expect(getDocumentSpy).not.toHaveBeenCalled()
+    expect(countRevisionsSpy).not.toHaveBeenCalled()
+    expect(mockedReadFile).not.toHaveBeenCalled()
+
+    // 2. Directory ending in .md -> 400 NOT_A_FILE even with If-None-Match: *.
+    mkdirSync(path.join(tmpVault, "notes", "dir-as-doc.md"), { recursive: true })
+    const dirRes = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent("notes/dir-as-doc.md")}`,
+      { "If-None-Match": "*" }
+    )
+    expect(dirRes.status).toBe(400)
+    expect(JSON.parse(dirRes.body.toString("utf8"))).toEqual(
+      expect.objectContaining({ code: "NOT_A_FILE" })
+    )
+    expect(getDocumentSpy).not.toHaveBeenCalled()
+    expect(countRevisionsSpy).not.toHaveBeenCalled()
+    expect(mockedReadFile).not.toHaveBeenCalled()
+
+    // 3. Invalid paths (traversal and non-markdown) -> 400 even with If-None-Match: *.
+    const traversalRes = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent("../escape.md")}`,
+      { "If-None-Match": "*" }
+    )
+    expect(traversalRes.status).toBe(400)
+    const nonMdRes = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent("notes/not-markdown.txt")}`,
+      { "If-None-Match": "*" }
+    )
+    expect(nonMdRes.status).toBe(400)
+    expect(getDocumentSpy).not.toHaveBeenCalled()
+    expect(countRevisionsSpy).not.toHaveBeenCalled()
+    expect(mockedReadFile).not.toHaveBeenCalled()
+
+    // 4. Symlinked directory (and file symlink when OS permits) -> 403 SYMLINK_FORBIDDEN even with If-None-Match: *.
+    const outsideDir = mkdtempSync(path.join(os.tmpdir(), "havoc-outside-119-"))
+    cleanups.push(() => rmSync(outsideDir, { recursive: true, force: true }))
+    writeFileSync(path.join(outsideDir, "secret.md"), "# Secret\n", "utf8")
+    symlinkSync(
+      outsideDir,
+      path.join(tmpVault, "notes", "escape-link"),
+      process.platform === "win32" ? "junction" : "dir"
+    )
+
+    const symlinkDirRes = await rawGet(
+      port,
+      `/api/documents?path=${encodeURIComponent("notes/escape-link/secret.md")}`,
+      { "If-None-Match": "*" }
+    )
+    expect(symlinkDirRes.status).toBe(403)
+    expect(JSON.parse(symlinkDirRes.body.toString("utf8"))).toEqual(
+      expect.objectContaining({ code: "SYMLINK_FORBIDDEN" })
+    )
+    expect(getDocumentSpy).not.toHaveBeenCalled()
+    expect(countRevisionsSpy).not.toHaveBeenCalled()
+    expect(mockedReadFile).not.toHaveBeenCalled()
+
+    const fileLinkAbs = path.join(tmpVault, "notes", "file-link.md")
+    let createdFileSymlink = false
+    try {
+      symlinkSync(path.join(outsideDir, "secret.md"), fileLinkAbs, "file")
+      createdFileSymlink = true
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== "EPERM" && code !== "EACCES" && code !== "ENOSYS") {
+        throw err
+      }
+    }
+    if (createdFileSymlink) {
+      const symlinkFileRes = await rawGet(
+        port,
+        `/api/documents?path=${encodeURIComponent("notes/file-link.md")}`,
+        { "If-None-Match": "*" }
+      )
+      expect(symlinkFileRes.status).toBe(403)
+      expect(JSON.parse(symlinkFileRes.body.toString("utf8"))).toEqual(
+        expect.objectContaining({ code: "SYMLINK_FORBIDDEN" })
+      )
+      expect(getDocumentSpy).not.toHaveBeenCalled()
+      expect(countRevisionsSpy).not.toHaveBeenCalled()
+      expect(mockedReadFile).not.toHaveBeenCalled()
+    }
   })
 })
