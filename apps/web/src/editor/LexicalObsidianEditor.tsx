@@ -86,6 +86,7 @@ import {
 } from "./lexicalBlockSync"
 import {
   applyTextRangePatchSafe,
+  bodyPatchToDiffRange,
   clampSectionWindowRange,
   computeBodyDiffRange,
   computeSectionLayout,
@@ -99,11 +100,14 @@ import {
   MAX_VIRTUAL_HISTORY_ENTRIES,
   measureMountedSectionHeights,
   partitionDocumentSections,
+  patchDocumentSectionsIncremental,
   reassembleBodyWithWindow,
+  resolveFastFullMarkdownPatch,
   resolveFocusTargetSection,
   resolveMountedSectionForChildIndex,
   shouldVirtualizeSections,
   transformHistoryStackForExternalDiff,
+  type BodyDiffRange,
   type DocumentSection,
   type SectionLayout,
   type SectionWindowRange,
@@ -506,6 +510,11 @@ interface VirtualSyncController {
     nextBody: string,
     preferParsedDoc?: ComicScriptDocument | null
   ) => DocumentSection[]
+  patchSections: (
+    nextBody: string,
+    diff: BodyDiffRange,
+    preferParsedDoc?: ComicScriptDocument | null
+  ) => DocumentSection[]
   commitSections: (nextSections: DocumentSection[]) => void
   flushPendingSync: () => void
   cancelPendingSync: () => void
@@ -618,13 +627,13 @@ function hydrateWindowInEditor(
 }
 
 function MarkdownSyncPlugin({
-  bodyMarkdown,
+  normalizedBody,
   parsedDoc,
   transformers,
   mountedWindow,
   controller,
 }: {
-  bodyMarkdown: string
+  normalizedBody: string
   parsedDoc?: ComicScriptDocument
   transformers: ReturnType<typeof getObsidianTransformers>
   mountedWindow: SectionWindowRange
@@ -645,7 +654,7 @@ function MarkdownSyncPlugin({
 
   // External markdown & transformer sync
   React.useEffect(() => {
-    const normalizedIncoming = normalizeSyncBody(bodyMarkdown)
+    const normalizedIncoming = normalizedBody
     const transformersChanged = prevTransformersRef.current !== transformers
     prevTransformersRef.current = transformers
 
@@ -696,7 +705,7 @@ function MarkdownSyncPlugin({
       diff
     )
 
-    const nextSections = controller.partitionBody(nextCanonical, parsedDoc)
+    const nextSections = controller.patchSections(nextCanonical, diff, parsedDoc)
     const wasVirtualized = controller.isVirtualizedRef.current
     const willBeVirtualized = shouldVirtualizeSections(nextSections)
     const slice = controller.mountedSliceRef.current
@@ -795,7 +804,7 @@ function MarkdownSyncPlugin({
       forceFull: transformersChanged || hadPendingLocal,
       isWindowShift: false,
     })
-  }, [bodyMarkdown, parsedDoc, transformers, editor, controller])
+  }, [normalizedBody, parsedDoc, transformers, editor, controller])
 
   // Viewport scroll window shift sync
   React.useEffect(() => {
@@ -1545,6 +1554,20 @@ export function LexicalObsidianEditor({
     []
   )
 
+  const patchSections = React.useCallback(
+    (
+      nextBody: string,
+      diff: BodyDiffRange,
+      preferParsedDoc?: ComicScriptDocument | null
+    ): DocumentSection[] =>
+      patchDocumentSectionsIncremental(sectionsRef.current, nextBody, diff, {
+        bodyStartLine: bodyStartLineRef.current,
+        bodyCharOffset: bodyCharOffsetRef.current,
+        parsedDoc: preferParsedDoc,
+      }),
+    []
+  )
+
   const [sectionsState, setSectionsState] = React.useState<DocumentSection[]>(
     () =>
       partitionDocumentSections(normalizedPropBody, {
@@ -1560,6 +1583,7 @@ export function LexicalObsidianEditor({
   const lastPropBodyRef = React.useRef<string>(normalizedPropBody)
   const lastEmittedBodyRef = React.useRef<string>(normalizedPropBody)
   const lastCommittedMarkdownRef = React.useRef<string>(markdown)
+  const lastCommittedBodyRef = React.useRef<string>(normalizedPropBody)
   const blockCacheRef = React.useRef<Map<NodeKey, CachedBlockEntry>>(new Map())
   const dirtyKeysRef = React.useRef<Set<NodeKey>>(new Set())
   const hasPendingLocalEditsRef = React.useRef<boolean>(false)
@@ -1607,6 +1631,7 @@ export function LexicalObsidianEditor({
     lastPropBodyRef.current = normalizedPropBody
     lastEmittedBodyRef.current = normalizedPropBody
     lastCommittedMarkdownRef.current = markdown
+    lastCommittedBodyRef.current = normalizedPropBody
     effectiveSections = partitionDocumentSections(normalizedPropBody, {
       bodyStartLine,
       bodyCharOffset,
@@ -1717,7 +1742,8 @@ export function LexicalObsidianEditor({
 
   React.useLayoutEffect(() => {
     lastCommittedMarkdownRef.current = markdown
-  }, [markdown, docKey])
+    lastCommittedBodyRef.current = normalizedPropBody
+  }, [markdown, normalizedPropBody, docKey])
 
   React.useLayoutEffect(() => {
     setSectionsState(sectionsRef.current)
@@ -1874,10 +1900,14 @@ export function LexicalObsidianEditor({
       bodyPatch: TextRangePatch | null
     ): DocumentSection[] => {
       const ctx = syncContextRef.current
+      const prevCanonical = canonicalBodyRef.current
       canonicalBodyRef.current = nextCanonicalBody
       lastEmittedBodyRef.current = nextCanonicalBody
 
-      const nextSections = partitionBody(nextCanonicalBody)
+      const diff = bodyPatch
+        ? bodyPatchToDiffRange(bodyPatch)
+        : computeBodyDiffRange(prevCanonical, nextCanonicalBody)
+      const nextSections = patchSections(nextCanonicalBody, diff)
       commitSections(nextSections)
 
       const tail = nextCanonicalBody.endsWith("\n") ? "" : "\n"
@@ -1894,37 +1924,24 @@ export function LexicalObsidianEditor({
       }
 
       const prevCommitted = lastCommittedMarkdownRef.current
-      let fullPatch: TextRangePatch | null = null
-      if (
-        bodyPatch &&
-        prevCommitted.startsWith(ctx.frontmatterPrefix) &&
-        prevCommitted.endsWith("\n") &&
-        nextMarkdown.endsWith("\n")
-      ) {
-        const candidate: TextRangePatch = {
-          index: ctx.frontmatterPrefix.length + bodyPatch.index,
-          remove: bodyPatch.remove,
-          insert: bodyPatch.insert,
-        }
-        if (
-          candidate.index + candidate.remove <= prevCommitted.length &&
-          prevCommitted.slice(0, candidate.index) +
-            candidate.insert +
-            prevCommitted.slice(candidate.index + candidate.remove) ===
-            nextMarkdown
-        ) {
-          fullPatch = candidate
-        }
-      }
+      let fullPatch = resolveFastFullMarkdownPatch({
+        prevCommittedMarkdown: prevCommitted,
+        nextMarkdown,
+        prevCanonicalBody: prevCanonical,
+        lastCommittedBody: lastCommittedBodyRef.current,
+        frontmatterPrefix: ctx.frontmatterPrefix,
+        bodyPatch,
+      })
       if (!fullPatch) {
         fullPatch = computeSurrogateSafeDiff(prevCommitted, nextMarkdown)
       }
 
       lastCommittedMarkdownRef.current = nextMarkdown
+      lastCommittedBodyRef.current = nextCanonicalBody
       ctx.onChange(nextMarkdown, fullPatch ? { patch: fullPatch } : undefined)
       return nextSections
     },
-    [partitionBody, commitSections]
+    [patchSections, commitSections]
   )
 
   const applyCanonicalHistoryChange = React.useCallback(
@@ -2090,6 +2107,7 @@ export function LexicalObsidianEditor({
       measuredHeightsRef,
       activeEditorRef,
       partitionBody,
+      patchSections,
       commitSections,
       flushPendingSync,
       cancelPendingSync,
@@ -2100,6 +2118,7 @@ export function LexicalObsidianEditor({
     }),
     [
       partitionBody,
+      patchSections,
       commitSections,
       flushPendingSync,
       cancelPendingSync,
@@ -2218,7 +2237,7 @@ export function LexicalObsidianEditor({
                 />
                 <QuoteLangPlugin srcLang={resolvedSrcLang} />
                 <MarkdownSyncPlugin
-                  bodyMarkdown={bodyMarkdown}
+                  normalizedBody={normalizedPropBody}
                   parsedDoc={parsedDoc}
                   transformers={transformers}
                   mountedWindow={clampedWindow}
