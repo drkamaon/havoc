@@ -2668,10 +2668,29 @@ function HavocWorkbench({
   const handleOpenWikilink = React.useCallback(
     (target: string) => {
       const match = findMatchingDoc(treeRef.current, target)
-      if (match) void openDocument(match)
-      else notify("Target not found in vault", `[[${target}]]`)
+      if (match) {
+        void openDocument(match, {
+          onApplied: () => {
+            const mainEditor = document.getElementById("main-editor")
+            const active = document.activeElement
+            if (
+              mainEditor &&
+              active !== mainEditor &&
+              (!active ||
+                active === document.body ||
+                !active.isConnected ||
+                mainEditor.contains(active))
+            ) {
+              mainEditor.focus()
+            }
+            requestEditorFocus({})
+          },
+        })
+      } else {
+        notify("Target not found in vault", `[[${target}]]`)
+      }
     },
-    [openDocument, notify]
+    [openDocument, notify, requestEditorFocus]
   )
 
   return (

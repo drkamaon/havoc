@@ -716,13 +716,15 @@ body,
   width: auto;
 }
 
-.havoc-icon-btn:hover {
+.havoc-icon-btn:hover:not(:disabled, [aria-disabled="true"]) {
   background: var(--ui-secondary);
   color: var(--ui-foreground);
 }
 
-.havoc-icon-btn:disabled {
+.havoc-icon-btn:is(:disabled, [aria-disabled="true"]) {
+  background: transparent;
   color: var(--ui-muted-foreground);
+  cursor: not-allowed;
   opacity: 1;
 }
 
@@ -967,6 +969,11 @@ body,
     ) {
     color: GrayText;
     border-color: GrayText;
+    opacity: 1;
+  }
+
+  .havoc-icon-btn:is(:disabled, [aria-disabled="true"]) {
+    color: GrayText;
     opacity: 1;
   }
 
