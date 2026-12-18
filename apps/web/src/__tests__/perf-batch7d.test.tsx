@@ -6,11 +6,14 @@ import * as React from "react"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import * as Y from "yjs"
 
-const { renderCounts, MockWebsocketProvider } = vi.hoisted(() => {
+const { renderCounts, MockWebsocketProvider, yjsStats } = vi.hoisted(() => {
   const renderCounts = {
     titleBar: 0,
     leftRail: 0,
     rightRail: 0,
+  }
+  const yjsStats = {
+    encodeStateAsUpdateCalls: 0,
   }
 
   type AwarenessListener = (...args: unknown[]) => void
@@ -158,7 +161,7 @@ const { renderCounts, MockWebsocketProvider } = vi.hoisted(() => {
     }
   }
 
-  return { renderCounts, MockWebsocketProvider }
+  return { renderCounts, MockWebsocketProvider, yjsStats }
 })
 
 function sendServerSyncStep1(
@@ -176,6 +179,19 @@ function sendServerSyncStep1(
 vi.mock("y-websocket", () => ({
   WebsocketProvider: MockWebsocketProvider,
 }))
+
+vi.mock("yjs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("yjs")>()
+  return {
+    ...actual,
+    encodeStateAsUpdate: (
+      ...args: Parameters<typeof actual.encodeStateAsUpdate>
+    ) => {
+      yjsStats.encodeStateAsUpdateCalls += 1
+      return actual.encodeStateAsUpdate(...args)
+    },
+  }
+})
 
 vi.mock("../components/TitleBar", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../components/TitleBar")>()
@@ -550,6 +566,207 @@ describe("Batch 7D-Web-Perf-1 optimizations", () => {
 
     pool.clear()
     expect(pool.size()).toBe(0)
+  })
+
+  test("[f9509ae7] YDocPool tracks local and remote update bytes incrementally without calling Y.encodeStateAsUpdate on release", () => {
+    const pool = createYDocPool({ maxEntries: 4, maxTotalBytes: 256 })
+
+    const a = pool.acquire("chapters/a.md")
+    expect(a.entry.estimatedBytes).toBe(0)
+    expect(pool.totalBytes()).toBe(0)
+
+    let expectedABytes = 0
+    const observeA = (update: Uint8Array) => {
+      expectedABytes += update.byteLength
+    }
+    a.entry.yDoc.on("update", observeA)
+    a.entry.yDoc.getText("markdown").insert(0, "a".repeat(32))
+    a.entry.yDoc.off("update", observeA)
+    expect(expectedABytes).toBeGreaterThan(0)
+
+    const destroyA = vi.spyOn(a.entry.yDoc, "destroy")
+    yjsStats.encodeStateAsUpdateCalls = 0
+    pool.release("chapters/a.md")
+    expect(yjsStats.encodeStateAsUpdateCalls).toBe(0)
+    expect(a.entry.estimatedBytes).toBe(expectedABytes)
+    expect(pool.totalBytes()).toBe(expectedABytes)
+
+    // Remote sync update via Y.applyUpdate increments tracked bytes without full re-encoding.
+    const peerDoc1 = new Y.Doc()
+    peerDoc1.getText("markdown").insert(0, "r".repeat(48))
+    const remoteUpdate1 = Y.encodeStateAsUpdate(peerDoc1)
+    expect(yjsStats.encodeStateAsUpdateCalls).toBe(1)
+
+    const b = pool.acquire("chapters/b.md")
+    let expectedBBytes = 0
+    const observeB = (update: Uint8Array) => {
+      expectedBBytes += update.byteLength
+    }
+    b.entry.yDoc.on("update", observeB)
+
+    yjsStats.encodeStateAsUpdateCalls = 0
+    Y.applyUpdate(b.entry.yDoc, remoteUpdate1)
+    pool.release("chapters/b.md")
+    expect(yjsStats.encodeStateAsUpdateCalls).toBe(0)
+    expect(expectedBBytes).toBeGreaterThan(0)
+    expect(b.entry.estimatedBytes).toBe(expectedBBytes)
+    expect(pool.totalBytes()).toBe(expectedABytes + expectedBBytes)
+
+    // Re-acquiring b.md and applying a larger remote update exceeds maxTotalBytes=256 and evicts LRU a.md.
+    const peerDoc2 = new Y.Doc()
+    peerDoc2.getText("markdown").insert(0, "z".repeat(300))
+    const remoteUpdate2 = Y.encodeStateAsUpdate(peerDoc2)
+
+    yjsStats.encodeStateAsUpdateCalls = 0
+    const bReused = pool.acquire("chapters/b.md")
+    expect(bReused.reused).toBe(true)
+    expect(bReused.entry).toBe(b.entry)
+    Y.applyUpdate(bReused.entry.yDoc, remoteUpdate2)
+    b.entry.yDoc.off("update", observeB)
+
+    pool.release("chapters/b.md", { activeDocPath: "chapters/b.md" })
+    expect(yjsStats.encodeStateAsUpdateCalls).toBe(0)
+    expect(destroyA).toHaveBeenCalledTimes(1)
+    expect(pool.has("chapters/a.md")).toBe(false)
+    expect(pool.has("chapters/b.md")).toBe(true)
+    expect(b.entry.estimatedBytes).toBe(expectedBBytes)
+    expect(b.entry.estimatedBytes).toBeGreaterThan(256)
+    expect(pool.totalBytes()).toBe(expectedBBytes)
+
+    peerDoc1.destroy()
+    peerDoc2.destroy()
+    pool.clear()
+    expect(pool.size()).toBe(0)
+    expect(pool.totalBytes()).toBe(0)
+  })
+
+  test("[f9509ae7] YDocPool detaches update listeners on active/inactive evict, release(destroy), and clear", () => {
+    const attachedListeners = new Map<Y.Doc, Set<(...args: unknown[]) => void>>()
+    const detachedListeners = new Map<Y.Doc, Set<(...args: unknown[]) => void>>()
+
+    const origOn = Y.Doc.prototype.on
+    const origOff = Y.Doc.prototype.off
+    vi.spyOn(Y.Doc.prototype, "on").mockImplementation((function (
+      this: Y.Doc,
+      name: string,
+      fn: (...args: unknown[]) => void
+    ) {
+      if (name === "update") {
+        let set = attachedListeners.get(this)
+        if (!set) {
+          set = new Set()
+          attachedListeners.set(this, set)
+        }
+        set.add(fn)
+      }
+      return origOn.call(this, name as never, fn as never)
+    }) as typeof origOn)
+    vi.spyOn(Y.Doc.prototype, "off").mockImplementation((function (
+      this: Y.Doc,
+      name: string,
+      fn: (...args: unknown[]) => void
+    ) {
+      if (name === "update") {
+        let set = detachedListeners.get(this)
+        if (!set) {
+          set = new Set()
+          detachedListeners.set(this, set)
+        }
+        set.add(fn)
+      }
+      return origOff.call(this, name as never, fn as never)
+    }) as typeof origOff)
+
+    const getSoleUpdateListener = (doc: Y.Doc) => {
+      const listeners = Array.from(attachedListeners.get(doc) ?? [])
+      expect(listeners).toHaveLength(1)
+      return listeners[0]
+    }
+
+    yjsStats.encodeStateAsUpdateCalls = 0
+    const pool = createYDocPool({ maxEntries: 4, maxTotalBytes: 4096 })
+
+    // 1. Active evict detaches listener without destroying the active Y.Doc, and later mutations do not affect pool accounting.
+    const active = pool.acquire("chapters/active.md")
+    const activeListener = getSoleUpdateListener(active.entry.yDoc)
+    active.entry.yDoc.getText("markdown").insert(0, "active-content")
+    pool.release("chapters/active.md")
+    const activeBytes = active.entry.estimatedBytes
+    expect(activeBytes).toBeGreaterThan(0)
+
+    const inactive = pool.acquire("chapters/inactive.md")
+    const inactiveListener = getSoleUpdateListener(inactive.entry.yDoc)
+    inactive.entry.yDoc.getText("markdown").insert(0, "inactive-content")
+    pool.release("chapters/inactive.md")
+    const inactiveBytes = inactive.entry.estimatedBytes
+    expect(pool.totalBytes()).toBe(activeBytes + inactiveBytes)
+
+    const destroyActive = vi.spyOn(active.entry.yDoc, "destroy")
+    expect(pool.evict("chapters/active.md", "chapters/active.md")).toBe(true)
+    expect(destroyActive).not.toHaveBeenCalled()
+    expect(detachedListeners.get(active.entry.yDoc)?.has(activeListener)).toBe(true)
+    expect(pool.has("chapters/active.md")).toBe(false)
+    expect(pool.totalBytes()).toBe(inactiveBytes)
+
+    expect(() => {
+      active.entry.yDoc.getText("markdown").insert(0, "post-evict-edit".repeat(10))
+    }).not.toThrow()
+    expect(pool.totalBytes()).toBe(inactiveBytes)
+    expect(active.entry.estimatedBytes).toBe(activeBytes)
+    active.entry.yDoc.destroy()
+
+    // 2. Inactive evict detaches listener and destroys the Y.Doc.
+    const destroyInactive = vi.spyOn(inactive.entry.yDoc, "destroy")
+    expect(pool.evict("chapters/inactive.md", "chapters/other.md")).toBe(true)
+    expect(detachedListeners.get(inactive.entry.yDoc)?.has(inactiveListener)).toBe(true)
+    expect(destroyInactive).toHaveBeenCalledTimes(1)
+    expect(pool.totalBytes()).toBe(0)
+
+    // 3. release(..., { destroy: true }) detaches listener and destroys the Y.Doc.
+    const temp = pool.acquire("chapters/temp.md")
+    const tempListener = getSoleUpdateListener(temp.entry.yDoc)
+    temp.entry.yDoc.getText("markdown").insert(0, "temporary")
+    const destroyTemp = vi.spyOn(temp.entry.yDoc, "destroy")
+    pool.release("chapters/temp.md", { destroy: true })
+    expect(detachedListeners.get(temp.entry.yDoc)?.has(tempListener)).toBe(true)
+    expect(destroyTemp).toHaveBeenCalledTimes(1)
+    expect(pool.has("chapters/temp.md")).toBe(false)
+    expect(pool.totalBytes()).toBe(0)
+
+    // 4. clear(activeDocPath) detaches/destroys only non-active entries; clear() detaches/destroys the rest.
+    const keep = pool.acquire("chapters/keep.md")
+    const keepListener = getSoleUpdateListener(keep.entry.yDoc)
+    keep.entry.yDoc.getText("markdown").insert(0, "keep-me")
+    pool.release("chapters/keep.md")
+    const keepBytesBefore = keep.entry.estimatedBytes
+
+    const drop = pool.acquire("chapters/drop.md")
+    const dropListener = getSoleUpdateListener(drop.entry.yDoc)
+    drop.entry.yDoc.getText("markdown").insert(0, "drop-me")
+    pool.release("chapters/drop.md")
+
+    const destroyKeep = vi.spyOn(keep.entry.yDoc, "destroy")
+    const destroyDrop = vi.spyOn(drop.entry.yDoc, "destroy")
+
+    pool.clear("chapters/keep.md")
+    expect(detachedListeners.get(drop.entry.yDoc)?.has(dropListener)).toBe(true)
+    expect(destroyDrop).toHaveBeenCalledTimes(1)
+    expect(pool.has("chapters/drop.md")).toBe(false)
+    expect(detachedListeners.get(keep.entry.yDoc)?.has(keepListener)).toBeFalsy()
+    expect(destroyKeep).not.toHaveBeenCalled()
+    expect(pool.has("chapters/keep.md")).toBe(true)
+
+    keep.entry.yDoc.getText("markdown").insert(0, "more-kept-text")
+    pool.release("chapters/keep.md")
+    expect(keep.entry.estimatedBytes).toBeGreaterThan(keepBytesBefore)
+    expect(pool.totalBytes()).toBe(keep.entry.estimatedBytes)
+
+    pool.clear()
+    expect(detachedListeners.get(keep.entry.yDoc)?.has(keepListener)).toBe(true)
+    expect(destroyKeep).toHaveBeenCalledTimes(1)
+    expect(pool.size()).toBe(0)
+    expect(pool.totalBytes()).toBe(0)
+    expect(yjsStats.encodeStateAsUpdateCalls).toBe(0)
   })
 
   test("[67b50456] regressed server SyncStep1 state vector invalidates stale pooled Y.Doc and reconnects cleanly", async () => {
