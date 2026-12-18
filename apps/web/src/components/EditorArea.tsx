@@ -344,11 +344,11 @@ export const EditorArea = React.memo(function EditorArea({
         {activeFileName}, {MODE_LABEL[mode]}
       </h1>
       <div
-        className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-2 sm:p-4"
+        className="flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto p-2 sm:p-4"
         style={{ scrollbarGutter: "stable" }}
       >
         <div
-          className="havoc-sheet mx-auto flex h-[calc(100dvh-8.5rem)] min-h-[26rem] flex-col"
+          className="havoc-sheet mx-auto flex h-full min-h-[min(26rem,100%)] w-full flex-col"
           style={
             {
               "--havoc-sheet-max": mode === "split" ? "1040px" : "780px",
