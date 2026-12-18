@@ -22,6 +22,7 @@ import {
   SelectContent,
 } from "@ui-sdk/react/select"
 import * as React from "react"
+import { useAsyncFormFocus } from "../hooks/useAsyncFormFocus"
 import { InlineFormError } from "./InlineFormError"
 import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
 import { WorkbenchSelectItem } from "./WorkbenchSelectItem"
@@ -48,6 +49,19 @@ export function SnapshotDialog({
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   const errorId = React.useId()
+  const messageInputRef = React.useRef<HTMLInputElement | null>(null)
+  const submitButtonRef = React.useRef<HTMLButtonElement | null>(null)
+  const statusRef = React.useRef<HTMLParagraphElement | null>(null)
+
+  const { beginPendingFocus } = useAsyncFormFocus({
+    pending: saving,
+    hasError: Boolean(error),
+    isOpen: open,
+    statusRef,
+    returnFocusRef: submitButtonRef,
+    errorFocusRef: messageInputRef,
+    firstInvalidSelector: '[aria-invalid="true"]',
+  })
 
   return (
     <Dialog
@@ -70,6 +84,7 @@ export function SnapshotDialog({
             event.preventDefault()
             if (saving) return
             setError("")
+            beginPendingFocus()
             setSaving(true)
             try {
               await onCommitSnapshot(message.trim() || "Manual checkpoint")
@@ -89,6 +104,7 @@ export function SnapshotDialog({
           <Field className="mt-3" invalid={Boolean(error)}>
             <FieldLabel>Snapshot Message</FieldLabel>
             <Input
+              ref={messageInputRef}
               value={message}
               readOnly={saving}
               onValueChange={(value) => {
@@ -101,9 +117,28 @@ export function SnapshotDialog({
             />
             <InlineFormError id={errorId} message={error} />
           </Field>
+          <p
+            ref={statusRef}
+            tabIndex={-1}
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className={
+              saving
+                ? "mt-2 text-xs text-[var(--ui-muted-foreground)] outline-none focus-visible:ring-1 focus-visible:ring-[var(--ui-ring)]"
+                : "sr-only outline-none"
+            }
+          >
+            {saving ? "Committing snapshot…" : ""}
+          </p>
           <div className="mt-4 flex justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
-            <Button type="submit" data-variant="solid" disabled={saving}>
+            <Button
+              ref={submitButtonRef}
+              type="submit"
+              data-variant="solid"
+              disabled={saving}
+            >
               Commit Snapshot
             </Button>
           </div>
@@ -135,6 +170,19 @@ export function NewDocDialog({
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   const errorId = React.useId()
+  const pathInputRef = React.useRef<HTMLInputElement | null>(null)
+  const submitButtonRef = React.useRef<HTMLButtonElement | null>(null)
+  const statusRef = React.useRef<HTMLParagraphElement | null>(null)
+
+  const { beginPendingFocus } = useAsyncFormFocus({
+    pending: saving,
+    hasError: Boolean(error),
+    isOpen: open,
+    statusRef,
+    returnFocusRef: submitButtonRef,
+    errorFocusRef: pathInputRef,
+    firstInvalidSelector: '[aria-invalid="true"]',
+  })
 
   return (
     <Dialog
@@ -166,9 +214,11 @@ export function NewDocDialog({
               setError(
                 "Enter a relative vault path such as chapters/ch02.md, without hidden folders or .. segments."
               )
+              pathInputRef.current?.focus({ preventScroll: true })
               return
             }
             setError("")
+            beginPendingFocus()
             setSaving(true)
             try {
               await onCreateDoc(trimmed, template)
@@ -187,6 +237,7 @@ export function NewDocDialog({
           <Field invalid={Boolean(error)}>
             <FieldLabel>Document Path</FieldLabel>
             <Input
+              ref={pathInputRef}
               value={path}
               required
               readOnly={saving}
@@ -225,9 +276,28 @@ export function NewDocDialog({
               </SelectContent>
             </Select>
           </Field>
+          <p
+            ref={statusRef}
+            tabIndex={-1}
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className={
+              saving
+                ? "text-xs text-[var(--ui-muted-foreground)] outline-none focus-visible:ring-1 focus-visible:ring-[var(--ui-ring)]"
+                : "sr-only outline-none"
+            }
+          >
+            {saving ? "Creating document…" : ""}
+          </p>
           <div className="mt-1 flex justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
-            <Button type="submit" data-variant="solid" disabled={saving}>
+            <Button
+              ref={submitButtonRef}
+              type="submit"
+              data-variant="solid"
+              disabled={saving}
+            >
               Create File
             </Button>
           </div>
