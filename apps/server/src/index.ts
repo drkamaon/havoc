@@ -13,6 +13,7 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
     maxRevisionTotalBytes: config.maxRevisionTotalBytes,
     maxYjsSnapshotTotalBytes: config.maxYjsSnapshotTotalBytes,
     maxTyperProfileTotalBytes: config.maxTyperProfileTotalBytes,
+    sqliteSynchronous: config.sqliteSynchronous,
   })
   seedDemoVaultIfEmpty(config.vaultDir, config.specDemoDir, db)
 
