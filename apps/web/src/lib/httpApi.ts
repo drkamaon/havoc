@@ -17,6 +17,12 @@ export interface DocumentPayload {
   revisionCount?: number
 }
 
+export type SaveDocumentResponse = {
+  path: string
+  kind: DocumentPayload["kind"]
+  revisionCount?: number
+}
+
 export interface RevisionSummary {
   id: number
   doc_path: string
@@ -70,7 +76,7 @@ export interface ApiClient {
   saveDocument(
     docPath: string,
     input: { content: string; author?: string; snapshotMessage?: string }
-  ): Promise<DocumentPayload>
+  ): Promise<SaveDocumentResponse>
   deleteDocument(docPath: string): Promise<void>
   listRevisions(docPath: string): Promise<RevisionSummary[]>
   getRevision(id: number): Promise<RevisionDetail>
@@ -160,8 +166,8 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
       })
     },
     async saveDocument(docPath, input) {
-      return fetchJson<DocumentPayload>(
-        `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      return fetchJson<SaveDocumentResponse>(
+        `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}&fields=metadata`,
         {
           method: "PUT",
           headers: { "Content-Type": "application/json" },

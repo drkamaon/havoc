@@ -8881,6 +8881,133 @@ describe("havoc server hardening", () => {
     expect(closedRes.aborted).toBe(true)
     expect(closeVisitor).not.toHaveBeenCalled()
   })
+
+  test("PUT /api/documents supports opt-in fields=metadata while preserving default full payload and rejecting invalid fields (83c6b2d9)", async () => {
+    const { tmpVault, port, baseUrl } = await boot()
+    const docPath = "chapters/autosave-meta.md"
+
+    const seedRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: docPath,
+        content: "---\nchapter: ch99\n---\n\n## Page 01\n\n### p01_001 `bubble`\n> initial\n\nInitial line\n",
+        author: "Tester",
+        snapshotMessage: "Initial seed",
+      }),
+    })
+    expect(seedRes.status).toBe(201)
+
+    // Attach a live Yjs collab client to confirm pushExternalContent still fires on fields=metadata saves.
+    const clientDoc = new Y.Doc()
+    cleanups.push(async () => clientDoc.destroy())
+    const ws = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+      clientDoc
+    )
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close()
+    })
+    await vi.waitFor(() =>
+      expect(clientDoc.getText("markdown").toString()).toContain("Initial line")
+    )
+
+    // Build a >100 KiB payload with CRLF line endings to verify both normalization and metadata-only response.
+    const lineChunk = "### p01_002 `bubble`\r\n> テスト台詞\r\n\r\n[n]Translated dialogue line for autosave payload.\r\n\r\n"
+    const repeatCount = Math.ceil((110 * 1024) / Buffer.byteLength(lineChunk, "utf8"))
+    const largeCrlfPayload =
+      "---\r\nchapter: ch99\r\n---\r\n\r\n## Page 01\r\n\r\n" +
+      lineChunk.repeat(repeatCount)
+    const expectedNormalized = largeCrlfPayload.replace(/\r\n/g, "\n")
+    expect(Buffer.byteLength(expectedNormalized, "utf8")).toBeGreaterThan(100 * 1024)
+
+    // 1. PUT with ?fields=metadata + Accept-Encoding: gzip returns tiny uncompressed metadata JSON.
+    const metaRes = await rawHttpRequest(
+      port,
+      "PUT",
+      `/api/documents?path=${encodeURIComponent(docPath)}&fields=metadata`,
+      {
+        "Content-Type": "application/json",
+        "Accept-Encoding": "gzip",
+      },
+      JSON.stringify({
+        content: largeCrlfPayload,
+        author: "Tester",
+        snapshotMessage: "Metadata autosave checkpoint",
+      })
+    )
+    expect(metaRes.status).toBe(200)
+    expect(metaRes.headers["content-encoding"]).toBeUndefined()
+    expect(metaRes.body.byteLength).toBeLessThan(256)
+
+    const metaBody = JSON.parse(metaRes.body.toString("utf8")) as Record<string, unknown>
+    expect("content" in metaBody).toBe(false)
+    expect(metaBody).toEqual({
+      path: docPath,
+      kind: "script",
+      revisionCount: 2,
+    })
+
+    // Normalized content was persisted to disk and pushed to the active collab room.
+    const diskContent = readFileSync(path.join(tmpVault, docPath), "utf8")
+    expect(diskContent).toBe(expectedNormalized)
+    await vi.waitFor(() =>
+      expect(clientDoc.getText("markdown").toString()).toBe(expectedNormalized)
+    )
+
+    // 2. PUT without fields preserves backward-compatible full DocumentPayload + revisionCount.
+    const fullContent = "---\nchapter: ch99\n---\n\n## Page 01\n\n### p01_001 `bubble`\n> full\n\nFull payload response\n"
+    const defaultRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: fullContent,
+          author: "Tester",
+          snapshotMessage: "Default full response",
+        }),
+      }
+    )
+    expect(defaultRes.status).toBe(200)
+    const defaultBody = (await defaultRes.json()) as Record<string, unknown>
+    expect(defaultBody).toEqual({
+      path: docPath,
+      content: fullContent,
+      kind: "script",
+      revisionCount: 3,
+    })
+
+    // 3. Invalid or empty fields values return HTTP 400 without overwriting disk or creating a revision.
+    for (const invalidQuery of ["fields=invalid", "fields=", "fields=metadata&fields=invalid"]) {
+      const badRes = await fetch(
+        `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}&${invalidQuery}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            content: "# MUST NOT OVERWRITE\n",
+            author: "Tester",
+            snapshotMessage: "Should not be recorded",
+          }),
+        }
+      )
+      expect(badRes.status, invalidQuery).toBe(400)
+      const badBody = (await badRes.json()) as { error?: string }
+      expect(typeof badBody.error, invalidQuery).toBe("string")
+      expect(badBody.error!.length, invalidQuery).toBeGreaterThan(0)
+    }
+
+    // Confirm document on disk and revision count are completely unchanged after rejected requests.
+    expect(readFileSync(path.join(tmpVault, docPath), "utf8")).toBe(fullContent)
+    const afterGetRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`
+    )
+    expect(afterGetRes.status).toBe(200)
+    const afterDoc = (await afterGetRes.json()) as { content: string; revisionCount?: number }
+    expect(afterDoc.content).toBe(fullContent)
+    expect(afterDoc.revisionCount).toBe(3)
+  })
 })
 
 function directoryExists(target: string): boolean {
