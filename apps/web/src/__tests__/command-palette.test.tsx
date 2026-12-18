@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react"
-import { expect, test, vi } from "vitest"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { describe, expect, test, vi } from "vitest"
 import { CommandPalette } from "../components/CommandPalette"
 import type { VaultTreeNode } from "../lib/api"
 
@@ -121,4 +121,112 @@ test("CommandPalette onSelectDoc/onRunCommand wiring still works", () => {
   expect(screen.getByText("Command Palette")).toBeTruthy()
   expect(onSelectDoc).not.toHaveBeenCalled()
   expect(onRunCommand).not.toHaveBeenCalled()
+})
+
+describe("Issue #67 (2e7eb82f): CommandStatus sr-only polite live region", () => {
+  test("pre-mounts CommandStatus outside CommandList with sr-only polite attributes and empty text on initial open", () => {
+    const { container } = renderPalette(true)
+
+    const status = container.querySelector('[data-slot="command-status"]')
+    const list = container.querySelector('[data-slot="command-list"]')
+    expect(status).toBeTruthy()
+    expect(list).toBeTruthy()
+    expect(list!.contains(status)).toBe(false)
+    expect(status!.getAttribute("role")).toBe("status")
+    expect(status!.getAttribute("aria-live")).toBe("polite")
+    expect(status!.getAttribute("aria-atomic")).toBe("true")
+    expect(status!.className).toContain("sr-only")
+    expect(status!.hasAttribute("hidden")).toBe(false)
+    expect(status!.textContent).toBe("")
+  })
+
+  test("announces plural and singular filtered counts, avoids duplicate zero-match announcements, and resets when cleared", async () => {
+    const { container } = renderPalette(true)
+    const input = screen.getByRole("combobox", { name: "Command Palette Input" })
+    const status = container.querySelector('[data-slot="command-status"]')!
+    const empty = container.querySelector('[data-slot="command-empty"]')!
+
+    expect(status.textContent).toBe("")
+
+    fireEvent.input(input, { target: { value: "chapters/ch" } })
+    expect(itemCount(container)).toBe(2)
+    expect(status.textContent).toBe("2 results")
+
+    fireEvent.input(input, { target: { value: "chapters/ch01" } })
+    expect(itemCount(container)).toBe(1)
+    expect(status.textContent).toBe("1 result")
+
+    fireEvent.input(input, { target: { value: "zzzz-no-match-99999" } })
+    expect(itemCount(container)).toBe(0)
+    expect(status.textContent).toBe("")
+    expect(empty.getAttribute("role")).toBe("status")
+    expect(empty.hasAttribute("hidden")).toBe(false)
+    await waitFor(() => {
+      expect(empty.textContent).toContain("No matching files or commands.")
+    })
+
+    const activeStatusRegions = Array.from(
+      container.querySelectorAll('[role="status"]')
+    ).filter((el) => !el.hasAttribute("hidden") && (el.textContent?.trim() ?? "") !== "")
+    expect(activeStatusRegions).toEqual([empty])
+
+    fireEvent.input(input, { target: { value: "   " } })
+    expect(itemCount(container)).toBe(19)
+    expect(status.textContent).toBe("")
+
+    fireEvent.input(input, { target: { value: "" } })
+    expect(itemCount(container)).toBe(19)
+    expect(status.textContent).toBe("")
+    await waitFor(() => {
+      expect(empty.textContent).toBe("")
+    })
+  })
+
+  test("resets query and CommandStatus to empty when closed and reopened", () => {
+    const { container, rerender } = render(
+      <CommandPalette
+        open
+        onOpenChange={() => {}}
+        tree={tree}
+        onSelectDoc={() => {}}
+        onRunCommand={() => {}}
+      />
+    )
+
+    const input = screen.getByRole("combobox", { name: "Command Palette Input" })
+    fireEvent.input(input, { target: { value: "chapters/ch01" } })
+    expect(
+      container.querySelector('[data-slot="command-status"]')?.textContent
+    ).toBe("1 result")
+
+    rerender(
+      <CommandPalette
+        open={false}
+        onOpenChange={() => {}}
+        tree={tree}
+        onSelectDoc={() => {}}
+        onRunCommand={() => {}}
+      />
+    )
+    expect(container.querySelector('[data-slot="command-status"]')).toBeNull()
+
+    rerender(
+      <CommandPalette
+        open
+        onOpenChange={() => {}}
+        tree={tree}
+        onSelectDoc={() => {}}
+        onRunCommand={() => {}}
+      />
+    )
+    const reopenedInput = screen.getByRole("combobox", {
+      name: "Command Palette Input",
+    }) as HTMLInputElement
+    const reopenedStatus = container.querySelector(
+      '[data-slot="command-status"]'
+    )
+    expect(reopenedInput.value).toBe("")
+    expect(reopenedStatus?.textContent).toBe("")
+    expect(itemCount(container)).toBe(19)
+  })
 })
