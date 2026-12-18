@@ -118,7 +118,7 @@ function ProofTableCard({
   }
 
   return (
-    <div className="my-auto mx-auto w-full max-w-[520px] rounded-[6px] border border-[var(--ui-border)] bg-[var(--ui-card)] p-6 shadow-[var(--havoc-sheet-shadow)]">
+    <div className="my-auto mx-auto w-full min-w-0 max-w-[32.5rem] rounded-[6px] border border-[var(--ui-border)] bg-[var(--ui-card)] p-4 sm:p-6 shadow-[var(--havoc-sheet-shadow)]">
       <h1 className="text-[1.125rem] leading-tight font-semibold">Proof Table Ready</h1>
       <p className="mt-1 text-xs text-[var(--ui-muted-foreground)]">
         Open a comic script from the vault or start a new chapter sheet.
@@ -129,11 +129,11 @@ function ProofTableCard({
             key={row.label}
             data-variant={row.action === "new" ? "solid" : undefined}
             data-proof-action={row.action}
-            className="flex h-10 w-full items-center justify-between px-3 text-sm"
+            className="flex h-auto min-h-10 w-full flex-wrap items-center justify-between gap-x-3 gap-y-1.5 whitespace-normal px-3 py-2 text-left text-sm"
             onClick={handlers[row.action]}
           >
-            <span>{row.label}</span>
-            <kbd className="rounded border border-[var(--ui-border)] px-1.5 py-0.5 font-mono text-[0.6875rem]">
+            <span className="min-w-0 break-words">{row.label}</span>
+            <kbd className="shrink-0 max-w-full whitespace-normal rounded border border-[var(--ui-border)] px-1.5 py-0.5 font-mono text-[0.6875rem]">
               {row.keys}
             </kbd>
           </Button>
@@ -310,7 +310,7 @@ export const EditorArea = React.memo(function EditorArea({
         className="havoc-pasteboard flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       >
         <CoordinateRuler />
-        <div className="flex min-h-0 flex-1 overflow-y-auto p-3 sm:p-6">
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-y-auto p-3 sm:p-6">
           <ProofTableCard
             onNewScript={onNewScript}
             onOpenCommandPalette={onOpenCommandPalette}
