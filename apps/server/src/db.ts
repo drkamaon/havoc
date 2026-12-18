@@ -178,6 +178,16 @@ interface FtsDocSyncProgress {
   contentVersion: number
 }
 
+interface FtsDrainSliceContext {
+  deadlineMs: number
+  ensureInTransaction: () => void
+  hasProcessedUnit: boolean
+  chunkWrites: number
+  chunkDeletes: number
+  touchedDocs: Set<string>
+  finishedDocs: Set<string>
+}
+
 export interface DocumentRow {
   path: string
   title: string
@@ -719,9 +729,6 @@ export class HavocDatabase {
       `SELECT rowid, content FROM document_search_content WHERE path = ?`
     ).get(docPath) as { rowid: number; content: string } | undefined
     if (!row) {
-      this.pendingFtsPaths.delete(docPath)
-      this.ftsChunkProgress.delete(docPath)
-      this.pendingFtsVersions.delete(docPath)
       return null
     }
     const docRowid = Number(row.rowid)
@@ -759,15 +766,29 @@ export class HavocDatabase {
 
   private syncDocFtsStep(
     docPath: string,
-    syncAll: boolean
+    syncAll: boolean,
+    slice?: FtsDrainSliceContext
   ): { didWork: boolean; docFinished: boolean } {
     if (this.closed || !this.fts5TrigramEnabled) {
       return { didWork: false, docFinished: true }
     }
+
+    const finishDoc = (): void => {
+      if (slice) {
+        slice.finishedDocs.add(docPath)
+        return
+      }
+      this.pendingFtsPaths.delete(docPath)
+      this.ftsChunkProgress.delete(docPath)
+      this.pendingFtsVersions.delete(docPath)
+    }
+
     const progress = this.getOrInitFtsDocProgress(docPath)
     if (!progress) {
+      finishDoc()
       return { didWork: false, docFinished: true }
     }
+    slice?.touchedDocs.add(docPath)
 
     const delFts = this.stmt(`DELETE FROM document_search_fts WHERE rowid = ?`)
     const delMeta = this.stmt(
@@ -806,7 +827,10 @@ export class HavocDatabase {
       return stale
     }
 
-    const writeChunk = (chunk: FtsContentChunk): void => {
+    const writeChunk = (
+      chunk: FtsContentChunk,
+      onWrite: () => void
+    ): void => {
       const prev = progress.existingByIndex.get(chunk.chunkIndex)
       if (prev) {
         delFts.run(prev.ftsRowid)
@@ -824,25 +848,22 @@ export class HavocDatabase {
         ftsRowid,
         chunkHash: chunk.chunkHash,
       })
-      this.ftsChunkWriteCountValue++
-      this.ftsRebuildCount++
-    }
-
-    const finishDoc = (): void => {
-      this.pendingFtsPaths.delete(docPath)
-      this.ftsChunkProgress.delete(docPath)
-      this.pendingFtsVersions.delete(docPath)
+      onWrite()
     }
 
     if (syncAll) {
       let mutated = false
+      let localWrites = 0
+      let localDeletes = 0
       this.db.exec("BEGIN")
       try {
         for (;;) {
           advancePastUnchanged()
           if (progress.nextChunkIdx >= progress.chunks.length) break
           const chunk = progress.chunks[progress.nextChunkIdx]!
-          writeChunk(chunk)
+          writeChunk(chunk, () => {
+            localWrites++
+          })
           progress.nextChunkIdx++
           mutated = true
         }
@@ -851,79 +872,140 @@ export class HavocDatabase {
           delFts.run(stale.ftsRowid)
           delMeta.run(stale.ftsRowid)
           progress.existingByIndex.delete(stale.chunkIndex)
-          this.ftsChunkDeleteCountValue++
+          localDeletes++
           mutated = true
         }
         this.db.exec("COMMIT")
       } catch (err) {
-        this.db.exec("ROLLBACK")
+        try {
+          this.db.exec("ROLLBACK")
+        } catch {
+          // Transaction may already be rolled back by SQLite.
+        }
         this.ftsChunkProgress.delete(docPath)
         throw err
       }
+      this.ftsChunkWriteCountValue += localWrites
+      this.ftsRebuildCount += localWrites
+      this.ftsChunkDeleteCountValue += localDeletes
       finishDoc()
       return { didWork: mutated, docFinished: true }
     }
 
-    // Incremental tick: update at most ONE changed chunk per tick.
-    advancePastUnchanged()
-    if (progress.nextChunkIdx < progress.chunks.length) {
-      const chunk = progress.chunks[progress.nextChunkIdx]!
-      this.db.exec("BEGIN")
-      try {
-        writeChunk(chunk)
-        this.db.exec("COMMIT")
-      } catch (err) {
-        this.db.exec("ROLLBACK")
-        this.ftsChunkProgress.delete(docPath)
-        throw err
+    // Incremental tick: process changed chunks and trailing stale deletions
+    // until either the document finishes or the slice deadline is reached,
+    // always processing at least one chunk per slice when ready work exists.
+    const ownTx = !slice
+    let localInTx = false
+    let localWrites = 0
+    let localDeletes = 0
+    const deadlineMs =
+      slice?.deadlineMs ?? performance.now() + FTS_DRAIN_BUDGET_MS
+    let localHasProcessedUnit = slice?.hasProcessedUnit ?? false
+
+    const ensureInTx = (): void => {
+      if (slice) {
+        slice.ensureInTransaction()
+        return
       }
-      progress.nextChunkIdx++
-      advancePastUnchanged()
-      if (
-        progress.nextChunkIdx >= progress.chunks.length &&
-        collectTrailingStale().length === 0
-      ) {
-        finishDoc()
-        return { didWork: true, docFinished: true }
+      if (!localInTx) {
+        this.db.exec("BEGIN IMMEDIATE")
+        localInTx = true
       }
-      return { didWork: true, docFinished: false }
     }
 
-    // All active chunks match; delete any trailing stale chunks if the doc shrank.
-    const trailing = collectTrailingStale()
-    if (trailing.length > 0) {
-      const sliceStart = performance.now()
-      let deletedCount = 0
-      this.db.exec("BEGIN")
-      try {
-        for (const stale of trailing) {
-          delFts.run(stale.ftsRowid)
-          delMeta.run(stale.ftsRowid)
-          progress.existingByIndex.delete(stale.chunkIndex)
-          this.ftsChunkDeleteCountValue++
-          deletedCount++
-          if (
-            deletedCount < trailing.length &&
-            performance.now() - sliceStart >= FTS_DRAIN_BUDGET_MS
-          ) {
-            break
+    const hasBudgetForMore = (): boolean =>
+      !localHasProcessedUnit || performance.now() < deadlineMs
+
+    let didWork = false
+    let docFinished = false
+
+    try {
+      for (;;) {
+        advancePastUnchanged()
+        if (progress.nextChunkIdx >= progress.chunks.length) {
+          break
+        }
+        if (!hasBudgetForMore()) {
+          break
+        }
+        const chunk = progress.chunks[progress.nextChunkIdx]!
+        ensureInTx()
+        writeChunk(chunk, () => {
+          if (slice) {
+            slice.chunkWrites++
+          } else {
+            localWrites++
+          }
+        })
+        progress.nextChunkIdx++
+        didWork = true
+        localHasProcessedUnit = true
+        if (slice) {
+          slice.hasProcessedUnit = true
+        }
+      }
+
+      advancePastUnchanged()
+      if (progress.nextChunkIdx >= progress.chunks.length) {
+        const trailing = collectTrailingStale()
+        if (trailing.length === 0) {
+          docFinished = true
+        } else {
+          let deletedCount = 0
+          for (const stale of trailing) {
+            if (!hasBudgetForMore()) {
+              break
+            }
+            ensureInTx()
+            delFts.run(stale.ftsRowid)
+            delMeta.run(stale.ftsRowid)
+            progress.existingByIndex.delete(stale.chunkIndex)
+            if (slice) {
+              slice.chunkDeletes++
+            } else {
+              localDeletes++
+            }
+            deletedCount++
+            didWork = true
+            localHasProcessedUnit = true
+            if (slice) {
+              slice.hasProcessedUnit = true
+            }
+          }
+          if (deletedCount >= trailing.length) {
+            docFinished = true
           }
         }
+      }
+
+      if (ownTx && localInTx) {
         this.db.exec("COMMIT")
-      } catch (err) {
-        this.db.exec("ROLLBACK")
+      }
+    } catch (err) {
+      if (ownTx) {
+        if (localInTx) {
+          try {
+            this.db.exec("ROLLBACK")
+          } catch {
+            // Transaction may already be rolled back by SQLite.
+          }
+        }
         this.ftsChunkProgress.delete(docPath)
-        throw err
       }
-      if (deletedCount >= trailing.length) {
-        finishDoc()
-        return { didWork: true, docFinished: true }
-      }
-      return { didWork: true, docFinished: false }
+      throw err
     }
 
-    finishDoc()
-    return { didWork: false, docFinished: true }
+    if (ownTx) {
+      this.ftsChunkWriteCountValue += localWrites
+      this.ftsRebuildCount += localWrites
+      this.ftsChunkDeleteCountValue += localDeletes
+    }
+
+    if (docFinished) {
+      finishDoc()
+    }
+    return { didWork, docFinished }
   }
 
   private drainFtsSlice(): void {
@@ -935,27 +1017,65 @@ export class HavocDatabase {
       return
     }
     const startMs = performance.now()
+    const deadlineMs = startMs + FTS_DRAIN_BUDGET_MS
     const now = Date.now()
-    for (const [docPath, readyAt] of Array.from(this.pendingFtsPaths)) {
-      if (readyAt > now) {
-        if (performance.now() - startMs >= FTS_DRAIN_BUDGET_MS) break
-        continue
-      }
-      try {
-        const { didWork } = this.syncDocFtsStep(docPath, false)
-        if (didWork) {
+
+    let inTransaction = false
+    const slice: FtsDrainSliceContext = {
+      deadlineMs,
+      ensureInTransaction: () => {
+        if (!inTransaction) {
+          this.db.exec("BEGIN IMMEDIATE")
+          inTransaction = true
+        }
+      },
+      hasProcessedUnit: false,
+      chunkWrites: 0,
+      chunkDeletes: 0,
+      touchedDocs: new Set<string>(),
+      finishedDocs: new Set<string>(),
+    }
+
+    try {
+      for (const [docPath, readyAt] of Array.from(this.pendingFtsPaths)) {
+        if (readyAt > now) {
+          if (performance.now() >= deadlineMs) break
+          continue
+        }
+        const { docFinished } = this.syncDocFtsStep(docPath, false, slice)
+        if (!docFinished || performance.now() >= deadlineMs) {
           break
         }
-      } catch (err) {
-        console.error(
-          `[db] Failed to drain FTS5 search index slice: ${err instanceof Error ? err.message : String(err)}`
-        )
-        return
       }
-      if (performance.now() - startMs >= FTS_DRAIN_BUDGET_MS) {
-        break
+      if (inTransaction) {
+        this.db.exec("COMMIT")
       }
+    } catch (err) {
+      if (inTransaction) {
+        try {
+          this.db.exec("ROLLBACK")
+        } catch {
+          // Transaction may already be rolled back by SQLite.
+        }
+      }
+      for (const touchedPath of slice.touchedDocs) {
+        this.ftsChunkProgress.delete(touchedPath)
+      }
+      console.error(
+        `[db] Failed to drain FTS5 search index slice: ${err instanceof Error ? err.message : String(err)}`
+      )
+      return
     }
+
+    this.ftsChunkWriteCountValue += slice.chunkWrites
+    this.ftsRebuildCount += slice.chunkWrites
+    this.ftsChunkDeleteCountValue += slice.chunkDeletes
+    for (const finishedPath of slice.finishedDocs) {
+      this.pendingFtsPaths.delete(finishedPath)
+      this.ftsChunkProgress.delete(finishedPath)
+      this.pendingFtsVersions.delete(finishedPath)
+    }
+
     if (this.pendingFtsPaths.size > 0 && !this.closed) {
       this.scheduleFtsDrain(Date.now())
     }

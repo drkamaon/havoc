@@ -2529,8 +2529,10 @@ describe("havoc server hardening", () => {
       expect(db.querySearchIndex("LatestToken").map((row) => row.path)).toEqual(["note-0.md", "note-2.md"])
       expect(db.querySearchIndex("HydrationToken").map((row) => row.path)).toEqual(["note-1.md", "note-3.md", "note-4.md"])
       vi.advanceTimersByTime(1)
-      expect(db.pendingFtsCount).toBe(1)
-      vi.advanceTimersByTime(20)
+      expect(db.pendingFtsCount).toBeLessThan(2)
+      if (db.pendingFtsCount > 0) {
+        vi.advanceTimersByTime(20)
+      }
       expect(db.pendingFtsCount).toBe(0)
       expect(db.ftsIndexRebuildCount).toBe(baseline + 2)
       expect(db.querySearchIndex("LatestToken")).toHaveLength(2)
@@ -7491,6 +7493,418 @@ describe("havoc server hardening", () => {
     })
     expect(reopened.getDocument("notes/quota-doc.md")?.title).toBe("quota-doc")
     expect(reopened.listRevisions("notes/atomic.md")).toHaveLength(1)
+  })
+
+  test("drainFtsSlice batches > MAX_PENDING_FTS_PATHS documents in one transaction per slice and guarantees forward progress", async () => {
+    const db = new HavocDatabase(tempDir("havoc-fts-batch-drain-"))
+    cleanups.push(async () => db.close())
+    expect(db.hasFts5Trigram).toBe(true)
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    try {
+      const docCount = MAX_PENDING_FTS_PATHS * 2 // 64 > 32
+      const entries = Array.from({ length: docCount }, (_, i) => ({
+        path: `notes/batch-${String(i).padStart(3, "0")}.md`,
+        mtimeMs: 1000 + i,
+        content: `BatchDrainDoc${String(i).padStart(3, "0")} unique body text\n`,
+      }))
+      db.upsertSearchContentsBatch(entries)
+      expect(db.pendingFtsCount).toBe(docCount)
+
+      const sqlOps: string[] = []
+      const origExec = db.db.exec.bind(db.db)
+      const execSpy = vi
+        .spyOn(db.db, "exec")
+        .mockImplementation((sql: string) => {
+          sqlOps.push(sql.trim())
+          return origExec(sql)
+        })
+
+      try {
+        // First 20ms tick should index multiple documents inside ONE transaction.
+        vi.advanceTimersByTime(20)
+        const indexedFirstTick = docCount - db.pendingFtsCount
+        expect(indexedFirstTick).toBeGreaterThan(1)
+        expect(sqlOps.filter((op) => op.startsWith("BEGIN"))).toHaveLength(1)
+        expect(sqlOps.filter((op) => op === "COMMIT")).toHaveLength(1)
+        expect(db.ftsChunkWriteCount).toBe(indexedFirstTick)
+
+        let ticks = 1
+        while (db.pendingFtsCount > 0 && ticks < docCount) {
+          vi.advanceTimersByTime(20)
+          ticks++
+        }
+        expect(db.pendingFtsCount).toBe(0)
+        // Must drain far faster than 1 chunk per 20ms tick (64 ticks).
+        expect(ticks).toBeLessThan(Math.floor(docCount / 2))
+        // Exactly one transaction per slice tick, not one per document.
+        expect(sqlOps.filter((op) => op.startsWith("BEGIN"))).toHaveLength(ticks)
+        expect(sqlOps.filter((op) => op === "COMMIT")).toHaveLength(ticks)
+        expect(db.ftsChunkWriteCount).toBe(docCount)
+        expect(db.ftsIndexRebuildCount).toBe(docCount)
+        expect(db.countFtsChunks()).toBe(docCount)
+      } finally {
+        execSpy.mockRestore()
+      }
+
+      // FTS5 readiness is restored and indexed documents resolve cleanly.
+      expect(
+        db.querySearchIndex("BatchDrainDoc000").map((r) => r.path)
+      ).toEqual(["notes/batch-000.md"])
+      expect(
+        db.querySearchIndex("BatchDrainDoc063").map((r) => r.path)
+      ).toEqual(["notes/batch-063.md"])
+
+      // Forward-progress guarantee: even if a single chunk exceeds the 4ms budget,
+      // the slice still processes at least one chunk so large chunks never stall.
+      db.upsertSearchContent("notes/slow-a.md", 5000, "SlowProgressTokenA", {
+        ftsQuietDebounceMs: 0,
+      })
+      db.upsertSearchContent("notes/slow-b.md", 5001, "SlowProgressTokenB", {
+        ftsQuietDebounceMs: 0,
+      })
+      expect(db.pendingFtsCount).toBe(2)
+
+      let perfCalls = 0
+      const perfSpy = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => {
+          perfCalls++
+          // First call is startMs (1000); subsequent calls immediately exceed 4ms budget.
+          return perfCalls === 1 ? 1000 : 1010
+        })
+      try {
+        vi.advanceTimersByTime(20)
+        expect(db.pendingFtsCount).toBe(1)
+        expect(db.ftsChunkWriteCount).toBe(docCount + 1)
+      } finally {
+        perfSpy.mockRestore()
+      }
+
+      vi.advanceTimersByTime(20)
+      expect(db.pendingFtsCount).toBe(0)
+      expect(db.ftsChunkWriteCount).toBe(docCount + 2)
+      expect(
+        db.querySearchIndex("SlowProgressTokenA").map((r) => r.path)
+      ).toEqual(["notes/slow-a.md"])
+      expect(
+        db.querySearchIndex("SlowProgressTokenB").map((r) => r.path)
+      ).toEqual(["notes/slow-b.md"])
+    } finally {
+      db.flushSearchIndex()
+      vi.useRealTimers()
+    }
+  })
+
+  test("incremental drainFtsSlice matches flushSearchIndex on multi-chunk and shrinking documents", async () => {
+    const dbDrain = new HavocDatabase(tempDir("havoc-fts-multi-drain-"))
+    const dbFlush = new HavocDatabase(tempDir("havoc-fts-multi-flush-"))
+    cleanups.push(async () => {
+      dbDrain.close()
+      dbFlush.close()
+    })
+
+    const docPath = "chapters/multi-chunk.md"
+    const step = FTS_CHUNK_CHARS - FTS_CHUNK_OVERLAP_CHARS
+    const patchString = (base: string, at: number, insert: string): string =>
+      base.slice(0, at) + insert + base.slice(at + insert.length)
+
+    let largeDoc = "b".repeat(FTS_CHUNK_CHARS * 4 + 512)
+    largeDoc = patchString(largeDoc, 32, "HEAD_CHUNK_TOKEN_111")
+    largeDoc = patchString(largeDoc, FTS_CHUNK_CHARS - 8, "BOUNDARY_TOKEN_222")
+    largeDoc = patchString(largeDoc, step * 2 + 64, "MIDDLE_CHUNK_TOKEN_333")
+    largeDoc = patchString(largeDoc, FTS_CHUNK_CHARS * 4 + 64, "TAIL_CHUNK_TOKEN_444")
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    try {
+      dbDrain.upsertSearchContent(docPath, 1000, largeDoc, {
+        ftsQuietDebounceMs: 0,
+      })
+      dbFlush.upsertSearchContent(docPath, 1000, largeDoc, {
+        ftsQuietDebounceMs: 0,
+      })
+      dbFlush.flushSearchIndex()
+
+      // Force tick 1 to stop after 2 chunks so multi-tick resumption is exercised
+      // alongside multi-chunk batching inside each slice transaction.
+      let nowValue = 0
+      const perfSpy = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => {
+          const current = nowValue
+          nowValue += 2 // 0 (start), 2 (chunk 0 ok), 4 (chunk 1 ok), 6 (>=4 stop)
+          return current
+        })
+      try {
+        vi.advanceTimersByTime(20)
+        expect(dbDrain.pendingFtsCount).toBe(1)
+        expect(dbDrain.ftsChunkWriteCount).toBeGreaterThanOrEqual(2)
+        expect(dbDrain.ftsChunkWriteCount).toBeLessThan(
+          dbFlush.ftsChunkWriteCount
+        )
+      } finally {
+        perfSpy.mockRestore()
+      }
+
+      // Finish remaining chunks incrementally.
+      for (let i = 0; i < 20 && dbDrain.pendingFtsCount > 0; i++) {
+        vi.advanceTimersByTime(20)
+      }
+      expect(dbDrain.pendingFtsCount).toBe(0)
+      expect(dbDrain.ftsChunkWriteCount).toBe(dbFlush.ftsChunkWriteCount)
+      expect(dbDrain.ftsChunkDeleteCount).toBe(dbFlush.ftsChunkDeleteCount)
+      expect(dbDrain.countFtsChunks(docPath)).toBe(
+        dbFlush.countFtsChunks(docPath)
+      )
+      for (const token of [
+        "HEAD_CHUNK_TOKEN_111",
+        "BOUNDARY_TOKEN_222",
+        "MIDDLE_CHUNK_TOKEN_333",
+        "TAIL_CHUNK_TOKEN_444",
+      ]) {
+        expect(dbDrain.querySearchIndex(token).map((r) => r.path)).toEqual(
+          dbFlush.querySearchIndex(token).map((r) => r.path)
+        )
+      }
+
+      // Shrink the document to a single short chunk and verify trailing stale deletions
+      // match flushSearchIndex across incremental ticks.
+      const shrunkContent = "SHRUNK_SINGLE_CHUNK_TOKEN_999"
+      dbDrain.upsertSearchContent(docPath, 2000, shrunkContent, {
+        ftsQuietDebounceMs: 0,
+      })
+      dbFlush.upsertSearchContent(docPath, 2000, shrunkContent, {
+        ftsQuietDebounceMs: 0,
+      })
+      dbFlush.flushSearchIndex()
+
+      for (let i = 0; i < 20 && dbDrain.pendingFtsCount > 0; i++) {
+        vi.advanceTimersByTime(20)
+      }
+      expect(dbDrain.pendingFtsCount).toBe(0)
+      expect(dbDrain.ftsChunkWriteCount).toBe(dbFlush.ftsChunkWriteCount)
+      expect(dbDrain.ftsChunkDeleteCount).toBe(dbFlush.ftsChunkDeleteCount)
+      expect(dbDrain.ftsChunkDeleteCount).toBeGreaterThanOrEqual(4)
+      expect(dbDrain.countFtsChunks(docPath)).toBe(1)
+      expect(
+        dbDrain.querySearchIndex(shrunkContent).map((r) => r.path)
+      ).toEqual([docPath])
+      expect(dbDrain.querySearchIndex("TAIL_CHUNK_TOKEN_444")).toEqual([])
+      expect(dbDrain.querySearchIndex("MIDDLE_CHUNK_TOKEN_333")).toEqual([])
+    } finally {
+      dbDrain.flushSearchIndex()
+      dbFlush.flushSearchIndex()
+      vi.useRealTimers()
+    }
+  })
+
+  test("drainFtsSlice rolls back cleanly on mid-slice write and COMMIT errors without losing paths or inflating counters", async () => {
+    const db = new HavocDatabase(tempDir("havoc-fts-rollback-"))
+    cleanups.push(async () => db.close())
+    const dbInternals = db as unknown as {
+      drainFtsSlice: () => void
+      ftsChunkProgress: Map<string, unknown>
+    }
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    try {
+      // Part 1: Mid-slice write error after doc-a succeeds inside the same transaction.
+      db.upsertSearchContentsBatch([
+        { path: "notes/doc-a.md", mtimeMs: 1000, content: "RollbackAlphaToken" },
+        { path: "notes/doc-b.md", mtimeMs: 1001, content: "RollbackBetaToken" },
+        { path: "notes/doc-c.md", mtimeMs: 1002, content: "RollbackGammaToken" },
+      ])
+      expect(db.pendingFtsCount).toBe(3)
+
+      const docBRow = db.db
+        .prepare(`SELECT rowid FROM document_search_content WHERE path = ?`)
+        .get("notes/doc-b.md") as { rowid: number }
+      db.db.exec(`
+        CREATE TRIGGER fail_fts_chunk_insert
+        BEFORE INSERT ON document_search_fts_chunks
+        WHEN NEW.doc_rowid = ${Number(docBRow.rowid)}
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated mid-slice fts error');
+        END;
+      `)
+
+      const writesBefore = db.ftsChunkWriteCount
+      const deletesBefore = db.ftsChunkDeleteCount
+      const rebuildsBefore = db.ftsIndexRebuildCount
+      const sqlOps: string[] = []
+      const origExec = db.db.exec.bind(db.db)
+      const execSpy = vi
+        .spyOn(db.db, "exec")
+        .mockImplementation((sql: string) => {
+          sqlOps.push(sql.trim())
+          return origExec(sql)
+        })
+
+      try {
+        vi.advanceTimersByTime(20)
+      } finally {
+        execSpy.mockRestore()
+      }
+
+      expect(sqlOps.some((op) => op.startsWith("BEGIN"))).toBe(true)
+      expect(sqlOps).toContain("ROLLBACK")
+      expect(sqlOps).not.toContain("COMMIT")
+      expect(errSpy).toHaveBeenCalled()
+      // All 3 paths (including doc-a which finished before doc-b failed) remain pending.
+      expect(db.pendingFtsCount).toBe(3)
+      expect(dbInternals.ftsChunkProgress.size).toBe(0)
+      // Counters are NOT inflated by rolled-back writes, and SQLite has 0 chunks.
+      expect(db.ftsChunkWriteCount).toBe(writesBefore)
+      expect(db.ftsChunkDeleteCount).toBe(deletesBefore)
+      expect(db.ftsIndexRebuildCount).toBe(rebuildsBefore)
+      expect(db.countFtsChunks()).toBe(0)
+
+      // Dropping the failing trigger and retrying drains all 3 cleanly.
+      db.db.exec(`DROP TRIGGER fail_fts_chunk_insert;`)
+      dbInternals.drainFtsSlice()
+      expect(db.pendingFtsCount).toBe(0)
+      expect(db.ftsChunkWriteCount).toBe(writesBefore + 3)
+      expect(db.ftsIndexRebuildCount).toBe(rebuildsBefore + 3)
+      expect(db.countFtsChunks()).toBe(3)
+      expect(
+        db.querySearchIndex("RollbackAlphaToken").map((r) => r.path)
+      ).toEqual(["notes/doc-a.md"])
+      expect(
+        db.querySearchIndex("RollbackBetaToken").map((r) => r.path)
+      ).toEqual(["notes/doc-b.md"])
+
+      // Part 2: COMMIT failure rolls back both chunk writes and stale chunk deletions.
+      const multiContent = `${"x".repeat(FTS_CHUNK_CHARS * 2 + 256)} MultiBeforeShrink`
+      db.upsertSearchContent("notes/shrink.md", 2000, multiContent, {
+        ftsQuietDebounceMs: 0,
+      })
+      db.flushSearchIndex()
+      const chunksBeforeShrink = db.countFtsChunks("notes/shrink.md")
+      expect(chunksBeforeShrink).toBeGreaterThanOrEqual(3)
+
+      // Queue a shrinking update (1 write + >=2 trailing deletes) and another update.
+      db.upsertSearchContentsBatch([
+        { path: "notes/shrink.md", mtimeMs: 3000, content: "ShrunkAfterCommit" },
+        { path: "notes/doc-a.md", mtimeMs: 3001, content: "UpdatedAfterCommit" },
+      ])
+      expect(db.pendingFtsCount).toBe(2)
+
+      const writesBeforeCommitFail = db.ftsChunkWriteCount
+      const deletesBeforeCommitFail = db.ftsChunkDeleteCount
+      const rebuildsBeforeCommitFail = db.ftsIndexRebuildCount
+      const commitOps: string[] = []
+      const origExec2 = db.db.exec.bind(db.db)
+      const commitFailSpy = vi
+        .spyOn(db.db, "exec")
+        .mockImplementation((sql: string) => {
+          const trimmed = sql.trim()
+          commitOps.push(trimmed)
+          if (trimmed === "COMMIT") {
+            throw new Error("simulated commit failure")
+          }
+          return origExec2(sql)
+        })
+
+      try {
+        vi.advanceTimersByTime(20)
+      } finally {
+        commitFailSpy.mockRestore()
+      }
+
+      expect(commitOps).toContain("COMMIT")
+      expect(commitOps).toContain("ROLLBACK")
+      expect(db.pendingFtsCount).toBe(2)
+      expect(dbInternals.ftsChunkProgress.size).toBe(0)
+      expect(db.ftsChunkWriteCount).toBe(writesBeforeCommitFail)
+      expect(db.ftsChunkDeleteCount).toBe(deletesBeforeCommitFail)
+      expect(db.ftsIndexRebuildCount).toBe(rebuildsBeforeCommitFail)
+      expect(db.countFtsChunks("notes/shrink.md")).toBe(chunksBeforeShrink)
+
+      // Retry without commit fault succeeds with exact write and delete counts.
+      dbInternals.drainFtsSlice()
+      expect(db.pendingFtsCount).toBe(0)
+      expect(db.ftsChunkWriteCount).toBe(writesBeforeCommitFail + 2)
+      expect(db.ftsChunkDeleteCount).toBe(
+        deletesBeforeCommitFail + (chunksBeforeShrink - 1)
+      )
+      expect(db.countFtsChunks("notes/shrink.md")).toBe(1)
+      expect(
+        db.querySearchIndex("ShrunkAfterCommit").map((r) => r.path)
+      ).toEqual(["notes/shrink.md"])
+      expect(
+        db.querySearchIndex("UpdatedAfterCommit").map((r) => r.path)
+      ).toEqual(["notes/doc-a.md"])
+    } finally {
+      errSpy.mockRestore()
+      db.flushSearchIndex()
+      vi.useRealTimers()
+    }
+  })
+
+  test("drainFtsSlice does not open SQLite write transactions on idle or unchanged ticks", async () => {
+    const db = new HavocDatabase(tempDir("havoc-fts-idle-tx-"))
+    cleanups.push(async () => db.close())
+    const dbInternals = db as unknown as { drainFtsSlice: () => void }
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    try {
+      // 1. Idle tick: all pending paths have readyAt > now.
+      db.upsertSearchContent("notes/idle.md", 1000, "IdleTokenContent", {
+        ftsQuietDebounceMs: 5000,
+      })
+      expect(db.pendingFtsCount).toBe(1)
+
+      const idleOps: string[] = []
+      const origExec = db.db.exec.bind(db.db)
+      const idleSpy = vi
+        .spyOn(db.db, "exec")
+        .mockImplementation((sql: string) => {
+          idleOps.push(sql.trim())
+          return origExec(sql)
+        })
+      try {
+        dbInternals.drainFtsSlice()
+      } finally {
+        idleSpy.mockRestore()
+      }
+
+      expect(idleOps).toEqual([])
+      expect(db.pendingFtsCount).toBe(1)
+
+      // Flush so IdleTokenContent is indexed in FTS5.
+      db.flushSearchIndex()
+      expect(db.pendingFtsCount).toBe(0)
+      const writesAfterInitial = db.ftsChunkWriteCount
+      const deletesAfterInitial = db.ftsChunkDeleteCount
+
+      // 2. Unchanged-content tick: ready path has identical chunk hashes -> no transaction opened.
+      db.upsertSearchContent("notes/idle.md", 2000, "IdleTokenContent", {
+        ftsQuietDebounceMs: 0,
+      })
+      expect(db.pendingFtsCount).toBe(1)
+
+      const unchangedOps: string[] = []
+      const unchangedSpy = vi
+        .spyOn(db.db, "exec")
+        .mockImplementation((sql: string) => {
+          unchangedOps.push(sql.trim())
+          return origExec(sql)
+        })
+      try {
+        vi.advanceTimersByTime(20)
+      } finally {
+        unchangedSpy.mockRestore()
+      }
+
+      expect(unchangedOps).toEqual([])
+      expect(db.pendingFtsCount).toBe(0)
+      expect(db.ftsChunkWriteCount).toBe(writesAfterInitial)
+      expect(db.ftsChunkDeleteCount).toBe(deletesAfterInitial)
+    } finally {
+      db.flushSearchIndex()
+      vi.useRealTimers()
+    }
   })
 })
 
