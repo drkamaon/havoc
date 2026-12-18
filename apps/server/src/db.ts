@@ -41,7 +41,16 @@ import {
   type SearchWorkerScanRequest,
   type SqlFilterMode,
 } from "./searchWorker.js"
+import {
+  evictOldestYjsDocsInTx,
+  getMaxYjsSnapshotUpdateId,
+  getOtherYjsStoredBytes,
+  saveYjsSnapshotInTx,
+  YjsSnapshotQuotaError,
+  type SaveYjsSnapshotInTxResult,
+} from "./yjsSnapshotStore.js"
 
+export { YjsSnapshotQuotaError, type SaveYjsSnapshotInTxResult }
 export type { SearchLineMatch, SearchMatchRow }
 
 const DEFAULT_MAX_REVISIONS_PER_DOC = 100
@@ -84,16 +93,6 @@ export class RevisionQuotaError extends Error {
   constructor(message = "Revision storage quota exceeded") {
     super(message)
     this.name = "RevisionQuotaError"
-  }
-}
-
-export class YjsSnapshotQuotaError extends Error {
-  readonly status = 507
-  readonly code = "YJS_SNAPSHOT_QUOTA_EXCEEDED"
-
-  constructor(message = "Yjs snapshot storage quota exceeded") {
-    super(message)
-    this.name = "YjsSnapshotQuotaError"
   }
 }
 
@@ -349,11 +348,13 @@ export interface YjsSnapshotWithUpdates {
   updates: Uint8Array[]
   deltaBytes: number
   latestUpdatedAt: number | null
+  maxDeltaId: number
 }
 
 export interface SaveYjsSnapshotOptions {
   updatedAt?: number
   maxTotalBytes?: number
+  maxDeltaId?: number
 }
 
 export interface AppendYjsSnapshotUpdatesOptions {
@@ -375,6 +376,7 @@ export interface AppendYjsSnapshotUpdatesResult {
   totalDocBytes: number
   totalBytes: number
   baseEvicted: boolean
+  lastInsertedId: number
 }
 
 export interface YjsSnapshotStats {
@@ -574,13 +576,14 @@ export class HavocDatabase {
 
     if (vaultDir === ":memory:") {
       this.dbPath = ":memory:"
-      this.db = new DatabaseSync(":memory:")
+      this.db = new DatabaseSync(":memory:", { timeout: 5000 })
     } else {
       const metaDir = path.join(vaultDir, ".havoc")
       mkdirSync(metaDir, { recursive: true })
       this.dbPath = path.join(metaDir, "havoc.db")
-      this.db = new DatabaseSync(this.dbPath)
+      this.db = new DatabaseSync(this.dbPath, { timeout: 5000 })
     }
+    this.db.exec("PRAGMA busy_timeout = 5000;")
     const journalRow = this.db
       .prepare("PRAGMA journal_mode = WAL;")
       .get() as { journal_mode?: string } | undefined
@@ -3838,11 +3841,12 @@ export class HavocDatabase {
   getYjsSnapshotWithUpdates(docPath: string): YjsSnapshotWithUpdates | null {
     const baseRow = this.getYjsSnapshotWithMeta(docPath)
     const updateRows = this.stmt(
-      `SELECT update_blob, bytes, created_at
+      `SELECT id, update_blob, bytes, created_at
        FROM yjs_snapshot_updates
        WHERE doc_path = ?
        ORDER BY id ASC`
     ).all(docPath) as Array<{
+      id: number
       update_blob: Uint8Array
       bytes: number
       created_at: number
@@ -3855,6 +3859,7 @@ export class HavocDatabase {
     const updates: Uint8Array[] = []
     let deltaBytes = 0
     let latestUpdatedAt: number | null = baseRow ? baseRow.updated_at : null
+    let maxDeltaId = 0
     for (const row of updateRows) {
       const blob =
         row.update_blob instanceof Uint8Array
@@ -3862,6 +3867,10 @@ export class HavocDatabase {
           : new Uint8Array(row.update_blob)
       updates.push(blob)
       deltaBytes += blob.byteLength
+      const rowId = Number(row.id)
+      if (rowId > maxDeltaId) {
+        maxDeltaId = rowId
+      }
       const createdAt = Number(row.created_at)
       if (latestUpdatedAt === null || createdAt > latestUpdatedAt) {
         latestUpdatedAt = createdAt
@@ -3874,6 +3883,29 @@ export class HavocDatabase {
       updates,
       deltaBytes,
       latestUpdatedAt,
+      maxDeltaId,
+    }
+  }
+
+  getMaxYjsSnapshotUpdateId(docPath: string): number {
+    return getMaxYjsSnapshotUpdateId((sql) => this.stmt(sql), docPath)
+  }
+
+  deleteYjsSnapshot(docPath: string): void {
+    this.db.exec("BEGIN IMMEDIATE")
+    try {
+      this.stmt(`DELETE FROM yjs_snapshots WHERE doc_path = ?`).run(docPath)
+      this.stmt(`DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`).run(
+        docPath
+      )
+      this.db.exec("COMMIT")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
+      throw err
     }
   }
 
@@ -3920,67 +3952,43 @@ export class HavocDatabase {
   }
 
   private getOtherYjsStoredBytes(excludeDocPath: string): number {
-    const snapRow = this.stmt(
-      `SELECT COALESCE(SUM(bytes), 0) AS total_bytes
-       FROM yjs_snapshots INDEXED BY idx_yjs_snapshots_fifo_bytes
-       WHERE doc_path <> ?`
-    ).get(excludeDocPath) as { total_bytes: number } | undefined
-    const deltaRow = this.stmt(
-      `SELECT COALESCE(SUM(bytes), 0) AS total_bytes
-       FROM yjs_snapshot_updates INDEXED BY idx_yjs_snapshot_updates_doc_stats
-       WHERE doc_path <> ?`
-    ).get(excludeDocPath) as { total_bytes: number } | undefined
-    return Number(snapRow?.total_bytes ?? 0) + Number(deltaRow?.total_bytes ?? 0)
+    return getOtherYjsStoredBytes((sql) => this.stmt(sql), excludeDocPath)
   }
 
   private evictOldestYjsDocsInTx(
     excludeDocPath: string,
     bytesToFree: number
   ): number {
-    if (bytesToFree <= 0) return 0
-    const oldest = this.stmt(
-      `SELECT
-         doc_path,
-         SUM(bytes) AS total_bytes,
-         MAX(activity_at) AS latest_at
-       FROM (
-         SELECT doc_path, bytes, updated_at AS activity_at
-         FROM yjs_snapshots
-         WHERE doc_path <> ?
-         UNION ALL
-         SELECT doc_path, bytes, created_at AS activity_at
-         FROM yjs_snapshot_updates
-         WHERE doc_path <> ?
-       )
-       GROUP BY doc_path
-       ORDER BY latest_at ASC, doc_path ASC`
-    ).iterate(excludeDocPath, excludeDocPath) as IterableIterator<{
-      doc_path: string
-      total_bytes: number
-      latest_at: number
-    }>
-    const pathsToDelete: string[] = []
-    let freedBytes = 0
-    try {
-      for (const row of oldest) {
-        pathsToDelete.push(row.doc_path)
-        freedBytes += Number(row.total_bytes)
-        if (freedBytes >= bytesToFree) break
-      }
-    } finally {
-      oldest.return?.()
-    }
-    const deleteSnapByPath = this.stmt(
-      `DELETE FROM yjs_snapshots WHERE doc_path = ?`
+    return evictOldestYjsDocsInTx(
+      (sql) => this.stmt(sql),
+      excludeDocPath,
+      bytesToFree
     )
-    const deleteUpdatesByPath = this.stmt(
-      `DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`
-    )
-    for (const oldPath of pathsToDelete) {
-      deleteSnapByPath.run(oldPath)
-      deleteUpdatesByPath.run(oldPath)
-    }
-    return freedBytes
+  }
+
+  saveYjsSnapshotFenced(
+    docPath: string,
+    state: Uint8Array,
+    options?: SaveYjsSnapshotOptions
+  ): SaveYjsSnapshotInTxResult {
+    const quota =
+      options?.maxTotalBytes !== undefined &&
+      Number.isFinite(options.maxTotalBytes) &&
+      options.maxTotalBytes >= 0
+        ? Math.floor(options.maxTotalBytes)
+        : this.maxYjsSnapshotTotalBytes
+    const updatedAt =
+      options?.updatedAt !== undefined && Number.isFinite(options.updatedAt)
+        ? Math.trunc(options.updatedAt)
+        : Date.now()
+
+    return saveYjsSnapshotInTx(this.db, (sql) => this.stmt(sql), {
+      docPath,
+      state,
+      quota,
+      updatedAt,
+      maxDeltaId: options?.maxDeltaId,
+    })
   }
 
   saveYjsSnapshot(
@@ -3988,51 +3996,7 @@ export class HavocDatabase {
     state: Uint8Array,
     options?: SaveYjsSnapshotOptions
   ): void {
-    const bytes = state.byteLength
-    const quota =
-      options?.maxTotalBytes !== undefined &&
-      Number.isFinite(options.maxTotalBytes) &&
-      options.maxTotalBytes >= 0
-        ? Math.floor(options.maxTotalBytes)
-        : this.maxYjsSnapshotTotalBytes
-    if (bytes > quota) {
-      throw new YjsSnapshotQuotaError(
-        `Yjs snapshot size (${bytes} bytes) exceeds snapshot storage quota (${quota} bytes)`
-      )
-    }
-    const updatedAt =
-      options?.updatedAt !== undefined && Number.isFinite(options.updatedAt)
-        ? Math.trunc(options.updatedAt)
-        : Date.now()
-
-    this.db.exec("BEGIN IMMEDIATE")
-    try {
-      const otherBytes = this.getOtherYjsStoredBytes(docPath)
-      const totalBytes = otherBytes + bytes
-      if (totalBytes > quota) {
-        this.evictOldestYjsDocsInTx(docPath, totalBytes - quota)
-      }
-
-      this.stmt(`DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`).run(
-        docPath
-      )
-      this.stmt(
-        `INSERT INTO yjs_snapshots (doc_path, state, updated_at, bytes)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(doc_path) DO UPDATE SET
-           state = excluded.state,
-           updated_at = excluded.updated_at,
-           bytes = excluded.bytes`
-      ).run(docPath, state, updatedAt, bytes)
-      this.db.exec("COMMIT")
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK")
-      } catch {
-        // Transaction may already be rolled back by SQLite.
-      }
-      throw err
-    }
+    this.saveYjsSnapshotFenced(docPath, state, options)
   }
 
   appendYjsSnapshotUpdates(
@@ -4100,6 +4064,10 @@ export class HavocDatabase {
         (options?.minExistingDeltaCount !== undefined &&
           previousDeltaCount < options.minExistingDeltaCount)
       ) {
+        const lastInsertedId = getMaxYjsSnapshotUpdateId(
+          (sql) => this.stmt(sql),
+          docPath
+        )
         this.db.exec("COMMIT")
         const existingDocBytes = baseBytes + existingDeltaBytes
         return {
@@ -4113,10 +4081,15 @@ export class HavocDatabase {
           totalDocBytes: existingDocBytes,
           totalBytes: otherBytes + existingDocBytes,
           baseEvicted: true,
+          lastInsertedId,
         }
       }
 
       if (nonEmpty.length === 0) {
+        const lastInsertedId = getMaxYjsSnapshotUpdateId(
+          (sql) => this.stmt(sql),
+          docPath
+        )
         this.db.exec("COMMIT")
         const existingDocBytes = baseBytes + existingDeltaBytes
         return {
@@ -4130,6 +4103,7 @@ export class HavocDatabase {
           totalDocBytes: existingDocBytes,
           totalBytes: otherBytes + existingDocBytes,
           baseEvicted: false,
+          lastInsertedId,
         }
       }
 
@@ -4159,8 +4133,10 @@ export class HavocDatabase {
         `INSERT INTO yjs_snapshot_updates (doc_path, update_blob, bytes, created_at)
          VALUES (?, ?, ?, ?)`
       )
+      let lastInsertedId = 0
       for (const update of nonEmpty) {
-        insertStmt.run(docPath, update, update.byteLength, createdAt)
+        const info = insertStmt.run(docPath, update, update.byteLength, createdAt)
+        lastInsertedId = Number(info.lastInsertRowid)
       }
 
       this.db.exec("COMMIT")
@@ -4175,6 +4151,7 @@ export class HavocDatabase {
         totalDocBytes: nextDocBytes,
         totalBytes,
         baseEvicted: false,
+        lastInsertedId,
       }
     } catch (err) {
       try {

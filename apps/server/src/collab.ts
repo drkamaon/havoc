@@ -22,7 +22,11 @@ import {
   DEFAULT_COLLAB_WORKER_MAX_CACHED_ROOMS,
   sha256Hex,
   UnsupportedSharedRootError,
+  type CollabWorkerCompactAndSaveRequest,
+  type CollabWorkerCompactAndSaveResult,
   type CollabWorkerDbFallback,
+  type CollabWorkerEncodeSyncStep1Request,
+  type CollabWorkerEncodeSyncStep1Result,
   type CollabWorkerEvictRoomRequest,
   type CollabWorkerHydrateRequest,
   type CollabWorkerHydrateResult,
@@ -36,6 +40,7 @@ import {
   type CollabWorkerSyncRoomRequest,
 } from "./collabWorker.js"
 import { YjsSnapshotQuotaError, type HavocDatabase } from "./db.js"
+import { isSqliteBusyError } from "./yjsSnapshotStore.js"
 import { DEFAULT_ALLOWED_ORIGINS, isOriginAllowed } from "./config.js"
 import {
   readVaultDocumentAsync,
@@ -205,7 +210,13 @@ interface RoomState {
   persistedBaseBytes: number
   uncompactedDeltaBytes: number
   uncompactedDeltaCount: number
+  lastPersistedDeltaId: number
   needsCompaction: boolean
+  compactionPromise: Promise<boolean> | null
+  activeCompactionCancelView: Int32Array | null
+  compactionPending: boolean
+  compactionPendingAllowClose: boolean
+  deltaAppendGeneration: number
   persistPromise: Promise<void> | null
   persistPending: boolean
   persistAllowClose: boolean
@@ -332,10 +343,15 @@ export class CollabHub {
   private nextWorkerRoomEpoch = 1
   private readonly pendingWorkerJobs = new Map<number, PendingCollabWorkerJob>()
   private readonly openingHydrateCancels = new Map<string, Set<Int32Array>>()
+  private readonly inflightCompactions = new Map<string, Set<Promise<boolean>>>()
+  private readonly activeCompactionCancels = new Map<string, Set<Int32Array>>()
   private collabWorkerHydrationCountValue = 0
   private collabWorkerSyncProbeCountValue = 0
   private collabWorkerExternalProbeCountValue = 0
+  private collabWorkerCompactionCountValue = 0
+  private collabWorkerSyncStep1CountValue = 0
   private collabWorkerTerminatePromise: Promise<number> | null = null
+  private workerShutdownPromise: Promise<void> | null = null
   private readonly maxSyncStep1PerWindow: number
   private readonly maxRoomSyncStep1PerWindow: number
   private readonly maxGlobalSyncStep1PerWindow: number
@@ -1030,6 +1046,14 @@ export class CollabHub {
     return this.collabWorkerExternalProbeCountValue
   }
 
+  get collabWorkerCompactionCount(): number {
+    return this.collabWorkerCompactionCountValue
+  }
+
+  get collabWorkerSyncStep1Count(): number {
+    return this.collabWorkerSyncStep1CountValue
+  }
+
   get hasActiveCollabWorker(): boolean {
     return this.collabWorker !== null
   }
@@ -1089,6 +1113,79 @@ export class CollabHub {
     }
   }
 
+  private registerCompactionCancel(
+    docPath: string,
+    cancelView: Int32Array
+  ): void {
+    let set = this.activeCompactionCancels.get(docPath)
+    if (!set) {
+      set = new Set()
+      this.activeCompactionCancels.set(docPath, set)
+    }
+    set.add(cancelView)
+  }
+
+  private unregisterCompactionCancel(
+    docPath: string,
+    cancelView: Int32Array
+  ): void {
+    const set = this.activeCompactionCancels.get(docPath)
+    if (!set) return
+    set.delete(cancelView)
+    if (set.size === 0) {
+      this.activeCompactionCancels.delete(docPath)
+    }
+  }
+
+  private cancelInflightCompactions(docPath: string): void {
+    const set = this.activeCompactionCancels.get(docPath)
+    if (!set) return
+    for (const view of set) {
+      Atomics.store(view, 0, 1)
+    }
+  }
+
+  private cancelAllInflightCompactions(): void {
+    for (const set of this.activeCompactionCancels.values()) {
+      for (const view of set) {
+        Atomics.store(view, 0, 1)
+      }
+    }
+  }
+
+  private trackInflightCompaction(
+    docPath: string,
+    promise: Promise<boolean>
+  ): void {
+    let set = this.inflightCompactions.get(docPath)
+    if (!set) {
+      set = new Set()
+      this.inflightCompactions.set(docPath, set)
+    }
+    set.add(promise)
+  }
+
+  private untrackInflightCompaction(
+    docPath: string,
+    promise: Promise<boolean>
+  ): void {
+    const set = this.inflightCompactions.get(docPath)
+    if (!set) return
+    set.delete(promise)
+    if (set.size === 0) {
+      this.inflightCompactions.delete(docPath)
+    }
+  }
+
+  private async awaitInflightCompactions(docPath: string): Promise<void> {
+    while (true) {
+      const set = this.inflightCompactions.get(docPath)
+      if (!set || set.size === 0) return
+      const pending = Array.from(set)
+      await Promise.allSettled(pending)
+    }
+  }
+
   private ensureCollabWorker(): Worker | null {
     if (this.closed || this.collabWorkerUnavailable) return null
     if (this.collabWorker) return this.collabWorker
@@ -1116,6 +1213,7 @@ export class CollabHub {
       controlBuffer,
       maxCachedRooms: this.collabWorkerMaxCachedRooms,
       maxCachedBytes: this.collabWorkerMaxCachedBytes,
+      sqliteSynchronous: this.db.sqliteSynchronous,
     }
 
     let worker: Worker
@@ -1247,56 +1345,66 @@ export class CollabHub {
     return { promise, cancelView }
   }
 
-  private async shutdownCollabWorker(): Promise<void> {
-    for (const set of this.openingHydrateCancels.values()) {
-      for (const view of set) {
-        Atomics.store(view, 0, 1)
-      }
-    }
-    this.openingHydrateCancels.clear()
-
-    const worker = this.collabWorker
-    const control = this.collabWorkerControl
-    this.collabWorker = null
-    this.collabWorkerControl = null
-
-    for (const job of Array.from(this.pendingWorkerJobs.values())) {
-      this.pendingWorkerJobs.delete(job.id)
-      Atomics.store(job.cancelView, 0, 1)
-      job.reject(new CollabWorkerClosedError())
+  private shutdownCollabWorker(): Promise<void> {
+    if (this.workerShutdownPromise) {
+      return this.workerShutdownPromise
     }
 
-    if (control) {
-      Atomics.store(control, COLLAB_CONTROL_SHUTDOWN_IDX, 1)
-    }
-
-    if (worker) {
-      try {
-        const closeMsg: CollabWorkerRequest = { type: "close" }
-        worker.postMessage(closeMsg)
-      } catch {
-        // Worker may already be exiting.
-      }
-
-      if (
-        control &&
-        Atomics.load(control, COLLAB_CONTROL_DB_OPEN_IDX) !== 0
-      ) {
-        try {
-          Atomics.wait(control, COLLAB_CONTROL_DB_OPEN_IDX, 1, 500)
-        } catch {
-          // Non-fatal: proceed to terminate worker.
+    const run = (async () => {
+      for (const set of this.openingHydrateCancels.values()) {
+        for (const view of set) {
+          Atomics.store(view, 0, 1)
         }
       }
+      this.openingHydrateCancels.clear()
+      this.cancelAllInflightCompactions()
 
-      worker.unref()
-      this.collabWorkerTerminatePromise = worker.terminate().catch(() => 0)
-    }
+      const worker = this.collabWorker
+      const control = this.collabWorkerControl
+      this.collabWorker = null
+      this.collabWorkerControl = null
 
-    if (this.collabWorkerTerminatePromise) {
-      await this.collabWorkerTerminatePromise
-      this.collabWorkerTerminatePromise = null
-    }
+      for (const job of Array.from(this.pendingWorkerJobs.values())) {
+        this.pendingWorkerJobs.delete(job.id)
+        Atomics.store(job.cancelView, 0, 1)
+        job.reject(new CollabWorkerClosedError())
+      }
+
+      if (control) {
+        Atomics.store(control, COLLAB_CONTROL_SHUTDOWN_IDX, 1)
+      }
+
+      if (worker) {
+        try {
+          const closeMsg: CollabWorkerRequest = { type: "close" }
+          worker.postMessage(closeMsg)
+        } catch {
+          // Worker may already be exiting.
+        }
+
+        if (
+          control &&
+          Atomics.load(control, COLLAB_CONTROL_DB_OPEN_IDX) !== 0
+        ) {
+          try {
+            Atomics.wait(control, COLLAB_CONTROL_DB_OPEN_IDX, 1, 1500)
+          } catch {
+            // Non-fatal: proceed to terminate worker.
+          }
+        }
+
+        worker.unref()
+        this.collabWorkerTerminatePromise = worker.terminate().catch(() => 0)
+      }
+
+      if (this.collabWorkerTerminatePromise) {
+        await this.collabWorkerTerminatePromise
+        this.collabWorkerTerminatePromise = null
+      }
+    })()
+
+    this.workerShutdownPromise = run
+    return run
   }
 
   private recordRoomWorkerUpdate(room: RoomState, update: Uint8Array): void {
@@ -1317,7 +1425,11 @@ export class CollabHub {
     }
 
     // Bound main-thread unacked update memory strictly.
-    if (!room.needsCompaction && this.canUseWorkerSqlite()) {
+    // Never post a racing `sync-room` while an async compaction is in flight.
+    if (
+      room.compactionPromise !== null ||
+      (!room.needsCompaction && this.canUseWorkerSqlite())
+    ) {
       room.workerUnackedUpdates.length = 0
       room.workerUnackedBytes = 0
       room.workerAckedSeq = null
@@ -1353,34 +1465,60 @@ export class CollabHub {
   }
 
   private ackRoomWorkerSeq(room: RoomState, syncedSeq: number): void {
-    room.workerAckedSeq = syncedSeq
-    if (room.workerUnackedUpdates.length === 0) return
-    let keepFrom = 0
-    while (
-      keepFrom < room.workerUnackedUpdates.length &&
-      room.workerUnackedUpdates[keepFrom]!.seq <= syncedSeq
-    ) {
-      room.workerUnackedBytes = Math.max(
-        0,
-        room.workerUnackedBytes -
-          room.workerUnackedUpdates[keepFrom]!.update.byteLength
-      )
-      keepFrom++
+    if (room.workerAckedSeq !== null && syncedSeq < room.workerAckedSeq) {
+      return
     }
-    if (keepFrom > 0) {
-      room.workerUnackedUpdates.splice(0, keepFrom)
+    if (room.workerUnackedUpdates.length > 0) {
+      let keepFrom = 0
+      while (
+        keepFrom < room.workerUnackedUpdates.length &&
+        room.workerUnackedUpdates[keepFrom]!.seq <= syncedSeq
+      ) {
+        room.workerUnackedBytes = Math.max(
+          0,
+          room.workerUnackedBytes -
+            room.workerUnackedUpdates[keepFrom]!.update.byteLength
+        )
+        keepFrom++
+      }
+      if (keepFrom > 0) {
+        room.workerUnackedUpdates.splice(0, keepFrom)
+      }
+    }
+
+    if (syncedSeq === room.docSeq) {
+      room.workerAckedSeq = syncedSeq
+      room.workerUnackedUpdates.length = 0
+      room.workerUnackedBytes = 0
+      return
+    }
+
+    const first = room.workerUnackedUpdates[0]
+    const last = room.workerUnackedUpdates[room.workerUnackedUpdates.length - 1]
+    if (first && last && first.seq === syncedSeq + 1 && last.seq === room.docSeq) {
+      room.workerAckedSeq = syncedSeq
+    } else {
+      room.workerAckedSeq = null
+      room.workerUnackedUpdates.length = 0
+      room.workerUnackedBytes = 0
     }
   }
 
-  private buildWorkerDbFallback(room: RoomState): CollabWorkerDbFallback | undefined {
+  private buildWorkerDbFallback(
+    room: RoomState,
+    overridePendingUpdates?: Uint8Array[]
+  ): CollabWorkerDbFallback | undefined {
     if (room.needsCompaction || !this.canUseWorkerSqlite()) {
+      return undefined
+    }
+    if (overridePendingUpdates === undefined && room.compactionPromise !== null) {
       return undefined
     }
     return {
       hasPersistedBase: room.hasPersistedBase,
       persistedBaseBytes: room.persistedBaseBytes,
       minDeltaCount: room.uncompactedDeltaCount,
-      pendingSnapshotUpdates: room.pendingSnapshotUpdates,
+      pendingSnapshotUpdates: overridePendingUpdates ?? room.pendingSnapshotUpdates,
     }
   }
 
@@ -1553,6 +1691,7 @@ export class CollabHub {
     persistedBaseBytes: number
     uncompactedDeltaBytes: number
     uncompactedDeltaCount: number
+    lastPersistedDeltaId: number
     needsCompaction: boolean
     textBytes: number
     encodedStateBytes: number
@@ -1584,7 +1723,13 @@ export class CollabHub {
       persistedBaseBytes: params.persistedBaseBytes,
       uncompactedDeltaBytes: params.uncompactedDeltaBytes,
       uncompactedDeltaCount: params.uncompactedDeltaCount,
+      lastPersistedDeltaId: params.lastPersistedDeltaId,
       needsCompaction: params.needsCompaction,
+      compactionPromise: null,
+      activeCompactionCancelView: null,
+      compactionPending: false,
+      compactionPendingAllowClose: false,
+      deltaAppendGeneration: 0,
       persistPromise: null,
       persistPending: false,
       persistAllowClose: false,
@@ -1657,6 +1802,7 @@ export class CollabHub {
     let persistedBaseBytes = 0
     let uncompactedDeltaBytes = 0
     let uncompactedDeltaCount = 0
+    let lastPersistedDeltaId = 0
     let needsCompaction = false
     try {
       const persisted = this.db.getYjsSnapshotWithUpdates(docPath)
@@ -1674,6 +1820,7 @@ export class CollabHub {
           }
           uncompactedDeltaBytes = persisted.deltaBytes
           uncompactedDeltaCount = persisted.updates.length
+          lastPersistedDeltaId = persisted.maxDeltaId
           loadedLatestUpdatedAt = persisted.latestUpdatedAt
           snapshotPersisted = true
           if (persisted.updates.length === 0 && persisted.baseSnapshot) {
@@ -1693,6 +1840,7 @@ export class CollabHub {
               persistedBaseBytes = 0
               uncompactedDeltaBytes = 0
               uncompactedDeltaCount = 0
+              lastPersistedDeltaId = 0
             } else {
               initialEncodedBytes = actualBytes
             }
@@ -1713,6 +1861,7 @@ export class CollabHub {
       persistedBaseBytes = 0
       uncompactedDeltaBytes = 0
       uncompactedDeltaCount = 0
+      lastPersistedDeltaId = 0
     }
     let diskSynced = false
     try {
@@ -1770,6 +1919,7 @@ export class CollabHub {
                 persistedBaseBytes = reconciledState.byteLength
                 uncompactedDeltaBytes = 0
                 uncompactedDeltaCount = 0
+                lastPersistedDeltaId = 0
                 needsCompaction = false
               } else {
                 needsCompaction = true
@@ -1817,6 +1967,7 @@ export class CollabHub {
       persistedBaseBytes,
       uncompactedDeltaBytes,
       uncompactedDeltaCount,
+      lastPersistedDeltaId,
       needsCompaction,
       textBytes: initialTextBytes,
       encodedStateBytes: resolvedInitialEncodedBytes,
@@ -2019,6 +2170,7 @@ export class CollabHub {
     let persistedBaseBytes = workerResult.persistedBaseBytes
     let uncompactedDeltaBytes = workerResult.uncompactedDeltaBytes
     let uncompactedDeltaCount = workerResult.uncompactedDeltaCount
+    let lastPersistedDeltaId = workerResult.maxDeltaId
     let needsCompaction = workerResult.needsCompaction
     let lastPersistedStateVector = workerResult.stateVector
 
@@ -2032,6 +2184,7 @@ export class CollabHub {
         persistedBaseBytes = workerResult.compactedState.byteLength
         uncompactedDeltaBytes = 0
         uncompactedDeltaCount = 0
+        lastPersistedDeltaId = 0
         needsCompaction = false
         lastPersistedStateVector = Y.encodeStateVector(doc)
       } else {
@@ -2054,6 +2207,7 @@ export class CollabHub {
       persistedBaseBytes,
       uncompactedDeltaBytes,
       uncompactedDeltaCount,
+      lastPersistedDeltaId,
       needsCompaction,
       textBytes: workerResult.textBytes,
       encodedStateBytes: workerResult.encodedBytes,
@@ -2395,17 +2549,56 @@ export class CollabHub {
     return { ok: true }
   }
 
-  private handleSyncStep1Payload(
+  private async runWorkerEncodeSyncStep1Once(
+    room: RoomState,
+    payload: Uint8Array,
+    fullState?: Uint8Array
+  ): Promise<CollabWorkerEncodeSyncStep1Result | null> {
+    const baseSeq = fullState ? null : room.workerAckedSeq
+    const incrementalUpdates =
+      baseSeq !== null
+        ? room.workerUnackedUpdates.map((u) => u.update)
+        : undefined
+    const dbFallback = fullState ? undefined : this.buildWorkerDbFallback(room)
+    const targetSeq = room.docSeq
+    const epoch = room.workerEpoch
+
+    let activeCancelView: Int32Array | null = null
+    const handle = this.runCollabWorkerRequest<CollabWorkerEncodeSyncStep1Result>(
+      (id, cancelBuffer) => ({
+        type: "encode-sync-step1",
+        id,
+        docPath: room.docPath,
+        epoch,
+        targetSeq,
+        baseSeq,
+        incrementalUpdates,
+        dbFallback,
+        fullState,
+        payload,
+        cancelBuffer,
+      }),
+      (cancelView) => {
+        activeCancelView = cancelView
+        room.activeProbeCancelView = cancelView
+      }
+    )
+    if (!handle) return null
+    try {
+      return await handle.promise
+    } finally {
+      if (room.activeProbeCancelView === activeCancelView) {
+        room.activeProbeCancelView = null
+      }
+    }
+  }
+
+  private checkSyncStep1PreLimits(
     room: RoomState,
     ws: WebSocket,
-    payload: Uint8Array,
     syncStep1Times: number[]
-  ): void {
+  ): { ok: true; now: number } | { ok: false } {
     const { docPath } = room
-    const decoder = decoding.createDecoder(payload)
-    const encoder = encoding.createEncoder()
-    encoding.writeVarUint(encoder, MESSAGE_SYNC)
-
     const now = performance.now()
     this.pruneRateLimitMaps(now)
     this.pruneTimestamps(syncStep1Times, now, this.syncStep1WindowMs)
@@ -2440,26 +2633,138 @@ export class CollabHub {
       this.globalSyncStep1Times.length >= this.maxGlobalSyncStep1PerWindow ||
       roomBytesInWindow >= this.maxRoomSyncStep2BytesPerWindow
     ) {
+      this.removeQueuedFramesForSocket(room, ws)
       ws.close(1008, "Sync rate limit exceeded")
-      return
+      return { ok: false }
     }
     syncStep1Times.push(now)
     roomTimes.push(now)
     this.globalSyncStep1Times.push(now)
+    return { ok: true, now }
+  }
+
+  private sendSyncStep1Reply(
+    room: RoomState,
+    ws: WebSocket,
+    reply: Uint8Array,
+    now: number
+  ): void {
+    const replyBytes = reply.byteLength
+    if (replyBytes <= 1) return
+    const { docPath } = room
+    let roomByteEntries = this.roomSyncStep2Bytes.get(docPath)
+    let roomBytesInWindow = 0
+    if (roomByteEntries) {
+      roomBytesInWindow = this.pruneByteEntries(
+        roomByteEntries,
+        now,
+        this.syncStep1WindowMs
+      )
+    } else {
+      roomByteEntries = []
+      this.roomSyncStep2Bytes.set(docPath, roomByteEntries)
+    }
+    roomByteEntries.push({ ts: now, bytes: replyBytes })
+    if (roomBytesInWindow + replyBytes > this.maxRoomSyncStep2BytesPerWindow) {
+      this.removeQueuedFramesForSocket(room, ws)
+      ws.close(1008, "Sync rate limit exceeded")
+      return
+    }
+    this.safeSend(ws, reply)
+  }
+
+  private encodeSyncStep1ReplyMainThread(
+    room: RoomState,
+    payload: Uint8Array
+  ): Uint8Array {
+    const decoder = decoding.createDecoder(payload)
+    const encoder = encoding.createEncoder()
+    encoding.writeVarUint(encoder, MESSAGE_SYNC)
     syncProtocol.readSyncStep1(decoder, encoder, room.doc)
-    const replyBytes = encoding.length(encoder)
-    if (replyBytes > 1) {
-      if (!roomByteEntries) {
-        roomByteEntries = []
-        this.roomSyncStep2Bytes.set(docPath, roomByteEntries)
+    return encoding.toUint8Array(encoder)
+  }
+
+  private handleSyncStep1Payload(
+    room: RoomState,
+    ws: WebSocket,
+    payload: Uint8Array,
+    syncStep1Times: number[]
+  ): void {
+    const pre = this.checkSyncStep1PreLimits(room, ws, syncStep1Times)
+    if (!pre.ok) return
+    const reply = this.encodeSyncStep1ReplyMainThread(room, payload)
+    this.sendSyncStep1Reply(room, ws, reply, pre.now)
+  }
+
+  private async handleSyncStep1PayloadAsync(
+    room: RoomState,
+    ws: WebSocket,
+    payload: Uint8Array,
+    syncStep1Times: number[]
+  ): Promise<void> {
+    const pre = this.checkSyncStep1PreLimits(room, ws, syncStep1Times)
+    if (!pre.ok) return
+
+    if (!this.canUseWorkerSqlite()) {
+      const reply = this.encodeSyncStep1ReplyMainThread(room, payload)
+      this.sendSyncStep1Reply(room, ws, reply, pre.now)
+      return
+    }
+
+    let workerRes: CollabWorkerEncodeSyncStep1Result | null = null
+    try {
+      workerRes = await this.runWorkerEncodeSyncStep1Once(room, payload)
+      if (
+        workerRes &&
+        workerRes.status === "need-state" &&
+        !this.closed &&
+        !room.destroyed &&
+        !room.discarded &&
+        ws.readyState === WebSocket.OPEN &&
+        room.conns.has(ws)
+      ) {
+        const fullState = Y.encodeStateAsUpdate(room.doc)
+        workerRes = await this.runWorkerEncodeSyncStep1Once(
+          room,
+          payload,
+          fullState
+        )
       }
-      roomByteEntries.push({ ts: now, bytes: replyBytes })
-      if (roomBytesInWindow + replyBytes > this.maxRoomSyncStep2BytesPerWindow) {
-        ws.close(1008, "Sync rate limit exceeded")
+    } catch (err) {
+      if (err instanceof CollabWorkerClosedError) {
         return
       }
-      this.safeSend(ws, encoding.toUint8Array(encoder))
+      workerRes = null
     }
+
+    if (
+      this.closed ||
+      room.destroyed ||
+      room.discarded ||
+      ws.readyState !== WebSocket.OPEN ||
+      !room.conns.has(ws)
+    ) {
+      return
+    }
+
+    if (!workerRes || workerRes.status === "need-state") {
+      const reply = this.encodeSyncStep1ReplyMainThread(room, payload)
+      this.sendSyncStep1Reply(room, ws, reply, performance.now())
+      return
+    }
+
+    if (workerRes.status === "aborted") {
+      return
+    }
+
+    if (workerRes.status === "malformed") {
+      this.ackRoomWorkerSeq(room, workerRes.syncedSeq)
+      throw new Error(workerRes.message)
+    }
+
+    this.collabWorkerSyncStep1CountValue++
+    this.ackRoomWorkerSeq(room, workerRes.syncedSeq)
+    this.sendSyncStep1Reply(room, ws, workerRes.reply, performance.now())
   }
 
   private enqueueRoomWork(room: RoomState, item: QueuedRoomWork): boolean {
@@ -2540,12 +2845,16 @@ export class CollabHub {
             continue
           }
           try {
-            this.handleSyncStep1Payload(
+            await this.handleSyncStep1PayloadAsync(
               room,
               item.ws,
               item.payload,
               item.syncStep1Times
             )
+            if (this.closed || room.destroyed || room.discarded) {
+              this.clearRoomQueue(room)
+              return
+            }
           } catch (err) {
             console.error(
               `[collab] Malformed message on ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
@@ -2831,7 +3140,7 @@ export class CollabHub {
         : Math.min(this.yjsSnapshotQuietMs, remainingMaxAgeMs)
     room.snapshotTimer = setTimeout(() => {
       room.snapshotTimer = null
-      this.flushRoomSnapshot(room)
+      void this.flushRoomSnapshotAsync(room)
     }, delayMs)
     room.snapshotTimer.unref?.()
   }
@@ -2885,16 +3194,24 @@ export class CollabHub {
         )
         return
       }
-      this.flushRoomSnapshot(room)
+      void this.flushRoomSnapshotAsync(room)
       return
     }
     this.scheduleDeferredSnapshot(room)
   }
 
-  private compactRoomSnapshot(
+  private compactRoomSnapshotSync(
     room: RoomState,
     precomputedStateVector?: Uint8Array
   ): boolean {
+    if (
+      room.destroyed ||
+      room.discarded ||
+      this.isDiscarding(room.docPath) ||
+      this.db.isClosed()
+    ) {
+      return false
+    }
     const stateVector = precomputedStateVector ?? Y.encodeStateVector(room.doc)
     this.yjsFullSnapshotEncodeCountValue++
     const state = Y.encodeStateAsUpdate(room.doc)
@@ -2903,7 +3220,25 @@ export class CollabHub {
     room.pendingUpdateBytes = 0
     room.lastEncodedRefreshAt = now
 
-    const saved = this.saveRoomSnapshot(room.docPath, state)
+    let saved: boolean
+    try {
+      saved = this.saveRoomSnapshot(room.docPath, state)
+    } catch (err) {
+      if (isSqliteBusyError(err)) {
+        room.needsCompaction = true
+        room.snapshotDirty = true
+        if (room.snapshotDirtySince === null) {
+          room.snapshotDirtySince = now
+        }
+        this.scheduleDeferredSnapshot(
+          room,
+          Math.max(50, Math.min(this.yjsSnapshotQuietMs, 250))
+        )
+        return false
+      }
+      throw err
+    }
+
     room.snapshotDirty = false
     room.snapshotDirtySince = null
     room.snapshotDirtyBytes = 0
@@ -2916,6 +3251,7 @@ export class CollabHub {
       room.persistedBaseBytes = state.byteLength
       room.uncompactedDeltaBytes = 0
       room.uncompactedDeltaCount = 0
+      room.lastPersistedDeltaId = 0
       room.needsCompaction = false
     } else {
       room.needsCompaction = true
@@ -2923,7 +3259,437 @@ export class CollabHub {
     return saved
   }
 
-  private appendRoomSnapshotUpdates(room: RoomState): boolean {
+  private async runWorkerCompactAndSaveOnce(
+    room: RoomState,
+    params: {
+      epoch: number
+      targetSeq: number
+      maxDeltaId: number
+      updatedAt: number
+      persistToSqlite: boolean
+      pendingBatch: Uint8Array[]
+      fullState?: Uint8Array
+    }
+  ): Promise<CollabWorkerCompactAndSaveResult | null> {
+    const baseSeq = params.fullState ? null : room.workerAckedSeq
+    const incrementalUpdates =
+      baseSeq !== null
+        ? room.workerUnackedUpdates.map((u) => u.update)
+        : undefined
+    const dbFallback = params.fullState
+      ? undefined
+      : this.buildWorkerDbFallback(room, params.pendingBatch)
+
+    let activeCancelView: Int32Array | null = null
+    const handle =
+      this.runCollabWorkerRequest<CollabWorkerCompactAndSaveResult>(
+        (id, cancelBuffer) => ({
+          type: "compact-and-save-room",
+          id,
+          docPath: room.docPath,
+          epoch: params.epoch,
+          targetSeq: params.targetSeq,
+          baseSeq,
+          incrementalUpdates,
+          dbFallback,
+          fullState: params.fullState,
+          maxDocBytes: this.maxYjsDocBytes,
+          maxTotalBytes: this.maxYjsSnapshotTotalBytes,
+          updatedAt: params.updatedAt,
+          maxDeltaId: params.maxDeltaId,
+          persistToSqlite: params.persistToSqlite,
+          cancelBuffer,
+        }),
+        (cancelView) => {
+          activeCancelView = cancelView
+          room.activeCompactionCancelView = cancelView
+          this.registerCompactionCancel(room.docPath, cancelView)
+        }
+      )
+    if (!handle) return null
+    try {
+      return await handle.promise
+    } finally {
+      if (activeCancelView) {
+        this.unregisterCompactionCancel(room.docPath, activeCancelView)
+        if (room.activeCompactionCancelView === activeCancelView) {
+          room.activeCompactionCancelView = null
+        }
+      }
+    }
+  }
+
+  private compactRoomSnapshotAsync(
+    room: RoomState,
+    options?: {
+      allowDuringClose?: boolean
+      precomputedStateVector?: Uint8Array
+    }
+  ): Promise<boolean> {
+    if (options?.allowDuringClose) {
+      room.compactionPendingAllowClose = true
+    }
+    if (
+      (this.closed && !room.compactionPendingAllowClose) ||
+      room.destroyed ||
+      room.discarded ||
+      this.isDiscarding(room.docPath)
+    ) {
+      return room.compactionPromise ?? Promise.resolve(false)
+    }
+    if (room.compactionPromise) {
+      room.compactionPending = true
+      return room.compactionPromise
+    }
+
+    const run = (async (): Promise<boolean> => {
+      let lastSaved = false
+      let initialPrecomputedStateVector = options?.precomputedStateVector
+      do {
+        room.compactionPending = false
+        const allowDuringClose = Boolean(
+          options?.allowDuringClose || room.compactionPendingAllowClose
+        )
+        const precomputedStateVector = initialPrecomputedStateVector
+        initialPrecomputedStateVector = undefined
+
+        if (
+          (this.closed && !allowDuringClose) ||
+          room.destroyed ||
+          room.discarded ||
+          this.isDiscarding(room.docPath) ||
+          this.db.isClosed()
+        ) {
+          break
+        }
+
+        if (!this.canUseWorkerSqlite()) {
+          if (this.workerShutdownPromise) {
+            await this.workerShutdownPromise.catch(() => undefined)
+          }
+          if (
+            room.destroyed ||
+            room.discarded ||
+            this.isDiscarding(room.docPath) ||
+            this.db.isClosed()
+          ) {
+            break
+          }
+          lastSaved = this.compactRoomSnapshotSync(room, precomputedStateVector)
+          continue
+        }
+
+        const epoch = room.workerEpoch
+        let targetSeq = room.docSeq
+        const wasNeedsCompaction = room.needsCompaction
+        let maxDeltaId = room.lastPersistedDeltaId
+        let startDeltaAppendGen = room.deltaAppendGeneration
+        const pendingBatch = room.pendingSnapshotUpdates.splice(
+          0,
+          room.pendingSnapshotUpdates.length
+        )
+        let pendingBatchBytes = room.pendingSnapshotUpdateBytes
+        room.pendingSnapshotUpdateBytes = 0
+        room.snapshotDirty = false
+        room.snapshotDirtySince = null
+        room.snapshotDirtyBytes = 0
+        let updatedAt = Date.now()
+
+        const restorePendingBatch = (): void => {
+          if (
+            pendingBatch.length > 0 &&
+            !wasNeedsCompaction &&
+            room.workerEpoch === epoch &&
+            !room.destroyed &&
+            !room.discarded
+          ) {
+            room.pendingSnapshotUpdates.unshift(...pendingBatch)
+            room.pendingSnapshotUpdateBytes += pendingBatchBytes
+          }
+        }
+
+        let workerRes: CollabWorkerCompactAndSaveResult | null = null
+        try {
+          workerRes = await this.runWorkerCompactAndSaveOnce(room, {
+            epoch,
+            targetSeq,
+            maxDeltaId,
+            updatedAt,
+            persistToSqlite: true,
+            pendingBatch,
+          })
+
+          if (
+            workerRes &&
+            workerRes.status === "need-state" &&
+            !this.closed &&
+            !room.destroyed &&
+            !room.discarded &&
+            !this.isDiscarding(room.docPath) &&
+            room.workerEpoch === epoch
+          ) {
+            if (room.pendingSnapshotUpdates.length > 0) {
+              const extra = room.pendingSnapshotUpdates.splice(
+                0,
+                room.pendingSnapshotUpdates.length
+              )
+              pendingBatch.push(...extra)
+              pendingBatchBytes += room.pendingSnapshotUpdateBytes
+              room.pendingSnapshotUpdateBytes = 0
+            }
+            targetSeq = room.docSeq
+            maxDeltaId = room.lastPersistedDeltaId
+            startDeltaAppendGen = room.deltaAppendGeneration
+            updatedAt = Date.now()
+            const fullState = Y.encodeStateAsUpdate(room.doc)
+            workerRes = await this.runWorkerCompactAndSaveOnce(room, {
+              epoch,
+              targetSeq,
+              maxDeltaId,
+              updatedAt,
+              persistToSqlite: true,
+              pendingBatch,
+              fullState,
+            })
+          }
+        } catch (err) {
+          restorePendingBatch()
+          if (err instanceof CollabWorkerClosedError) {
+            if (
+              allowDuringClose &&
+              !room.destroyed &&
+              !room.discarded &&
+              !this.isDiscarding(room.docPath) &&
+              !this.db.isClosed()
+            ) {
+              if (this.workerShutdownPromise) {
+                await this.workerShutdownPromise.catch(() => undefined)
+              }
+              if (
+                !room.destroyed &&
+                !room.discarded &&
+                !this.isDiscarding(room.docPath) &&
+                !this.db.isClosed()
+              ) {
+                lastSaved = this.compactRoomSnapshotSync(room)
+              }
+            }
+            break
+          }
+          // Worker crashed or errored unexpectedly: fall back to main-thread compaction.
+          if (
+            !room.destroyed &&
+            !room.discarded &&
+            !this.isDiscarding(room.docPath) &&
+            !this.db.isClosed()
+          ) {
+            lastSaved = this.compactRoomSnapshotSync(room)
+          }
+          break
+        }
+
+        if (room.discarded || this.isDiscarding(room.docPath)) {
+          if (
+            workerRes &&
+            workerRes.status === "ok" &&
+            !workerRes.quotaExceeded &&
+            !workerRes.busy &&
+            !this.db.isClosed()
+          ) {
+            try {
+              this.db.deleteYjsSnapshot(room.docPath)
+            } catch {
+              // Discard cleanup will also delete any residual rows.
+            }
+          }
+          lastSaved = false
+          break
+        }
+
+        if (room.workerEpoch !== epoch) {
+          if (
+            workerRes &&
+            workerRes.status === "ok" &&
+            !workerRes.quotaExceeded &&
+            !workerRes.busy &&
+            !room.destroyed &&
+            !room.discarded &&
+            !this.isDiscarding(room.docPath)
+          ) {
+            room.needsCompaction = true
+            room.lastPersistedStateVector = null
+            room.snapshotDirty = true
+            if (room.snapshotDirtySince === null) {
+              room.snapshotDirtySince = Date.now()
+            }
+            this.scheduleDeferredSnapshot(room, 0)
+          }
+          lastSaved = false
+          break
+        }
+
+        if (!workerRes || workerRes.status === "need-state") {
+          restorePendingBatch()
+          if (!room.destroyed && !room.discarded && !this.db.isClosed()) {
+            lastSaved = this.compactRoomSnapshotSync(room)
+          }
+          break
+        }
+
+        if (workerRes.status === "aborted") {
+          restorePendingBatch()
+          if (
+            allowDuringClose &&
+            this.closed &&
+            !room.destroyed &&
+            !room.discarded &&
+            !this.isDiscarding(room.docPath) &&
+            !this.db.isClosed()
+          ) {
+            if (this.workerShutdownPromise) {
+              await this.workerShutdownPromise.catch(() => undefined)
+            }
+            if (
+              !room.destroyed &&
+              !room.discarded &&
+              !this.isDiscarding(room.docPath) &&
+              !this.db.isClosed()
+            ) {
+              lastSaved = this.compactRoomSnapshotSync(room)
+            }
+          } else if (!room.destroyed && !room.discarded) {
+            room.needsCompaction = true
+            room.snapshotDirty = true
+            if (room.snapshotDirtySince === null) {
+              room.snapshotDirtySince = Date.now()
+            }
+            lastSaved = false
+          }
+          break
+        }
+
+        // workerRes.status === "ok"
+        this.collabWorkerCompactionCountValue++
+        this.yjsFullSnapshotEncodeCountValue++
+        this.ackRoomWorkerSeq(room, workerRes.syncedSeq)
+        room.encodedStateBytes = workerRes.bytes
+        if (room.docSeq === workerRes.syncedSeq) {
+          room.pendingUpdateBytes = 0
+        }
+        room.lastEncodedRefreshAt = workerRes.updatedAt
+
+        if (workerRes.busy) {
+          restorePendingBatch()
+          room.needsCompaction = true
+          room.snapshotDirty = true
+          if (room.snapshotDirtySince === null) {
+            room.snapshotDirtySince = Date.now()
+          }
+          this.scheduleDeferredSnapshot(
+            room,
+            Math.max(50, Math.min(this.yjsSnapshotQuietMs, 250))
+          )
+          lastSaved = false
+          break
+        }
+
+        if (workerRes.quotaExceeded) {
+          console.error(
+            `[collab] Refused to persist Yjs snapshot for ${room.docPath}: ${workerRes.quotaMessage ?? "Yjs snapshot storage quota exceeded"}`
+          )
+          room.needsCompaction = true
+          lastSaved = false
+          break
+        }
+
+        lastSaved = true
+        room.lastPersistedStateVector = workerRes.stateVector
+        room.lastSnapshotPersistedAt = workerRes.updatedAt
+        room.hasPersistedBase = true
+        room.persistedBaseBytes = workerRes.bytes
+
+        if (room.deltaAppendGeneration !== startDeltaAppendGen) {
+          const stats = this.db.isClosed()
+            ? null
+            : this.db.getYjsSnapshotStats(room.docPath)
+          room.uncompactedDeltaCount =
+            stats?.deltaCount ?? workerRes.remainingDeltaCount
+          room.uncompactedDeltaBytes =
+            stats?.deltaBytes ?? workerRes.remainingDeltaBytes
+        } else {
+          room.uncompactedDeltaCount = workerRes.remainingDeltaCount
+          room.uncompactedDeltaBytes = workerRes.remainingDeltaBytes
+          if (
+            workerRes.remainingDeltaCount === 0 &&
+            room.lastPersistedDeltaId === maxDeltaId
+          ) {
+            room.lastPersistedDeltaId = 0
+          }
+        }
+
+        const missedEditsWhileNeedsCompaction =
+          wasNeedsCompaction && room.docSeq !== workerRes.syncedSeq
+        if (missedEditsWhileNeedsCompaction) {
+          room.needsCompaction = true
+          room.snapshotDirty = true
+          if (room.snapshotDirtySince === null) {
+            room.snapshotDirtySince = Date.now()
+          }
+          if (!room.compactionPending) {
+            this.scheduleDeferredSnapshot(room)
+          }
+        } else {
+          room.needsCompaction = false
+          if (room.pendingSnapshotUpdates.length > 0) {
+            room.snapshotDirty = true
+            if (room.snapshotDirtySince === null) {
+              room.snapshotDirtySince = Date.now()
+            }
+            if (!room.compactionPending) {
+              this.scheduleDeferredSnapshot(room)
+            }
+          }
+        }
+
+        if (
+          room.compactionPending &&
+          room.docSeq === workerRes.syncedSeq &&
+          room.uncompactedDeltaCount === 0 &&
+          room.pendingSnapshotUpdates.length === 0 &&
+          !room.needsCompaction
+        ) {
+          room.compactionPending = false
+        }
+      } while (
+        room.compactionPending &&
+        (!this.closed || room.compactionPendingAllowClose) &&
+        !room.destroyed &&
+        !room.discarded &&
+        !this.isDiscarding(room.docPath)
+      )
+      return lastSaved
+    })().finally(() => {
+      if (room.compactionPromise === run) {
+        room.compactionPromise = null
+        room.compactionPendingAllowClose = false
+      }
+      this.untrackInflightCompaction(room.docPath, run)
+    })
+
+    room.compactionPromise = run
+    this.trackInflightCompaction(room.docPath, run)
+    return run
+  }
+
+  private async appendRoomSnapshotUpdates(room: RoomState): Promise<boolean> {
+    if (
+      room.destroyed ||
+      room.discarded ||
+      this.isDiscarding(room.docPath) ||
+      this.db.isClosed()
+    ) {
+      return false
+    }
     const now = Date.now()
     try {
       const result = this.db.appendYjsSnapshotUpdates(
@@ -2934,11 +3700,17 @@ export class CollabHub {
           maxDocBytes: this.maxYjsDocBytes,
           maxTotalBytes: this.maxYjsSnapshotTotalBytes,
           requireBase: room.hasPersistedBase,
-          minExistingDeltaCount: room.uncompactedDeltaCount,
+          minExistingDeltaCount: room.compactionPromise
+            ? undefined
+            : room.uncompactedDeltaCount,
         }
       )
       if (result.baseEvicted) {
-        return this.compactRoomSnapshot(room)
+        return await this.compactRoomSnapshotAsync(room)
+      }
+      room.deltaAppendGeneration++
+      if (result.lastInsertedId > room.lastPersistedDeltaId) {
+        room.lastPersistedDeltaId = result.lastInsertedId
       }
       room.pendingSnapshotUpdates.length = 0
       room.pendingSnapshotUpdateBytes = 0
@@ -2951,17 +3723,28 @@ export class CollabHub {
       room.uncompactedDeltaCount = result.deltaCount
       return true
     } catch (err) {
+      if (isSqliteBusyError(err)) {
+        room.snapshotDirty = true
+        if (room.snapshotDirtySince === null) {
+          room.snapshotDirtySince = now
+        }
+        this.scheduleDeferredSnapshot(
+          room,
+          Math.max(50, Math.min(this.yjsSnapshotQuietMs, 250))
+        )
+        return false
+      }
       if (!(err instanceof YjsSnapshotQuotaError)) throw err
       // Base + uncompacted deltas exceeded quota; attempt compaction so
       // tombstoned/overwritten edits can still fit, or refuse cleanly if truly over quota.
-      return this.compactRoomSnapshot(room)
+      return await this.compactRoomSnapshotAsync(room)
     }
   }
 
-  private flushRoomSnapshot(
+  private async flushRoomSnapshotAsync(
     room: RoomState,
     options?: { allowDuringClose?: boolean; mode?: "delta" | "compact" }
-  ): boolean {
+  ): Promise<boolean> {
     this.clearSnapshotTimer(room)
     if (
       (this.closed && !options?.allowDuringClose) ||
@@ -2974,6 +3757,11 @@ export class CollabHub {
 
     const mode = options?.mode ?? "delta"
     if (mode === "compact") {
+      if (room.compactionPromise) {
+        return await this.compactRoomSnapshotAsync(room, {
+          allowDuringClose: options?.allowDuringClose,
+        })
+      }
       const stateVector = Y.encodeStateVector(room.doc)
       const stateChanged = !uint8ArrayEquals(
         stateVector,
@@ -2991,11 +3779,16 @@ export class CollabHub {
         room.snapshotDirtyBytes = 0
         return false
       }
-      return this.compactRoomSnapshot(room, stateVector)
+      return await this.compactRoomSnapshotAsync(room, {
+        allowDuringClose: options?.allowDuringClose,
+        precomputedStateVector: stateVector,
+      })
     }
 
     if (room.needsCompaction) {
-      return this.compactRoomSnapshot(room)
+      return await this.compactRoomSnapshotAsync(room, {
+        allowDuringClose: options?.allowDuringClose,
+      })
     }
 
     if (room.pendingSnapshotUpdates.length === 0) {
@@ -3006,9 +3799,23 @@ export class CollabHub {
         room.uncompactedDeltaBytes >= this.yjsCompactDeltaBytes ||
         room.uncompactedDeltaCount >= this.yjsCompactDeltaCount
       ) {
-        return this.compactRoomSnapshot(room)
+        return await this.compactRoomSnapshotAsync(room, {
+          allowDuringClose: options?.allowDuringClose,
+        })
       }
       return false
+    }
+
+    if (room.compactionPromise) {
+      if (
+        room.pendingSnapshotUpdateBytes >= this.yjsCompactDeltaBytes ||
+        room.pendingSnapshotUpdates.length >= this.yjsCompactDeltaCount
+      ) {
+        return await this.compactRoomSnapshotAsync(room, {
+          allowDuringClose: options?.allowDuringClose,
+        })
+      }
+      return await this.appendRoomSnapshotUpdates(room)
     }
 
     const projectedDeltaBytes =
@@ -3019,10 +3826,12 @@ export class CollabHub {
       projectedDeltaBytes >= this.yjsCompactDeltaBytes ||
       projectedDeltaCount >= this.yjsCompactDeltaCount
     ) {
-      return this.compactRoomSnapshot(room)
+      return await this.compactRoomSnapshotAsync(room, {
+        allowDuringClose: options?.allowDuringClose,
+      })
     }
 
-    return this.appendRoomSnapshotUpdates(room)
+    return await this.appendRoomSnapshotUpdates(room)
   }
 
   private schedulePersist(room: RoomState): void {
@@ -3111,7 +3920,7 @@ export class CollabHub {
           if (room.discarded || this.isDiscarding(room.docPath)) break
           if (room.persistTeardown || room.persistFlushSnapshot) {
             room.persistFlushSnapshot = false
-            this.flushRoomSnapshot(room, {
+            await this.flushRoomSnapshotAsync(room, {
               allowDuringClose: room.persistAllowClose,
               mode: "compact",
             })
@@ -3207,6 +4016,7 @@ export class CollabHub {
     this.cancelOpeningHydrations(docPath)
     if (discard) {
       this.acquireDiscardGuard(docPath)
+      this.cancelInflightCompactions(docPath)
     }
 
     const teardownRoom = async (room: RoomState): Promise<void> => {
@@ -3221,6 +4031,10 @@ export class CollabHub {
       if (discard) {
         room.discarded = true
         room.persistPending = false
+        room.compactionPending = false
+        if (room.activeCompactionCancelView) {
+          Atomics.store(room.activeCompactionCancelView, 0, 1)
+        }
       }
       this.clearRoomQueue(room)
 
@@ -3250,6 +4064,9 @@ export class CollabHub {
       }
 
       if (discard) {
+        if (room.compactionPromise) {
+          await room.compactionPromise.catch(() => undefined)
+        }
         if (room.persistPromise) {
           await room.persistPromise.catch(() => undefined)
         }
@@ -3298,6 +4115,10 @@ export class CollabHub {
       if (leftover && !leftover.destroyed) {
         await teardownRoom(leftover)
       }
+      await this.awaitInflightCompactions(docPath)
+      if (discard && !this.db.isClosed()) {
+        this.db.deleteYjsSnapshot(docPath)
+      }
       this.postWorkerEvictRoom(docPath)
     } finally {
       if (!this.openingRooms.has(docPath)) {
@@ -3320,6 +4141,9 @@ export class CollabHub {
     workerSynced: boolean
   ): void {
     const oldDoc = room.doc
+    if (room.activeCompactionCancelView) {
+      Atomics.store(room.activeCompactionCancelView, 0, 1)
+    }
     const nextAwareness = new awarenessProtocol.Awareness(freshDoc)
     this.resetRoomAwarenessAccounting(room)
     for (const controlled of room.conns.values()) {
@@ -3357,6 +4181,7 @@ export class CollabHub {
       room.persistedBaseBytes = freshState.byteLength
       room.uncompactedDeltaBytes = 0
       room.uncompactedDeltaCount = 0
+      room.lastPersistedDeltaId = 0
       room.needsCompaction = false
     } else {
       room.needsCompaction = true
@@ -3771,7 +4596,11 @@ export class CollabHub {
           const syncMessageType = decoding.readVarUint(decoder)
           if (syncMessageType === syncProtocol.messageYjsSyncStep1) {
             const payload = bytes.slice(decoder.pos)
-            if (room.drainingQueue || room.pendingFrames.length > 0) {
+            if (
+              this.canUseWorkerSqlite() ||
+              room.drainingQueue ||
+              room.pendingFrames.length > 0
+            ) {
               const queued = this.enqueueRoomWork(room, {
                 kind: "sync-step1",
                 ws,
@@ -3979,6 +4808,7 @@ export class CollabHub {
     for (const docPath of Array.from(this.openingHydrateCancels.keys())) {
       this.cancelOpeningHydrations(docPath)
     }
+    this.cancelAllInflightCompactions()
 
     const activeRooms = Array.from(this.rooms.values())
     this.rooms.clear()
@@ -4009,9 +4839,35 @@ export class CollabHub {
       this.resetRoomAwarenessAccounting(room)
     }
 
-    // Cancel and shut down the collab worker immediately so in-flight
-    // hydrations and cap probes unblock before waiting on room flushes.
+    // Attach rejection handlers to in-flight openings/persists BEFORE shutting down
+    // the worker, because shutdownCollabWorker() synchronously rejects pending jobs.
+    for (const opening of this.openingRooms.values()) {
+      flushPromises.push(opening.then(() => undefined, () => undefined))
+    }
+    for (const inflight of this.inflightPersists) {
+      flushPromises.push(inflight.catch(() => undefined))
+    }
+    for (const closing of this.closingPersists.values()) {
+      flushPromises.push(closing.catch(() => undefined))
+    }
+
+    // Cancel and shut down the collab worker BEFORE main-thread teardown flushes
+    // so the worker releases its read-write SQLite handle and in-flight worker
+    // compactions settle cleanly without lock contention.
     const workerShutdown = this.shutdownCollabWorker()
+    const wssClose = new Promise<void>((resolve) => {
+      this.wss.close(() => resolve())
+    })
+    await workerShutdown
+    const preTeardownCompactions: Array<Promise<boolean>> = []
+    for (const set of this.inflightCompactions.values()) {
+      for (const p of set) {
+        preTeardownCompactions.push(p)
+      }
+    }
+    if (preTeardownCompactions.length > 0) {
+      await Promise.allSettled(preTeardownCompactions)
+    }
 
     for (const room of activeRooms) {
       const drainWait = room.queueDrainPromise
@@ -4051,23 +4907,12 @@ export class CollabHub {
       }
     }
 
-    for (const inflight of this.inflightPersists) {
-      flushPromises.push(inflight)
-    }
-    for (const closing of this.closingPersists.values()) {
-      flushPromises.push(closing)
-    }
-    for (const opening of this.openingRooms.values()) {
-      flushPromises.push(opening.then(() => undefined, () => undefined))
-    }
-
-    await new Promise<void>((resolve) => {
-      this.wss.close(() => resolve())
-    })
+    await wssClose
     await Promise.allSettled(flushPromises)
-    await workerShutdown
     this.openingRooms.clear()
     this.openingHydrateCancels.clear()
+    this.inflightCompactions.clear()
+    this.activeCompactionCancels.clear()
     this.roomGenerations.clear()
     this.closingPersists.clear()
     this.pendingUpgrades.clear()
