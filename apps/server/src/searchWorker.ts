@@ -5,6 +5,8 @@ export const CONTROL_SHUTDOWN_IDX = 0
 export const CONTROL_DB_OPEN_IDX = 1
 export const CONTROL_BUFFER_BYTES = 8
 export const DEFAULT_FTS_BATCH_SIZE = 64
+export const DEFAULT_STREAM_BATCH_ROWS = 4
+export const DEFAULT_STREAM_BATCH_BYTES = 256 * 1024
 
 const CJK_KANA_HANGUL_CHAR_RE =
   /^[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff66-\uff9f]$/
@@ -49,6 +51,8 @@ export interface SearchWorkerScanRequest {
   limit: number
   maxScanBytes: number
   pageSize: number
+  streamBatchRows?: number
+  streamBatchBytes?: number
   cancelBuffer: SharedArrayBuffer
 }
 
@@ -63,7 +67,19 @@ export interface SearchWorkerFtsRequest {
   limit: number
   maxScanBytes: number
   batchSize: number
+  streamBatchRows?: number
+  streamBatchBytes?: number
   cancelBuffer: SharedArrayBuffer
+}
+
+export interface SearchWorkerNextRequest {
+  type: "next"
+  id: number
+}
+
+export interface SearchWorkerCancelRequest {
+  type: "cancel"
+  id: number
 }
 
 export interface SearchWorkerCloseRequest {
@@ -73,6 +89,8 @@ export interface SearchWorkerCloseRequest {
 export type SearchWorkerRequest =
   | SearchWorkerScanRequest
   | SearchWorkerFtsRequest
+  | SearchWorkerNextRequest
+  | SearchWorkerCancelRequest
   | SearchWorkerCloseRequest
 
 export interface SearchWorkerRow {
@@ -80,8 +98,18 @@ export interface SearchWorkerRow {
   content: string
 }
 
-export interface SearchWorkerScanResult {
-  type: "result"
+export interface SearchWorkerBatchResult {
+  type: "batch"
+  id: number
+  rows: SearchWorkerRow[]
+  scannedBytes: number
+  scannedRows: number
+  pageQueries: number
+  ftsCandidateCount?: number
+}
+
+export interface SearchWorkerDoneResult {
+  type: "done"
   id: number
   rows: SearchWorkerRow[]
   scannedBytes: number
@@ -100,7 +128,8 @@ export interface SearchWorkerScanError {
 }
 
 export type SearchWorkerResponse =
-  | SearchWorkerScanResult
+  | SearchWorkerBatchResult
+  | SearchWorkerDoneResult
   | SearchWorkerScanError
 
 export function classifySqlFilterMode(
@@ -328,12 +357,18 @@ class WorkerFtsQueryError extends Error {
   }
 }
 
-function executeWorkerFtsSearch(
+interface WorkerStreamState {
+  readonly id: number
+  nextBatch: () => SearchWorkerBatchResult | SearchWorkerDoneResult
+  cleanup: () => void
+}
+
+function createWorkerFtsSearchStream(
   db: DatabaseSync,
   stmtCache: Map<string, StatementSync>,
   controlView: Int32Array,
   req: SearchWorkerFtsRequest
-): SearchWorkerScanResult {
+): WorkerStreamState {
   const cancelView = new Int32Array(req.cancelBuffer)
   const isCancelled = (): boolean =>
     Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0 ||
@@ -351,6 +386,14 @@ function executeWorkerFtsSearch(
   const safeLimit = Math.max(1, Math.floor(req.limit))
   const maxScanBytes = Math.max(1, Math.floor(req.maxScanBytes))
   const batchSize = Math.max(1, Math.floor(req.batchSize))
+  const streamBatchRows = Math.max(
+    1,
+    Math.floor(req.streamBatchRows ?? DEFAULT_STREAM_BATCH_ROWS)
+  )
+  const streamBatchBytes = Math.max(
+    1,
+    Math.floor(req.streamBatchBytes ?? DEFAULT_STREAM_BATCH_BYTES)
+  )
   const dirtyPaths = req.dirtyPaths
   const dirtyPathSet = dirtyPaths.length > 0 ? new Set(dirtyPaths) : null
   const pendingJson = dirtyPaths.length > 0 ? JSON.stringify(dirtyPaths) : null
@@ -360,13 +403,14 @@ function executeWorkerFtsSearch(
       ? content.includes(needleCmp)
       : content.toLowerCase().includes(needleCmp)
 
-  const rows: SearchWorkerRow[] = []
   let scannedBytes = 0
   let scannedRows = 0
   let pageQueries = 0
   let ftsCandidateCount = 0
+  let totalEmitted = 0
   let budgetExhausted = false
   let aborted = false
+  let finished = false
   const seenPaths = new Set<string>()
 
   let ftsPage: FtsCandidateRow[] = []
@@ -375,10 +419,12 @@ function executeWorkerFtsSearch(
   let ftsExhausted = false
   const cleanBodyMap = new Map<number, FtsCleanBodyRow>()
   let cleanFetchedEnd = 0
+  let cleanBodyFetchCount = 0
 
   let dirtyIdx = 0
   const dirtyBodyMap = new Map<string, FtsDirtyBodyRow>()
   let dirtyFetchedEnd = 0
+  let dirtyBodyFetchCount = 0
 
   const loadNextFtsPage = (): void => {
     if (isCancelled()) {
@@ -450,9 +496,15 @@ function executeWorkerFtsSearch(
       aborted = true
       return
     }
+    // Cap the initial body fetch to streamBatchRows so early-saturating queries
+    // do not read dozens of unused full document bodies from SQLite.
+    const effectiveBatchSize =
+      cleanBodyFetchCount === 0
+        ? Math.min(batchSize, streamBatchRows)
+        : batchSize
     const remainingNeeded = req.caseSensitive
-      ? batchSize
-      : Math.max(1, Math.min(batchSize, safeLimit - rows.length))
+      ? effectiveBatchSize
+      : Math.max(1, Math.min(effectiveBatchSize, safeLimit - totalEmitted))
     const batchEnd = Math.min(ftsPage.length, ftsPageIdx + remainingNeeded)
     const rowids: number[] = []
     for (let i = ftsPageIdx; i < batchEnd; i++) {
@@ -465,6 +517,7 @@ function executeWorkerFtsSearch(
     cleanFetchedEnd = batchEnd
     if (rowids.length === 0) return
     const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+    cleanBodyFetchCount++
     pageQueries++
     const fetched = fetchCleanBodiesBatch(
       getStmt,
@@ -484,7 +537,11 @@ function executeWorkerFtsSearch(
       aborted = true
       return
     }
-    const batchEnd = Math.min(dirtyPaths.length, dirtyIdx + batchSize)
+    const effectiveBatchSize =
+      dirtyBodyFetchCount === 0 && ftsPage.length === 0
+        ? Math.min(batchSize, streamBatchRows)
+        : batchSize
+    const batchEnd = Math.min(dirtyPaths.length, dirtyIdx + effectiveBatchSize)
     const slice: string[] = []
     for (let i = dirtyIdx; i < batchEnd; i++) {
       const p = dirtyPaths[i]!
@@ -496,6 +553,7 @@ function executeWorkerFtsSearch(
     dirtyFetchedEnd = batchEnd
     if (slice.length === 0) return
     const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+    dirtyBodyFetchCount++
     pageQueries++
     const fetched = fetchDirtyBodiesBatch(
       getStmt,
@@ -509,85 +567,174 @@ function executeWorkerFtsSearch(
     }
   }
 
-  while (!budgetExhausted && !aborted && rows.length < safeLimit) {
-    if (isCancelled()) {
-      aborted = true
-      break
-    }
-
-    while (dirtyIdx < dirtyPaths.length && seenPaths.has(dirtyPaths[dirtyIdx]!)) {
-      dirtyIdx++
-    }
-
-    const headFts = nextCleanCandidate()
-    if (aborted) break
-    const headDirtyPath =
-      dirtyIdx < dirtyPaths.length ? dirtyPaths[dirtyIdx]! : null
-
-    if (!headFts && headDirtyPath === null) break
-
-    if (headFts && (headDirtyPath === null || headFts.path <= headDirtyPath)) {
-      ensureCleanBodyBatch()
-      if (aborted) break
-      ftsPageIdx++
-      const body = cleanBodyMap.get(Number(headFts.doc_rowid))
-      scannedRows++
-      if (body) {
-        const rowBytes = Number(body.byte_len)
-        if (scannedBytes + rowBytes > maxScanBytes) {
-          budgetExhausted = true
-          break
-        }
-        scannedBytes += rowBytes
-        if (body.matched_content !== null) {
-          seenPaths.add(headFts.path)
-          rows.push({ path: headFts.path, content: body.matched_content })
-        }
-      }
-    } else if (headDirtyPath !== null) {
-      ensureDirtyBodyBatch()
-      if (aborted) break
-      dirtyIdx++
-      const body = dirtyBodyMap.get(headDirtyPath)
-      scannedRows++
-      if (body) {
-        const rowBytes = Number(body.byte_len)
-        if (scannedBytes + rowBytes > maxScanBytes) {
-          budgetExhausted = true
-          break
-        }
-        scannedBytes += rowBytes
-        if (
-          body.matched_content !== null &&
-          (req.sqlFilterMode !== "js-unicode-lower" ||
-            matchesContent(body.matched_content))
-        ) {
-          seenPaths.add(headDirtyPath)
-          rows.push({ path: headDirtyPath, content: body.matched_content })
-        }
-      }
-    }
-  }
-
-  return {
-    type: "result",
+  const makeBatch = (rows: SearchWorkerRow[]): SearchWorkerBatchResult => ({
+    type: "batch",
     id: req.id,
-    rows: aborted ? [] : rows,
+    rows,
     scannedBytes,
-    budgetExhausted,
-    aborted,
     scannedRows,
     pageQueries,
     ftsCandidateCount,
+  })
+
+  const makeDone = (rows: SearchWorkerRow[]): SearchWorkerDoneResult => {
+    finished = true
+    return {
+      type: "done",
+      id: req.id,
+      rows: aborted ? [] : rows,
+      scannedBytes,
+      budgetExhausted,
+      aborted,
+      scannedRows,
+      pageQueries,
+      ftsCandidateCount,
+    }
+  }
+
+  const cleanup = (): void => {
+    finished = true
+    ftsPage = []
+    cleanBodyMap.clear()
+    dirtyBodyMap.clear()
+    seenPaths.clear()
+  }
+
+  const nextBatch = (): SearchWorkerBatchResult | SearchWorkerDoneResult => {
+    const batchRows: SearchWorkerRow[] = []
+    let batchBytes = 0
+
+    if (finished || budgetExhausted || aborted || totalEmitted >= safeLimit) {
+      return makeDone(batchRows)
+    }
+
+    while (!budgetExhausted && !aborted && totalEmitted < safeLimit) {
+      if (isCancelled()) {
+        aborted = true
+        break
+      }
+
+      while (
+        dirtyIdx < dirtyPaths.length &&
+        seenPaths.has(dirtyPaths[dirtyIdx]!)
+      ) {
+        dirtyIdx++
+      }
+
+      const headFts = nextCleanCandidate()
+      if (aborted) break
+      const headDirtyPath =
+        dirtyIdx < dirtyPaths.length ? dirtyPaths[dirtyIdx]! : null
+
+      if (!headFts && headDirtyPath === null) break
+
+      if (headFts && (headDirtyPath === null || headFts.path <= headDirtyPath)) {
+        ensureCleanBodyBatch()
+        if (aborted) break
+        const docRowid = Number(headFts.doc_rowid)
+        const body = cleanBodyMap.get(docRowid)
+        if (body) {
+          const rowBytes = Number(body.byte_len)
+          if (scannedBytes + rowBytes > maxScanBytes) {
+            scannedRows++
+            budgetExhausted = true
+            break
+          }
+          if (
+            body.matched_content !== null &&
+            batchRows.length > 0 &&
+            batchBytes + rowBytes > streamBatchBytes
+          ) {
+            return makeBatch(batchRows)
+          }
+          ftsPageIdx++
+          scannedRows++
+          scannedBytes += rowBytes
+          cleanBodyMap.delete(docRowid)
+          if (body.matched_content !== null) {
+            seenPaths.add(headFts.path)
+            totalEmitted++
+            batchRows.push({ path: headFts.path, content: body.matched_content })
+            batchBytes += rowBytes
+          }
+        } else {
+          ftsPageIdx++
+          scannedRows++
+        }
+      } else if (headDirtyPath !== null) {
+        ensureDirtyBodyBatch()
+        if (aborted) break
+        const body = dirtyBodyMap.get(headDirtyPath)
+        if (body) {
+          const rowBytes = Number(body.byte_len)
+          if (scannedBytes + rowBytes > maxScanBytes) {
+            scannedRows++
+            budgetExhausted = true
+            break
+          }
+          const isMatch =
+            body.matched_content !== null &&
+            (req.sqlFilterMode !== "js-unicode-lower" ||
+              matchesContent(body.matched_content))
+          if (
+            isMatch &&
+            batchRows.length > 0 &&
+            batchBytes + rowBytes > streamBatchBytes
+          ) {
+            return makeBatch(batchRows)
+          }
+          dirtyIdx++
+          scannedRows++
+          scannedBytes += rowBytes
+          dirtyBodyMap.delete(headDirtyPath)
+          if (isMatch && body.matched_content !== null) {
+            seenPaths.add(headDirtyPath)
+            totalEmitted++
+            batchRows.push({
+              path: headDirtyPath,
+              content: body.matched_content,
+            })
+            batchBytes += rowBytes
+          }
+        } else {
+          dirtyIdx++
+          scannedRows++
+        }
+      }
+
+      if (
+        !budgetExhausted &&
+        !aborted &&
+        totalEmitted < safeLimit &&
+        (batchRows.length >= streamBatchRows || batchBytes >= streamBatchBytes)
+      ) {
+        if (
+          ftsExhausted &&
+          ftsPageIdx >= ftsPage.length &&
+          dirtyIdx >= dirtyPaths.length
+        ) {
+          break
+        }
+        return makeBatch(batchRows)
+      }
+    }
+
+    return makeDone(batchRows)
+  }
+
+  return {
+    id: req.id,
+    nextBatch,
+    cleanup,
   }
 }
 
-function executeWorkerScan(
+function createWorkerScanStream(
   db: DatabaseSync,
   stmtCache: Map<string, StatementSync>,
   controlView: Int32Array,
   req: SearchWorkerScanRequest
-): SearchWorkerScanResult {
+): WorkerStreamState {
   const cancelView = new Int32Array(req.cancelBuffer)
   const isCancelled = (): boolean =>
     Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0 ||
@@ -602,81 +749,164 @@ function executeWorkerScan(
     return cached
   }
 
-  const rows: SearchWorkerRow[] = []
+  const safeLimit = Math.max(1, Math.floor(req.limit))
+  const maxScanBytes = Math.max(1, Math.floor(req.maxScanBytes))
+  const effectivePageSize = Math.max(1, Math.floor(req.pageSize))
+  const streamBatchRows = Math.max(
+    1,
+    Math.floor(req.streamBatchRows ?? DEFAULT_STREAM_BATCH_ROWS)
+  )
+  const streamBatchBytes = Math.max(
+    1,
+    Math.floor(req.streamBatchBytes ?? DEFAULT_STREAM_BATCH_BYTES)
+  )
+  const needleCmp = req.caseSensitive ? req.trimmed : req.trimmed.toLowerCase()
+
   let scannedBytes = 0
   let scannedRows = 0
   let pageQueries = 0
+  let totalEmitted = 0
   let budgetExhausted = false
   let aborted = false
+  let exhausted = false
+  let finished = false
   let lastPath: string | null = null
-  const needleCmp = req.caseSensitive ? req.trimmed : req.trimmed.toLowerCase()
 
-  while (!budgetExhausted && !aborted && rows.length < req.limit) {
-    if (isCancelled()) {
-      aborted = true
-      break
-    }
+  const makeBatch = (rows: SearchWorkerRow[]): SearchWorkerBatchResult => ({
+    type: "batch",
+    id: req.id,
+    rows,
+    scannedBytes,
+    scannedRows,
+    pageQueries,
+  })
 
-    const remainingBudget = Math.max(0, req.maxScanBytes - scannedBytes)
-    const sql = getSearchScanPageSql(req.sqlFilterMode, lastPath !== null)
-    const stmt = getStmt(sql)
-    pageQueries++
-
-    const iter = (
-      req.sqlFilterMode === "js-unicode-lower"
-        ? lastPath === null
-          ? stmt.iterate(remainingBudget, req.pageSize)
-          : stmt.iterate(remainingBudget, lastPath, req.pageSize)
-        : lastPath === null
-          ? stmt.iterate(remainingBudget, req.trimmed, req.pageSize)
-          : stmt.iterate(remainingBudget, req.trimmed, lastPath, req.pageSize)
-    ) as unknown as IterableIterator<SearchScanPageRow>
-
-    let fetchedInPage = 0
-    try {
-      for (const row of iter) {
-        if (isCancelled()) {
-          aborted = true
-          break
-        }
-        fetchedInPage++
-        scannedRows++
-        lastPath = row.path
-        const rowBytes = Number(row.content_bytes)
-        if (scannedBytes + rowBytes > req.maxScanBytes) {
-          budgetExhausted = true
-          break
-        }
-        scannedBytes += rowBytes
-        if (
-          row.matched_content !== null &&
-          (req.sqlFilterMode !== "js-unicode-lower" ||
-            row.matched_content.toLowerCase().includes(needleCmp))
-        ) {
-          rows.push({ path: row.path, content: row.matched_content })
-          if (rows.length >= req.limit) {
-            break
-          }
-        }
-      }
-    } finally {
-      iter.return?.()
-    }
-
-    if (fetchedInPage < req.pageSize) {
-      break
+  const makeDone = (rows: SearchWorkerRow[]): SearchWorkerDoneResult => {
+    finished = true
+    return {
+      type: "done",
+      id: req.id,
+      rows: aborted ? [] : rows,
+      scannedBytes,
+      budgetExhausted,
+      aborted,
+      scannedRows,
+      pageQueries,
     }
   }
 
+  const cleanup = (): void => {
+    finished = true
+    exhausted = true
+  }
+
+  const nextBatch = (): SearchWorkerBatchResult | SearchWorkerDoneResult => {
+    const batchRows: SearchWorkerRow[] = []
+    let batchBytes = 0
+
+    if (
+      finished ||
+      exhausted ||
+      budgetExhausted ||
+      aborted ||
+      totalEmitted >= safeLimit
+    ) {
+      return makeDone(batchRows)
+    }
+
+    while (!exhausted && !budgetExhausted && !aborted && totalEmitted < safeLimit) {
+      if (isCancelled()) {
+        aborted = true
+        break
+      }
+
+      const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+      const sql = getSearchScanPageSql(req.sqlFilterMode, lastPath !== null)
+      const stmt = getStmt(sql)
+      pageQueries++
+
+      const iter = (
+        req.sqlFilterMode === "js-unicode-lower"
+          ? lastPath === null
+            ? stmt.iterate(remainingBudget, effectivePageSize)
+            : stmt.iterate(remainingBudget, lastPath, effectivePageSize)
+          : lastPath === null
+            ? stmt.iterate(remainingBudget, req.trimmed, effectivePageSize)
+            : stmt.iterate(remainingBudget, req.trimmed, lastPath, effectivePageSize)
+      ) as unknown as IterableIterator<SearchScanPageRow>
+
+      let fetchedInPage = 0
+      let hitBatchCap = false
+      let deferredRow = false
+      try {
+        for (const row of iter) {
+          if (isCancelled()) {
+            aborted = true
+            break
+          }
+          const rowBytes = Number(row.content_bytes)
+          if (scannedBytes + rowBytes > maxScanBytes) {
+            scannedRows++
+            budgetExhausted = true
+            break
+          }
+          const isMatch =
+            row.matched_content !== null &&
+            (req.sqlFilterMode !== "js-unicode-lower" ||
+              row.matched_content.toLowerCase().includes(needleCmp))
+          if (
+            isMatch &&
+            batchRows.length > 0 &&
+            batchBytes + rowBytes > streamBatchBytes
+          ) {
+            deferredRow = true
+            break
+          }
+          fetchedInPage++
+          scannedRows++
+          lastPath = row.path
+          scannedBytes += rowBytes
+          if (isMatch && row.matched_content !== null) {
+            totalEmitted++
+            batchRows.push({ path: row.path, content: row.matched_content })
+            batchBytes += rowBytes
+            if (totalEmitted >= safeLimit) {
+              break
+            }
+            if (
+              batchRows.length >= streamBatchRows ||
+              batchBytes >= streamBatchBytes
+            ) {
+              hitBatchCap = true
+              break
+            }
+          }
+        }
+      } finally {
+        iter.return?.()
+      }
+
+      if (aborted || budgetExhausted || totalEmitted >= safeLimit) {
+        break
+      }
+
+      if (deferredRow || hitBatchCap) {
+        return makeBatch(batchRows)
+      }
+
+      if (fetchedInPage < effectivePageSize) {
+        exhausted = true
+        break
+      }
+    }
+
+    return makeDone(batchRows)
+  }
+
   return {
-    type: "result",
     id: req.id,
-    rows: aborted ? [] : rows,
-    scannedBytes,
-    budgetExhausted,
-    aborted,
-    scannedRows,
-    pageQueries,
+    nextBatch,
+    cleanup,
   }
 }
 
@@ -687,8 +917,21 @@ if (!isMainThread && parentPort) {
 
   let db: DatabaseSync | null = null
   const stmtCache = new Map<string, StatementSync>()
+  const activeStreams = new Map<number, WorkerStreamState>()
+
+  const cleanupAllStreams = (): void => {
+    for (const stream of activeStreams.values()) {
+      try {
+        stream.cleanup()
+      } catch {
+        // Best-effort cleanup on shutdown.
+      }
+    }
+    activeStreams.clear()
+  }
 
   const closeDbAndNotify = (): void => {
+    cleanupAllStreams()
     stmtCache.clear()
     if (db) {
       try {
@@ -700,6 +943,46 @@ if (!isMainThread && parentPort) {
     }
     Atomics.store(controlView, CONTROL_DB_OPEN_IDX, 0)
     Atomics.notify(controlView, CONTROL_DB_OPEN_IDX)
+  }
+
+  const runStreamStep = (stream: WorkerStreamState): void => {
+    try {
+      const result = stream.nextBatch()
+      if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
+        closeDbAndNotify()
+        port.close()
+        return
+      }
+      if (result.type === "done") {
+        activeStreams.delete(stream.id)
+        try {
+          stream.cleanup()
+        } catch {
+          // Best-effort cleanup after completion.
+        }
+      }
+      port.postMessage(result)
+    } catch (err) {
+      activeStreams.delete(stream.id)
+      try {
+        stream.cleanup()
+      } catch {
+        // Best-effort cleanup on error.
+      }
+      if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
+        closeDbAndNotify()
+        port.close()
+        return
+      }
+      const errMsg: SearchWorkerScanError = {
+        type: "error",
+        id: stream.id,
+        message: err instanceof Error ? err.message : String(err),
+        code:
+          err instanceof WorkerFtsQueryError ? "FTS_ERROR" : "WORKER_ERROR",
+      }
+      port.postMessage(errMsg)
+    }
   }
 
   // Dekker handshake: mark DB_OPEN before checking SHUTDOWN so close() never races.
@@ -735,32 +1018,42 @@ if (!isMainThread && parentPort) {
           port.close()
           return
         }
-        try {
-          const result =
-            msg.type === "fts-search"
-              ? executeWorkerFtsSearch(db, stmtCache, controlView, msg)
-              : executeWorkerScan(db, stmtCache, controlView, msg)
-          if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
-            closeDbAndNotify()
-            port.close()
-            return
+        if (msg.type === "cancel") {
+          const stream = activeStreams.get(msg.id)
+          if (stream) {
+            activeStreams.delete(msg.id)
+            try {
+              stream.cleanup()
+            } catch {
+              // Best-effort cleanup on cancel.
+            }
           }
-          port.postMessage(result)
-        } catch (err) {
-          if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
-            closeDbAndNotify()
-            port.close()
-            return
-          }
-          const errMsg: SearchWorkerScanError = {
-            type: "error",
-            id: msg.id,
-            message: err instanceof Error ? err.message : String(err),
-            code:
-              err instanceof WorkerFtsQueryError ? "FTS_ERROR" : "WORKER_ERROR",
-          }
-          port.postMessage(errMsg)
+          return
         }
+        if (msg.type === "next") {
+          const stream = activeStreams.get(msg.id)
+          if (!stream) {
+            return
+          }
+          runStreamStep(stream)
+          return
+        }
+
+        const existing = activeStreams.get(msg.id)
+        if (existing) {
+          activeStreams.delete(msg.id)
+          try {
+            existing.cleanup()
+          } catch {
+            // Best-effort cleanup on duplicate stream id.
+          }
+        }
+        const stream =
+          msg.type === "fts-search"
+            ? createWorkerFtsSearchStream(db, stmtCache, controlView, msg)
+            : createWorkerScanStream(db, stmtCache, controlView, msg)
+        activeStreams.set(msg.id, stream)
+        runStreamStep(stream)
       })
     }
   }
