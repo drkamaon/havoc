@@ -104,7 +104,7 @@ test("New Document rejects bad paths and shows API failures without closing", as
 
   for (const value of ["", "chapters/../outside.md", "chapters/ch02", "chapters/ch02.txt"]) {
     fireEvent.input(path, { target: { value } })
-    expect(dialog.queryByRole("alert")).toBeNull()
+    expect(dialog.getByRole("alert").textContent).toBe("")
     fireEvent.click(submit)
     expectInlineError(path, dialog.getByRole("alert"), "chapters/ch02.md")
     expect(screen.getByRole("dialog", { name: "Create New Document" })).toBeTruthy()
@@ -113,11 +113,13 @@ test("New Document rejects bad paths and shows API failures without closing", as
 
   fireEvent.input(path, { target: { value: "chapters/ch02.md" } })
   fireEvent.click(submit)
-  expectInlineError(path, await dialog.findByRole("alert"), "File already exists")
+  await waitFor(() =>
+    expectInlineError(path, dialog.getByRole("alert"), "File already exists")
+  )
   fireEvent.click(dialog.getByRole("button", { name: "Cancel" }))
   open()
   const reopened = within(await screen.findByRole("dialog", { name: "Create New Document" }))
-  expect(reopened.queryByRole("alert")).toBeNull()
+  expect(reopened.getByRole("alert").textContent).toBe("")
 })
 
 test("snapshot save failures stay inline in the dialog and Source Control", async () => {
@@ -130,14 +132,28 @@ test("snapshot save failures stay inline in the dialog and Source Control", asyn
   fireEvent.click(screen.getByRole("button", { name: "Save Snapshot" }))
   const dialog = within(await screen.findByRole("dialog", { name: "Save Revision Snapshot" }))
   fireEvent.click(dialog.getByRole("button", { name: "Commit Snapshot" }))
-  expectInlineError(dialog.getByRole("textbox", { name: "Snapshot Message" }), await dialog.findByRole("alert"), "Unable to write revisions")
+  await waitFor(() =>
+    expectInlineError(
+      dialog.getByRole("textbox", { name: "Snapshot Message" }),
+      dialog.getByRole("alert"),
+      "Unable to write revisions"
+    )
+  )
   expect(save).toHaveBeenCalledWith("chapters/ch01.md", expect.objectContaining({ snapshotMessage: "Manual checkpoint" }))
   fireEvent.click(dialog.getByRole("button", { name: "Cancel" }))
 
   fireEvent.click(screen.getByLabelText(/Panel: Source Control$/))
   const panel = within(await screen.findByRole("region", { name: "Source Control Panel" }))
   fireEvent.click(panel.getByRole("button", { name: "Commit Snapshot" }))
-  expectInlineError(panel.getByRole("textbox", { name: "Commit Message" }), await panel.findByRole("alert"), "Unable to write revisions")
+  const commitInput = panel.getByRole("textbox", { name: "Commit Message" })
+  await waitFor(() => {
+    const describedBy = commitInput.getAttribute("aria-describedby")
+    expect(describedBy).toBeTruthy()
+    const alert = document.getElementById(describedBy!)
+    expect(alert).not.toBeNull()
+    expect(alert?.getAttribute("role")).toBe("alert")
+    expectInlineError(commitInput, alert!, "Unable to write revisions")
+  })
 })
 
 test("vault search distinguishes API errors from a search with no results", async () => {
@@ -148,12 +164,16 @@ test("vault search distinguishes API errors from a search with no results", asyn
   const panel = within(await screen.findByRole("region", { name: "Search Panel" }))
   const query = panel.getByRole("textbox", { name: "Search Vault" })
   fireEvent.input(query, { target: { value: "dialogue" } })
-  expectInlineError(query, await panel.findByRole("alert"), "Search is unavailable")
-  expect(panel.queryByRole("status")).toBeNull()
+  await waitFor(() =>
+    expectInlineError(query, panel.getByRole("alert"), "Search is unavailable")
+  )
+  expect(panel.getByRole("status").textContent).toBe("")
   fireEvent.input(query, { target: { value: "dialogue again" } })
-  expect(panel.queryByRole("alert")).toBeNull()
+  expect(panel.getByRole("alert").textContent).toBe("")
   await waitFor(() => expect(api.searchVault).toHaveBeenCalledTimes(2))
-  expect(panel.getByRole("status").textContent).toContain("0 matches in 0 files")
+  await waitFor(() =>
+    expect(panel.getByRole("status").textContent).toContain("0 matches in 0 files")
+  )
 })
 
 test("Legacy Importer reports both required fields and a rejected save", async () => {
@@ -167,7 +187,9 @@ test("Legacy Importer reports both required fields and a rejected save", async (
   const submit = dialog.getByRole("button", { name: "Create Chapter File" })
   fireEvent.input(chapter, { target: { value: "" } })
   fireEvent.click(submit)
-  const [chapterAlert, sourceAlert] = dialog.getAllByRole("alert")
+  const [chapterAlert, sourceAlert] = dialog
+    .getAllByRole("alert")
+    .filter((el) => (el.textContent ?? "").trim().length > 0)
   expectInlineError(chapter, chapterAlert, "Enter a chapter ID")
   expectInlineError(source, sourceAlert, "Paste the legacy source text")
   expect(create).not.toHaveBeenCalled()
@@ -181,7 +203,13 @@ test("Legacy Importer reports both required fields and a rejected save", async (
   expect(preview.getByText(/対話/).lang).toBe("ja")
   expect(preview.getByText("Xin chào").lang).toBe("vi")
   fireEvent.click(submit)
-  expect((await dialog.findByRole("alert")).textContent).toContain("Chapter already exists")
+  await waitFor(() => {
+    const activeAlerts = dialog
+      .getAllByRole("alert")
+      .filter((el) => (el.textContent ?? "").trim().length > 0)
+    expect(activeAlerts).toHaveLength(1)
+    expect(activeAlerts[0].textContent).toContain("Chapter already exists")
+  })
 })
 
 test("TypeR imports report file rejection, invalid JSON, and API errors inline", async () => {
@@ -195,14 +223,25 @@ test("TypeR imports report file rejection, invalid JSON, and API errors inline",
     Object.defineProperty(file, "text", { value: async () => text })
     fireEvent.change(input, { target: { files: [file] } })
   }
-  const panel = within(container)
+  const getTriggerAlert = () => {
+    const describedBy = trigger.getAttribute("aria-describedby")
+    expect(describedBy).toBeTruthy()
+    const alert = document.getElementById(describedBy!)
+    expect(alert).not.toBeNull()
+    expect(alert?.getAttribute("role")).toBe("alert")
+    return alert!
+  }
   choose("invalid.txt", "not a profile")
-  expectInlineError(trigger, panel.getByRole("alert"), ".json extension")
+  expectInlineError(trigger, getTriggerAlert(), ".json extension")
   choose("invalid.json", "{")
-  expectInlineError(trigger, await panel.findByRole("alert"), "not valid JSON")
+  await waitFor(() =>
+    expectInlineError(trigger, getTriggerAlert(), "not valid JSON")
+  )
   expect(importProfile).not.toHaveBeenCalled()
   choose("profile.json", "{}")
-  expectInlineError(trigger, await panel.findByRole("alert"), "Profile was rejected")
+  await waitFor(() =>
+    expectInlineError(trigger, getTriggerAlert(), "Profile was rejected")
+  )
 })
 
 test("scan resize buttons step, clamp, and reset the split without dragging", async () => {

@@ -587,6 +587,7 @@ export const SearchPanel = React.memo(function SearchPanel({
   const [searchResults, setSearchResults] = React.useState<VaultSearchResult[]>([])
   const [searchError, setSearchError] = React.useState("")
   const [hasSearchedQuery, setHasSearchedQuery] = React.useState(false)
+  const [isSearching, setIsSearching] = React.useState(false)
   const searchErrorId = React.useId()
   const activeControllerRef = React.useRef<AbortController | null>(null)
   const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(
@@ -608,7 +609,8 @@ export const SearchPanel = React.memo(function SearchPanel({
     async (query: string, matchCase: boolean) => {
       cancelPendingSearch()
       setSearchError("")
-      setHasSearchedQuery(true)
+      setHasSearchedQuery(false)
+      setIsSearching(true)
       const controller = new AbortController()
       activeControllerRef.current = controller
       try {
@@ -617,16 +619,25 @@ export const SearchPanel = React.memo(function SearchPanel({
           matchCase,
           controller.signal
         )
-        if (!controller.signal.aborted) {
+        if (
+          activeControllerRef.current === controller &&
+          !controller.signal.aborted
+        ) {
           setSearchResults(results)
+          setHasSearchedQuery(true)
+          setIsSearching(false)
         }
       } catch (err) {
         if (
+          activeControllerRef.current !== controller ||
           controller.signal.aborted ||
           (err instanceof Error && err.name === "AbortError")
         ) {
           return
         }
+        setSearchResults([])
+        setHasSearchedQuery(false)
+        setIsSearching(false)
         setSearchError(
           err instanceof Error
             ? err.message
@@ -645,12 +656,13 @@ export const SearchPanel = React.memo(function SearchPanel({
     cancelPendingSearch()
     setSearchError("")
     setSearchResults([])
+    setHasSearchedQuery(false)
     const query = searchQuery.trim()
     if (!query || !shouldAutoSearchVault(query)) {
-      setHasSearchedQuery(false)
+      setIsSearching(false)
       return
     }
-    setHasSearchedQuery(true)
+    setIsSearching(true)
     debounceTimerRef.current = setTimeout(() => {
       debounceTimerRef.current = null
       void executeSearch(query, caseSensitive)
@@ -659,6 +671,25 @@ export const SearchPanel = React.memo(function SearchPanel({
       cancelPendingSearch()
     }
   }, [searchQuery, caseSensitive, api, cancelPendingSearch, executeSearch])
+
+  const handleQueryChange = React.useCallback((nextValue: string) => {
+    setSearchQuery(nextValue)
+    setSearchError("")
+    setHasSearchedQuery(false)
+    const query = nextValue.trim()
+    setIsSearching(Boolean(query) && shouldAutoSearchVault(query))
+  }, [])
+
+  const handleCaseSensitiveChange = React.useCallback(
+    (nextCaseSensitive: boolean) => {
+      setCaseSensitive(nextCaseSensitive)
+      setSearchError("")
+      setHasSearchedQuery(false)
+      const query = searchQuery.trim()
+      setIsSearching(Boolean(query) && shouldAutoSearchVault(query))
+    },
+    [searchQuery]
+  )
 
   const handleExplicitSearch = React.useCallback(() => {
     const query = searchQuery.trim()
@@ -669,6 +700,16 @@ export const SearchPanel = React.memo(function SearchPanel({
   const trimmedQuery = searchQuery.trim()
   const needsExplicitSubmit =
     Boolean(trimmedQuery) && !shouldAutoSearchVault(trimmedQuery)
+  const showSearchStatus =
+    Boolean(trimmedQuery) &&
+    hasSearchedQuery &&
+    !isSearching &&
+    !searchError
+  const totalMatchCount = searchResults.reduce(
+    (sum, r) => sum + r.matches.length,
+    0
+  )
+  const searchStatusText = `${totalMatchCount} ${totalMatchCount === 1 ? "match" : "matches"} in ${searchResults.length} ${searchResults.length === 1 ? "file" : "files"}`
 
   return (
     <div className="flex min-w-0 flex-col gap-3 p-3">
@@ -683,7 +724,7 @@ export const SearchPanel = React.memo(function SearchPanel({
           <FieldLabel className="text-xs">Search Vault</FieldLabel>
           <Input
             value={searchQuery}
-            onValueChange={setSearchQuery}
+            onValueChange={handleQueryChange}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
                 event.preventDefault()
@@ -706,7 +747,7 @@ export const SearchPanel = React.memo(function SearchPanel({
         <Toggle
           aria-label="Match Case"
           pressed={caseSensitive}
-          onPressedChange={setCaseSensitive}
+          onPressedChange={handleCaseSensitiveChange}
           className="havoc-icon-btn h-8 w-8 shrink-0 border border-[var(--ui-border)]"
         >
           <CaseSensitiveIcon className="size-4" aria-hidden="true" />
@@ -714,43 +755,49 @@ export const SearchPanel = React.memo(function SearchPanel({
       </form>
 
       <InlineFormError id={searchErrorId} message={searchError} />
-      {searchError ? null : trimmedQuery && hasSearchedQuery ? (
-        <div className="space-y-2">
-          <div
-            role="status"
-            aria-live="polite"
-            className="text-[0.6875rem] text-[var(--ui-muted-foreground)]"
-          >
-            {searchResults.reduce((sum, r) => sum + r.matches.length, 0)} matches in{" "}
-            {searchResults.length} files
-          </div>
-          {searchResults.map((file) => (
-            <div
-              key={file.path}
-              className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]"
-            >
-              <div className="break-words border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
-                {file.path}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className={
+          showSearchStatus
+            ? "text-[0.6875rem] text-[var(--ui-muted-foreground)]"
+            : "sr-only"
+        }
+      >
+        {showSearchStatus ? searchStatusText : ""}
+      </div>
+      {searchError ? null : showSearchStatus ? (
+        searchResults.length > 0 ? (
+          <div className="space-y-2">
+            {searchResults.map((file) => (
+              <div
+                key={file.path}
+                className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]"
+              >
+                <div className="break-words border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
+                  {file.path}
+                </div>
+                <ul className="divide-y divide-[var(--ui-border)]">
+                  {file.matches.map((m, idx) => (
+                    <li key={`${file.path}-${m.line}-${idx}`}>
+                      <Button
+                        onClick={() => onSelectDoc(file.path, m.line)}
+                        className="h-auto w-full min-w-0 justify-start border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+                      >
+                        <span className="me-2 shrink-0 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
+                          {m.line}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{m.text}</span>
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
               </div>
-              <ul className="divide-y divide-[var(--ui-border)]">
-                {file.matches.map((m, idx) => (
-                  <li key={`${file.path}-${m.line}-${idx}`}>
-                    <Button
-                      onClick={() => onSelectDoc(file.path, m.line)}
-                      className="h-auto w-full min-w-0 justify-start border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
-                    >
-                      <span className="me-2 shrink-0 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
-                        {m.line}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">{m.text}</span>
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ))}
-        </div>
-      ) : needsExplicitSubmit ? (
+            ))}
+          </div>
+        ) : null
+      ) : isSearching ? null : needsExplicitSubmit ? (
         <p className="text-xs text-[var(--ui-muted-foreground)]">
           Type at least 3 characters (or any Japanese/CJK character), or press Enter to search short terms.
         </p>
@@ -1025,11 +1072,11 @@ export const ScmPanel = React.memo(function ScmPanel({
         >
           Revisions ({revisions.length})
         </h3>
-        {diffError ? (
-          <div className="mb-2">
-            <InlineFormError id={diffErrorId} message={diffError} />
-          </div>
-        ) : null}
+        <InlineFormError
+          id={diffErrorId}
+          message={diffError}
+          className="mb-2"
+        />
         <ScmRevisionList
           revisions={revisions}
           selectedRevisionId={selectedRevision?.id ?? null}
