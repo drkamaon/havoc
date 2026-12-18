@@ -96,6 +96,7 @@ const SEARCH_SCAN_PAGE_SIZE = 32
 const SEARCH_SCAN_UNICODE_PAGE_SIZE = 16
 const SEARCH_SCAN_SLICE_BUDGET_MS = 4
 export const MAX_PENDING_FTS_PATHS = 32
+export const CURRENT_SCHEMA_VERSION = 1
 
 export class ValidationError extends Error {
   readonly status = 400
@@ -589,10 +590,59 @@ export class HavocDatabase {
       typeof journalRow?.journal_mode === "string" &&
       journalRow.journal_mode.toLowerCase() === "wal"
     this.db.exec(`PRAGMA synchronous = ${this.sqliteSynchronous};`)
-    this.migrate()
+    try {
+      this.migrate()
+    } catch (err) {
+      try {
+        this.db.close()
+      } catch {
+        // Ignore close errors after migration failure.
+      }
+      throw err
+    }
+  }
+
+  private readSchemaVersion(): number {
+    const row = this.db
+      .prepare("PRAGMA user_version")
+      .get() as { user_version?: number } | undefined
+    return Number(row?.user_version ?? 0)
   }
 
   private migrate(): void {
+    const initialVersion = this.readSchemaVersion()
+    let needsFtsBackfill = false
+
+    if (initialVersion < CURRENT_SCHEMA_VERSION) {
+      this.db.exec("BEGIN IMMEDIATE")
+      let committed = false
+      try {
+        const lockedVersion = this.readSchemaVersion()
+        if (lockedVersion < CURRENT_SCHEMA_VERSION) {
+          needsFtsBackfill = this.applySchemaMigrationsLocked()
+          this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
+        }
+        this.db.exec("COMMIT")
+        committed = true
+      } catch (err) {
+        if (!committed) {
+          try {
+            this.db.exec("ROLLBACK")
+          } catch {
+            // Transaction may already be rolled back by SQLite.
+          }
+        }
+        throw err
+      }
+    }
+
+    this.initializeRuntimeState(
+      needsFtsBackfill,
+      initialVersion === CURRENT_SCHEMA_VERSION
+    )
+  }
+
+  private applySchemaMigrationsLocked(): boolean {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS documents (
         path TEXT PRIMARY KEY,
@@ -692,23 +742,12 @@ export class HavocDatabase {
       ).map((col) => col.name)
     )
     if (!searchContentColumns.has("content_bytes")) {
-      this.db.exec("BEGIN")
-      try {
-        this.db.exec(
-          `ALTER TABLE document_search_content ADD COLUMN content_bytes INTEGER NOT NULL DEFAULT 0;`
-        )
-        this.db.exec(
-          `UPDATE document_search_content SET content_bytes = OCTET_LENGTH(content) WHERE content_bytes = 0 AND content != '';`
-        )
-        this.db.exec("COMMIT")
-      } catch (err) {
-        try {
-          this.db.exec("ROLLBACK")
-        } catch {
-          // Transaction may already be rolled back by SQLite.
-        }
-        throw err
-      }
+      this.db.exec(
+        `ALTER TABLE document_search_content ADD COLUMN content_bytes INTEGER NOT NULL DEFAULT 0;`
+      )
+      this.db.exec(
+        `UPDATE document_search_content SET content_bytes = OCTET_LENGTH(content) WHERE content_bytes = 0 AND content != '';`
+      )
     }
     if (!searchContentColumns.has("content_version")) {
       this.db.exec(
@@ -716,14 +755,8 @@ export class HavocDatabase {
       )
     }
 
-    const maxVerRow = this.db
-      .prepare(
-        `SELECT COALESCE(MAX(content_version), 0) AS max_ver FROM document_search_content`
-      )
-      .get() as { max_ver: number | null } | undefined
-    this.ftsVersionSeq = Number(maxVerRow?.max_ver ?? 0)
-
     let needsFtsBackfill = false
+    this.db.exec("SAVEPOINT fts5_migration")
     try {
       const existingFtsCols = new Set(
         (
@@ -753,32 +786,14 @@ export class HavocDatabase {
         CREATE VIRTUAL TABLE IF NOT EXISTS document_search_fts
         USING fts5(doc_rowid UNINDEXED, chunk_index UNINDEXED, chunk_hash UNINDEXED, content, tokenize='trigram');
       `)
-      this.fts5TrigramEnabled = true
+      this.db.exec("RELEASE SAVEPOINT fts5_migration")
     } catch {
-      this.fts5TrigramEnabled = false
-    }
-
-    if (this.fts5TrigramEnabled && needsFtsBackfill) {
-      const existingPaths = this.db
-        .prepare(`SELECT path, content_version FROM document_search_content`)
-        .all() as Array<{ path: string; content_version: number }>
-      if (existingPaths.length > 0) {
-        const now = Date.now()
-        for (const row of existingPaths) {
-          this.pendingFtsPaths.set(row.path, now)
-          this.pendingFtsVersions.set(row.path, Number(row.content_version))
-        }
-        this.scheduleFtsDrain(now)
-      }
-    }
-
-    if (this.fts5TrigramEnabled) {
-      const hasOrphans = this.db
-        .prepare(`SELECT 1 AS found FROM document_search_fts_orphans LIMIT 1`)
-        .get() as { found: number } | undefined
-      if (hasOrphans) {
-        this.pendingFtsOrphanCleanup = true
-        this.scheduleFtsDrain(Date.now())
+      needsFtsBackfill = false
+      try {
+        this.db.exec("ROLLBACK TO SAVEPOINT fts5_migration")
+        this.db.exec("RELEASE SAVEPOINT fts5_migration")
+      } catch {
+        // Savepoint may already be released or rolled back.
       }
     }
 
@@ -818,7 +833,7 @@ export class HavocDatabase {
         WHERE bytes IS NULL
            OR bytes < OCTET_LENGTH(content) + OCTET_LENGTH(message) + OCTET_LENGTH(author) + OCTET_LENGTH(doc_path);
       UPDATE yjs_snapshots SET bytes = LENGTH(state)
-        WHERE bytes = 0 AND LENGTH(state) > 0;
+        WHERE bytes IS NULL OR (bytes = 0 AND LENGTH(state) > 0);
       CREATE INDEX IF NOT EXISTS idx_revisions_fifo_bytes
         ON revisions (created_at ASC, id ASC, bytes);
       DROP INDEX IF EXISTS idx_revisions_fifo;
@@ -835,15 +850,75 @@ export class HavocDatabase {
       .all() as Array<{ id: number; content: string }>
     if (pendingBackfill.length > 0) {
       const updateStmt = this.db.prepare(`UPDATE revisions SET lines = ? WHERE id = ?`)
-      this.db.exec("BEGIN")
+      for (const row of pendingBackfill) {
+        updateStmt.run(countLines(row.content), row.id)
+      }
+    }
+
+    return needsFtsBackfill
+  }
+
+  private initializeRuntimeState(
+    needsFtsBackfill: boolean,
+    allowLazyCreateFts: boolean
+  ): void {
+    const maxVerRow = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(content_version), 0) AS max_ver FROM document_search_content`
+      )
+      .get() as { max_ver: number | null } | undefined
+    this.ftsVersionSeq = Number(maxVerRow?.max_ver ?? 0)
+
+    const hasFtsTable = Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'document_search_fts' LIMIT 1`
+        )
+        .get()
+    )
+    if (hasFtsTable) {
       try {
-        for (const row of pendingBackfill) {
-          updateStmt.run(row.content.split("\n").length, row.id)
+        this.db.prepare(`SELECT 1 FROM document_search_fts LIMIT 1`).get()
+        this.fts5TrigramEnabled = true
+      } catch {
+        this.fts5TrigramEnabled = false
+      }
+    } else if (allowLazyCreateFts) {
+      try {
+        this.db.exec(`
+          CREATE VIRTUAL TABLE IF NOT EXISTS document_search_fts
+          USING fts5(doc_rowid UNINDEXED, chunk_index UNINDEXED, chunk_hash UNINDEXED, content, tokenize='trigram');
+        `)
+        this.fts5TrigramEnabled = true
+        needsFtsBackfill = true
+      } catch {
+        this.fts5TrigramEnabled = false
+      }
+    } else {
+      this.fts5TrigramEnabled = false
+    }
+
+    if (this.fts5TrigramEnabled && needsFtsBackfill) {
+      const existingPaths = this.db
+        .prepare(`SELECT path, content_version FROM document_search_content`)
+        .all() as Array<{ path: string; content_version: number }>
+      if (existingPaths.length > 0) {
+        const now = Date.now()
+        for (const row of existingPaths) {
+          this.pendingFtsPaths.set(row.path, now)
+          this.pendingFtsVersions.set(row.path, Number(row.content_version))
         }
-        this.db.exec("COMMIT")
-      } catch (err) {
-        this.db.exec("ROLLBACK")
-        throw err
+        this.scheduleFtsDrain(now)
+      }
+    }
+
+    if (this.fts5TrigramEnabled) {
+      const hasOrphans = this.db
+        .prepare(`SELECT 1 AS found FROM document_search_fts_orphans LIMIT 1`)
+        .get() as { found: number } | undefined
+      if (hasOrphans) {
+        this.pendingFtsOrphanCleanup = true
+        this.scheduleFtsDrain(Date.now())
       }
     }
   }
