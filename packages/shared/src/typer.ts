@@ -1,4 +1,8 @@
-import { parseComicScript, type ComicScriptDocument } from "./script-format.js"
+import {
+  parseComicScript,
+  type ComicScriptDocument,
+  type ScriptBlock,
+} from "./script-format.js"
 
 export const MAX_TYPER_PROFILE_NAME_BYTES = 256
 export const MAX_TYPER_PROFILE_ID_BYTES = 128
@@ -275,37 +279,90 @@ export function applyStylePrefix(
   return `${newPrefix}${needsSpace && cleanBody ? " " : ""}${cleanBody}`
 }
 
+interface CachedTyperBlock {
+  tl: string
+  skip: boolean
+  cleaned: string
+}
+
+interface CachedTyperPage {
+  pageTitle: string
+  chunk: string
+}
+
+const typerBlockCleanCache = new WeakMap<ScriptBlock, CachedTyperBlock>()
+const typerPageChunkCache = new WeakMap<ScriptBlock[], CachedTyperPage>()
+
+function cleanTyperBlockText(tl: string): string {
+  return tl
+    .replace(/%%([\s\S]*?)%%/g, (_m, inner: string) =>
+      inner
+        .split("\n")
+        .map((l) => `## ${l.trim()}`)
+        .join("\n")
+    )
+    .replace(/\[\[[^\]|]+\|([^\]]+)\]\]/g, "$1")
+    .replace(/\[\[([^\]]+)\]\]/g, "$1")
+    .trim()
+}
+
+function getCleanedTyperBlock(block: ScriptBlock, useCache: boolean): string {
+  if (useCache) {
+    const cached = typerBlockCleanCache.get(block)
+    if (cached && cached.tl === block.tl && cached.skip === block.skip) {
+      return cached.cleaned
+    }
+  }
+  const cleaned = block.skip ? "" : cleanTyperBlockText(block.tl)
+  if (useCache) {
+    typerBlockCleanCache.set(block, {
+      tl: block.tl,
+      skip: block.skip,
+      cleaned,
+    })
+  }
+  return cleaned
+}
+
+function getTyperPageChunk(
+  pageTitle: string,
+  blocks: ScriptBlock[],
+  useCache: boolean
+): string {
+  if (useCache) {
+    const cached = typerPageChunkCache.get(blocks)
+    if (cached && cached.pageTitle === pageTitle) {
+      return cached.chunk
+    }
+  }
+  const pageChunks: string[] = [pageTitle]
+  for (let i = 0; i < blocks.length; i++) {
+    const cleaned = getCleanedTyperBlock(blocks[i], useCache)
+    if (cleaned) pageChunks.push(cleaned)
+  }
+  pageChunks.push("")
+  const chunk = pageChunks.join("\n")
+  if (useCache) {
+    typerPageChunkCache.set(blocks, { pageTitle, chunk })
+  }
+  return chunk
+}
+
 export function exportToTyperScript(input: ComicScriptDocument | string): string {
-  const doc =
-    typeof input === "string" ? parseComicScript(input) : input
+  const useCache = typeof input !== "string"
+  const doc = useCache ? input : parseComicScript(input)
 
   const chunks: string[] = []
-  const emitBlockLines = (tl: string, skip: boolean) => {
-    if (skip) return
-    const cleaned = tl
-      .replace(/%%([\s\S]*?)%%/g, (_m, inner: string) =>
-        inner
-          .split("\n")
-          .map((l) => `## ${l.trim()}`)
-          .join("\n")
-      )
-      .replace(/\[\[[^\]|]+\|([^\]]+)\]\]/g, "$1")
-      .replace(/\[\[([^\]]+)\]\]/g, "$1")
-      .trim()
+  for (let i = 0; i < doc.orphanBlocks.length; i++) {
+    const cleaned = getCleanedTyperBlock(doc.orphanBlocks[i], useCache)
     if (cleaned) chunks.push(cleaned)
   }
 
-  for (const b of doc.orphanBlocks) {
-    emitBlockLines(b.tl, b.skip)
-  }
-
-  for (const page of doc.pages) {
-    const pageTitle = page.pageNumber !== null ? `Page ${page.pageNumber}` : page.heading
-    chunks.push(pageTitle)
-    for (const b of page.blocks) {
-      emitBlockLines(b.tl, b.skip)
-    }
-    chunks.push("")
+  for (let i = 0; i < doc.pages.length; i++) {
+    const page = doc.pages[i]
+    const pageTitle =
+      page.pageNumber !== null ? `Page ${page.pageNumber}` : page.heading
+    chunks.push(getTyperPageChunk(pageTitle, page.blocks, useCache))
   }
 
   return `${chunks.join("\n").trimEnd()}\n`
