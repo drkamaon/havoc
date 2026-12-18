@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest"
+import { describe, expect, test, vi } from "vitest"
 import {
   computeSurrogateSafeDiff,
   extractComicScriptOutline,
@@ -10,6 +10,7 @@ import {
   parseComicScript,
   patchComicScriptBlock,
   reparseComicScriptIncremental,
+  sanitizeText,
   serializeComicScript,
   validateComicScript,
   type ComicScriptDocument,
@@ -1323,5 +1324,442 @@ status: draft
 
     expectFullDocParity(doc, md)
     expect(doc.bodyLines).toEqual(parseComicScript(md).bodyLines)
+  })
+
+  test("extractDatasetPairs maintains exact parity with fresh string parse across multi-page patchComicScriptBlock edits", () => {
+    const sections: string[] = [
+      "---",
+      "chapter: ch99",
+      "src: ja",
+      "tgt: vi",
+      "status: done",
+      "---",
+      "",
+      "### o00_001 `bubble`",
+      "> 序文ソース",
+      "",
+      "[n]Orphan [[Term|pair]] %% comment %%",
+      "",
+    ]
+
+    for (let p = 1; p <= 4; p++) {
+      const pLabel = String(p).padStart(2, "0")
+      sections.push(`## Page ${pLabel}`)
+      sections.push(`![[p${pLabel}.png]]`)
+      sections.push("")
+      for (let b = 1; b <= 4; b++) {
+        const bLabel = String(b).padStart(3, "0")
+        const isSkipped = p === 2 && b === 2
+        sections.push(
+          `### p${pLabel}_${bLabel} \`bubble\`${isSkipped ? " #skip" : ""}`
+        )
+        sections.push(`> 原文 ${p}-${b}`)
+        sections.push("")
+        if (p === 3 && b === 1) {
+          sections.push("%% only comment %% ![[inline.png]]")
+        } else {
+          sections.push(`[n]Dịch ${p}-${b} [[Glossary|term ${b}]]`)
+        }
+        sections.push("")
+      }
+    }
+
+    let md = sections.join("\n")
+    let doc = parseComicScript(md)
+    const filePath = "chapters/ch99.md"
+
+    const assertDatasetParity = (label: string) => {
+      const issues = validateComicScript(doc, filePath)
+      expect(
+        extractDatasetPairs(doc, filePath, { previewLimit: 0, issues }),
+        `${label} (previewLimit: 0)`
+      ).toEqual(extractDatasetPairs(md, filePath, { previewLimit: 0 }))
+
+      expect(
+        extractDatasetPairs(doc, filePath, { previewLimit: 6, issues }),
+        `${label} (previewLimit: 6)`
+      ).toEqual(extractDatasetPairs(md, filePath, { previewLimit: 6 }))
+
+      expect(
+        extractDatasetPairs(doc, filePath, { issues }),
+        `${label} (full export)`
+      ).toEqual(extractDatasetPairs(md, filePath))
+    }
+
+    assertDatasetParity("initial")
+
+    const edits: Array<{
+      name: string
+      pageIndex: number
+      blockIndex: number
+      updater: (
+        b: ComicScriptDocument["pages"][0]["blocks"][0]
+      ) => ComicScriptDocument["pages"][0]["blocks"][0]
+    }> = [
+      {
+        name: "edit page 0 preview block with wikilinks, embed, and comments",
+        pageIndex: 0,
+        blockIndex: 0,
+        updater: (b) => ({
+          ...b,
+          src: "更新ソース %% note %% ![[cut.png]]",
+          tl: "[n]Bản dịch [[Hero|Anh hùng]] [[Plain]] ![[fx.png]] %% TN %%",
+        }),
+      },
+      {
+        name: "toggle #skip on page 0 preview block (shifts preview window onto page 2)",
+        pageIndex: 0,
+        blockIndex: 1,
+        updater: (b) => ({ ...b, skip: true }),
+      },
+      {
+        name: "clear TL on page 0 block to comment-only",
+        pageIndex: 0,
+        blockIndex: 2,
+        updater: (b) => ({ ...b, tl: "%% translator note only %%" }),
+      },
+      {
+        name: "restore cleared TL and unskip page 0 blocks",
+        pageIndex: 0,
+        blockIndex: 1,
+        updater: (b) => ({ ...b, skip: false }),
+      },
+      {
+        name: "edit middle page beyond previewLimit: comment-split embed becomes empty",
+        pageIndex: 2,
+        blockIndex: 2,
+        updater: (b) => ({ ...b, src: "!%%split%%[[hidden.png]]" }),
+      },
+      {
+        name: "edit middle page beyond previewLimit: comment-split wikilink with blank alias becomes empty",
+        pageIndex: 2,
+        blockIndex: 3,
+        updater: (b) => ({ ...b, tl: "[%%split%%[Target|   ]]" }),
+      },
+      {
+        name: "restore comment-only block on page 3 with valid TL",
+        pageIndex: 2,
+        blockIndex: 0,
+        updater: (b) => ({
+          ...b,
+          tl: "[n]Restored [[Term|content]] %% note %%",
+        }),
+      },
+      {
+        name: "toggle #skip on last page beyond previewLimit",
+        pageIndex: 3,
+        blockIndex: 3,
+        updater: (b) => ({ ...b, skip: true }),
+      },
+      {
+        name: "clear src on last page block then restore",
+        pageIndex: 3,
+        blockIndex: 1,
+        updater: (b) => ({ ...b, src: "   " }),
+      },
+      {
+        name: "restore src and unskip last page blocks",
+        pageIndex: 3,
+        blockIndex: 1,
+        updater: (b) => ({ ...b, src: "復元ソース" }),
+      },
+      {
+        name: "unskip last page block",
+        pageIndex: 3,
+        blockIndex: 3,
+        updater: (b) => ({ ...b, skip: false }),
+      },
+    ]
+
+    for (const edit of edits) {
+      const patched = patchComicScriptBlock(
+        md,
+        doc,
+        edit.pageIndex,
+        edit.blockIndex,
+        edit.updater
+      )
+      expect(patched, edit.name).not.toBeNull()
+      md = patched!.markdown
+      doc = patched!.doc
+      assertDatasetParity(edit.name)
+    }
+
+    // Confirm sanitizeText / hasSanitizedContent edge-case agreement explicitly
+    expect(sanitizeText("!%%split%%[[hidden.png]]", "src")).toBe("")
+    expect(sanitizeText("[%%split%%[Target|   ]]", "tl")).toBe("")
+  })
+
+  test("extractDatasetPairs invalidates on in-place ScriptBlock/array mutations, isolates returned pairs, and bypasses caches for string inputs", () => {
+    const md = `---
+chapter: ch100
+src: ja
+tgt: vi
+status: done
+---
+
+## Page 01
+![[p01.png]]
+
+### p01_001 \`bubble\`
+> 原文1
+
+[n]Dịch [[Ref|một]]
+
+### p01_002 \`bubble\`
+> 原文2
+
+[n]Dịch hai
+
+## Page 02
+![[p02.png]]
+
+### p02_001 \`bubble\`
+> 原文3
+
+[n]Dịch ba
+`
+    const doc = parseComicScript(md)
+    const filePath = "chapters/ch100.md"
+    const issues = validateComicScript(doc, filePath)
+
+    // 1. Caller mutation of returned pair objects must NOT poison cached pairs (both miss and hit)
+    const first = extractDatasetPairs(doc, filePath, { issues })
+    expect(first.pairs[0]).toEqual({
+      id: "p01_001",
+      src: "原文1",
+      tl: "[n]Dịch một",
+    })
+    first.pairs[0].tl = "POISONED_ON_MISS"
+
+    const second = extractDatasetPairs(doc, filePath, { issues })
+    expect(second.pairs[0].tl).toBe("[n]Dịch một")
+    second.pairs[0].tl = "POISONED_ON_HIT"
+
+    const third = extractDatasetPairs(doc, filePath, { issues })
+    expect(third.pairs[0].tl).toBe("[n]Dịch một")
+
+    // 2. In-place ScriptBlock field mutations invalidate datasetBlockCache
+    const block0 = doc.pages[0].blocks[0]
+    block0.tl = "[n]Mutated [[Alias|TL]]"
+    expect(extractDatasetPairs(doc, filePath, { issues }).pairs[0].tl).toBe(
+      "[n]Mutated TL"
+    )
+
+    block0.src = "変更原文"
+    expect(extractDatasetPairs(doc, filePath, { issues }).pairs[0].src).toBe(
+      "変更原文"
+    )
+
+    block0.id = "p01_renamed"
+    expect(extractDatasetPairs(doc, filePath, { issues }).pairs[0].id).toBe(
+      "p01_renamed"
+    )
+
+    block0.skip = true
+    const afterSkip = extractDatasetPairs(doc, filePath, { issues })
+    expect(afterSkip.pairCount).toBe(2)
+    expect(afterSkip.skippedCount).toBe(1)
+
+    // Unskipping on a fresh blocks array validates per-block skip field check directly
+    block0.skip = false
+    const freshArrayDoc: ComicScriptDocument = {
+      ...doc,
+      pages: [
+        { ...doc.pages[0], blocks: [...doc.pages[0].blocks] },
+        doc.pages[1],
+      ],
+    }
+    const afterUnskip = extractDatasetPairs(freshArrayDoc, filePath, { issues })
+    expect(afterUnskip.pairCount).toBe(3)
+    expect(afterUnskip.skippedCount).toBe(0)
+    expect(afterUnskip.pairs[0].id).toBe("p01_renamed")
+
+    // 3. In-place blocks array length mutation invalidates datasetPageSummaryCache
+    const page2Blocks = doc.pages[1].blocks
+    // Warm page 2 summary beyond previewLimit: 1
+    expect(
+      extractDatasetPairs(doc, filePath, { previewLimit: 1, issues })
+    ).toMatchObject({ pairCount: 3, skippedCount: 0 })
+    page2Blocks.push({
+      id: "p02_002",
+      type: "bubble",
+      skip: false,
+      src: "追加原文",
+      tl: "[n]Thêm mới",
+      line: 99,
+    })
+    const afterPush = extractDatasetPairs(doc, filePath, {
+      previewLimit: 1,
+      issues,
+    })
+    expect(afterPush.pairCount).toBe(4)
+    expect(afterPush.skippedCount).toBe(0)
+
+    // 4. String inputs bypass datasetBlockCache and datasetPageSummaryCache completely
+    let weakGetCalls: unknown[][] = []
+    let weakSetCalls: unknown[][] = []
+    let strResult: ReturnType<typeof extractDatasetPairs>
+    const weakGetSpy = vi.spyOn(WeakMap.prototype, "get")
+    const weakSetSpy = vi.spyOn(WeakMap.prototype, "set")
+    try {
+      strResult = extractDatasetPairs(md, filePath, { issues })
+      weakGetCalls = weakGetSpy.mock.calls.slice()
+      weakSetCalls = weakSetSpy.mock.calls.slice()
+    } finally {
+      weakGetSpy.mockRestore()
+      weakSetSpy.mockRestore()
+    }
+    expect(strResult.eligible).toBe(true)
+    expect(strResult.pairCount).toBe(3)
+    // Neither dataset cache is read for string inputs
+    expect(weakGetCalls).toEqual([])
+    // Only parseComicScript's document-level maps (chunkedLineStoreMap / bodyEditDeltaMap)
+    // may write WeakMap entries keyed by the ephemeral ComicScriptDocument; never by ScriptBlock or ScriptBlock[]
+    for (const [key] of weakSetCalls) {
+      expect(Array.isArray(key)).toBe(false)
+      expect(typeof key === "object" && key !== null && "pages" in key).toBe(
+        true
+      )
+    }
+  })
+
+  test("extractDatasetPairs caches per-page summaries & lazy pairs across 2,000-block incremental edits and outperforms full string parse", () => {
+    const pageCount = 100
+    const blocksPerPage = 20
+    const sections: string[] = [
+      "---",
+      "chapter: ch101",
+      "src: ja",
+      "tgt: vi",
+      "status: done",
+      "---",
+      "",
+    ]
+    for (let p = 1; p <= pageCount; p++) {
+      const pLabel = String(p).padStart(3, "0")
+      sections.push(`## Page ${pLabel}`)
+      sections.push(`![[p${pLabel}.png]]`)
+      sections.push("")
+      for (let b = 1; b <= blocksPerPage; b++) {
+        const bLabel = String(b).padStart(3, "0")
+        const skipped = b === blocksPerPage && p % 5 === 0
+        sections.push(
+          `### p${pLabel}_${bLabel} \`bubble\`${skipped ? " #skip" : ""}`
+        )
+        sections.push(`> ソース行 ${p}-${b} %% src note %%`)
+        sections.push("")
+        sections.push(
+          `[n]Translation [[Term|${p}-${b}]] %% tl note %% ![[fx${b}.png]]`
+        )
+        sections.push("")
+      }
+    }
+
+    let md = sections.join("\n")
+    let doc = parseComicScript(md)
+    const filePath = "chapters/ch101.md"
+    const issues = validateComicScript(doc, filePath)
+    expect(issues).toEqual([])
+
+    // 1. Warm with previewLimit: 6 (blocks beyond the first 6 only cache `valid`, not `pair`)
+    const initialPreview = extractDatasetPairs(doc, filePath, {
+      previewLimit: 6,
+      issues,
+    })
+    expect(initialPreview).toEqual(
+      extractDatasetPairs(md, filePath, { previewLimit: 6, issues })
+    )
+    expect(initialPreview.pairs).toHaveLength(6)
+    expect(initialPreview.pairCount).toBe(1980)
+    expect(initialPreview.skippedCount).toBe(20)
+
+    // 2. Verify lazy `pair` population: transitioning from previewLimit: 6 -> full export
+    // produces exact parity with fresh string parse, and a second full export does 0 regex work
+    const fullExport1 = extractDatasetPairs(doc, filePath, { issues })
+    const fullExpected = extractDatasetPairs(md, filePath, { issues })
+    expect(fullExport1).toEqual(fullExpected)
+    expect(fullExport1.pairs).toHaveLength(1980)
+
+    const replaceSpy = vi.spyOn(String.prototype, "replace")
+    try {
+      // Second full export on same doc hits cached.pair on all 1,980 valid blocks (0 .replace calls)
+      const fullExport2 = extractDatasetPairs(doc, filePath, { issues })
+      expect(fullExport2).toEqual(fullExpected)
+      expect(replaceSpy).not.toHaveBeenCalled()
+
+      // Incremental edit on page 50 (beyond previewLimit: 6):
+      // Only the 1 edited block runs sanitization/content checks; pages 0..49 and 51..99
+      // and the 19 untouched sibling blocks on page 50 hit WeakMap caches.
+      const patched = patchComicScriptBlock(md, doc, 50, 10, (b) => ({
+        ...b,
+        tl: "[n]Edited [[Term|51-11]] %% updated %%",
+      }))
+      expect(patched).not.toBeNull()
+      md = patched!.markdown
+      doc = patched!.doc
+
+      replaceSpy.mockClear()
+      const afterEditPreview = extractDatasetPairs(doc, filePath, {
+        previewLimit: 6,
+        issues,
+      })
+      // Edited block runs hasSanitizedContent on src (1 comment + 2 normalizeNewlines) and tl
+      // (1 comment + 2 wikilink + 2 normalizeNewlines) => bounded small constant (<= 10),
+      // nowhere near scanning 2,000 blocks (> 10,000 .replace calls).
+      expect(replaceSpy.mock.calls.length).toBeGreaterThan(0)
+      expect(replaceSpy.mock.calls.length).toBeLessThanOrEqual(12)
+      expect(afterEditPreview).toEqual(
+        extractDatasetPairs(md, filePath, { previewLimit: 6, issues })
+      )
+
+      // Repeat preview extraction on the unchanged edited doc => 0 .replace calls
+      replaceSpy.mockClear()
+      expect(
+        extractDatasetPairs(doc, filePath, { previewLimit: 6, issues })
+      ).toEqual(afterEditPreview)
+      expect(replaceSpy).not.toHaveBeenCalled()
+    } finally {
+      replaceSpy.mockRestore()
+    }
+
+    // 3. Performance regression guard: repeated incremental edits + cached preview extraction
+    // must be dramatically faster than full string-parse extraction.
+    const iterations = 40
+    let benchMd = md
+    let benchDoc = doc
+
+    const tCachedStart = performance.now()
+    for (let i = 0; i < iterations; i++) {
+      const next = patchComicScriptBlock(benchMd, benchDoc, 50, 10, (b) => ({
+        ...b,
+        tl: `[n]Iteration [[Term|${i}]] %% note %%`,
+      }))
+      expect(next).not.toBeNull()
+      benchMd = next!.markdown
+      benchDoc = next!.doc
+      const res = extractDatasetPairs(benchDoc, filePath, {
+        previewLimit: 6,
+        issues,
+      })
+      expect(res.pairCount).toBe(1980)
+      expect(res.skippedCount).toBe(20)
+    }
+    const cachedMs = performance.now() - tCachedStart
+
+    const tFullStart = performance.now()
+    for (let i = 0; i < iterations; i++) {
+      const res = extractDatasetPairs(benchMd, filePath, {
+        previewLimit: 6,
+        issues,
+      })
+      expect(res.pairCount).toBe(1980)
+    }
+    const fullMs = performance.now() - tFullStart
+
+    expect(extractDatasetPairs(benchDoc, filePath, { issues })).toEqual(
+      extractDatasetPairs(benchMd, filePath, { issues })
+    )
+    expect(cachedMs).toBeLessThan(fullMs)
   })
 })
