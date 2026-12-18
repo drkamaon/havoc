@@ -442,5 +442,20 @@ describe("Issue #37 (0227256d): Inline SVG select/menu indicators & forced-color
     expect(withoutComments).toMatch(
       /outline:\s*2px solid CanvasText;[^}]*outline-offset:\s*-2px;/s
     )
+
+    // Select trigger chevrons override muted author ink with ButtonText / GrayText (Issue #59)
+    const enabledChevronMatch = withoutComments.match(
+      /(?:^|[}\n;])\s*\[data-slot="select-trigger"\]\s*>\s*svg\s*\{([^}]*)\}/s
+    )
+    const disabledChevronMatch = withoutComments.match(
+      /(?:^|[}\n;])\s*\[data-slot="select-trigger"\]:is\(:disabled,\s*\[data-disabled\]\)\s*>\s*svg\s*\{([^}]*)\}/s
+    )
+    expect(enabledChevronMatch).not.toBeNull()
+    expect(disabledChevronMatch).not.toBeNull()
+    expect(enabledChevronMatch?.[1]).toMatch(/\bcolor:\s*ButtonText;/)
+    expect(disabledChevronMatch?.[1]).toMatch(/\bcolor:\s*GrayText;/)
+    expect(disabledChevronMatch!.index!).toBeGreaterThan(
+      enabledChevronMatch!.index!
+    )
   })
 })

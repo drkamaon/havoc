@@ -1367,4 +1367,12 @@ body,
     border-color: GrayText;
     opacity: 1;
   }
+
+  [data-slot="select-trigger"] > svg {
+    color: ButtonText;
+  }
+
+  [data-slot="select-trigger"]:is(:disabled, [data-disabled]) > svg {
+    color: GrayText;
+  }
 }
