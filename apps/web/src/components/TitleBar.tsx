@@ -7,9 +7,6 @@ import {
   MenuItemIndicator,
   MenuRadioGroup,
   MenuSeparator,
-  MenuSub,
-  MenuSubContent,
-  MenuSubTrigger,
   MenuTrigger,
 } from "@ui-sdk/react/menu"
 import { Menubar } from "@ui-sdk/react/menubar"
@@ -27,7 +24,6 @@ import {
   BellIcon,
   CheckCircle2Icon,
   CheckIcon,
-  ChevronRightIcon,
   MenuIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -49,6 +45,7 @@ import {
 import { useCursorPosition, type CursorStore } from "../lib/cursorStore"
 import { useMediaQuery } from "../lib/mediaQuery"
 import { PANEL_IDS, PANEL_META } from "../lib/panelLayout"
+import { ResponsiveMenuSub } from "./ResponsiveMenuSub"
 import { WorkbenchMenuRadioItem } from "./WorkbenchMenuRadioItem"
 import type {
   EditorMode,
@@ -147,6 +144,7 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
   const scriptMenu = (
     <>
       <MenuRadioGroup
+        name="editor-mode"
         value={mode}
         onValueChange={(value) => {
           if (typeof value === "string") onMenuAction(`mode:${value}`)
@@ -212,6 +210,7 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
       <MenuItem value="zoom-in">Zoom In</MenuItem>
       <MenuSeparator />
       <MenuRadioGroup
+        name="theme"
         value={theme}
         onValueChange={(value) => {
           if (typeof value === "string") onMenuAction(`theme:${value}`)
@@ -256,15 +255,20 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
           <MenuTrigger aria-label="Application Menus" className="havoc-icon-btn">
             <MenuIcon className="size-3.5" aria-hidden="true" />
           </MenuTrigger>
-          <MenuContent align="start">
-            {menus.map((menu) => (
-              <MenuSub key={menu.name}>
-                <MenuSubTrigger>
-                  {menu.name}
-                  <ChevronRightIcon className="ms-auto size-3.5" aria-hidden="true" />
-                </MenuSubTrigger>
-                <MenuSubContent>{menu.content}</MenuSubContent>
-              </MenuSub>
+          <MenuContent
+            align="start"
+            collisionPadding={8}
+            className="havoc-compact-menu-content"
+          >
+            {menus.map((menu, index) => (
+              <ResponsiveMenuSub
+                key={menu.name}
+                compact
+                label={menu.name}
+                showSeparatorBefore={index > 0}
+              >
+                {menu.content}
+              </ResponsiveMenuSub>
             ))}
           </MenuContent>
         </Menu>
