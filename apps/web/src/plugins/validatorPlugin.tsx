@@ -42,12 +42,12 @@ export const ValidatorInspector = React.memo(function ValidatorInspector({
   return (
     <div className="flex flex-col gap-3 p-3">
       <div className="rounded-md border border-[var(--ui-border)] bg-[var(--ui-muted)] p-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="min-w-0 text-xs font-semibold uppercase tracking-wide text-[var(--ui-muted-foreground)]">
             Dataset Export Gate
           </span>
           <span
-            className={`inline-flex items-center gap-1 rounded border border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-2 py-0.5 text-xs font-medium ${
+            className={`inline-flex shrink-0 items-center gap-1 rounded border border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-2 py-0.5 text-xs font-medium ${
               eligible
                 ? "text-[var(--havoc-teal)]"
                 : "text-[var(--havoc-amber)]"
@@ -66,13 +66,13 @@ export const ValidatorInspector = React.memo(function ValidatorInspector({
             )}
           </span>
         </div>
-        <p className="mt-2 text-xs text-[var(--ui-muted-foreground)]">
+        <p className="mt-2 break-words text-xs text-[var(--ui-muted-foreground)]">
           {eligible
             ? "Ready to export sanitized JSONL pairs."
             : "Set frontmatter status to 'done' to unlock dataset export."}
         </p>
         <Button
-          className="mt-2.5 w-full"
+          className="mt-2.5 h-auto min-h-8 w-full max-w-full whitespace-normal"
           disabled={!eligible || issues.length > 0}
           onClick={downloadJsonl}
         >

@@ -12,6 +12,7 @@ import {
 } from "@havoc/shared"
 import type { EditorFocusRequest, MarkdownChangeMeta } from "./types"
 import { InlineFormError } from "./InlineFormError"
+import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
 import { TypeRPrefixBadge } from "./TypeRPrefixBadge"
 import { Button } from "@ui-sdk/react/button"
 import {
@@ -1404,13 +1405,13 @@ export function SplitScriptEditor({
           aria-label="Page scan viewport"
         >
           {activePage?.imageEmbed && !imgFailed ? (
-            <div className="flex min-h-full items-start justify-center">
+            <div className="flex min-h-full items-start">
               <img
                 src={resolveAssetUrl(activePage.imageEmbed)}
                 alt={`${activePage.heading} (${activePage.imageEmbed})`}
                 onError={() => setImgFailed(true)}
                 style={{ width: `${zoom}%` }}
-                className="max-w-none rounded border border-[var(--ui-border)] bg-white shadow-sm"
+                className="mx-auto shrink-0 max-w-none rounded border border-[var(--ui-border)] bg-white shadow-sm"
               />
             </div>
           ) : (
@@ -1484,14 +1485,14 @@ export function SplitScriptEditor({
                       if (typeof val === "string") updateFrontmatter("status", val)
                     }}
                   >
-                    <SelectTrigger
+                    <LabeledSelectTrigger
                       data-frontmatter-field="status"
-                      aria-label="Script Status"
+                      label="Script Status"
+                      items={STATUS_ITEMS}
+                      value={doc.frontmatter.status ?? "draft"}
                       aria-invalid={Boolean(statusError)}
                       aria-describedby={statusError ? statusErrorId : undefined}
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
+                    />
                     <SelectContent>
                       {STATUS_ITEMS.map((item) => (
                         <SelectItem key={item.value} value={item.value}>
@@ -1587,14 +1588,14 @@ export function SplitScriptEditor({
                 if (typeof val === "string") updateFrontmatter("status", val)
               }}
             >
-              <SelectTrigger
+              <LabeledSelectTrigger
                 data-frontmatter-field="status"
-                aria-label="Script Status"
+                label="Script Status"
+                items={STATUS_ITEMS}
+                value={doc.frontmatter.status ?? "draft"}
                 aria-invalid={Boolean(statusError)}
                 aria-describedby={statusError ? statusErrorId : undefined}
-              >
-                <SelectValue />
-              </SelectTrigger>
+              />
               <SelectContent>
                 {STATUS_ITEMS.map((item) => (
                   <SelectItem key={item.value} value={item.value}>

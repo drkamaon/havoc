@@ -193,8 +193,8 @@ export const LegacyImporterPanel = React.memo(
             }
           }}
         >
-          <DialogTrigger>
-            <FileUpIcon className="mr-1.5 size-3.5" aria-hidden="true" />
+          <DialogTrigger className="h-auto min-h-8 max-w-full whitespace-normal">
+            <FileUpIcon className="mr-1.5 size-3.5 shrink-0" aria-hidden="true" />
             Open Legacy Importer
           </DialogTrigger>
           <DialogBackdrop />

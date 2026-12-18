@@ -21,11 +21,10 @@ import {
   Select,
   SelectContent,
   SelectItem,
-  SelectTrigger,
-  SelectValue,
 } from "@ui-sdk/react/select"
 import * as React from "react"
 import { InlineFormError } from "./InlineFormError"
+import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
 
 const TEMPLATE_ITEMS = [
   { value: "script", label: "Comic Script (.md)" },
@@ -212,9 +211,11 @@ export function NewDocDialog({
                 }
               }}
             >
-              <SelectTrigger aria-label="Document Template">
-                <SelectValue />
-              </SelectTrigger>
+              <LabeledSelectTrigger
+                label="Document Template"
+                items={TEMPLATE_ITEMS}
+                value={template}
+              />
               <SelectContent>
                 {TEMPLATE_ITEMS.map((item) => (
                   <SelectItem key={item.value} value={item.value}>

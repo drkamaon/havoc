@@ -118,8 +118,10 @@ describe("Batch 7E-Web-Perf-2 regressions", () => {
         name: "Open chapters/ch05.md",
       })
       expect(
-        within(container).queryByRole("img", { name: "Unsaved changes" })
-      ).toBeNull()
+        within(container).getByRole("button", {
+          name: "Focus open editor chapters/ch01.md",
+        })
+      ).toBeTruthy()
 
       // Toggling dirtyPaths, openDocPaths, editorMode, and scriptStatus must NOT re-render ExplorerVaultTree or any ExplorerTreeNode.
       vaultSpy.mockClear()
@@ -140,7 +142,9 @@ describe("Batch 7E-Web-Perf-2 regressions", () => {
         />
       )
       expect(
-        within(container).getByRole("img", { name: "Unsaved changes" })
+        within(container).getByRole("button", {
+          name: "Focus open editor chapters/ch01.md, unsaved changes",
+        })
       ).toBeTruthy()
       expect(vaultSpy).toHaveBeenCalledTimes(0)
       expect(nodeSpy).toHaveBeenCalledTimes(0)

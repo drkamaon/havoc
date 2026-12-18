@@ -220,7 +220,9 @@ Olá
     const chapterInput = screen.getByLabelText("Chapter ID") as HTMLInputElement
     const srcInput = screen.getByLabelText("Source Lang") as HTMLInputElement
     const tgtInput = screen.getByLabelText("Target Lang") as HTMLInputElement
-    const statusTrigger = screen.getByRole("combobox", { name: "Script Status" })
+    const statusTrigger = screen.getByRole("combobox", {
+      name: "invalid, Script Status",
+    })
 
     expect(chapterInput.required).toBe(true)
     expect(srcInput.required).toBe(true)
@@ -264,7 +266,9 @@ Olá
       const compactChapter = screen.getByLabelText("Chapter ID") as HTMLInputElement
       const compactSrc = screen.getByLabelText("Source Lang") as HTMLInputElement
       const compactTgt = screen.getByLabelText("Target Lang") as HTMLInputElement
-      const compactStatus = screen.getByRole("combobox", { name: "Script Status" })
+      const compactStatus = screen.getByRole("combobox", {
+        name: "invalid, Script Status",
+      })
       expect(compactChapter.required).toBe(true)
       expectInlineError(compactChapter, "Enter a chapter ID")
       expectInlineError(compactSrc, "valid BCP-47")

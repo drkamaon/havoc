@@ -287,25 +287,47 @@ export const PanelFrame = React.memo(function PanelFrame({
       data-has-open-tabs={hasOpenTabs ? "true" : "false"}
       className={
         floating
-          ? "havoc-panel-float absolute z-30 flex min-h-0 flex-col rounded-[6px] border border-[var(--ui-border)] bg-[var(--ui-popover)] shadow-[var(--havoc-panel-shadow)]"
-          : "flex h-full min-h-0 flex-col bg-[var(--ui-card)]"
+          ? "havoc-panel-float absolute z-30 flex min-h-0 min-w-0 flex-col rounded-[6px] border border-[var(--ui-border)] bg-[var(--ui-popover)] shadow-[var(--havoc-panel-shadow)]"
+          : "flex h-full min-h-0 min-w-0 flex-col bg-[var(--ui-card)]"
       }
       style={
         floating
           ? {
               top: hasOpenTabs
-                ? "var(--havoc-panel-float-tabs-top, 4.25rem)"
-                : "var(--havoc-panel-float-top, 1.25rem)",
+                ? "min(var(--havoc-panel-float-tabs-top, 4.25rem), 88px)"
+                : "min(var(--havoc-panel-float-top, 1.25rem), 24px)",
               bottom: "8px",
               ...(side === "left" ? { left: "8px" } : { right: "8px" }),
-              width: "min(clamp(228px, 18vw, 248px), calc(100% - 16px))",
+              width:
+                "var(--havoc-panel-float-width, min(clamp(16rem, 32vw, 28rem), calc(100% - 1rem)))",
             }
           : undefined
       }
     >
-      <header className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-[var(--havoc-hairline)] px-2">
-        <h2 className="min-w-0 break-words text-xs font-semibold">{meta.title}</h2>
-        <div className="flex min-w-0 flex-wrap items-center gap-0.5">
+      <header
+        className={
+          floating
+            ? "flex min-h-9 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] px-2 py-1"
+            : "flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-[var(--havoc-hairline)] px-2"
+        }
+      >
+        <h2
+          title={meta.title}
+          className={
+            floating
+              ? "min-w-0 flex-1 truncate text-xs font-semibold"
+              : "min-w-0 break-words text-xs font-semibold"
+          }
+        >
+          {meta.title}
+        </h2>
+        <div
+          className={
+            floating
+              ? "flex shrink-0 items-center gap-0.5"
+              : "flex min-w-0 flex-wrap items-center gap-0.5"
+          }
+        >
           {!floating && onResizeStep ? (
             <>
               <Button
@@ -361,7 +383,7 @@ export const PanelFrame = React.memo(function PanelFrame({
         tabIndex={0}
         role="region"
         aria-label={`${meta.title} content`}
-        className="min-h-0 flex-1 overflow-y-auto"
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto"
       >
         <React.Suspense fallback={PANEL_BODY_FALLBACK}>
           {children}

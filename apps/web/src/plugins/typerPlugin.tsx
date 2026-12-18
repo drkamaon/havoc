@@ -13,12 +13,11 @@ import {
   Select,
   SelectContent,
   SelectItem,
-  SelectTrigger,
-  SelectValue,
 } from "@ui-sdk/react/select"
 import { ChevronDownIcon, DownloadIcon, SparklesIcon, UploadIcon } from "lucide-react"
 import * as React from "react"
 import { InlineFormError } from "../components/InlineFormError"
+import { LabeledSelectTrigger } from "../components/LabeledSelectTrigger"
 import { TypeRPrefixBadge } from "../components/TypeRPrefixBadge"
 import { normalizeBcp47Lang } from "../lib/a11y"
 import {
@@ -136,9 +135,9 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
   }
 
   return (
-    <div className="flex flex-col gap-4 p-3">
-      <div className="flex flex-col gap-2">
-        <Field invalid={Boolean(profileError)}>
+    <div className="flex min-w-0 flex-col gap-4 p-3">
+      <div className="flex min-w-0 flex-col gap-2">
+        <Field className="min-w-0" invalid={Boolean(profileError)}>
           <FieldLabel>TypeR Profile</FieldLabel>
           <Select
             items={profileItems}
@@ -154,13 +153,15 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
               }
             }}
           >
-            <SelectTrigger
-              aria-label="TypeR Profile"
+            <LabeledSelectTrigger
+              label="TypeR Profile"
+              items={profileItems}
+              value={activeProfile?.id ?? null}
+              placeholder="Choose profile"
+              className="w-full max-w-full min-w-0"
               aria-invalid={Boolean(profileError)}
               aria-describedby={profileError ? profileErrorId : undefined}
-            >
-              <SelectValue placeholder="Choose profile" />
-            </SelectTrigger>
+            />
             <SelectContent>
               {profileItems.map((item) => (
                 <SelectItem key={item.value} value={item.value}>
@@ -182,16 +183,20 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
             onReject={() => setImportError("Choose a TypeR export with a .json extension.")}
           >
             <FileInputTrigger
+              className="h-auto min-h-8 max-w-full whitespace-normal"
               aria-invalid={Boolean(importError)}
               aria-describedby={importError ? importErrorId : undefined}
             >
-              <UploadIcon className="mr-1.5 size-3.5" aria-hidden="true" />
+              <UploadIcon className="mr-1.5 size-3.5 shrink-0" aria-hidden="true" />
               Import TypeR JSON
             </FileInputTrigger>
           </FileInput>
 
-          <Button onClick={handleExportTyper}>
-            <DownloadIcon className="mr-1.5 size-3.5" aria-hidden="true" />
+          <Button
+            className="h-auto min-h-8 max-w-full whitespace-normal"
+            onClick={handleExportTyper}
+          >
+            <DownloadIcon className="mr-1.5 size-3.5 shrink-0" aria-hidden="true" />
             Export TypeR .txt
           </Button>
         </div>
@@ -199,7 +204,7 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
       </div>
 
       {activeProfile ? (
-        <div className="flex flex-col gap-2">
+        <div className="flex min-w-0 flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ui-muted-foreground)]">
             <span>
               {activeProfile.styles.length} styles · v{activeProfile.version}
@@ -224,11 +229,11 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
                 className="rounded-md border border-[var(--ui-border)] bg-[var(--ui-background)]"
               >
                 <AccordionHeader>
-                  <AccordionTrigger className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs font-semibold">
-                    <span>
+                  <AccordionTrigger className="flex w-full min-w-0 items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-semibold">
+                    <span className="min-w-0 break-words">
                       {group.name} ({group.styles.length})
                     </span>
-                    <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+                    <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
                   </AccordionTrigger>
                 </AccordionHeader>
                 <AccordionPanel className="flex flex-col gap-1.5 border-t border-[var(--ui-border)] p-2">
@@ -259,6 +264,7 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
                         </div>
                         {primaryPrefix ? (
                           <Button
+                            className="shrink-0"
                             aria-label={`Apply ${primaryPrefix} from ${style.name}`}
                             onClick={() =>
                               ctx.onApplyPrefixToActiveBlock(primaryPrefix)

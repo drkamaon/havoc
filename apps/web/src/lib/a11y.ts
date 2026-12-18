@@ -20,6 +20,20 @@ export function formatLabelInName(visibleLabel: string, context?: string): strin
   return `${label}, ${hint}`
 }
 
+export interface LabeledSelectOption {
+  value: string
+  label: string
+}
+
+export function resolveSelectOptionLabel(
+  items: ReadonlyArray<LabeledSelectOption>,
+  value: string | null | undefined
+): string {
+  if (value == null) return ""
+  const match = items.find((item) => item.value === value)
+  return match ? match.label : value
+}
+
 export function formatSelectTriggerName(
   visibleText: string,
   contextLabel: string,

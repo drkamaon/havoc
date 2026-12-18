@@ -19,8 +19,6 @@ import {
   Select,
   SelectContent,
   SelectItem,
-  SelectTrigger,
-  SelectValue,
 } from "@ui-sdk/react/select"
 import { Toggle } from "@ui-sdk/react/toggle"
 import {
@@ -51,6 +49,7 @@ import {
   type ActiveBlockStore,
 } from "../lib/activeBlockStore"
 import { InlineFormError } from "./InlineFormError"
+import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
 import type {
   ApiClient,
   RevisionDetail,
@@ -333,7 +332,7 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
       data-active={node.path === activeDocPath ? "" : undefined}
       aria-current={node.path === activeDocPath ? "page" : undefined}
       onClick={() => onSelectDoc(node.path)}
-      className={`min-h-6 h-6 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
+      className={`min-h-6 h-6 w-full min-w-0 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
         node.path === activeDocPath
           ? "bg-[var(--ui-secondary)] text-[var(--ui-foreground)]"
           : "bg-transparent text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
@@ -424,8 +423,8 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
   } = props
 
   return (
-    <div className="flex flex-col">
-      <div className="flex items-center justify-end gap-0.5 border-b border-[var(--havoc-hairline)] px-1.5 py-1">
+    <div className="flex min-w-0 flex-col">
+      <div className="flex flex-wrap items-center justify-end gap-0.5 border-b border-[var(--havoc-hairline)] px-1.5 py-1">
         <Button
           aria-label="New Comic Script"
           className="havoc-icon-btn"
@@ -453,7 +452,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
 
       {activeDocPath && editorMode !== "split" ? (
         <div className="border-b border-[var(--havoc-hairline)] p-2">
-          <Field>
+          <Field className="min-w-0">
             <FieldLabel className="text-[0.6875rem]">Script Status</FieldLabel>
             <Select
               items={STATUS_ITEMS}
@@ -462,9 +461,12 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
                 if (typeof value === "string") onSetStatus(value)
               }}
             >
-              <SelectTrigger aria-label="Script Status" className="h-7">
-                <SelectValue />
-              </SelectTrigger>
+              <LabeledSelectTrigger
+                label="Script Status"
+                items={STATUS_ITEMS}
+                value={scriptStatus}
+                className="h-7 w-full max-w-full min-w-0"
+              />
               <SelectContent>
                 {STATUS_ITEMS.map((item) => (
                   <SelectItem key={item.value} value={item.value}>
@@ -513,7 +515,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
                   >
                     <Button
                       data-open-editor-focus={tabPath}
-                      aria-label={`Focus open editor ${tabPath}`}
+                      aria-label={`Focus open editor ${tabPath}${isDirty ? ", unsaved changes" : ""}`}
                       aria-current={active ? "page" : undefined}
                       onClick={() => onSelectDoc(tabPath)}
                       className="min-h-6 h-6 min-w-0 flex-1 justify-start truncate border-0 bg-transparent px-1 text-left text-xs font-normal"
@@ -521,8 +523,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
                       <span className="truncate">{name}</span>
                       {isDirty ? (
                         <span
-                          role="img"
-                          aria-label="Unsaved changes"
+                          aria-hidden="true"
                           className="ms-1 inline-block size-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
                         />
                       ) : null}
@@ -662,9 +663,9 @@ export const SearchPanel = React.memo(function SearchPanel({
     Boolean(trimmedQuery) && !shouldAutoSearchVault(trimmedQuery)
 
   return (
-    <div className="flex flex-col gap-3 p-3">
+    <div className="flex min-w-0 flex-col gap-3 p-3">
       <form
-        className="flex items-end gap-1.5"
+        className="flex flex-wrap items-end gap-1.5"
         onSubmit={(event) => {
           event.preventDefault()
           handleExplicitSearch()
@@ -690,7 +691,7 @@ export const SearchPanel = React.memo(function SearchPanel({
           type="submit"
           aria-label="Run search"
           disabled={!trimmedQuery}
-          className="havoc-icon-btn h-8 w-8 border border-[var(--ui-border)]"
+          className="havoc-icon-btn h-8 w-8 shrink-0 border border-[var(--ui-border)]"
         >
           <SearchIcon className="size-4" aria-hidden="true" />
         </Button>
@@ -698,7 +699,7 @@ export const SearchPanel = React.memo(function SearchPanel({
           aria-label="Match Case"
           pressed={caseSensitive}
           onPressedChange={setCaseSensitive}
-          className="havoc-icon-btn h-8 w-8 border border-[var(--ui-border)]"
+          className="havoc-icon-btn h-8 w-8 shrink-0 border border-[var(--ui-border)]"
         >
           <CaseSensitiveIcon className="size-4" aria-hidden="true" />
         </Toggle>
@@ -720,7 +721,7 @@ export const SearchPanel = React.memo(function SearchPanel({
               key={file.path}
               className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]"
             >
-              <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
+              <div className="break-words border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
                 {file.path}
               </div>
               <ul className="divide-y divide-[var(--ui-border)]">
@@ -728,12 +729,12 @@ export const SearchPanel = React.memo(function SearchPanel({
                   <li key={`${file.path}-${m.line}-${idx}`}>
                     <Button
                       onClick={() => onSelectDoc(file.path, m.line)}
-                      className="h-auto w-full justify-start border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+                      className="h-auto w-full min-w-0 justify-start border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
                     >
-                      <span className="me-2 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
+                      <span className="me-2 shrink-0 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
                         {m.line}
                       </span>
-                      <span className="truncate">{m.text}</span>
+                      <span className="min-w-0 flex-1 truncate">{m.text}</span>
                     </Button>
                   </li>
                 ))}
@@ -788,8 +789,8 @@ export const ScmRevisionRow = React.memo(function ScmRevisionRow({
           : "border-[var(--ui-border)] bg-[var(--ui-card)]"
       }`}
     >
-      <div className="flex items-center justify-between gap-1">
-        <span className="truncate font-semibold">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <span className="min-w-0 flex-1 truncate font-semibold">
           #{revision.id} · {revision.message}
         </span>
         <Button
@@ -797,7 +798,7 @@ export const ScmRevisionRow = React.memo(function ScmRevisionRow({
           aria-label={formatLabelInName("Diff", `Inspect revision #${revision.id}`)}
           aria-expanded={selected}
           aria-controls={selected ? diffPreviewId : undefined}
-          className="h-6 px-2 text-[0.6875rem]"
+          className="h-6 shrink-0 px-2 text-[0.6875rem]"
           onClick={() => onInspect(revision.id)}
         >
           Diff
@@ -964,9 +965,9 @@ export const ScmPanel = React.memo(function ScmPanel({
   )
 
   return (
-    <div className="flex flex-col gap-3 p-3">
+    <div className="flex min-w-0 flex-col gap-3 p-3">
       <form
-        className="flex flex-col gap-3"
+        className="flex min-w-0 flex-col gap-3"
         onSubmit={async (event) => {
           event.preventDefault()
           if (!activeDocPath || committing) return
@@ -982,7 +983,7 @@ export const ScmPanel = React.memo(function ScmPanel({
           }
         }}
       >
-        <Field invalid={Boolean(commitError)}>
+        <Field className="min-w-0" invalid={Boolean(commitError)}>
           <FieldLabel className="text-xs">Commit Message</FieldLabel>
           <Input
             value={commitMessage}
@@ -997,8 +998,13 @@ export const ScmPanel = React.memo(function ScmPanel({
           />
           <InlineFormError id={commitErrorId} message={commitError} />
         </Field>
-        <Button type="submit" data-variant="solid" disabled={!activeDocPath || committing}>
-          <BookmarkPlusIcon className="me-1.5 size-3.5" aria-hidden="true" />
+        <Button
+          type="submit"
+          data-variant="solid"
+          className="h-auto min-h-8 max-w-full whitespace-normal"
+          disabled={!activeDocPath || committing}
+        >
+          <BookmarkPlusIcon className="me-1.5 size-3.5 shrink-0" aria-hidden="true" />
           Commit Snapshot
         </Button>
       </form>
@@ -1028,7 +1034,7 @@ export const ScmPanel = React.memo(function ScmPanel({
       {selectedRevision ? (
         <div
           id={diffPreviewId}
-          className="flex flex-col gap-2 border-t border-[var(--ui-border)] pt-2"
+          className="flex min-w-0 flex-col gap-2 border-t border-[var(--ui-border)] pt-2"
           onKeyDown={(event) => {
             if (event.key !== "Escape" || event.defaultPrevented) return
             const target = event.target as HTMLElement | null
@@ -1038,14 +1044,17 @@ export const ScmPanel = React.memo(function ScmPanel({
             handleCloseDiff()
           }}
         >
-          <div className="flex items-center justify-between gap-1">
-            <span className="truncate font-mono text-xs font-semibold">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <span className="min-w-0 flex-1 truncate font-mono text-xs font-semibold">
               Diff #{selectedRevision.id} vs Current
             </span>
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="flex flex-wrap shrink-0 items-center gap-1">
               <AlertDialog>
-                <AlertDialogTrigger data-variant="solid" className="h-6 px-2 text-xs">
-                  <RotateCcwIcon className="me-1 size-3" aria-hidden="true" />
+                <AlertDialogTrigger
+                  data-variant="solid"
+                  className="h-auto min-h-6 max-w-full whitespace-normal px-2 text-xs"
+                >
+                  <RotateCcwIcon className="me-1 size-3 shrink-0" aria-hidden="true" />
                   Restore Revision
                 </AlertDialogTrigger>
                 <AlertDialogBackdrop />
@@ -1116,22 +1125,23 @@ export const ScmPanel = React.memo(function ScmPanel({
 export const ExtensionsPanel = React.memo(function ExtensionsPanel() {
   const { plugins, isEnabled, togglePlugin } = usePlugins()
   return (
-    <div className="flex flex-col gap-2.5 p-3">
+    <div className="flex min-w-0 flex-col gap-2.5 p-3">
       {plugins.map((plugin) => (
         <Field
           key={plugin.manifest.id}
           data-variant="card"
-          className="flex items-start justify-between gap-2 rounded border border-[var(--ui-border)] bg-[var(--ui-card)] p-2.5"
+          className="flex flex-wrap items-start justify-between gap-2 rounded border border-[var(--ui-border)] bg-[var(--ui-card)] p-2.5"
         >
           <div className="min-w-0 flex-1">
             <FieldLabel className="text-xs font-semibold">
               {plugin.manifest.name}
             </FieldLabel>
-            <FieldDescription className="mt-0.5 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
+            <FieldDescription className="mt-0.5 break-words text-[0.6875rem] text-[var(--ui-muted-foreground)]">
               {plugin.manifest.description} · v{plugin.manifest.version}
             </FieldDescription>
           </div>
           <Switch
+            className="shrink-0"
             checked={isEnabled(plugin.manifest.id)}
             onCheckedChange={(checked) => {
               void togglePlugin(plugin.manifest.id, checked)
@@ -1174,7 +1184,7 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
   const importer = plugins.find((p) => p.manifest.id === "legacy-importer")
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-w-0 flex-col">
       <div className="border-b border-[var(--ui-border)] p-3">
         <div role="status" aria-live="polite" className="sr-only">
           {issues.length === 0
@@ -1183,7 +1193,7 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
         </div>
         {issues.length === 0 ? (
           <div className="flex items-center gap-2 text-xs text-[var(--havoc-teal)]">
-            <CheckCircle2Icon className="size-4" aria-hidden="true" />
+            <CheckCircle2Icon className="size-4 shrink-0" aria-hidden="true" />
             <span>No problems detected in the active script.</span>
           </div>
         ) : (
@@ -1191,7 +1201,7 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
             {issues.map((issue, idx) => (
               <li key={`${issue.line}-${idx}`}>
                 <Button
-                  className="h-auto w-full justify-start gap-2 border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+                  className="h-auto w-full min-w-0 items-start justify-start gap-2 whitespace-normal break-words border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
                   onClick={() => {
                     if (onJumpToIssue) {
                       onJumpToIssue(issue)
@@ -1204,15 +1214,15 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
                     className="size-3.5 shrink-0 text-[var(--havoc-amber)]"
                     aria-hidden="true"
                   />
-                  <span className="font-mono text-[var(--havoc-vermilion-ink)]">
+                  <span className="shrink-0 font-mono text-[var(--havoc-vermilion-ink)]">
                     Ln {issue.line}
                   </span>
                   {issue.blockId ? (
-                    <span className="rounded bg-[var(--ui-secondary)] px-1 font-mono text-[0.6875rem]">
+                    <span className="shrink-0 rounded bg-[var(--ui-secondary)] px-1 font-mono text-[0.6875rem]">
                       {issue.blockId}
                     </span>
                   ) : null}
-                  <span>{issue.message}</span>
+                  <span className="min-w-0 flex-1 break-words">{issue.message}</span>
                 </Button>
               </li>
             ))}
@@ -1264,20 +1274,20 @@ export const TyperPanel = React.memo(function TyperPanel({
   )
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-w-0 flex-col">
       <div className="border-b border-[var(--ui-border)] p-3">
-        <div className="mb-2 flex items-center justify-between gap-2">
-          <span className="text-[0.6875rem] text-[var(--ui-muted-foreground)]">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <span className="min-w-0 flex-1 break-words text-[0.6875rem] text-[var(--ui-muted-foreground)]">
             TypeR preview (`Page N`, prefixes preserved, `#skip` omitted)
           </span>
           <Button
-            className="shrink-0"
+            className="h-auto min-h-8 max-w-full shrink-0 whitespace-normal"
             onClick={async () => {
               await navigator.clipboard?.writeText(typerOutput).catch(() => {})
               onNotify("Copied TypeR script", "Ready to paste in Photoshop")
             }}
           >
-            <CopyIcon className="me-1.5 size-3.5" aria-hidden="true" />
+            <CopyIcon className="me-1.5 size-3.5 shrink-0" aria-hidden="true" />
             Copy
           </Button>
         </div>
@@ -1388,7 +1398,7 @@ export const OutlinePanel = React.memo(function OutlinePanel({
                   : undefined
               }
               onClick={() => onJumpToOutline(sym)}
-              className="h-6 w-full justify-start gap-1.5 px-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+              className="h-6 w-full min-w-0 justify-start gap-1.5 px-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
             >
               <TimelineIcon
                 className="size-3 shrink-0 text-[var(--havoc-teal)]"
@@ -1397,7 +1407,7 @@ export const OutlinePanel = React.memo(function OutlinePanel({
               <span className="truncate font-mono text-[0.6875rem]">
                 {sym.label}
               </span>
-              <span className="ms-auto text-[0.625rem] text-[var(--ui-muted-foreground)]">
+              <span className="ms-auto shrink-0 text-[0.625rem] text-[var(--ui-muted-foreground)]">
                 :{sym.line}
               </span>
             </Button>
@@ -1417,8 +1427,8 @@ export const CollabPanel = React.memo(function CollabPanel({
   const resolvedPeers = useCollabPeers(awarenessStore, peers)
 
   return (
-    <div className="p-3">
-      <div className="mb-2 text-xs">
+    <div className="min-w-0 p-3">
+      <div className="mb-2 break-words text-xs">
         Room: <code className="font-mono">{activeDocPath || "none"}</code> · Status:{" "}
         <strong>{syncStatus}</strong>
       </div>
@@ -1430,9 +1440,9 @@ export const CollabPanel = React.memo(function CollabPanel({
       ) : (
         <ul className="space-y-1 text-xs">
           {resolvedPeers.map((peer) => (
-            <li key={peer.clientId} className="flex items-center gap-2">
+            <li key={peer.clientId} className="flex flex-wrap items-center gap-2">
               <span
-                className="size-2.5 rounded-full"
+                className="size-2.5 shrink-0 rounded-full"
                 style={{ backgroundColor: peer.color }}
                 aria-hidden="true"
               />
@@ -1505,18 +1515,19 @@ export const DatasetPanel = React.memo(function DatasetPanel({
   }
 
   return (
-    <div className="p-3">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <span className="text-xs text-[var(--ui-muted-foreground)]">
+    <div className="min-w-0 p-3">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 break-words text-xs text-[var(--ui-muted-foreground)]">
           {dataset.eligible
             ? `Eligible (status: done) — ${totalPairCount} pairs ready, ${dataset.skippedCount} skipped.`
             : "Gate locked: set frontmatter status to 'done' to enable JSONL export."}
         </span>
         <Button
+          className="h-auto min-h-8 max-w-full whitespace-normal"
           disabled={!dataset.eligible || issues.length > 0}
           onClick={downloadJsonl}
         >
-          <DownloadIcon className="me-1.5 size-3.5" aria-hidden="true" />
+          <DownloadIcon className="me-1.5 size-3.5 shrink-0" aria-hidden="true" />
           Download .jsonl
         </Button>
       </div>
@@ -1524,7 +1535,7 @@ export const DatasetPanel = React.memo(function DatasetPanel({
         tabIndex={0}
         role="region"
         aria-label="Dataset pairs preview"
-        className="rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[0.6875rem] whitespace-pre-wrap"
+        className="overflow-x-auto break-words rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[0.6875rem] whitespace-pre-wrap"
       >
         {previewPairs.length ? previewPairs.map((pair, index) => (
           <React.Fragment key={pair.id}>

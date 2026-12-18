@@ -12,12 +12,11 @@ import {
   Select,
   SelectContent,
   SelectItem,
-  SelectTrigger,
-  SelectValue,
 } from "@ui-sdk/react/select"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import * as React from "react"
 import { InlineFormError } from "./InlineFormError"
+import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
 import type { WorkbenchTheme } from "./types"
 
 const THEME_ITEMS: Array<{ value: WorkbenchTheme; label: string }> = [
@@ -102,9 +101,11 @@ export const SettingsDialog = React.memo(function SettingsDialog({
                 }
               }}
             >
-              <SelectTrigger aria-label="Color Theme">
-                <SelectValue />
-              </SelectTrigger>
+              <LabeledSelectTrigger
+                label="Color Theme"
+                items={THEME_ITEMS}
+                value={theme}
+              />
               <SelectContent>
                 {THEME_ITEMS.map((item) => (
                   <SelectItem key={item.value} value={item.value}>
