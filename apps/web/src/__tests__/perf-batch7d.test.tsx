@@ -210,7 +210,16 @@ vi.mock("../components/ActivityBar", async (importOriginal) => {
 
 import { $createParagraphNode, $createTextNode, $getRoot } from "lexical"
 import { App } from "../App"
-import { MarkdownCodeView } from "../components/MarkdownCodeView"
+import {
+  computeNewlineDelta,
+  countLines,
+  cursorPositionAt,
+  MarkdownCodeView,
+  resolveCursorAnchor,
+  shiftCursorAnchorOnEdit,
+  type CursorAnchor,
+  type PendingInputIntent,
+} from "../components/MarkdownCodeView"
 import type { MarkdownChangeMeta } from "../components/types"
 import { LexicalObsidianEditor } from "../editor/LexicalObsidianEditor"
 import { createMemoryApiClient } from "../lib/api"
@@ -857,5 +866,923 @@ describe("Batch 7D-Web-Perf-1 optimizations", () => {
       p.insert +
       initial.slice(p.index + p.remove)
     expect(reconstructed).toBe(nextMd)
+  })
+})
+
+function referenceCountLines(text: string): number {
+  let lines = 1
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) lines++
+  }
+  return lines
+}
+
+function referenceCursorPosition(text: string, pos: number): [number, number] {
+  let line = 1
+  let lastNewline = -1
+  const limit = Math.max(0, Math.min(pos, text.length))
+  for (let i = 0; i < limit; i++) {
+    if (text.charCodeAt(i) === 10) {
+      line++
+      lastNewline = i
+    }
+  }
+  return [line, limit - lastNewline]
+}
+
+function dispatchBeforeInput(
+  el: HTMLTextAreaElement,
+  inputType: string,
+  isComposing = false
+) {
+  const evt = new Event("beforeinput", { bubbles: true, cancelable: true })
+  Object.defineProperty(evt, "inputType", { value: inputType })
+  Object.defineProperty(evt, "isComposing", { value: isComposing })
+  el.dispatchEvent(evt)
+}
+
+function applyNativeEdit(
+  el: HTMLTextAreaElement,
+  opts: {
+    inputType: string
+    isComposing?: boolean
+    selStart: number
+    selEnd?: number
+    nextValue: string
+    nextSelStart: number
+    nextSelEnd?: number
+  }
+) {
+  const {
+    inputType,
+    isComposing = false,
+    selStart,
+    selEnd = selStart,
+    nextValue,
+    nextSelStart,
+    nextSelEnd = nextSelStart,
+  } = opts
+  el.setSelectionRange(selStart, selEnd)
+  dispatchBeforeInput(el, inputType, isComposing)
+  fireEvent.input(el, {
+    target: {
+      value: nextValue,
+      selectionStart: nextSelStart,
+      selectionEnd: nextSelEnd,
+    },
+  })
+  el.setSelectionRange(nextSelStart, nextSelEnd)
+  fireEvent.select(el)
+}
+
+describe("[866cc1b2] MarkdownCodeView O(1) keystroke & cursor anchor", () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  test("computeNewlineDelta and shiftCursorAnchorOnEdit match full scans across all local, non-local, CRLF, emoji, and synthetic edits", () => {
+    const intent = (
+      inputType: string,
+      selectionStart: number,
+      selectionEnd = selectionStart,
+      isComposing = false
+    ): PendingInputIntent => ({
+      inputType,
+      isComposing,
+      selectionStart,
+      selectionEnd,
+      active: true,
+    })
+
+    const assertStep = (
+      label: string,
+      prev: string,
+      next: string,
+      prevSelStart: number,
+      prevSelEnd: number,
+      nextSelStart: number,
+      pendingIntent: PendingInputIntent | null,
+      expectFallback: boolean,
+      anchorOffsetBefore: number
+    ) => {
+      const prevLines = referenceCountLines(prev)
+      const res = computeNewlineDelta(
+        prev,
+        next,
+        prevLines,
+        prevSelStart,
+        prevSelEnd,
+        nextSelStart,
+        pendingIntent
+      )
+      expect(res.usedFallback, `${label}: usedFallback`).toBe(expectFallback)
+      expect(res.lineCount, `${label}: lineCount`).toBe(
+        referenceCountLines(next)
+      )
+      expect(countLines(next), `${label}: countLines`).toBe(
+        referenceCountLines(next)
+      )
+
+      const anchorBefore = resolveCursorAnchor(prev, anchorOffsetBefore, null)
+      const shifted = shiftCursorAnchorOnEdit(
+        anchorBefore,
+        prev,
+        next,
+        res.localEdit,
+        res.removedNewlines,
+        res.insertedNewlines
+      )
+      if (expectFallback) {
+        expect(shifted, `${label}: fallback resets anchor`).toBeNull()
+      } else {
+        expect(shifted, `${label}: local edit keeps anchor`).not.toBeNull()
+        const shiftedPos: [number, number] = [
+          shifted!.line,
+          shifted!.offset - shifted!.lineStart + 1,
+        ]
+        expect(shiftedPos, `${label}: shifted anchor parity`).toEqual(
+          referenceCursorPosition(next, shifted!.offset)
+        )
+        const resolvedNext = resolveCursorAnchor(next, nextSelStart, shifted)
+        expect(
+          [resolvedNext.line, resolvedNext.offset - resolvedNext.lineStart + 1],
+          `${label}: resolved cursor parity`
+        ).toEqual(referenceCursorPosition(next, nextSelStart))
+      }
+    }
+
+    const base = "Alpha line 1\r\nBeta 😀 line 2\nGamma line 3\nDelta line 4"
+
+    // 1. Mid-document single-char insert
+    {
+      const pos = 19 // inside "Beta 😀 line 2"
+      const next = `${base.slice(0, pos)}X${base.slice(pos)}`
+      assertStep(
+        "mid-doc insertText",
+        base,
+        next,
+        pos,
+        pos,
+        pos + 1,
+        intent("insertText", pos),
+        false,
+        pos
+      )
+    }
+
+    // 2. Mid-document newline insert (insertLineBreak)
+    {
+      const pos = 22
+      const next = `${base.slice(0, pos)}\n${base.slice(pos)}`
+      assertStep(
+        "mid-doc insertLineBreak",
+        base,
+        next,
+        pos,
+        pos,
+        pos + 1,
+        intent("insertLineBreak", pos),
+        false,
+        pos
+      )
+    }
+
+    // 3. EOF append (single and multi-line)
+    {
+      const eof = base.length
+      const inserted = "\nEpsilon\nZeta"
+      const next = `${base}${inserted}`
+      assertStep(
+        "EOF append insertText",
+        base,
+        next,
+        eof,
+        eof,
+        next.length,
+        intent("insertText", eof),
+        false,
+        eof
+      )
+    }
+
+    // 4. Collapsed Backspace on ASCII char
+    {
+      const pos = 5 // right after "Alpha"
+      const next = `${base.slice(0, pos - 1)}${base.slice(pos)}`
+      assertStep(
+        "collapsed Backspace ASCII",
+        base,
+        next,
+        pos,
+        pos,
+        pos - 1,
+        intent("deleteContentBackward", pos),
+        false,
+        pos
+      )
+    }
+
+    // 5. Collapsed Backspace on UTF-16 surrogate pair (emoji 😀 = 2 code units)
+    {
+      const emojiStart = base.indexOf("😀")
+      const emojiEnd = emojiStart + 2
+      const next = `${base.slice(0, emojiStart)}${base.slice(emojiEnd)}`
+      assertStep(
+        "collapsed Backspace surrogate pair",
+        base,
+        next,
+        emojiEnd,
+        emojiEnd,
+        emojiStart,
+        intent("deleteContentBackward", emojiEnd),
+        false,
+        emojiEnd
+      )
+    }
+
+    // 6. Collapsed Backspace deleting LF across CRLF (\r\n -> \r or full \r\n)
+    {
+      const lfEnd = base.indexOf("\r\n") + 2
+      const nextLfOnly = `${base.slice(0, lfEnd - 1)}${base.slice(lfEnd)}`
+      assertStep(
+        "collapsed Backspace LF of CRLF",
+        base,
+        nextLfOnly,
+        lfEnd,
+        lfEnd,
+        lfEnd - 1,
+        intent("deleteContentBackward", lfEnd),
+        false,
+        lfEnd
+      )
+      const nextCrLf = `${base.slice(0, lfEnd - 2)}${base.slice(lfEnd)}`
+      assertStep(
+        "collapsed Backspace full CRLF",
+        base,
+        nextCrLf,
+        lfEnd,
+        lfEnd,
+        lfEnd - 2,
+        intent("deleteContentBackward", lfEnd),
+        false,
+        lfEnd
+      )
+    }
+
+    // 7. Non-collapsed Backspace deleting multi-line selection (anchor inside & at end)
+    {
+      const s = 6
+      const e = base.indexOf("Gamma") + 3
+      const next = `${base.slice(0, s)}${base.slice(e)}`
+      assertStep(
+        "selection Backspace (anchor at selEnd)",
+        base,
+        next,
+        s,
+        e,
+        s,
+        intent("deleteContentBackward", s, e),
+        false,
+        e
+      )
+      assertStep(
+        "selection Backspace (anchor inside selection)",
+        base,
+        next,
+        s,
+        e,
+        s,
+        intent("deleteContentBackward", s, e),
+        false,
+        s + 10
+      )
+    }
+
+    // 8. Collapsed Forward Delete on ASCII, LF, and UTF-16 surrogate pair (emoji)
+    {
+      const emojiStart = base.indexOf("😀")
+      const nextEmoji = `${base.slice(0, emojiStart)}${base.slice(emojiStart + 2)}`
+      assertStep(
+        "collapsed Forward Delete surrogate pair",
+        base,
+        nextEmoji,
+        emojiStart,
+        emojiStart,
+        emojiStart,
+        intent("deleteContentForward", emojiStart),
+        false,
+        emojiStart
+      )
+      const lfPos = base.indexOf("\nGamma")
+      const nextLf = `${base.slice(0, lfPos)}${base.slice(lfPos + 1)}`
+      assertStep(
+        "collapsed Forward Delete LF",
+        base,
+        nextLf,
+        lfPos,
+        lfPos,
+        lfPos,
+        intent("deleteContentForward", lfPos),
+        false,
+        lfPos
+      )
+    }
+
+    // 9. Non-collapsed Forward Delete, deleteWordBackward, deleteWordForward, deleteByCut
+    {
+      const s = 14
+      const e = 30
+      const next = `${base.slice(0, s)}${base.slice(e)}`
+      assertStep(
+        "selection Forward Delete",
+        base,
+        next,
+        s,
+        e,
+        s,
+        intent("deleteContentForward", s, e),
+        false,
+        s
+      )
+      assertStep(
+        "deleteByCut",
+        base,
+        next,
+        s,
+        e,
+        s,
+        intent("deleteByCut", s, e),
+        false,
+        e + 5
+      )
+      assertStep(
+        "deleteWordBackward",
+        base,
+        next,
+        e,
+        e,
+        s,
+        intent("deleteWordBackward", e, e),
+        false,
+        e
+      )
+      assertStep(
+        "deleteWordForward",
+        base,
+        next,
+        s,
+        s,
+        s,
+        intent("deleteWordForward", s, s),
+        false,
+        s
+      )
+    }
+
+    // 10. Multi-line paste replacing multi-line selection (with anchor before & after)
+    {
+      const s = 6
+      const e = 32
+      const pasted = "Pasted 1\r\nPasted 2\nPasted 3"
+      const next = `${base.slice(0, s)}${pasted}${base.slice(e)}`
+      assertStep(
+        "insertFromPaste multi-line (anchor at start)",
+        base,
+        next,
+        s,
+        e,
+        s + pasted.length,
+        intent("insertFromPaste", s, e),
+        false,
+        s
+      )
+      assertStep(
+        "insertFromPaste multi-line (anchor after edit on later line)",
+        base,
+        next,
+        s,
+        e,
+        s + pasted.length,
+        intent("insertFromPaste", s, e),
+        false,
+        base.length - 2
+      )
+    }
+
+    // 11. Non-local intents fall back cleanly to countLines(next)
+    for (const nonLocalType of [
+      "historyUndo",
+      "historyRedo",
+      "insertFromDrop",
+      "deleteByDrag",
+      "insertReplacementText",
+    ]) {
+      const next = "Completely\nreplaced\ndocument\nstate"
+      assertStep(
+        `non-local ${nonLocalType}`,
+        base,
+        next,
+        5,
+        5,
+        10,
+        intent(nonLocalType, 5, 5),
+        true,
+        5
+      )
+    }
+
+    // 12. IME composing falls back cleanly
+    {
+      const pos = 10
+      const next = `${base.slice(0, pos)}かな\n漢字${base.slice(pos)}`
+      assertStep(
+        "IME composing",
+        base,
+        next,
+        pos,
+        pos,
+        pos + 5,
+        intent("insertCompositionText", pos, pos, true),
+        true,
+        pos
+      )
+    }
+
+    // 13. Failed boundary check (out-of-band edit outside claimed range) falls back cleanly
+    {
+      const next = `MODIFIED${base.slice(8)}X`
+      assertStep(
+        "failed boundary check",
+        base,
+        next,
+        base.length,
+        base.length,
+        next.length,
+        intent("insertText", base.length, base.length),
+        true,
+        base.length
+      )
+    }
+
+    // 14. Synthetic edits without beforeinput (intent = null)
+    {
+      // Selection-guided mid-doc insert
+      const pos = 16
+      const next = `${base.slice(0, pos)}SYN\n${base.slice(pos)}`
+      assertStep("synthetic mid-doc insert", base, next, pos, pos, pos + 4, null, false, pos)
+
+      // Selection-guided collapsed Backspace
+      const nextBs = `${base.slice(0, pos - 1)}${base.slice(pos)}`
+      assertStep("synthetic collapsed Backspace", base, nextBs, pos, pos, pos - 1, null, false, pos)
+
+      // Selection-guided collapsed Forward Delete
+      const nextDel = `${base.slice(0, pos)}${base.slice(pos + 1)}`
+      assertStep("synthetic collapsed Forward Delete", base, nextDel, pos, pos, pos, null, false, pos)
+
+      // EOF append with stale selection at 0
+      const nextEof = `${base}\nTail`
+      assertStep("synthetic EOF append", base, nextEof, 0, 0, nextEof.length, null, false, 0)
+
+      // Ambiguous full replacement falls back without corrupting lineCount
+      const fullReplace = "One\nTwo\nThree\nFour\nFive\nSix"
+      assertStep("synthetic full replace fallback", base, fullReplace, 0, 0, fullReplace.length, null, true, 0)
+    }
+
+    // 15. Adjacent forward/backward cursor moves across CRLF, emoji, and line boundaries
+    let anchor: CursorAnchor | null = null
+    for (let pos = 0; pos <= base.length; pos++) {
+      anchor = resolveCursorAnchor(base, pos, anchor)
+      expect([anchor.line, anchor.offset - anchor.lineStart + 1]).toEqual(
+        referenceCursorPosition(base, pos)
+      )
+      expect(cursorPositionAt(base, pos, anchor)).toEqual(
+        referenceCursorPosition(base, pos)
+      )
+    }
+    for (let pos = base.length; pos >= 0; pos--) {
+      anchor = resolveCursorAnchor(base, pos, anchor)
+      expect([anchor.line, anchor.offset - anchor.lineStart + 1]).toEqual(
+        referenceCursorPosition(base, pos)
+      )
+    }
+  })
+
+  test("mounted MarkdownCodeView maintains exact lineCount & onCursorChange parity across beforeinput, IME, CRLF, emoji, synthetic input, focusRequest, and doc switches", async () => {
+    const flushRaf = async () => {
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve())
+        })
+      })
+    }
+
+    const onCursorChange = vi.fn()
+    // Note: HTML <textarea> normalizes CRLF to LF in its DOM value; CRLF strings
+    // are also directly exercised in the pure helper parity test above.
+    const initial = "Line 1\nLine 2 😀 end\nLine 3\nLine 4"
+    const { container, rerender } = render(
+      <MarkdownCodeView
+        docKey="chapters/parity.md"
+        markdown={initial}
+        wordWrap={false}
+        onChange={vi.fn()}
+        onCursorChange={onCursorChange}
+      />
+    )
+
+    const textarea = screen.getByLabelText<HTMLTextAreaElement>(
+      "Obsidian Markdown Source"
+    )
+
+    const assertGutterAndCursor = async (expectedText: string, offset: number) => {
+      await flushRaf()
+      const domText = textarea.value
+      expect(domText).toBe(expectedText.replace(/\r\n/g, "\n"))
+      const expectedLines = referenceCountLines(domText)
+      expect(
+        container.querySelector(`[data-gutter-line="${expectedLines}"]`)
+      ).toBeTruthy()
+      expect(
+        container.querySelector(`[data-gutter-line="${expectedLines + 1}"]`)
+      ).toBeNull()
+      const lastCall =
+        onCursorChange.mock.calls[onCursorChange.mock.calls.length - 1]
+      expect(lastCall).toEqual(referenceCursorPosition(domText, offset))
+    }
+
+    // Initial click in middle of doc (after emoji 😀)
+    let text = initial
+    const afterEmoji = text.indexOf("😀") + 2
+    textarea.setSelectionRange(afterEmoji, afterEmoji)
+    fireEvent.click(textarea)
+    await assertGutterAndCursor(text, afterEmoji)
+
+    // 1. Mid-doc insertText + insertLineBreak
+    text = `${text.slice(0, afterEmoji)}!\nNewLine${text.slice(afterEmoji)}`
+    applyNativeEdit(textarea, {
+      inputType: "insertText",
+      selStart: afterEmoji,
+      nextValue: text,
+      nextSelStart: afterEmoji + 9,
+    })
+    await assertGutterAndCursor(text, afterEmoji + 9)
+
+    // 2. Collapsed Backspace over UTF-16 surrogate pair emoji
+    const emojiStart = text.indexOf("😀")
+    text = `${text.slice(0, emojiStart)}${text.slice(emojiStart + 2)}`
+    applyNativeEdit(textarea, {
+      inputType: "deleteContentBackward",
+      selStart: emojiStart + 2,
+      nextValue: text,
+      nextSelStart: emojiStart,
+    })
+    await assertGutterAndCursor(text, emojiStart)
+
+    // 3. Collapsed Forward Delete over "\n"
+    const nlPos = text.indexOf("\nNewLine")
+    text = `${text.slice(0, nlPos)}${text.slice(nlPos + 1)}`
+    applyNativeEdit(textarea, {
+      inputType: "deleteContentForward",
+      selStart: nlPos,
+      nextValue: text,
+      nextSelStart: nlPos,
+    })
+    await assertGutterAndCursor(text, nlPos)
+
+    // 4. Multi-line insertFromPaste replacing selection
+    const pasteStart = 4
+    const pasteEnd = 12
+    const pasteStr = "A\nB\nC"
+    text = `${text.slice(0, pasteStart)}${pasteStr}${text.slice(pasteEnd)}`
+    applyNativeEdit(textarea, {
+      inputType: "insertFromPaste",
+      selStart: pasteStart,
+      selEnd: pasteEnd,
+      nextValue: text,
+      nextSelStart: pasteStart + pasteStr.length,
+    })
+    await assertGutterAndCursor(text, pasteStart + pasteStr.length)
+
+    // 5. historyUndo & historyRedo fallback
+    const beforeUndo = text
+    text = initial
+    applyNativeEdit(textarea, {
+      inputType: "historyUndo",
+      selStart: 10,
+      nextValue: text,
+      nextSelStart: 6,
+    })
+    await assertGutterAndCursor(text, 6)
+
+    text = beforeUndo
+    applyNativeEdit(textarea, {
+      inputType: "historyRedo",
+      selStart: 6,
+      nextValue: text,
+      nextSelStart: pasteStart + pasteStr.length,
+    })
+    await assertGutterAndCursor(text, pasteStart + pasteStr.length)
+
+    // 6. IME compositionstart -> composing input -> compositionend -> committed input
+    textarea.dispatchEvent(new Event("compositionstart", { bubbles: true }))
+    const imePos = 3
+    const composingText = `${text.slice(0, imePos)}にほん${text.slice(imePos)}`
+    applyNativeEdit(textarea, {
+      inputType: "insertCompositionText",
+      isComposing: true,
+      selStart: imePos,
+      nextValue: composingText,
+      nextSelStart: imePos + 3,
+    })
+    textarea.dispatchEvent(new Event("compositionend", { bubbles: true }))
+    text = `${text.slice(0, imePos)}日本\n語${text.slice(imePos)}`
+    // Post-composition input without beforeinput (Firefox-style order)
+    fireEvent.input(textarea, { target: { value: text } })
+    textarea.setSelectionRange(imePos + 4, imePos + 4)
+    fireEvent.select(textarea)
+    await assertGutterAndCursor(text, imePos + 4)
+
+    // 7. Synthetic fireEvent.input without beforeinput (EOF append & full replacement)
+    text = `${text}\nSynth1\nSynth2`
+    fireEvent.input(textarea, { target: { value: text } })
+    textarea.setSelectionRange(text.length, text.length)
+    fireEvent.select(textarea)
+    await assertGutterAndCursor(text, text.length)
+
+    text = "Changed\nVia\nSynthetic\nReplacement"
+    fireEvent.input(textarea, { target: { value: text } })
+    textarea.setSelectionRange(10, 10)
+    fireEvent.select(textarea)
+    await assertGutterAndCursor(text, 10)
+
+    // 8. Adjacent forward & backward cursor moves
+    for (const nextPos of [11, 12, 13, 12, 11, 8, 7, 0]) {
+      textarea.setSelectionRange(nextPos, nextPos)
+      fireEvent.keyUp(textarea)
+      await assertGutterAndCursor(text, nextPos)
+    }
+
+    // 9. focusRequest seeds cursor anchor cleanly
+    const focusReq = { seq: 1, line: 3, consumed: false }
+    rerender(
+      <MarkdownCodeView
+        docKey="chapters/parity.md"
+        markdown={initial}
+        wordWrap={false}
+        focusRequest={focusReq}
+        onChange={vi.fn()}
+        onCursorChange={onCursorChange}
+      />
+    )
+    await flushRaf()
+    expect(focusReq.consumed).toBe(true)
+    const afterJumpPos = (textarea.selectionStart ?? 0) + 2
+    textarea.setSelectionRange(afterJumpPos, afterJumpPos)
+    fireEvent.select(textarea)
+    await assertGutterAndCursor(textarea.value, afterJumpPos)
+
+    // 10. External markdown prop & docKey switch reset anchor cleanly
+    const doc2 = "Doc2 Line 1\nDoc2 Line 2\nDoc2 Line 3"
+    rerender(
+      <MarkdownCodeView
+        docKey="chapters/doc2.md"
+        markdown={doc2}
+        wordWrap={false}
+        onChange={vi.fn()}
+        onCursorChange={onCursorChange}
+      />
+    )
+    textarea.setSelectionRange(doc2.length - 3, doc2.length - 3)
+    fireEvent.select(textarea)
+    await assertGutterAndCursor(doc2, doc2.length - 3)
+  })
+
+  test("does NOT call querySelector('textarea') during handleValueChange typing or focusRequest after mount", async () => {
+    const initial = Array.from({ length: 200 }, (_, i) => `Line ${i + 1}`).join(
+      "\n"
+    )
+    const { container, rerender } = render(
+      <MarkdownCodeView
+        docKey="chapters/cached-ref.md"
+        markdown={initial}
+        wordWrap={false}
+        onChange={vi.fn()}
+      />
+    )
+
+    const textarea = screen.getByLabelText<HTMLTextAreaElement>(
+      "Obsidian Markdown Source"
+    )
+    const rootDiv = container.firstElementChild as HTMLElement
+    const origQuerySelector = rootDiv.querySelector.bind(rootDiv)
+    let textareaQueryCalls = 0
+    vi.spyOn(rootDiv, "querySelector").mockImplementation((selector: string) => {
+      if (selector === "textarea") textareaQueryCalls += 1
+      return origQuerySelector(selector)
+    })
+
+    // Type 25 keystrokes via native beforeinput + input.
+    let current = initial
+    let pos = Math.floor(initial.length / 2)
+    for (let i = 0; i < 25; i++) {
+      const ch = i % 5 === 0 ? "\n" : "a"
+      current = `${current.slice(0, pos)}${ch}${current.slice(pos)}`
+      applyNativeEdit(textarea, {
+        inputType: ch === "\n" ? "insertLineBreak" : "insertText",
+        selStart: pos,
+        nextValue: current,
+        nextSelStart: pos + 1,
+      })
+      pos += 1
+    }
+
+    // Trigger focusRequest jump as well.
+    rerender(
+      <MarkdownCodeView
+        docKey="chapters/cached-ref.md"
+        markdown={initial}
+        wordWrap={false}
+        focusRequest={{ seq: 1, line: 50, consumed: false }}
+        onChange={vi.fn()}
+      />
+    )
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve())
+      })
+    })
+
+    expect(textareaQueryCalls).toBe(0)
+  })
+
+  test("O(1) complexity anti-regression on ~512 KiB doc: zero startsWith/diff scans, bounded slice lengths, and sub-0.1ms per op", () => {
+    const lineCount0 = 12_000
+    const lines = Array.from(
+      { length: lineCount0 },
+      (_, i) => `Line ${String(i + 1).padStart(5, "0")}: payload-segment-abcdef0123456789`
+    )
+    const largeDoc = lines.join("\n")
+    expect(largeDoc.length).toBeGreaterThan(500_000)
+
+    const midOffset = Math.floor(largeDoc.length / 2)
+    const startsWithSpy = vi.spyOn(String.prototype, "startsWith")
+    const diffSpy = vi.spyOn(shared, "computeSurrogateSafeDiff")
+
+    // Track maximum slice length during hot-path operations.
+    let maxSliceLen = 0
+    const origSlice = String.prototype.slice
+    const sliceSpy = vi
+      .spyOn(String.prototype, "slice")
+      .mockImplementation(function (this: string, start?: number, end?: number) {
+        const res = origSlice.call(this, start, end)
+        if (res.length > maxSliceLen) maxSliceLen = res.length
+        return res
+      })
+
+    // Seed cursor anchor once at midOffset (outside hot-path measurement).
+    let anchor: CursorAnchor | null = resolveCursorAnchor(largeDoc, midOffset, null)
+    const seededLine = anchor.line
+    maxSliceLen = 0
+    startsWithSpy.mockClear()
+    diffSpy.mockClear()
+
+    // 1. Mid-document insert + anchor shift + cursor report
+    const insertedDoc = `${origSlice.call(largeDoc, 0, midOffset)}z${origSlice.call(largeDoc, midOffset)}`
+    const insertRes = computeNewlineDelta(
+      largeDoc,
+      insertedDoc,
+      lineCount0,
+      midOffset,
+      midOffset,
+      midOffset + 1,
+      {
+        inputType: "insertText",
+        isComposing: false,
+        selectionStart: midOffset,
+        selectionEnd: midOffset,
+        active: true,
+      }
+    )
+    expect(insertRes.usedFallback).toBe(false)
+    expect(insertRes.lineCount).toBe(lineCount0)
+    anchor = shiftCursorAnchorOnEdit(
+      anchor,
+      largeDoc,
+      insertedDoc,
+      insertRes.localEdit,
+      insertRes.removedNewlines,
+      insertRes.insertedNewlines
+    )
+    expect(anchor).not.toBeNull()
+    expect(anchor!.line).toBe(seededLine)
+
+    // 2. Collapsed Backspace + anchor shift
+    const bsRes = computeNewlineDelta(
+      insertedDoc,
+      largeDoc,
+      lineCount0,
+      midOffset + 1,
+      midOffset + 1,
+      midOffset,
+      {
+        inputType: "deleteContentBackward",
+        isComposing: false,
+        selectionStart: midOffset + 1,
+        selectionEnd: midOffset + 1,
+        active: true,
+      }
+    )
+    expect(bsRes.usedFallback).toBe(false)
+    expect(bsRes.lineCount).toBe(lineCount0)
+    anchor = shiftCursorAnchorOnEdit(
+      anchor,
+      insertedDoc,
+      largeDoc,
+      bsRes.localEdit,
+      bsRes.removedNewlines,
+      bsRes.insertedNewlines
+    )
+    expect(anchor).not.toBeNull()
+    expect(anchor!.offset).toBe(midOffset)
+
+    // 3. Adjacent forward and backward cursor moves (+1, +50, -1, -50)
+    for (const delta of [1, 50, -1, -50]) {
+      const nextPos = anchor!.offset + delta
+      anchor = resolveCursorAnchor(largeDoc, nextPos, anchor)
+      expect([anchor.line, anchor.offset - anchor.lineStart + 1]).toEqual(
+        referenceCursorPosition(largeDoc, nextPos)
+      )
+    }
+
+    expect(startsWithSpy).toHaveBeenCalledTimes(0)
+    expect(diffSpy).toHaveBeenCalledTimes(0)
+    // Every slice inspected on the 528 KiB doc is O(1) / O(lineLen), never full-document.
+    expect(maxSliceLen).toBeLessThanOrEqual(256)
+
+    // Restore slice spy before micro-benchmark timing so spy overhead isn't measured.
+    sliceSpy.mockRestore()
+    startsWithSpy.mockRestore()
+    diffSpy.mockRestore()
+
+    const ops = 500
+    const docA = largeDoc
+    const docB = `${largeDoc.slice(0, midOffset)}q${largeDoc.slice(midOffset)}`
+    const insertIntent: PendingInputIntent = {
+      inputType: "insertText",
+      isComposing: false,
+      selectionStart: midOffset,
+      selectionEnd: midOffset,
+      active: true,
+    }
+    const bsIntent: PendingInputIntent = {
+      inputType: "deleteContentBackward",
+      isComposing: false,
+      selectionStart: midOffset + 1,
+      selectionEnd: midOffset + 1,
+      active: true,
+    }
+
+    const tInsert0 = performance.now()
+    for (let i = 0; i < ops; i++) {
+      const r = computeNewlineDelta(
+        docA,
+        docB,
+        lineCount0,
+        midOffset,
+        midOffset,
+        midOffset + 1,
+        insertIntent
+      )
+      if (r.usedFallback) throw new Error("unexpected insert fallback")
+    }
+    const insertMsPerOp = (performance.now() - tInsert0) / ops
+
+    const tBs0 = performance.now()
+    for (let i = 0; i < ops; i++) {
+      const r = computeNewlineDelta(
+        docB,
+        docA,
+        lineCount0,
+        midOffset + 1,
+        midOffset + 1,
+        midOffset,
+        bsIntent
+      )
+      if (r.usedFallback) throw new Error("unexpected backspace fallback")
+    }
+    const bsMsPerOp = (performance.now() - tBs0) / ops
+
+    let curAnchor = resolveCursorAnchor(docA, midOffset, null)
+    const tCursor0 = performance.now()
+    for (let i = 0; i < ops; i++) {
+      const targetOffset = i % 2 === 0 ? midOffset + 45 : midOffset - 45
+      curAnchor = resolveCursorAnchor(docA, targetOffset, curAnchor)
+    }
+    const cursorMsPerOp = (performance.now() - tCursor0) / ops
+
+    expect(insertMsPerOp).toBeLessThan(0.1)
+    expect(bsMsPerOp).toBeLessThan(0.1)
+    expect(cursorMsPerOp).toBeLessThan(0.1)
   })
 })
