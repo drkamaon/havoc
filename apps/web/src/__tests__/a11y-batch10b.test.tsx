@@ -192,7 +192,7 @@ describe("Batch 10B-Web-A11y", () => {
       ).toBeTruthy()
     })
 
-    test("LegacyImporterPanel scales preview row height at 200% root font size", async () => {
+    test("LegacyImporterPanel uses wrapped reflow and non-collapsing preview container at 200% root font size", async () => {
       document.documentElement.style.fontSize = "32px"
 
       render(<LegacyImporterPanel ctx={makeInspectorContext()} />)
@@ -210,13 +210,16 @@ describe("Batch 10B-Web-A11y", () => {
       const preview = await screen.findByRole("region", {
         name: "Imported chapter preview",
       })
-      const spacer = preview.firstElementChild as HTMLElement | null
-      const heightPx = Number.parseFloat(spacer?.style.height ?? "0")
-      // 1.125rem at 32px root font size = 36px per line.
-      expect(heightPx).toBeGreaterThan(0)
-      expect(heightPx % 36).toBe(0)
+      expect(preview.tagName).toBe("PRE")
+      expect(preview.className).toContain("whitespace-pre-wrap")
+      expect(preview.className).toContain("break-words")
+      expect(preview.className).toContain("min-h-24")
+      expect(preview.parentElement?.className).toContain("shrink-0")
+      expect(preview.querySelectorAll("div")).toHaveLength(0)
 
-      fireEvent.scroll(preview, { target: { scrollTop: heightPx - 160 } })
+      const dialog = screen.getByRole("dialog", { name: "Import Legacy Script" })
+      const jumpInput = within(dialog).getByLabelText<HTMLInputElement>("Go to page")
+      fireEvent.change(jumpInput, { target: { value: "999" } })
       expect(preview.textContent).toContain("セリフ 40")
     })
   })

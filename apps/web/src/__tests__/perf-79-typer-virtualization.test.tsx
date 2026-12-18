@@ -1,6 +1,5 @@
 import { exportToTyperScript, parseComicScript } from "@havoc/shared"
 import {
-  act,
   cleanup,
   fireEvent,
   render,
@@ -61,21 +60,13 @@ function makeInspectorContext(
   }
 }
 
-async function flushAnimationFrame(): Promise<void> {
-  await act(async () => {
-    await new Promise<void>((resolve) => {
-      requestAnimationFrame(() => resolve())
-    })
-  })
-}
-
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
 })
 
-describe("Issue #79: TyperPanel virtualized preview", () => {
-  test("renders a bounded subset of lines (< 60) for a 2,000-block script and updates visible slice on scroll", async () => {
+describe("Issue #79 / #105: TyperPanel bounded paged preview", () => {
+  test("renders <= 40 phrasing-only wrapped lines per page for a 2,000-block script and navigates pages with polite status announcements", () => {
     const markdown = buildLargeScript(2000, "DocA", "vi")
     const parsedDoc = parseComicScript(markdown)
     const api = createMemoryApiClient()
@@ -96,28 +87,63 @@ describe("Issue #79: TyperPanel virtualized preview", () => {
     expect(preview.tagName).toBe("PRE")
     expect(preview.tabIndex).toBe(0)
     expect(preview.getAttribute("lang")).toBe("vi")
-    expect(preview.className).toContain("whitespace-pre")
-    expect(preview.className).toContain("overflow-auto")
+    expect(preview.className).toContain("whitespace-pre-wrap")
+    expect(preview.className).toContain("break-words")
+    expect(preview.className).toContain("overflow-x-hidden")
+    expect(preview.className).toContain("overflow-y-auto")
     expect(preview.className).toContain("max-h-64")
+    expect(preview.querySelectorAll("div")).toHaveLength(0)
 
     const initialLines = preview.querySelectorAll("[data-typer-line]")
     expect(initialLines.length).toBeGreaterThan(0)
-    expect(initialLines.length).toBeLessThan(60)
+    expect(initialLines.length).toBeLessThanOrEqual(40)
+    for (const lineEl of initialLines) {
+      expect(lineEl.tagName).toBe("SPAN")
+    }
     expect(preview.textContent).toContain("Page 1")
     expect(preview.textContent).toContain("[n]DocA block 0001")
     expect(preview.textContent).not.toContain("[n]DocA block 1500")
 
-    fireEvent.scroll(preview, { target: { scrollTop: 1500 * 18 } })
-    await flushAnimationFrame()
+    const status = screen.getByRole("status")
+    expect(status.getAttribute("aria-live")).toBe("polite")
+    expect(status.getAttribute("aria-atomic")).toBe("true")
+    expect(status.textContent).toBe("")
 
-    const scrolledLines = preview.querySelectorAll("[data-typer-line]")
-    expect(scrolledLines.length).toBeGreaterThan(0)
-    expect(scrolledLines.length).toBeLessThan(60)
+    const prevBtn = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Previous preview page",
+    })
+    const nextBtn = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Next preview page",
+    })
+    expect(prevBtn.disabled).toBe(true)
+    expect(nextBtn.disabled).toBe(false)
+
+    // Navigate forward with Next.
+    fireEvent.click(nextBtn)
+    const page2Lines = preview.querySelectorAll("[data-typer-line]")
+    expect(page2Lines.length).toBeLessThanOrEqual(40)
+    expect(Number(page2Lines[0].getAttribute("data-typer-line"))).toBe(40)
+    expect(prevBtn.disabled).toBe(false)
+    expect(status.textContent).toMatch(/^Page 2 of \d+, lines 41 to 80 of \d+$/)
+
+    // Navigate back with Previous.
+    fireEvent.click(prevBtn)
+    expect(
+      Number(preview.querySelector("[data-typer-line]")?.getAttribute("data-typer-line"))
+    ).toBe(0)
+    expect(status.textContent).toMatch(/^Page 1 of \d+, lines 1 to 40 of \d+$/)
+
+    // Jump directly to a deep page via labeled input + Enter.
+    const jumpInput = screen.getByLabelText<HTMLInputElement>("Go to page")
+    fireEvent.input(jumpInput, { target: { value: "40" } })
+    fireEvent.keyDown(jumpInput, { key: "Enter" })
+    const jumpedLines = preview.querySelectorAll("[data-typer-line]")
+    expect(jumpedLines.length).toBeGreaterThan(0)
+    expect(jumpedLines.length).toBeLessThanOrEqual(40)
+    expect(Number(jumpedLines[0].getAttribute("data-typer-line"))).toBe(39 * 40)
     expect(preview.textContent).not.toContain("[n]DocA block 0001")
-    const firstRenderedIndex = Number(
-      scrolledLines[0].getAttribute("data-typer-line")
-    )
-    expect(firstRenderedIndex).toBeGreaterThan(1000)
+    expect(status.textContent).toMatch(/^Page 40 of \d+, lines 1561 to 1600 of \d+$/)
+    expect(preview.querySelectorAll("div")).toHaveLength(0)
   })
 
   test("Copy writes the complete full-script typerOutput (all 2,000 blocks) to clipboard", async () => {
@@ -163,7 +189,7 @@ describe("Issue #79: TyperPanel virtualized preview", () => {
     )
   })
 
-  test("preserves empty fallback, tabIndex, lang attribute, and resets scrollTop on activeDocPath change", async () => {
+  test("preserves empty fallback, tabIndex, lang attribute, and resets page and scrollTop on activeDocPath change", () => {
     const emptyDoc = parseComicScript("")
     const mdA = buildLargeScript(2000, "DocA", "vi")
     const docA = parseComicScript(mdA)
@@ -203,10 +229,12 @@ describe("Issue #79: TyperPanel virtualized preview", () => {
     expect(preview.getAttribute("lang")).toBe("vi")
     expect(preview.textContent).toContain("[n]DocA block 0001")
 
-    fireEvent.scroll(preview, { target: { scrollTop: 18000 } })
-    await flushAnimationFrame()
-    expect(preview.scrollTop).toBe(18000)
+    // Move to page 3 and scroll down inside DocA.
+    const jumpInput = screen.getByLabelText<HTMLInputElement>("Go to page")
+    fireEvent.change(jumpInput, { target: { value: "3" } })
+    preview.scrollTop = 180
     expect(preview.textContent).not.toContain("[n]DocA block 0001")
+    expect(screen.getByRole("status").textContent).toContain("Page 3 of")
 
     rerender(
       <PluginProvider api={api} initialPlugins={[]}>
@@ -228,6 +256,10 @@ describe("Issue #79: TyperPanel virtualized preview", () => {
     expect(preview.getAttribute("lang")).toBe("en-US")
     expect(preview.textContent).toContain("Page 1")
     expect(preview.textContent).toContain("[n]DocB block 0001")
-    expect(preview.querySelectorAll("[data-typer-line]").length).toBeLessThan(60)
+    expect(
+      Number(preview.querySelector("[data-typer-line]")?.getAttribute("data-typer-line"))
+    ).toBe(0)
+    expect(preview.querySelectorAll("[data-typer-line]").length).toBeLessThanOrEqual(40)
+    expect(screen.getByRole("status").textContent).toBe("")
   })
 })
