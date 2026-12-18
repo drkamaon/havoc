@@ -245,8 +245,29 @@ export interface PersistDocumentSaveInput {
 }
 
 export interface PersistDocumentSaveResult {
-  revision: RevisionRow | null
+  revision: RevisionSummaryRow | null
   revisionQuotaExceeded: boolean
+}
+
+export interface CreateRevisionInput {
+  docPath: string
+  message: string
+  author: string
+  content: string
+  force?: boolean
+  maxRevisionTotalBytes?: number
+  includeContent?: boolean
+}
+
+interface LatestRevisionMetaRow {
+  id: number
+  doc_path: string
+  content_hash: string
+  message: string
+  author: string
+  created_at: number
+  bytes: number
+  lines: number
 }
 
 export interface SearchContentEntry {
@@ -413,6 +434,16 @@ interface PendingWorkerScan {
   cleanupAbort?: () => void
 }
 
+export function countLines(content: string): number {
+  let lines = 1
+  let idx = content.indexOf("\n")
+  while (idx !== -1) {
+    lines += 1
+    idx = content.indexOf("\n", idx + 1)
+  }
+  return lines
+}
+
 function computeRevisionMetrics(input: {
   docPath: string
   message: string
@@ -424,7 +455,7 @@ function computeRevisionMetrics(input: {
 } {
   return {
     bytes: computeRevisionEntryBytes(input),
-    lines: input.content.split("\n").length,
+    lines: countLines(input.content),
   }
 }
 
@@ -722,6 +753,8 @@ export class HavocDatabase {
         ON yjs_snapshots (updated_at ASC, doc_path ASC, bytes);
       CREATE INDEX IF NOT EXISTS idx_revisions_doc_summary
         ON revisions (doc_path, created_at DESC, id, author, message, bytes, lines);
+      CREATE INDEX IF NOT EXISTS idx_revisions_doc_latest_meta
+        ON revisions (doc_path, id DESC, content_hash, message, author, created_at, bytes, lines);
     `)
 
     const pendingBackfill = this.db
@@ -1812,7 +1845,7 @@ export class HavocDatabase {
 
     const now = Date.now()
     const debounceMs = this.resolveFtsQuietDebounceMs(input.ftsQuietDebounceMs)
-    let revision: RevisionRow | null = null
+    let revision: RevisionSummaryRow | null = null
     let revisionQuotaExceeded = false
 
     this.db.exec("BEGIN IMMEDIATE")
@@ -1835,6 +1868,7 @@ export class HavocDatabase {
               content: input.revision.content ?? input.content,
               force: input.revision.force,
               maxRevisionTotalBytes: input.revision.maxRevisionTotalBytes,
+              includeContent: false,
             },
             now
           )
@@ -3004,16 +3038,22 @@ export class HavocDatabase {
   }
 
   private createRevisionInTx(
-    input: {
-      docPath: string
-      message: string
-      author: string
-      content: string
-      force?: boolean
-      maxRevisionTotalBytes?: number
-    },
+    input: CreateRevisionInput & { includeContent: false },
     now: number
-  ): RevisionRow | null {
+  ): RevisionSummaryRow | null
+  private createRevisionInTx(
+    input: CreateRevisionInput & { includeContent?: true },
+    now: number
+  ): RevisionRow | null
+  private createRevisionInTx(
+    input: CreateRevisionInput,
+    now: number
+  ): RevisionRow | RevisionSummaryRow | null
+  private createRevisionInTx(
+    input: CreateRevisionInput,
+    now: number
+  ): RevisionRow | RevisionSummaryRow | null {
+    const includeContent = input.includeContent !== false
     const hash = sha256(input.content)
     const metrics = computeRevisionMetrics({
       docPath: input.docPath,
@@ -3034,16 +3074,32 @@ export class HavocDatabase {
     }
 
     const latest = this.stmt(
-      `SELECT * FROM revisions WHERE doc_path = ? ORDER BY id DESC LIMIT 1`
-    ).get(input.docPath) as RevisionRow | undefined
+      `SELECT id, doc_path, content_hash, message, author, created_at, bytes, lines
+       FROM revisions
+       WHERE doc_path = ?
+       ORDER BY id DESC
+       LIMIT 1`
+    ).get(input.docPath) as LatestRevisionMetaRow | undefined
 
-    if (
-      latest &&
-      latest.content_hash === hash &&
-      latest.content === input.content
-    ) {
+    if (latest && latest.content_hash === hash) {
       if (latest.message === input.message) {
-        return latest
+        const latestSummary: RevisionSummaryRow = {
+          id: Number(latest.id),
+          doc_path: latest.doc_path,
+          message: latest.message,
+          author: latest.author,
+          created_at: Number(latest.created_at),
+          bytes: Number(latest.bytes),
+          lines: Number(latest.lines),
+        }
+        if (!includeContent) {
+          return latestSummary
+        }
+        return {
+          ...latestSummary,
+          content: input.content,
+          content_hash: latest.content_hash,
+        }
       }
       if (!input.force) {
         return null
@@ -3107,17 +3163,37 @@ export class HavocDatabase {
       this.stmt(`DELETE FROM revisions WHERE id < ?`).run(totalCutoff.id)
     }
 
-    return this.getRevision(insertedId) ?? null
+    const createdSummary: RevisionSummaryRow = {
+      id: insertedId,
+      doc_path: input.docPath,
+      message: input.message,
+      author: input.author,
+      created_at: now,
+      bytes: metrics.bytes,
+      lines: metrics.lines,
+    }
+    if (!includeContent) {
+      return createdSummary
+    }
+    return {
+      ...createdSummary,
+      content: input.content,
+      content_hash: hash,
+    }
   }
 
-  createRevision(input: {
-    docPath: string
-    message: string
-    author: string
-    content: string
-    force?: boolean
-    maxRevisionTotalBytes?: number
-  }): RevisionRow | null {
+  createRevision(
+    input: CreateRevisionInput & { includeContent: false }
+  ): RevisionSummaryRow | null
+  createRevision(
+    input: CreateRevisionInput & { includeContent?: true }
+  ): RevisionRow | null
+  createRevision(
+    input: CreateRevisionInput
+  ): RevisionRow | RevisionSummaryRow | null
+  createRevision(
+    input: CreateRevisionInput
+  ): RevisionRow | RevisionSummaryRow | null {
     assertValidAuthor(input.author)
     assertValidRevisionMessage(input.message)
     const now = Date.now()

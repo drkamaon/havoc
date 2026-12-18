@@ -614,6 +614,20 @@ export function createApp(deps: {
   app.post("/api/documents/revisions", async (c) => {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
+    const fields = c.req.query("fields")
+    const fieldsValues = c.req.queries("fields")
+    if (
+      (fields !== undefined && fields !== "metadata") ||
+      (fieldsValues !== undefined && fieldsValues.length > 1)
+    ) {
+      return c.json(
+        {
+          error: "Invalid fields query parameter; supported value: metadata",
+          code: "INVALID_FIELDS",
+        },
+        400
+      )
+    }
     const body = await c.req
       .json<{
         message?: string
@@ -652,6 +666,21 @@ export function createApp(deps: {
           },
           entryBytes > config.maxJsonBodyBytes ? 413 : 507
         )
+      }
+      if (fields === "metadata") {
+        const rev = db.createRevision({
+          docPath: clean,
+          message,
+          author,
+          content,
+          force: true,
+          includeContent: false,
+        })
+        const payload = JSON.stringify({ revision: rev })
+        return c.body(payload, 201, {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(payload, "utf8")),
+        })
       }
       const rev = db.createRevision({
         docPath: clean,

@@ -28,7 +28,7 @@ export interface RevisionSummary {
   doc_path: string
   message: string
   author: string
-  content_hash: string
+  content_hash?: string
   created_at: number
   bytes: number
   lines: number
@@ -36,6 +36,7 @@ export interface RevisionSummary {
 
 export interface RevisionDetail extends RevisionSummary {
   content: string
+  content_hash: string
 }
 
 export interface StoredTyperProfile extends TyperProfile {
@@ -195,7 +196,7 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
     },
     async createRevision(docPath, input) {
       const data = await fetchJson<{ revision: RevisionSummary | null }>(
-        `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}`,
+        `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}&fields=metadata`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
