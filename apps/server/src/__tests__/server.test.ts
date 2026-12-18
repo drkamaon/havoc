@@ -9,7 +9,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs"
-import { readdir, readFile, writeFile } from "node:fs/promises"
+import { readdir, readFile, stat, writeFile } from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
 import { request as httpRequest } from "node:http"
 import { connect } from "node:net"
@@ -47,6 +47,7 @@ import {
   assertVaultDocumentQuotaAsync,
   buildVaultTreeAsync,
   buildVaultTreeWithMetaAsync,
+  DEFAULT_VAULT_TREE_STAT_TTL_MS,
   deleteVaultDocument,
   deleteVaultDocumentLockedAsync,
   ensureVaultDir,
@@ -68,6 +69,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     ...actual,
     readdir: vi.fn(actual.readdir),
     readFile: vi.fn(actual.readFile),
+    stat: vi.fn(actual.stat),
     writeFile: vi.fn(actual.writeFile),
   }
 })
@@ -4342,10 +4344,11 @@ describe("havoc server hardening", () => {
     })
   })
 
-  test("caches vault tree with ETag/304, coalesces scans, and invalidates on external FS changes", async () => {
+  test("caches vault tree with ETag/304, coalesces scans, and invalidates on external FS changes via ?refresh=1 and vaultTreeStatTtlMs=0", async () => {
     const { baseUrl, instance, tmpVault } = await boot()
     const listKindsSpy = vi.spyOn(instance.db, "listDocumentKinds")
     const mockedReaddir = vi.mocked(readdir)
+    const mockedStat = vi.mocked(stat)
 
     const first = await fetch(`${baseUrl}/api/vault/tree`)
     expect(first.status).toBe(200)
@@ -4357,7 +4360,8 @@ describe("havoc server hardening", () => {
     }
     expect(firstBody.tree.length).toBeGreaterThan(0)
 
-    // Warm cache hit: If-None-Match returns 304 with zero readdir and zero listDocumentKinds calls.
+    // Warm cache hit within TTL: If-None-Match returns 304 with zero stat, readdir, and listDocumentKinds calls.
+    mockedStat.mockClear()
     mockedReaddir.mockClear()
     listKindsSpy.mockClear()
     const notModified = await fetch(`${baseUrl}/api/vault/tree`, {
@@ -4365,26 +4369,42 @@ describe("havoc server hardening", () => {
     })
     expect(notModified.status).toBe(304)
     expect(notModified.headers.get("etag")).toBe(firstEtag)
+    expect(notModified.headers.get("cache-control")).toBe("no-cache")
     expect(await notModified.text()).toBe("")
+    expect(mockedStat).not.toHaveBeenCalled()
     expect(mockedReaddir).not.toHaveBeenCalled()
     expect(listKindsSpy).not.toHaveBeenCalled()
 
-    // Warm cache hit without If-None-Match still returns 200 with zero readdir/DB queries.
+    // Warm cache hit without If-None-Match still returns 200 with zero stat/readdir/DB queries.
     const warm200 = await fetch(`${baseUrl}/api/vault/tree`)
     expect(warm200.status).toBe(200)
     expect(warm200.headers.get("etag")).toBe(firstEtag)
     expect(await warm200.json()).toEqual(firstBody)
+    expect(mockedStat).not.toHaveBeenCalled()
     expect(mockedReaddir).not.toHaveBeenCalled()
     expect(listKindsSpy).not.toHaveBeenCalled()
 
-    // External FS addition is detected immediately via directory mtimeMs and rescans only the dirty dir.
+    // External FS addition inside the default 5s TTL is skipped on unforced check,
+    // then detected immediately via ?refresh=1 and rescans only the dirty dir.
     await new Promise((r) => setTimeout(r, 25))
     const externalRel = "notes/external-tree-add.md"
     const externalAbs = path.join(tmpVault, "notes", "external-tree-add.md")
     writeFileSync(externalAbs, "# External Note\n")
 
+    mockedStat.mockClear()
     mockedReaddir.mockClear()
-    const afterAdd = await fetch(`${baseUrl}/api/vault/tree`, {
+    listKindsSpy.mockClear()
+    const cachedWithinTtl = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": firstEtag! },
+    })
+    expect(cachedWithinTtl.status).toBe(304)
+    expect(cachedWithinTtl.headers.get("etag")).toBe(firstEtag)
+    expect(mockedStat).not.toHaveBeenCalled()
+    expect(mockedReaddir).not.toHaveBeenCalled()
+    expect(listKindsSpy).not.toHaveBeenCalled()
+
+    mockedReaddir.mockClear()
+    const afterAdd = await fetch(`${baseUrl}/api/vault/tree?refresh=1`, {
       headers: { "If-None-Match": firstEtag! },
     })
     expect(afterAdd.status).toBe(200)
@@ -4400,11 +4420,11 @@ describe("havoc server hardening", () => {
     expect(scannedPaths.some((p) => p.endsWith(`${path.sep}notes`))).toBe(true)
     expect(scannedPaths.some((p) => p.endsWith(`${path.sep}chapters`))).toBe(false)
 
-    // External FS removal is detected on the very next request with a new ETag.
+    // External FS removal inside TTL is detected immediately via ?refresh=1 with a new ETag.
     await new Promise((r) => setTimeout(r, 25))
     rmSync(externalAbs)
 
-    const afterRemove = await fetch(`${baseUrl}/api/vault/tree`, {
+    const afterRemove = await fetch(`${baseUrl}/api/vault/tree?refresh=1`, {
       headers: { "If-None-Match": addEtag! },
     })
     expect(afterRemove.status).toBe(200)
@@ -4421,14 +4441,45 @@ describe("havoc server hardening", () => {
     await new Promise((r) => setTimeout(r, 25))
     writeFileSync(path.join(tmpVault, "notes", "coalesce.md"), "# Coalesce\n")
     const [c1, c2, c3] = await Promise.all([
-      buildVaultTreeWithMetaAsync(tmpVault, instance.db),
-      buildVaultTreeWithMetaAsync(tmpVault, instance.db),
-      buildVaultTreeWithMetaAsync(tmpVault, instance.db),
+      buildVaultTreeWithMetaAsync(tmpVault, instance.db, { statTtlMs: 0 }),
+      buildVaultTreeWithMetaAsync(tmpVault, instance.db, { statTtlMs: 0 }),
+      buildVaultTreeWithMetaAsync(tmpVault, instance.db, { statTtlMs: 0 }),
     ])
     expect(c1.etag).toBe(c2.etag)
     expect(c2.etag).toBe(c3.etag)
     expect(c1.tree).toEqual(c2.tree)
     expect(c2.tree).toEqual(c3.tree)
+    expect(
+      c1.tree
+        .find((n) => n.path === "notes")
+        ?.children?.some((c) => c.path === "notes/coalesce.md")
+    ).toBe(true)
+
+    // Strict per-request stat mode (vaultTreeStatTtlMs: 0) detects external FS add & remove without ?refresh=1.
+    const zeroTtl = await boot({ vaultTreeStatTtlMs: 0 })
+    const zeroInitial = await fetch(`${zeroTtl.baseUrl}/api/vault/tree`)
+    expect(zeroInitial.status).toBe(200)
+    const zeroEtag = zeroInitial.headers.get("etag")!
+
+    await new Promise((r) => setTimeout(r, 25))
+    const zeroExtAbs = path.join(zeroTtl.tmpVault, "notes", "zero-ttl-ext.md")
+    writeFileSync(zeroExtAbs, "# Zero TTL External\n")
+
+    const zeroAfterAdd = await fetch(`${zeroTtl.baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": zeroEtag },
+    })
+    expect(zeroAfterAdd.status).toBe(200)
+    const zeroAddEtag = zeroAfterAdd.headers.get("etag")!
+    expect(zeroAddEtag).not.toBe(zeroEtag)
+
+    await new Promise((r) => setTimeout(r, 25))
+    rmSync(zeroExtAbs)
+
+    const zeroAfterRemove = await fetch(`${zeroTtl.baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": zeroAddEtag },
+    })
+    expect(zeroAfterRemove.status).toBe(200)
+    expect(zeroAfterRemove.headers.get("etag")).not.toBe(zeroAddEtag)
   })
 
   test("preserves vault tree cache and ETag on content-only edits while invalidating on docKind, creation, deletion, and unchanged rescans", async () => {
@@ -4436,6 +4487,7 @@ describe("havoc server hardening", () => {
     const listKindsSpy = vi.spyOn(instance.db, "listDocumentKinds")
     const listSearchMetaSpy = vi.spyOn(instance.db, "listSearchIndexMeta")
     const mockedReaddir = vi.mocked(readdir)
+    const mockedStat = vi.mocked(stat)
 
     type TreeNode = {
       name: string
@@ -4462,7 +4514,7 @@ describe("havoc server hardening", () => {
     const initialBody = (await initialRes.json()) as { tree: TreeNode[] }
     expect(findNode(initialBody.tree, "notes/welcome.md")?.docKind).toBe("note")
 
-    // 1. Content-only PUT edit returns 304 with same ETag and zero DB table scans / readdir calls.
+    // 1. Content-only PUT edit returns 304 with same ETag and zero stat / DB table scans / readdir calls.
     const editRes = await fetch(
       `${baseUrl}/api/documents?path=${encodeURIComponent("notes/welcome.md")}`,
       {
@@ -4476,6 +4528,7 @@ describe("havoc server hardening", () => {
     )
     expect(editRes.status).toBe(200)
 
+    mockedStat.mockClear()
     mockedReaddir.mockClear()
     listKindsSpy.mockClear()
     listSearchMetaSpy.mockClear()
@@ -4485,6 +4538,7 @@ describe("havoc server hardening", () => {
     expect(afterContentEdit.status).toBe(304)
     expect(afterContentEdit.headers.get("etag")).toBe(initialEtag)
     expect(await afterContentEdit.text()).toBe("")
+    expect(mockedStat).not.toHaveBeenCalled()
     expect(mockedReaddir).not.toHaveBeenCalled()
     expect(listKindsSpy).not.toHaveBeenCalled()
     expect(listSearchMetaSpy).not.toHaveBeenCalled()
@@ -4503,11 +4557,16 @@ describe("havoc server hardening", () => {
     )
     expect(editRes2.status).toBe(200)
 
+    mockedStat.mockClear()
+    mockedReaddir.mockClear()
+    listKindsSpy.mockClear()
+    listSearchMetaSpy.mockClear()
     const afterSecondContentEdit = await fetch(`${baseUrl}/api/vault/tree`, {
       headers: { "If-None-Match": initialEtag! },
     })
     expect(afterSecondContentEdit.status).toBe(304)
     expect(afterSecondContentEdit.headers.get("etag")).toBe(initialEtag)
+    expect(mockedStat).not.toHaveBeenCalled()
     expect(mockedReaddir).not.toHaveBeenCalled()
     expect(listKindsSpy).not.toHaveBeenCalled()
     expect(listSearchMetaSpy).not.toHaveBeenCalled()
@@ -4570,7 +4629,7 @@ describe("havoc server hardening", () => {
     const noteAgainBody = (await afterNoteFlip.json()) as { tree: TreeNode[] }
     expect(findNode(noteAgainBody.tree, "notes/welcome.md")?.docKind).toBe("note")
 
-    // 3. New file creation and deletion via API return 200 with a new ETag.
+    // 3. New file creation and deletion via API return 200 with a new ETag immediately inside TTL.
     const createRes = await fetch(`${baseUrl}/api/documents`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -4608,18 +4667,31 @@ describe("havoc server hardening", () => {
     const deletedBody = (await afterDelete.json()) as { tree: TreeNode[] }
     expect(findNode(deletedBody.tree, "notes/etag-lifecycle.md")).toBeUndefined()
 
-    // 4a. External directory mtimeMs touch that leaves the tree unchanged rescans yet preserves ETag (304).
+    // 4a. External directory mtimeMs touch inside TTL skips stat on unforced check,
+    // and rescans via ?refresh=1 yet preserves ETag (304) when the tree is unchanged.
     const notesDir = path.join(tmpVault, "notes")
     const dirStatBefore = statSync(notesDir)
     const bumpedTime = new Date(dirStatBefore.mtimeMs + 5000)
     utimesSync(notesDir, bumpedTime, bumpedTime)
 
+    mockedStat.mockClear()
     mockedReaddir.mockClear()
-    const afterTouch = await fetch(`${baseUrl}/api/vault/tree`, {
+    const afterTouchWithinTtl = await fetch(`${baseUrl}/api/vault/tree`, {
       headers: { "If-None-Match": deletedEtag! },
     })
-    expect(afterTouch.status).toBe(304)
-    expect(afterTouch.headers.get("etag")).toBe(deletedEtag)
+    expect(afterTouchWithinTtl.status).toBe(304)
+    expect(afterTouchWithinTtl.headers.get("etag")).toBe(deletedEtag)
+    expect(mockedStat).not.toHaveBeenCalled()
+    expect(mockedReaddir).not.toHaveBeenCalled()
+
+    mockedStat.mockClear()
+    mockedReaddir.mockClear()
+    const afterTouchRefresh = await fetch(`${baseUrl}/api/vault/tree?refresh=1`, {
+      headers: { "If-None-Match": deletedEtag! },
+    })
+    expect(afterTouchRefresh.status).toBe(304)
+    expect(afterTouchRefresh.headers.get("etag")).toBe(deletedEtag)
+    expect(mockedStat).toHaveBeenCalled()
     expect(
       mockedReaddir.mock.calls.some((call) => String(call[0]).endsWith(`${path.sep}notes`))
     ).toBe(true)
@@ -4665,6 +4737,419 @@ describe("havoc server hardening", () => {
     expect(externalPutEtag).not.toBe(deletedEtag)
     const externalPutBody = (await afterExternalPut.json()) as { tree: TreeNode[] }
     expect(findNode(externalPutBody.tree, "notes/ext-before-put.md")?.docKind).toBe("note")
+  })
+
+  test("parses HAVOC_VAULT_TREE_STAT_TTL_MS and detects external additions/removals on TTL expiry and ?refresh=1 without extending lastStatAt on clean fast-path hits", async () => {
+    const prevEnv = process.env.HAVOC_VAULT_TREE_STAT_TTL_MS
+    try {
+      delete process.env.HAVOC_VAULT_TREE_STAT_TTL_MS
+      expect(loadConfig().vaultTreeStatTtlMs).toBe(DEFAULT_VAULT_TREE_STAT_TTL_MS)
+      expect(loadConfig().vaultTreeStatTtlMs).toBe(5_000)
+
+      process.env.HAVOC_VAULT_TREE_STAT_TTL_MS = "0"
+      expect(loadConfig().vaultTreeStatTtlMs).toBe(0)
+
+      process.env.HAVOC_VAULT_TREE_STAT_TTL_MS = " 250 "
+      expect(loadConfig().vaultTreeStatTtlMs).toBe(250)
+
+      for (const invalid of ["", "   ", "-1", "abc", "12.5", "50ms"]) {
+        process.env.HAVOC_VAULT_TREE_STAT_TTL_MS = invalid
+        expect(loadConfig().vaultTreeStatTtlMs).toBe(DEFAULT_VAULT_TREE_STAT_TTL_MS)
+      }
+
+      process.env.HAVOC_VAULT_TREE_STAT_TTL_MS = "9999"
+      expect(loadConfig({ vaultTreeStatTtlMs: 0 }).vaultTreeStatTtlMs).toBe(0)
+      expect(loadConfig({ vaultTreeStatTtlMs: 120 }).vaultTreeStatTtlMs).toBe(120)
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.HAVOC_VAULT_TREE_STAT_TTL_MS
+      } else {
+        process.env.HAVOC_VAULT_TREE_STAT_TTL_MS = prevEnv
+      }
+    }
+
+    const ttlMs = 90
+    const { baseUrl, instance, tmpVault } = await boot({
+      vaultTreeStatTtlMs: ttlMs,
+    })
+    const listKindsSpy = vi.spyOn(instance.db, "listDocumentKinds")
+    const mockedStat = vi.mocked(stat)
+    const mockedReaddir = vi.mocked(readdir)
+
+    const initialRes = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(initialRes.status).toBe(200)
+    const initialEtag = initialRes.headers.get("etag")!
+
+    // External addition immediately after warm build:
+    // intermediate clean check at ~35ms must skip stat AND must NOT overwrite lastStatAt.
+    const notesDir = path.join(tmpVault, "notes")
+    const addedAbs = path.join(notesDir, "ttl-expire-add.md")
+    writeFileSync(addedAbs, "# Added externally\n")
+    const bumpedAdd = new Date(Date.now() + 2000)
+    utimesSync(notesDir, bumpedAdd, bumpedAdd)
+
+    await new Promise((r) => setTimeout(r, 35))
+    mockedStat.mockClear()
+    mockedReaddir.mockClear()
+    listKindsSpy.mockClear()
+    const midWindow = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": initialEtag },
+    })
+    expect(midWindow.status).toBe(304)
+    expect(midWindow.headers.get("etag")).toBe(initialEtag)
+    expect(mockedStat).not.toHaveBeenCalled()
+    expect(mockedReaddir).not.toHaveBeenCalled()
+    expect(listKindsSpy).not.toHaveBeenCalled()
+
+    // Wait past the original 90ms TTL (~35ms + 70ms = ~105ms > 90ms, while < 90ms after midWindow).
+    // If midWindow had mistakenly overwritten lastStatAt, this would still return 304.
+    await new Promise((r) => setTimeout(r, 70))
+    const afterTtlAdd = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": initialEtag },
+    })
+    expect(afterTtlAdd.status).toBe(200)
+    const addedEtag = afterTtlAdd.headers.get("etag")!
+    expect(addedEtag).not.toBe(initialEtag)
+    const addedBody = (await afterTtlAdd.json()) as {
+      tree: Array<{ path: string; children?: Array<{ path: string }> }>
+    }
+    expect(
+      addedBody.tree
+        .find((n) => n.path === "notes")
+        ?.children?.some((c) => c.path === "notes/ttl-expire-add.md")
+    ).toBe(true)
+
+    // External removal detected automatically once TTL expires.
+    rmSync(addedAbs)
+    const bumpedRemove = new Date(Date.now() + 4000)
+    utimesSync(notesDir, bumpedRemove, bumpedRemove)
+    await new Promise((r) => setTimeout(r, ttlMs + 25))
+    const afterTtlRemove = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": addedEtag },
+    })
+    expect(afterTtlRemove.status).toBe(200)
+    const removedEtag = afterTtlRemove.headers.get("etag")!
+    expect(removedEtag).not.toBe(addedEtag)
+    const removedBody = (await afterTtlRemove.json()) as {
+      tree: Array<{ path: string; children?: Array<{ path: string }> }>
+    }
+    expect(
+      removedBody.tree
+        .find((n) => n.path === "notes")
+        ?.children?.some((c) => c.path === "notes/ttl-expire-add.md")
+    ).toBe(false)
+
+    // External add & remove inside a long TTL are both detected immediately via ?refresh=1 / ?refresh=true.
+    const longTtl = await boot({ vaultTreeStatTtlMs: 60_000 })
+    const longInit = await fetch(`${longTtl.baseUrl}/api/vault/tree`)
+    expect(longInit.status).toBe(200)
+    const longEtag = longInit.headers.get("etag")!
+    const longNotesDir = path.join(longTtl.tmpVault, "notes")
+    const forcedAbs = path.join(longNotesDir, "forced-refresh.md")
+    writeFileSync(forcedAbs, "# Forced Refresh\n")
+    const bumpedForcedAdd = new Date(Date.now() + 6000)
+    utimesSync(longNotesDir, bumpedForcedAdd, bumpedForcedAdd)
+
+    const forcedAddRes = await fetch(
+      `${longTtl.baseUrl}/api/vault/tree?refresh=1`,
+      { headers: { "If-None-Match": longEtag } }
+    )
+    expect(forcedAddRes.status).toBe(200)
+    const forcedAddEtag = forcedAddRes.headers.get("etag")!
+    expect(forcedAddEtag).not.toBe(longEtag)
+
+    rmSync(forcedAbs)
+    const bumpedForcedRm = new Date(Date.now() + 8000)
+    utimesSync(longNotesDir, bumpedForcedRm, bumpedForcedRm)
+
+    const forcedRmRes = await fetch(
+      `${longTtl.baseUrl}/api/vault/tree?refresh=true`,
+      { headers: { "If-None-Match": forcedAddEtag } }
+    )
+    expect(forcedRmRes.status).toBe(200)
+    expect(forcedRmRes.headers.get("etag")).not.toBe(forcedAddEtag)
+  })
+
+  test("invalidates vault tree immediately inside a long stat TTL on create, delete, asset upload, and docKind change while running zero stat/readdir/listDocumentKinds on warm and content-only 304s", async () => {
+    const { baseUrl, instance } = await boot({ vaultTreeStatTtlMs: 60_000 })
+    const listKindsSpy = vi.spyOn(instance.db, "listDocumentKinds")
+    const mockedStat = vi.mocked(stat)
+    const mockedReaddir = vi.mocked(readdir)
+
+    type TreeNode = {
+      path: string
+      kind: "folder" | "doc" | "asset"
+      docKind?: "script" | "note"
+      children?: TreeNode[]
+    }
+    const findNode = (nodes: TreeNode[], targetPath: string): TreeNode | undefined => {
+      for (const node of nodes) {
+        if (node.path === targetPath) return node
+        if (node.children) {
+          const found = findNode(node.children, targetPath)
+          if (found) return found
+        }
+      }
+      return undefined
+    }
+
+    const warmRes = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(warmRes.status).toBe(200)
+    let currentEtag = warmRes.headers.get("etag")!
+
+    // 1. Warm 304 inside 60s TTL -> 0 stat, 0 readdir, 0 listDocumentKinds.
+    mockedStat.mockClear()
+    mockedReaddir.mockClear()
+    listKindsSpy.mockClear()
+    const warm304 = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": currentEtag },
+    })
+    expect(warm304.status).toBe(304)
+    expect(warm304.headers.get("etag")).toBe(currentEtag)
+    expect(warm304.headers.get("cache-control")).toBe("no-cache")
+    expect(mockedStat).not.toHaveBeenCalled()
+    expect(mockedReaddir).not.toHaveBeenCalled()
+    expect(listKindsSpy).not.toHaveBeenCalled()
+
+    // 2. Content-only PUT inside 60s TTL -> 304 with 0 stat, 0 readdir, 0 listDocumentKinds.
+    const putSameKind = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/welcome.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "# Welcome\n\nContent-only edit inside 60s TTL.\n",
+          author: "Tester",
+        }),
+      }
+    )
+    expect(putSameKind.status).toBe(200)
+
+    mockedStat.mockClear()
+    mockedReaddir.mockClear()
+    listKindsSpy.mockClear()
+    const afterPut304 = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": currentEtag },
+    })
+    expect(afterPut304.status).toBe(304)
+    expect(afterPut304.headers.get("etag")).toBe(currentEtag)
+    expect(mockedStat).not.toHaveBeenCalled()
+    expect(mockedReaddir).not.toHaveBeenCalled()
+    expect(listKindsSpy).not.toHaveBeenCalled()
+
+    // 3a. In-process document create invalidates immediately inside 60s TTL.
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "notes/ttl-created.md",
+        content: "# Created Inside TTL\n",
+        author: "Tester",
+      }),
+    })
+    expect(createRes.status).toBe(201)
+
+    const afterCreate = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": currentEtag },
+    })
+    expect(afterCreate.status).toBe(200)
+    const createEtag = afterCreate.headers.get("etag")!
+    expect(createEtag).not.toBe(currentEtag)
+    const createBody = (await afterCreate.json()) as { tree: TreeNode[] }
+    expect(findNode(createBody.tree, "notes/ttl-created.md")?.docKind).toBe("note")
+    currentEtag = createEtag
+
+    // 3b. In-process docKind change invalidates immediately inside 60s TTL.
+    const kindChangeRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/ttl-created.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: [
+            "---",
+            "chapter: ch77",
+            "src: ja",
+            "tgt: en",
+            "tags:",
+            "  - comic-tl",
+            "---",
+            "",
+            "## Page 01",
+            "",
+          ].join("\n"),
+          author: "Tester",
+        }),
+      }
+    )
+    expect(kindChangeRes.status).toBe(200)
+
+    const afterKindChange = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": currentEtag },
+    })
+    expect(afterKindChange.status).toBe(200)
+    const kindEtag = afterKindChange.headers.get("etag")!
+    expect(kindEtag).not.toBe(currentEtag)
+    const kindBody = (await afterKindChange.json()) as { tree: TreeNode[] }
+    expect(findNode(kindBody.tree, "notes/ttl-created.md")?.docKind).toBe("script")
+    currentEtag = kindEtag
+
+    // 3c. In-process asset upload invalidates immediately inside 60s TTL.
+    const form = new FormData()
+    form.append(
+      "file",
+      new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], "ttl-asset.png", {
+        type: "image/png",
+      })
+    )
+    const uploadRes = await fetch(`${baseUrl}/api/assets`, {
+      method: "POST",
+      body: form,
+    })
+    expect(uploadRes.status).toBe(201)
+
+    const afterUpload = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": currentEtag },
+    })
+    expect(afterUpload.status).toBe(200)
+    const uploadEtag = afterUpload.headers.get("etag")!
+    expect(uploadEtag).not.toBe(currentEtag)
+    const uploadBody = (await afterUpload.json()) as { tree: TreeNode[] }
+    expect(findNode(uploadBody.tree, "assets/ttl-asset.png")?.kind).toBe("asset")
+    currentEtag = uploadEtag
+
+    // 3d. In-process document delete invalidates immediately inside 60s TTL.
+    const deleteRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/ttl-created.md")}`,
+      { method: "DELETE" }
+    )
+    expect(deleteRes.status).toBe(200)
+
+    const afterDelete = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": currentEtag },
+    })
+    expect(afterDelete.status).toBe(200)
+    const deleteEtag = afterDelete.headers.get("etag")!
+    expect(deleteEtag).not.toBe(currentEtag)
+    const deleteBody = (await afterDelete.json()) as { tree: TreeNode[] }
+    expect(findNode(deleteBody.tree, "notes/ttl-created.md")).toBeUndefined()
+  })
+
+  test("never coalesces a forceStat (?refresh=1) request onto an unforced in-flight vault tree refresh", async () => {
+    const { baseUrl, tmpVault } = await boot({ vaultTreeStatTtlMs: 60_000 })
+    const mockedReaddir = vi.mocked(readdir)
+    const originalReaddirImpl = mockedReaddir.getMockImplementation()!
+
+    // Warm the cache so lastStatAt is fresh inside the 60s TTL.
+    const warmRes = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(warmRes.status).toBe(200)
+    const warmEtag = warmRes.headers.get("etag")!
+
+    // Create an in-process file in `notes/` so the next unforced GET /api/vault/tree
+    // enters refreshVaultTreeCacheAsync with forceStat=false and scans ONLY `notes/`.
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "notes/in-flight-trigger.md",
+        content: "# Trigger\n",
+        author: "Tester",
+      }),
+    })
+    expect(createRes.status).toBe(201)
+
+    let markUnforcedInFlight!: () => void
+    const unforcedInFlight = new Promise<void>((resolve) => {
+      markUnforcedInFlight = resolve
+    })
+    let releaseUnforced!: () => void
+    const unforcedGate = new Promise<void>((resolve) => {
+      releaseUnforced = resolve
+    })
+    let intercepted = false
+
+    mockedReaddir.mockImplementation((async (...args: Parameters<typeof readdir>) => {
+      const target = String(args[0])
+      if (!intercepted && target.endsWith(`${path.sep}notes`)) {
+        intercepted = true
+        markUnforcedInFlight()
+        await unforcedGate
+      }
+      return originalReaddirImpl(...args)
+    }) as typeof readdir)
+
+    try {
+      // Start unforced request (forceStat=false) and wait until it is paused mid-refresh.
+      const unforcedPromise = fetch(`${baseUrl}/api/vault/tree`, {
+        headers: { "If-None-Match": warmEtag },
+      })
+      await withTimeout(unforcedInFlight, 3000)
+
+      // While unforced refresh is in flight, add an external file in `chapters/`
+      // (a directory the unforced refresh is NOT stat-sweeping).
+      const chaptersDir = path.join(tmpVault, "chapters")
+      writeFileSync(
+        path.join(chaptersDir, "external-during-unforced.md"),
+        "# External During Unforced\n"
+      )
+      const bumpedChapters = new Date(Date.now() + 5000)
+      utimesSync(chaptersDir, bumpedChapters, bumpedChapters)
+
+      // Issue a forced ?refresh=1 request while the unforced refresh is still in flight.
+      const forcedPromise = fetch(`${baseUrl}/api/vault/tree?refresh=1`, {
+        headers: { "If-None-Match": warmEtag },
+      })
+      // Give the forced request time to enter buildVaultTreeWithMetaAsync and observe cache.inFlight.
+      await new Promise((r) => setTimeout(r, 25))
+
+      releaseUnforced()
+
+      const [unforcedRes, forcedRes] = await Promise.all([
+        unforcedPromise,
+        forcedPromise,
+      ])
+
+      expect(unforcedRes.status).toBe(200)
+      expect(forcedRes.status).toBe(200)
+
+      const unforcedEtag = unforcedRes.headers.get("etag")!
+      const forcedEtag = forcedRes.headers.get("etag")!
+      const unforcedBody = (await unforcedRes.json()) as {
+        tree: Array<{ path: string; children?: Array<{ path: string }> }>
+      }
+      const forcedBody = (await forcedRes.json()) as {
+        tree: Array<{ path: string; children?: Array<{ path: string }> }>
+      }
+
+      // Unforced refresh only scanned dirty `notes/` and did NOT see the external file in `chapters/`.
+      expect(
+        unforcedBody.tree
+          .find((n) => n.path === "notes")
+          ?.children?.some((c) => c.path === "notes/in-flight-trigger.md")
+      ).toBe(true)
+      expect(
+        unforcedBody.tree
+          .find((n) => n.path === "chapters")
+          ?.children?.some((c) => c.path === "chapters/external-during-unforced.md")
+      ).toBe(false)
+
+      // Forced ?refresh=1 did NOT coalesce onto the unforced result: it ran a full stat sweep
+      // after the unforced refresh finished and returned the external file with a newer ETag.
+      expect(forcedEtag).not.toBe(unforcedEtag)
+      expect(
+        forcedBody.tree
+          .find((n) => n.path === "notes")
+          ?.children?.some((c) => c.path === "notes/in-flight-trigger.md")
+      ).toBe(true)
+      expect(
+        forcedBody.tree
+          .find((n) => n.path === "chapters")
+          ?.children?.some((c) => c.path === "chapters/external-during-unforced.md")
+      ).toBe(true)
+    } finally {
+      releaseUnforced()
+      mockedReaddir.mockImplementation(originalReaddirImpl)
+    }
   })
 
   test("document endpoints include accurate revisionCount for lazy SCM badge loading", async () => {

@@ -369,9 +369,15 @@ export function createApp(deps: {
 
   app.get("/api/vault/tree", async (c) => {
     try {
+      const refreshParam = c.req.query("refresh")
+      const forceStat = refreshParam === "1" || refreshParam === "true"
       const { tree, etag } = await buildVaultTreeWithMetaAsync(
         config.vaultDir,
-        db
+        db,
+        {
+          statTtlMs: config.vaultTreeStatTtlMs,
+          forceStat,
+        }
       )
       c.header("ETag", etag)
       c.header("Cache-Control", "no-cache")
