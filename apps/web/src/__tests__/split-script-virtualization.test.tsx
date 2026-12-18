@@ -483,3 +483,493 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     expect(ch01TotalHeight - ch02TotalHeight).toBe(480)
   })
 })
+
+function makeOrphanAndPageMarkdown(
+  orphanCount: number,
+  pageBlockCount: number
+): string {
+  const lines = [
+    "---",
+    "chapter: ch-feed",
+    "src: ja",
+    "tgt: vi",
+    "status: draft",
+    "---",
+    "",
+  ]
+  for (let i = 1; i <= orphanCount; i++) {
+    const id = `orphan_${String(i).padStart(3, "0")}`
+    lines.push(
+      `### ${id} \`bubble\``,
+      `> 孤立 ${id}`,
+      "",
+      `Orphan ${id}`,
+      ""
+    )
+  }
+  lines.push("## Page 01", "![[page01.png]]", "")
+  for (let i = 1; i <= pageBlockCount; i++) {
+    const id = `p01_${String(i).padStart(3, "0")}`
+    lines.push(
+      `### ${id} \`bubble\``,
+      `> 原文 ${id}`,
+      "",
+      `Dòng ${id}`,
+      ""
+    )
+  }
+  return lines.join("\n")
+}
+
+function getArticleNode(blockId: string): HTMLElement {
+  const el = document.querySelector<HTMLElement>(
+    `[role="article"][data-virtual-block-item="${blockId}"]`
+  )
+  if (!el) throw new Error(`Missing article for block ${blockId}`)
+  return el
+}
+
+describe("Issue #71 — WAI-ARIA feed semantics, h3 headings, and keyboard navigation", () => {
+  test("exposes role=feed with aria-labelledby on orphan and active-page lists and toggles aria-busy during pending scrollToBlock mount", () => {
+    const markdown = makeOrphanAndPageMarkdown(6, 120)
+    const { rerender } = render(<Harness initialMarkdown={markdown} />)
+
+    const feeds = screen.getAllByRole("feed")
+    expect(feeds).toHaveLength(2)
+
+    const [orphanFeed, pageFeed] = feeds
+    const orphanHeadingId = orphanFeed.getAttribute("aria-labelledby")
+    const pageHeadingId = pageFeed.getAttribute("aria-labelledby")
+    expect(orphanHeadingId).toBeTruthy()
+    expect(pageHeadingId).toBeTruthy()
+    expect(orphanHeadingId).not.toBe(pageHeadingId)
+
+    const orphanHeading = document.getElementById(orphanHeadingId!)
+    const pageHeading = document.getElementById(pageHeadingId!)
+    expect(orphanHeading?.tagName).toBe("H2")
+    expect(orphanHeading?.textContent).toContain("Orphan blocks")
+    expect(pageHeading?.tagName).toBe("H2")
+    expect(pageHeading?.textContent).toContain("Page 01")
+
+    expect(orphanFeed.getAttribute("aria-busy")).toBe("false")
+    expect(pageFeed.getAttribute("aria-busy")).toBe("false")
+
+    // Observe aria-busy transitions while scrollToBlock mounts an off-screen target.
+    const observedBusyValues: Array<string | null> = []
+    const busyObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.attributeName === "aria-busy") {
+          observedBusyValues.push(record.oldValue)
+        }
+      }
+    })
+    busyObserver.observe(pageFeed, {
+      attributes: true,
+      attributeFilter: ["aria-busy"],
+      attributeOldValue: true,
+    })
+
+    expect(getMountedBlockIds()).not.toContain("p01_100")
+    const req: EditorFocusRequest = {
+      seq: 1,
+      blockId: "p01_100",
+      pageIndex: 0,
+    }
+    rerender(<Harness initialMarkdown={markdown} focusRequest={req} />)
+
+    const records = busyObserver.takeRecords()
+    for (const record of records) {
+      if (record.attributeName === "aria-busy") {
+        observedBusyValues.push(record.oldValue)
+      }
+    }
+    busyObserver.disconnect()
+
+    // Old values record "false" (when switched to "true") and "true" (when cleared back to "false").
+    expect(observedBusyValues).toContain("false")
+    expect(observedBusyValues).toContain("true")
+    expect(pageFeed.getAttribute("aria-busy")).toBe("false")
+    expect(getMountedBlockIds()).toContain("p01_100")
+    expect(
+      pageFeed.querySelectorAll('[role="article"]').length
+    ).toBeLessThan(25)
+  })
+
+  test("renders role=article, aria-setsize, 1-based aria-posinset, h3 heading aria-labelledby, and roving tabIndex", async () => {
+    const markdown = makeLongPageMarkdown(120)
+    render(<Harness initialMarkdown={markdown} />)
+
+    const feed = screen.getByRole("feed")
+    const articles = Array.from(
+      feed.querySelectorAll<HTMLElement>('[role="article"]')
+    )
+    expect(articles.length).toBeGreaterThanOrEqual(5)
+    expect(articles.length).toBeLessThan(25)
+
+    // Verify semantics on first two articles.
+    const firstArticle = getArticleNode("p01_001")
+    const secondArticle = getArticleNode("p01_002")
+
+    expect(firstArticle.getAttribute("aria-setsize")).toBe("120")
+    expect(firstArticle.getAttribute("aria-posinset")).toBe("1")
+    expect(secondArticle.getAttribute("aria-setsize")).toBe("120")
+    expect(secondArticle.getAttribute("aria-posinset")).toBe("2")
+
+    const firstHeadingId = firstArticle.getAttribute("aria-labelledby")
+    expect(firstHeadingId).toBeTruthy()
+    const firstHeading = document.getElementById(firstHeadingId!)
+    expect(firstHeading?.tagName).toBe("H3")
+    expect(firstHeading?.textContent).toBe("p01_001")
+
+    const secondHeadingId = secondArticle.getAttribute("aria-labelledby")
+    expect(secondHeadingId).toBeTruthy()
+    const secondHeading = document.getElementById(secondHeadingId!)
+    expect(secondHeading?.tagName).toBe("H3")
+    expect(secondHeading?.textContent).toBe("p01_002")
+
+    // Roving tabIndex defaults to 0 on first mounted article, -1 on all others.
+    expect(firstArticle.getAttribute("tabindex")).toBe("0")
+    for (const article of articles.slice(1)) {
+      expect(article.getAttribute("tabindex")).toBe("-1")
+    }
+
+    // Focusing a control inside p01_002 moves roving tabIndex=0 to p01_002.
+    const secondTl = secondArticle.querySelector<HTMLTextAreaElement>(
+      'textarea[data-script-field="tl"]'
+    )!
+    fireEvent.focus(secondTl)
+    secondTl.focus()
+
+    expect(firstArticle.getAttribute("tabindex")).toBe("-1")
+    expect(secondArticle.getAttribute("tabindex")).toBe("0")
+
+    // Blurring and scrolling away resets roving tabIndex=0 to the first mounted article.
+    fireEvent.blur(secondTl)
+    act(() => {
+      document.getElementById("main-editor")?.focus()
+    })
+
+    const scrollEl = getScrollContainer()
+    scrollEl.scrollTop = 10_200
+    fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
+
+    const scrolledArticles = Array.from(
+      feed.querySelectorAll<HTMLElement>('[role="article"]')
+    )
+    expect(scrolledArticles.length).toBeLessThan(25)
+    expect(scrolledArticles[0].getAttribute("tabindex")).toBe("0")
+    for (const article of scrolledArticles.slice(1)) {
+      expect(article.getAttribute("tabindex")).toBe("-1")
+    }
+    const posInSet = Number(scrolledArticles[0].getAttribute("aria-posinset"))
+    expect(posInSet).toBeGreaterThan(50)
+  })
+
+  test("PageDown and PageUp on focused article wrappers navigate logical blocks across in-window and virtualized boundaries without hijacking textareas", async () => {
+    const markdown = makeLongPageMarkdown(120)
+    render(<Harness initialMarkdown={markdown} />)
+
+    const firstArticle = getArticleNode("p01_001")
+    firstArticle.focus()
+    fireEvent.focus(firstArticle)
+    expect(document.activeElement).toBe(firstArticle)
+
+    // PageDown moves from p01_001 -> p01_002 article wrapper.
+    const downEvent = new KeyboardEvent("keydown", {
+      key: "PageDown",
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstArticle.dispatchEvent(downEvent)
+    })
+    expect(downEvent.defaultPrevented).toBe(true)
+    const secondArticle = getArticleNode("p01_002")
+    expect(document.activeElement).toBe(secondArticle)
+    expect(secondArticle.getAttribute("tabindex")).toBe("0")
+    expect(firstArticle.getAttribute("tabindex")).toBe("-1")
+
+    // PageUp moves back from p01_002 -> p01_001 article wrapper.
+    const upEvent = new KeyboardEvent("keydown", {
+      key: "PageUp",
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      secondArticle.dispatchEvent(upEvent)
+    })
+    expect(upEvent.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(firstArticle)
+    expect(firstArticle.getAttribute("tabindex")).toBe("0")
+
+    // Ctrl+PageDown on the article wrapper must NOT be hijacked (preserves browser tab switching).
+    const ctrlPageDown = new KeyboardEvent("keydown", {
+      key: "PageDown",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstArticle.dispatchEvent(ctrlPageDown)
+    })
+    expect(ctrlPageDown.defaultPrevented).toBe(false)
+    expect(document.activeElement).toBe(firstArticle)
+
+    // Scroll away while p01_001 article wrapper stays pinned, then PageDown mounts and focuses p01_002.
+    const scrollEl = getScrollContainer()
+    scrollEl.scrollTop = 10_200
+    fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
+
+    expect(getMountedBlockIds()).toContain("p01_001")
+    expect(getMountedBlockIds()).not.toContain("p01_002")
+
+    const gapDownEvent = new KeyboardEvent("keydown", {
+      key: "PageDown",
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstArticle.dispatchEvent(gapDownEvent)
+    })
+    expect(gapDownEvent.defaultPrevented).toBe(true)
+    expect(getMountedBlockIds()).toContain("p01_002")
+    expect(document.activeElement).toBe(getArticleNode("p01_002"))
+    expect(getMountedBlockIds().length).toBeLessThan(25)
+
+    // PageDown / PageUp inside SRC and TL textareas must NOT be intercepted.
+    const srcArea = getArticleNode("p01_002").querySelector<HTMLTextAreaElement>(
+      'textarea[data-script-field="src"]'
+    )!
+    const tlArea = getArticleNode("p01_002").querySelector<HTMLTextAreaElement>(
+      'textarea[data-script-field="tl"]'
+    )!
+
+    srcArea.focus()
+    fireEvent.focus(srcArea)
+    const srcPageDown = new KeyboardEvent("keydown", {
+      key: "PageDown",
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      srcArea.dispatchEvent(srcPageDown)
+    })
+    expect(srcPageDown.defaultPrevented).toBe(false)
+    expect(document.activeElement).toBe(srcArea)
+
+    tlArea.focus()
+    fireEvent.focus(tlArea)
+    const tlPageUp = new KeyboardEvent("keydown", {
+      key: "PageUp",
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      tlArea.dispatchEvent(tlPageUp)
+    })
+    expect(tlPageUp.defaultPrevented).toBe(false)
+    expect(document.activeElement).toBe(tlArea)
+  })
+
+  test("Ctrl+Home and Ctrl+End exit the feed to adjacent controls without hijacking textareas", () => {
+    const markdown = makeOrphanAndPageMarkdown(3, 10)
+    render(
+      <div>
+        <Harness initialMarkdown={markdown} />
+        <button type="button" data-testid="after-feed-btn">
+          After Feed
+        </button>
+      </div>
+    )
+
+    const addBlockBtn = document.querySelector<HTMLButtonElement>(
+      "[data-add-block]"
+    )!
+    const afterFeedBtn = screen.getByTestId("after-feed-btn")
+    const firstPageArticle = getArticleNode("p01_001")
+
+    // Ctrl+Home on focused article wrapper moves focus immediately before the active-page feed (Add Block).
+    firstPageArticle.focus()
+    fireEvent.focus(firstPageArticle)
+    const ctrlHome = new KeyboardEvent("keydown", {
+      key: "Home",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstPageArticle.dispatchEvent(ctrlHome)
+    })
+    expect(ctrlHome.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(addBlockBtn)
+
+    // Ctrl+End on focused article wrapper moves focus immediately after the active-page feed.
+    firstPageArticle.focus()
+    fireEvent.focus(firstPageArticle)
+    const ctrlEnd = new KeyboardEvent("keydown", {
+      key: "End",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstPageArticle.dispatchEvent(ctrlEnd)
+    })
+    expect(ctrlEnd.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(afterFeedBtn)
+
+    // Ctrl+End on orphan feed exits forward into the active-page Add Block button.
+    const firstOrphanArticle = getArticleNode("orphan_001")
+    firstOrphanArticle.focus()
+    fireEvent.focus(firstOrphanArticle)
+    const orphanCtrlEnd = new KeyboardEvent("keydown", {
+      key: "End",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstOrphanArticle.dispatchEvent(orphanCtrlEnd)
+    })
+    expect(orphanCtrlEnd.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(addBlockBtn)
+
+    // Ctrl+Home / Ctrl+End inside TL textarea must NOT hijack native caret navigation.
+    const tlArea = firstPageArticle.querySelector<HTMLTextAreaElement>(
+      'textarea[data-script-field="tl"]'
+    )!
+    tlArea.focus()
+    fireEvent.focus(tlArea)
+    const tlCtrlHome = new KeyboardEvent("keydown", {
+      key: "Home",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      tlArea.dispatchEvent(tlCtrlHome)
+    })
+    expect(tlCtrlHome.defaultPrevented).toBe(false)
+    expect(document.activeElement).toBe(tlArea)
+  })
+
+  test("sequential Tab and Shift+Tab across virtualized gaps mount and focus the adjacent logical block while keeping mounted count < 25", async () => {
+    const markdown = makeLongPageMarkdown(120)
+    const { rerender } = render(<Harness initialMarkdown={markdown} />)
+
+    // Normal adjacent Tab inside mounted window does NOT prevent default.
+    const firstTl = getArticleNode("p01_001").querySelector<HTMLTextAreaElement>(
+      'textarea[data-script-field="tl"]'
+    )!
+    firstTl.focus()
+    fireEvent.focus(firstTl)
+    const adjacentTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstTl.dispatchEvent(adjacentTab)
+    })
+    expect(adjacentTab.defaultPrevented).toBe(false)
+
+    // Scroll far away so p01_001 is pinned out of window and p01_002 is unmounted.
+    const scrollEl = getScrollContainer()
+    scrollEl.scrollTop = 10_200
+    fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
+
+    expect(getMountedBlockIds()).toContain("p01_001")
+    expect(getMountedBlockIds()).not.toContain("p01_002")
+    expect(getMountedBlockIds()).toContain("p01_060")
+    expect(getMountedBlockIds().length).toBeLessThan(25)
+
+    // Pressing Tab past the last tabbable control of pinned p01_001 mounts and focuses p01_002 instead of jumping to p01_060.
+    const forwardGapTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      firstTl.dispatchEvent(forwardGapTab)
+    })
+    expect(forwardGapTab.defaultPrevented).toBe(true)
+    expect(getMountedBlockIds()).toContain("p01_002")
+    const block2Article = getArticleNode("p01_002")
+    expect(block2Article.contains(document.activeElement)).toBe(true)
+    expect(block2Article.getAttribute("tabindex")).toBe("0")
+    expect(getMountedBlockIds().length).toBeLessThan(25)
+
+    // Jump to p01_100, then scroll back to top so p01_100 is pinned after the window and p01_099 is unmounted.
+    const jumpReq: EditorFocusRequest = {
+      seq: 1,
+      blockId: "p01_100",
+      pageIndex: 0,
+    }
+    rerender(<Harness initialMarkdown={markdown} focusRequest={jumpReq} />)
+    expect(getMountedBlockIds()).toContain("p01_100")
+
+    const block100Article = getArticleNode("p01_100")
+    block100Article.focus()
+    fireEvent.focus(block100Article)
+
+    scrollEl.scrollTop = 0
+    fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
+
+    expect(getMountedBlockIds()).toContain("p01_001")
+    expect(getMountedBlockIds()).toContain("p01_100")
+    expect(getMountedBlockIds()).not.toContain("p01_099")
+    expect(getMountedBlockIds().length).toBeLessThan(25)
+
+    // Pressing Shift+Tab on pinned p01_100 mounts and focuses p01_099 instead of skipping across the unmounted gap.
+    const backwardGapTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      block100Article.dispatchEvent(backwardGapTab)
+    })
+    expect(backwardGapTab.defaultPrevented).toBe(true)
+    expect(getMountedBlockIds()).toContain("p01_099")
+    const block99Article = getArticleNode("p01_099")
+    expect(block99Article.contains(document.activeElement)).toBe(true)
+    expect(block99Article.getAttribute("tabindex")).toBe("0")
+    expect(getMountedBlockIds().length).toBeLessThan(25)
+
+    // Also verify Shift+Tab from the first tabbable control inside a scrolled-away pinned card mounts idx - 1.
+    const block99RegionSelect = block99Article.querySelector<HTMLElement>(
+      'button[role="combobox"]'
+    )!
+    expect(block99RegionSelect).toBeTruthy()
+    block99RegionSelect.focus()
+    fireEvent.focus(block99RegionSelect)
+
+    scrollEl.scrollTop = 0
+    fireEvent.scroll(scrollEl)
+    await flushAnimationFrame()
+
+    expect(getMountedBlockIds()).toContain("p01_099")
+    expect(getMountedBlockIds()).not.toContain("p01_098")
+
+    const firstControlShiftTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    act(() => {
+      block99RegionSelect.dispatchEvent(firstControlShiftTab)
+    })
+    expect(firstControlShiftTab.defaultPrevented).toBe(true)
+    expect(getMountedBlockIds()).toContain("p01_098")
+    const block98Article = getArticleNode("p01_098")
+    expect(block98Article.contains(document.activeElement)).toBe(true)
+    expect(block98Article.getAttribute("tabindex")).toBe("0")
+    expect(getMountedBlockIds().length).toBeLessThan(25)
+  })
+})
