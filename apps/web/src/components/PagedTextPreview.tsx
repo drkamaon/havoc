@@ -36,6 +36,7 @@ export const PagedTextPreview = React.memo(function PagedTextPreview({
   const [jumpValue, setJumpValue] = React.useState("1")
   const [announcement, setAnnouncement] = React.useState("")
   const preRef = React.useRef<HTMLPreElement | null>(null)
+  const paginationBarRef = React.useRef<HTMLDivElement | null>(null)
   const jumpInputRef = React.useRef<HTMLInputElement | null>(null)
   const jumpId = React.useId()
   const hasPagination = totalPages > 1
@@ -43,6 +44,20 @@ export const PagedTextPreview = React.memo(function PagedTextPreview({
   const effectivePage = Math.min(page, totalPages)
   const pageRef = React.useRef(effectivePage)
   pageRef.current = effectivePage
+
+  const prevHasPaginationRef = React.useRef(hasPagination)
+  const restoreFocusToPre =
+    !hasPagination &&
+    prevHasPaginationRef.current &&
+    typeof document !== "undefined" &&
+    Boolean(paginationBarRef.current?.contains(document.activeElement))
+
+  React.useLayoutEffect(() => {
+    prevHasPaginationRef.current = hasPagination
+    if (restoreFocusToPre) {
+      preRef.current?.focus()
+    }
+  }, [hasPagination, restoreFocusToPre])
 
   const prevResetKeyRef = React.useRef(resetKey)
   React.useLayoutEffect(() => {
@@ -145,7 +160,10 @@ export const PagedTextPreview = React.memo(function PagedTextPreview({
       </pre>
 
       {hasPagination ? (
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <div
+          ref={paginationBarRef}
+          className="mt-2 flex flex-wrap items-center justify-between gap-2"
+        >
           <span className="min-w-0 break-words text-[0.6875rem] tabular-nums text-[var(--ui-muted-foreground)]">
             Page {effectivePage} of {totalPages} (Lines {startLine + 1}–{endLine}{" "}
             of {lines.length})
@@ -155,6 +173,7 @@ export const PagedTextPreview = React.memo(function PagedTextPreview({
               type="button"
               aria-label="Previous preview page"
               disabled={effectivePage <= 1}
+              focusableWhenDisabled
               onClick={() => goToPage(effectivePage - 1)}
               className="h-auto min-h-8 shrink-0 whitespace-normal px-2 py-1 text-xs"
             >
@@ -164,6 +183,7 @@ export const PagedTextPreview = React.memo(function PagedTextPreview({
               type="button"
               aria-label="Next preview page"
               disabled={effectivePage >= totalPages}
+              focusableWhenDisabled
               onClick={() => goToPage(effectivePage + 1)}
               className="h-auto min-h-8 shrink-0 whitespace-normal px-2 py-1 text-xs"
             >

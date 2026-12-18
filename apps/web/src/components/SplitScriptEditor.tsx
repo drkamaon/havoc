@@ -2776,6 +2776,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
             <Button
               aria-label="Previous Page"
               disabled={clampedPageIdx <= 0}
+              focusableWhenDisabled
               onClick={() => handleSelectPage(clampedPageIdx - 1)}
             >
               <ChevronLeftIcon className="size-4" aria-hidden="true" />
@@ -2816,6 +2817,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
             <Button
               aria-label="Next Page"
               disabled={clampedPageIdx >= doc.pages.length - 1}
+              focusableWhenDisabled
               onClick={() => handleSelectPage(clampedPageIdx + 1)}
             >
               <ChevronRightIcon className="size-4" aria-hidden="true" />

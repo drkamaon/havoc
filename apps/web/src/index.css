@@ -749,6 +749,16 @@ body,
   }
 }
 
+/* Keep disabled/aria-disabled buttons at full opacity so :focus-visible outline
+   contrast stays >= 3:1 (WCAG SC 1.4.11) instead of @ui-sdk/core's opacity: 0.5. */
+[data-slot="button"]:is([data-disabled], [aria-disabled="true"]) {
+  opacity: 1;
+  cursor: not-allowed;
+  background: var(--ui-muted);
+  color: var(--ui-muted-foreground);
+  border-color: var(--havoc-hairline);
+}
+
 .havoc-icon-btn {
   display: inline-flex;
   height: auto;
@@ -776,6 +786,7 @@ body,
 }
 
 .havoc-icon-btn:is(:disabled, [aria-disabled="true"]) {
+  border-color: transparent;
   background: transparent;
   color: var(--ui-muted-foreground);
   cursor: not-allowed;
@@ -1090,6 +1101,12 @@ body,
 
   .havoc-icon-btn:is(:disabled, [aria-disabled="true"]) {
     color: GrayText;
+    opacity: 1;
+  }
+
+  [data-slot="button"]:is(:disabled, [data-disabled], [aria-disabled="true"]) {
+    color: GrayText;
+    border-color: GrayText;
     opacity: 1;
   }
 

@@ -489,4 +489,61 @@ describe("SplitScriptEditor surgical page rendering", () => {
     expect(onFocusBlock).toHaveBeenCalledWith(null)
     expect(activeBlockStore.getSnapshot()).toBeNull()
   })
+
+  test("Issue #111: standalone Previous Page and Next Page buttons retain focus with aria-disabled at page bounds", async () => {
+    await renderChapter({ markdown: buildChapter(2, 2) })
+
+    const prevBtn = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Previous Page",
+    })
+    const nextBtn = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Next Page",
+    })
+
+    // Page 1 of 2: Previous Page is aria-disabled, focusable, and not natively disabled.
+    expect(prevBtn.hasAttribute("disabled")).toBe(false)
+    expect(prevBtn.getAttribute("aria-disabled")).toBe("true")
+    expect(prevBtn.getAttribute("data-disabled")).toBe("")
+    expect(nextBtn.hasAttribute("disabled")).toBe(false)
+    expect(nextBtn.getAttribute("aria-disabled")).toBeNull()
+    expect(nextBtn.getAttribute("data-disabled")).toBeNull()
+
+    // Activating Next Page on page 1 reaches the last page while keeping focus on Next Page.
+    nextBtn.focus()
+    expect(document.activeElement).toBe(nextBtn)
+    fireEvent.click(nextBtn)
+
+    expect(screen.getByLabelText("TL for p02_001")).toBeTruthy()
+    expect(document.activeElement).toBe(nextBtn)
+    expect(nextBtn.hasAttribute("disabled")).toBe(false)
+    expect(nextBtn.getAttribute("aria-disabled")).toBe("true")
+    expect(nextBtn.getAttribute("data-disabled")).toBe("")
+    expect(prevBtn.getAttribute("aria-disabled")).toBeNull()
+
+    // Pressing Next Page again at the upper bound is a no-op and keeps focus on Next Page.
+    fireEvent.click(nextBtn)
+    fireEvent.keyDown(nextBtn, { key: "Enter" })
+    fireEvent.keyDown(nextBtn, { key: " " })
+    expect(screen.getByLabelText("TL for p02_001")).toBeTruthy()
+    expect(document.activeElement).toBe(nextBtn)
+
+    // Activating Previous Page on page 2 reaches page 1 while keeping focus on Previous Page.
+    prevBtn.focus()
+    expect(document.activeElement).toBe(prevBtn)
+    fireEvent.click(prevBtn)
+
+    expect(screen.getByLabelText("TL for p01_001")).toBeTruthy()
+    expect(document.activeElement).toBe(prevBtn)
+    expect(prevBtn.hasAttribute("disabled")).toBe(false)
+    expect(prevBtn.getAttribute("aria-disabled")).toBe("true")
+    expect(prevBtn.getAttribute("data-disabled")).toBe("")
+    expect(nextBtn.getAttribute("aria-disabled")).toBeNull()
+
+    // Pressing Previous Page again at the lower bound is a no-op and keeps focus on Previous Page.
+    fireEvent.click(prevBtn)
+    fireEvent.keyDown(prevBtn, { key: "Enter" })
+    fireEvent.keyDown(prevBtn, { key: " " })
+    expect(screen.getByLabelText("TL for p01_001")).toBeTruthy()
+    expect(document.activeElement).toBe(prevBtn)
+  })
 })
