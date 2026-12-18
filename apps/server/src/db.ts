@@ -10,6 +10,24 @@ import {
   parseTyperExport,
 } from "@havoc/shared"
 import {
+  FTS_CHUNK_CHARS,
+  FTS_CHUNK_OVERLAP_CHARS,
+  FTS_CONTROL_BUFFER_BYTES,
+  FTS_CONTROL_BUSY_IDX,
+  FTS_CONTROL_CANCEL_GEN_IDX,
+  FTS_CONTROL_DB_OPEN_IDX,
+  FTS_CONTROL_SHUTDOWN_IDX,
+  splitContentIntoFtsChunks,
+  type FtsContentChunk,
+  type FtsWorkerCancelRequest,
+  type FtsWorkerDeleteOrphansRequest,
+  type FtsWorkerFlushRequest,
+  type FtsWorkerIndexRequest,
+  type FtsWorkerInitData,
+  type FtsWorkerRequest,
+  type FtsWorkerResponse,
+} from "./ftsWorker.js"
+import {
   DEFAULT_SEARCH_MAX_MATCHES,
   extractMatchesFromContent,
   type SearchLineMatch,
@@ -50,7 +68,14 @@ import {
   type SaveYjsSnapshotInTxResult,
 } from "./yjsSnapshotStore.js"
 
-export { YjsSnapshotQuotaError, type SaveYjsSnapshotInTxResult }
+export {
+  FTS_CHUNK_CHARS,
+  FTS_CHUNK_OVERLAP_CHARS,
+  splitContentIntoFtsChunks,
+  YjsSnapshotQuotaError,
+  type FtsContentChunk,
+  type SaveYjsSnapshotInTxResult,
+}
 export type { SearchLineMatch, SearchMatchRow }
 
 const DEFAULT_MAX_REVISIONS_PER_DOC = 100
@@ -70,9 +95,6 @@ const FTS_HYDRATION_CHUNK_SIZE = 20
 const SEARCH_SCAN_PAGE_SIZE = 32
 const SEARCH_SCAN_UNICODE_PAGE_SIZE = 16
 const SEARCH_SCAN_SLICE_BUDGET_MS = 4
-export const FTS_CHUNK_CHARS = 8192
-export const FTS_CHUNK_OVERLAP_CHARS = 256
-const FTS_CHUNK_STEP_CHARS = FTS_CHUNK_CHARS - FTS_CHUNK_OVERLAP_CHARS
 export const MAX_PENDING_FTS_PATHS = 32
 
 export class ValidationError extends Error {
@@ -202,12 +224,6 @@ export interface SearchMatchQueryOptions extends SearchQueryOptions {
   maxResults?: number
   streamBatchRows?: number
   streamBatchBytes?: number
-}
-
-export interface FtsContentChunk {
-  chunkIndex: number
-  chunkHash: string
-  content: string
 }
 
 interface FtsDocSyncProgress {
@@ -397,41 +413,6 @@ function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex")
 }
 
-export function splitContentIntoFtsChunks(content: string): FtsContentChunk[] {
-  if (content.length === 0) return []
-  const chunks: FtsContentChunk[] = []
-  let chunkIndex = 0
-  let start = 0
-  while (start < content.length) {
-    let sliceStart = start
-    if (
-      sliceStart > 0 &&
-      content.charCodeAt(sliceStart) >= 0xdc00 &&
-      content.charCodeAt(sliceStart) <= 0xdfff
-    ) {
-      sliceStart--
-    }
-    let sliceEnd = Math.min(content.length, start + FTS_CHUNK_CHARS)
-    if (
-      sliceEnd < content.length &&
-      content.charCodeAt(sliceEnd - 1) >= 0xd800 &&
-      content.charCodeAt(sliceEnd - 1) <= 0xdbff
-    ) {
-      sliceEnd++
-    }
-    const slice = content.slice(sliceStart, sliceEnd)
-    chunks.push({
-      chunkIndex,
-      chunkHash: sha256(slice),
-      content: slice,
-    })
-    if (sliceEnd >= content.length) break
-    start += FTS_CHUNK_STEP_CHARS
-    chunkIndex++
-  }
-  return chunks
-}
-
 class SearchWorkerFallbackError extends Error {
   constructor(message: string) {
     super(message)
@@ -527,9 +508,24 @@ export class HavocDatabase {
   private readonly ftsChunkProgress = new Map<string, FtsDocSyncProgress>()
   private ftsDrainTimer: NodeJS.Timeout | null = null
   private ftsDrainTargetAt = 0
+  private ftsVersionSeq = 0
   private ftsRebuildCount = 0
   private ftsChunkWriteCountValue = 0
   private ftsChunkDeleteCountValue = 0
+  private ftsWorker: Worker | null = null
+  private ftsWorkerControl: Int32Array | null = null
+  private ftsWorkerUnavailable = false
+  private ftsWorkerEverSucceeded = false
+  private ftsWorkerIndexCountValue = 0
+  private ftsWorkerDeleteCountValue = 0
+  private readonly ftsWorkerDispatchedVersions = new Map<string, number>()
+  private ftsWorkerFlushNextId = 1
+  private readonly pendingFtsFlushes = new Map<
+    number,
+    { resolve: () => void; reject: (err: Error) => void }
+  >()
+  private ftsWorkerTerminatePromise: Promise<number> | null = null
+  private pendingFtsOrphanCleanup = false
   private walModeEnabled = false
   private searchWorker: Worker | null = null
   private searchWorkerControl: Int32Array | null = null
@@ -545,6 +541,8 @@ export class HavocDatabase {
   private lastSearchWorkerBatchCountValue = 0
   private readonly pendingWorkerScans = new Map<number, PendingWorkerStream>()
   private workerTerminatePromise: Promise<number> | null = null
+  private closing = false
+  private closeAsyncPromise: Promise<void> | null = null
   private closed = false
 
   constructor(vaultDir: string, options: HavocDatabaseOptions = {}) {
@@ -612,7 +610,8 @@ export class HavocDatabase {
         path TEXT PRIMARY KEY,
         mtime_ms INTEGER NOT NULL,
         content TEXT NOT NULL,
-        content_bytes INTEGER NOT NULL DEFAULT 0
+        content_bytes INTEGER NOT NULL DEFAULT 0,
+        content_version INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_search_content_path_mtime
@@ -628,6 +627,10 @@ export class HavocDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_fts_chunks_doc_rowid
         ON document_search_fts_chunks (doc_rowid, chunk_index);
+
+      CREATE TABLE IF NOT EXISTS document_search_fts_orphans (
+        fts_rowid INTEGER PRIMARY KEY
+      );
 
       CREATE TABLE IF NOT EXISTS revisions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -681,54 +684,6 @@ export class HavocDatabase {
       );
     `)
 
-    let needsFtsBackfill = false
-    try {
-      const existingFtsCols = new Set(
-        (
-          this.db
-            .prepare(`PRAGMA table_info(document_search_fts)`)
-            .all() as Array<{ name: string }>
-        ).map((col) => col.name)
-      )
-      const hasChunkedSchema =
-        existingFtsCols.size > 0 &&
-        existingFtsCols.has("doc_rowid") &&
-        existingFtsCols.has("chunk_index") &&
-        existingFtsCols.has("chunk_hash") &&
-        existingFtsCols.has("content") &&
-        !existingFtsCols.has("path")
-      if (existingFtsCols.size > 0 && !hasChunkedSchema) {
-        this.db.exec(`
-          DROP TABLE IF EXISTS document_search_fts;
-          DELETE FROM document_search_fts_chunks;
-        `)
-        needsFtsBackfill = true
-      } else if (existingFtsCols.size === 0) {
-        needsFtsBackfill = true
-      }
-      this.db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS document_search_fts
-        USING fts5(doc_rowid UNINDEXED, chunk_index UNINDEXED, chunk_hash UNINDEXED, content, tokenize='trigram');
-      `)
-      this.fts5TrigramEnabled = true
-    } catch {
-      this.fts5TrigramEnabled = false
-    }
-
-    if (this.fts5TrigramEnabled && needsFtsBackfill) {
-      const existingPaths = this.db
-        .prepare(`SELECT path FROM document_search_content`)
-        .all() as Array<{ path: string }>
-      if (existingPaths.length > 0) {
-        const now = Date.now()
-        for (const row of existingPaths) {
-          this.pendingFtsPaths.set(row.path, now)
-          this.pendingFtsVersions.set(row.path, 1)
-        }
-        this.scheduleFtsDrain(now)
-      }
-    }
-
     const searchContentColumns = new Set(
       (
         this.db
@@ -753,6 +708,77 @@ export class HavocDatabase {
           // Transaction may already be rolled back by SQLite.
         }
         throw err
+      }
+    }
+    if (!searchContentColumns.has("content_version")) {
+      this.db.exec(
+        `ALTER TABLE document_search_content ADD COLUMN content_version INTEGER NOT NULL DEFAULT 0;`
+      )
+    }
+
+    const maxVerRow = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(content_version), 0) AS max_ver FROM document_search_content`
+      )
+      .get() as { max_ver: number | null } | undefined
+    this.ftsVersionSeq = Number(maxVerRow?.max_ver ?? 0)
+
+    let needsFtsBackfill = false
+    try {
+      const existingFtsCols = new Set(
+        (
+          this.db
+            .prepare(`PRAGMA table_info(document_search_fts)`)
+            .all() as Array<{ name: string }>
+        ).map((col) => col.name)
+      )
+      const hasChunkedSchema =
+        existingFtsCols.size > 0 &&
+        existingFtsCols.has("doc_rowid") &&
+        existingFtsCols.has("chunk_index") &&
+        existingFtsCols.has("chunk_hash") &&
+        existingFtsCols.has("content") &&
+        !existingFtsCols.has("path")
+      if (existingFtsCols.size > 0 && !hasChunkedSchema) {
+        this.db.exec(`
+          DROP TABLE IF EXISTS document_search_fts;
+          DELETE FROM document_search_fts_chunks;
+          DELETE FROM document_search_fts_orphans;
+        `)
+        needsFtsBackfill = true
+      } else if (existingFtsCols.size === 0) {
+        needsFtsBackfill = true
+      }
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS document_search_fts
+        USING fts5(doc_rowid UNINDEXED, chunk_index UNINDEXED, chunk_hash UNINDEXED, content, tokenize='trigram');
+      `)
+      this.fts5TrigramEnabled = true
+    } catch {
+      this.fts5TrigramEnabled = false
+    }
+
+    if (this.fts5TrigramEnabled && needsFtsBackfill) {
+      const existingPaths = this.db
+        .prepare(`SELECT path, content_version FROM document_search_content`)
+        .all() as Array<{ path: string; content_version: number }>
+      if (existingPaths.length > 0) {
+        const now = Date.now()
+        for (const row of existingPaths) {
+          this.pendingFtsPaths.set(row.path, now)
+          this.pendingFtsVersions.set(row.path, Number(row.content_version))
+        }
+        this.scheduleFtsDrain(now)
+      }
+    }
+
+    if (this.fts5TrigramEnabled) {
+      const hasOrphans = this.db
+        .prepare(`SELECT 1 AS found FROM document_search_fts_orphans LIMIT 1`)
+        .get() as { found: number } | undefined
+      if (hasOrphans) {
+        this.pendingFtsOrphanCleanup = true
+        this.scheduleFtsDrain(Date.now())
       }
     }
 
@@ -849,6 +875,26 @@ export class HavocDatabase {
 
   get ftsChunkDeleteCount(): number {
     return this.ftsChunkDeleteCountValue
+  }
+
+  get hasActiveFtsWorker(): boolean {
+    return this.ftsWorker !== null
+  }
+
+  get ftsWorkerIndexCount(): number {
+    return this.ftsWorkerIndexCountValue
+  }
+
+  get ftsWorkerDeleteCount(): number {
+    return this.ftsWorkerDeleteCountValue
+  }
+
+  get pendingFtsOrphanCount(): number {
+    if (this.closed || !this.fts5TrigramEnabled) return 0
+    const row = this.stmt(
+      `SELECT COUNT(*) AS total FROM document_search_fts_orphans`
+    ).get() as { total: number } | undefined
+    return Number(row?.total ?? 0)
   }
 
   get hasActiveSearchWorker(): boolean {
@@ -1526,16 +1572,369 @@ export class HavocDatabase {
     return Number(row?.total ?? 0)
   }
 
-  private scheduleFtsDrain(now = Date.now()): void {
+  private canUseFtsWorker(): boolean {
+    return (
+      !this.closed &&
+      !this.closing &&
+      !this.ftsWorkerUnavailable &&
+      this.fts5TrigramEnabled &&
+      this.walModeEnabled &&
+      this.dbPath.length > 0 &&
+      this.dbPath !== ":memory:" &&
+      !this.dbPath.startsWith("file::memory:")
+    )
+  }
+
+  private ensureFtsWorker(): Worker | null {
+    if (!this.canUseFtsWorker()) return null
+    if (this.ftsWorker) return this.ftsWorker
+
+    const currentPath = fileURLToPath(import.meta.url)
+    const currentExt = path.extname(currentPath)
+    const isTsRuntime = currentExt === ".ts" || currentExt === ".mts"
+    const workerUrl = new URL(
+      isTsRuntime ? "./ftsWorker.ts" : "./ftsWorker.js",
+      import.meta.url
+    )
+    const hasNativeTs = Boolean(
+      (process.features as { typescript?: string | boolean }).typescript
+    )
+    const execArgv = isTsRuntime
+      ? hasNativeTs
+        ? []
+        : ["--experimental-strip-types"]
+      : []
+
+    const controlBuffer = new SharedArrayBuffer(FTS_CONTROL_BUFFER_BYTES)
+    const controlView = new Int32Array(controlBuffer)
+    const workerData: FtsWorkerInitData = {
+      dbPath: this.dbPath,
+      controlBuffer,
+      sqliteSynchronous: this.sqliteSynchronous,
+    }
+
+    let worker: Worker
+    try {
+      worker = new Worker(workerUrl, {
+        workerData,
+        execArgv,
+      })
+    } catch {
+      this.ftsWorkerUnavailable = true
+      return null
+    }
+
+    worker.unref()
+    this.ftsWorker = worker
+    this.ftsWorkerControl = controlView
+
+    worker.on("message", (msg: FtsWorkerResponse) => {
+      if (this.ftsWorker !== worker) return
+      if (msg.type === "indexed") {
+        this.ftsWorkerEverSucceeded = true
+        this.ftsChunkWriteCountValue += msg.chunkWrites
+        this.ftsRebuildCount += msg.chunkWrites
+        this.ftsChunkDeleteCountValue += msg.chunkDeletes
+        if (
+          this.ftsWorkerDispatchedVersions.get(msg.path) === msg.contentVersion
+        ) {
+          this.ftsWorkerDispatchedVersions.delete(msg.path)
+        }
+        if (msg.status === "done") {
+          this.ftsWorkerIndexCountValue++
+          if (this.pendingFtsVersions.get(msg.path) === msg.contentVersion) {
+            this.pendingFtsPaths.delete(msg.path)
+            this.pendingFtsVersions.delete(msg.path)
+            this.ftsChunkProgress.delete(msg.path)
+          }
+        } else if (msg.status === "missing") {
+          if (this.pendingFtsVersions.get(msg.path) === msg.contentVersion) {
+            this.pendingFtsPaths.delete(msg.path)
+            this.pendingFtsVersions.delete(msg.path)
+            this.ftsChunkProgress.delete(msg.path)
+          }
+        } else if (
+          !this.closed &&
+          !this.closing &&
+          this.pendingFtsPaths.has(msg.path)
+        ) {
+          this.scheduleFtsDrain(Date.now())
+        }
+        return
+      }
+
+      if (msg.type === "orphans-deleted") {
+        this.ftsWorkerEverSucceeded = true
+        this.ftsChunkDeleteCountValue += msg.deletedCount
+        this.ftsWorkerDeleteCountValue += msg.deletedCount
+        if (!msg.remaining && !this.closed) {
+          const remainingRow = this.stmt(
+            `SELECT 1 FROM document_search_fts_orphans LIMIT 1`
+          ).get()
+          if (!remainingRow) {
+            this.pendingFtsOrphanCleanup = false
+          }
+        }
+        return
+      }
+
+      if (msg.type === "flushed") {
+        this.ftsWorkerEverSucceeded = true
+        const pending = this.pendingFtsFlushes.get(msg.id)
+        if (pending) {
+          this.pendingFtsFlushes.delete(msg.id)
+          if (this.pendingFtsFlushes.size === 0 && this.ftsWorker === worker) {
+            worker.unref()
+          }
+          pending.resolve()
+        }
+        return
+      }
+
+      if (msg.type === "error") {
+        if (
+          msg.path !== undefined &&
+          this.ftsWorkerDispatchedVersions.get(msg.path) === msg.contentVersion
+        ) {
+          this.ftsWorkerDispatchedVersions.delete(msg.path)
+        }
+        console.error(`[db] FTS5 background worker error: ${msg.message}`)
+      }
+    })
+
+    const handleWorkerFailure = (reason: string): void => {
+      if (this.ftsWorker !== worker) return
+      this.ftsWorker = null
+      this.ftsWorkerControl = null
+      this.ftsWorkerDispatchedVersions.clear()
+      if (!this.closed && !this.closing && !this.ftsWorkerEverSucceeded) {
+        this.ftsWorkerUnavailable = true
+      }
+      for (const [id, pending] of Array.from(this.pendingFtsFlushes)) {
+        this.pendingFtsFlushes.delete(id)
+        if (this.closed || this.closing) {
+          pending.resolve()
+        } else {
+          pending.reject(new Error(reason))
+        }
+      }
+      if (
+        !this.closed &&
+        !this.closing &&
+        (this.pendingFtsPaths.size > 0 || this.pendingFtsOrphanCleanup)
+      ) {
+        this.scheduleFtsDrain(Date.now())
+      }
+    }
+
+    worker.on("error", (err) => {
+      handleWorkerFailure(err instanceof Error ? err.message : String(err))
+    })
+
+    worker.on("exit", (code) => {
+      if (this.ftsWorker === worker) {
+        handleWorkerFailure(`FTS worker exited with code ${code}`)
+      }
+    })
+
+    return worker
+  }
+
+  private pauseAndCancelFtsWorkerSync(): void {
+    const control = this.ftsWorkerControl
+    if (control) {
+      Atomics.add(control, FTS_CONTROL_CANCEL_GEN_IDX, 1)
+      if (Atomics.load(control, FTS_CONTROL_BUSY_IDX) !== 0) {
+        try {
+          Atomics.wait(control, FTS_CONTROL_BUSY_IDX, 1, 1000)
+        } catch {
+          // Non-fatal: SQLite busy_timeout still protects the transaction.
+        }
+      }
+    }
+    this.ftsWorkerDispatchedVersions.clear()
+  }
+
+  private shutdownFtsWorker(): void {
+    const worker = this.ftsWorker
+    const control = this.ftsWorkerControl
+    this.ftsWorker = null
+    this.ftsWorkerControl = null
+    this.ftsWorkerDispatchedVersions.clear()
+
+    for (const [id, pending] of Array.from(this.pendingFtsFlushes)) {
+      this.pendingFtsFlushes.delete(id)
+      pending.resolve()
+    }
+
+    if (control) {
+      Atomics.store(control, FTS_CONTROL_SHUTDOWN_IDX, 1)
+      Atomics.add(control, FTS_CONTROL_CANCEL_GEN_IDX, 1)
+    }
+
+    if (!worker) return
+
+    try {
+      const closeMsg: FtsWorkerRequest = { type: "close" }
+      worker.postMessage(closeMsg)
+    } catch {
+      // Worker may already be exiting.
+    }
+
+    if (control && Atomics.load(control, FTS_CONTROL_DB_OPEN_IDX) !== 0) {
+      try {
+        Atomics.wait(control, FTS_CONTROL_DB_OPEN_IDX, 1, 1500)
+      } catch {
+        // Non-fatal: proceed to terminate worker.
+      }
+    }
+
+    worker.unref()
+    this.ftsWorkerTerminatePromise = worker.terminate().catch(() => 0)
+  }
+
+  private dispatchReadyFtsToWorker(now: number, forceAll = false): boolean {
+    if (!this.canUseFtsWorker()) return false
+
+    const readyPaths: string[] = []
+    let hasFuturePending = false
+    for (const [docPath, readyAt] of this.pendingFtsPaths) {
+      const targetVersion = this.pendingFtsVersions.get(docPath)
+      if (targetVersion === undefined) continue
+      const dispatchedVersion = this.ftsWorkerDispatchedVersions.get(docPath)
+      if (dispatchedVersion === targetVersion && !forceAll) {
+        continue
+      }
+      if (forceAll || readyAt <= now) {
+        readyPaths.push(docPath)
+      } else {
+        hasFuturePending = true
+      }
+    }
+
+    const needOrphans = this.pendingFtsOrphanCleanup
+    if (readyPaths.length === 0 && !needOrphans) {
+      if (hasFuturePending && !forceAll) {
+        this.scheduleFtsDrain(now)
+      }
+      return true
+    }
+
+    const worker = this.ensureFtsWorker()
+    const control = this.ftsWorkerControl
+    if (!worker || !control) {
+      return false
+    }
+
+    const cancelGen = Atomics.load(control, FTS_CONTROL_CANCEL_GEN_IDX)
+    for (const docPath of readyPaths) {
+      const contentVersion = this.pendingFtsVersions.get(docPath)
+      if (contentVersion === undefined) continue
+      this.ftsWorkerDispatchedVersions.set(docPath, contentVersion)
+      const msg: FtsWorkerIndexRequest = {
+        type: "index",
+        path: docPath,
+        contentVersion,
+        cancelGen,
+        urgent: forceAll,
+      }
+      try {
+        worker.postMessage(msg)
+      } catch {
+        this.ftsWorkerDispatchedVersions.delete(docPath)
+        return false
+      }
+    }
+
+    if (needOrphans) {
+      const orphanMsg: FtsWorkerDeleteOrphansRequest = {
+        type: "delete-orphans",
+        cancelGen,
+        urgent: forceAll,
+      }
+      try {
+        worker.postMessage(orphanMsg)
+      } catch {
+        return false
+      }
+    }
+
+    if (hasFuturePending && !forceAll) {
+      this.scheduleFtsDrain(now)
+    }
+
+    return true
+  }
+
+  private notifyFtsWorkerOrphans(urgent = false): void {
+    if (this.closed || this.closing || !this.fts5TrigramEnabled) return
+    this.pendingFtsOrphanCleanup = true
+    if (!this.canUseFtsWorker()) {
+      this.scheduleFtsDrain(Date.now())
+      return
+    }
+    const worker = this.ensureFtsWorker()
+    const control = this.ftsWorkerControl
+    if (!worker || !control) {
+      this.scheduleFtsDrain(Date.now())
+      return
+    }
+    const cancelGen = Atomics.load(control, FTS_CONTROL_CANCEL_GEN_IDX)
+    const msg: FtsWorkerDeleteOrphansRequest = {
+      type: "delete-orphans",
+      cancelGen,
+      urgent,
+    }
+    try {
+      worker.postMessage(msg)
+    } catch {
+      this.scheduleFtsDrain(Date.now())
+    }
+  }
+
+  private cancelFtsWorkerPath(docPath: string, minVersion?: number): void {
+    const dispatched = this.ftsWorkerDispatchedVersions.get(docPath)
     if (
-      this.closed ||
-      !this.fts5TrigramEnabled ||
-      this.pendingFtsPaths.size === 0
+      dispatched === undefined ||
+      (minVersion !== undefined && dispatched >= minVersion)
     ) {
       return
     }
-    let minReadyAt = Infinity
-    for (const readyAt of this.pendingFtsPaths.values()) {
+    this.ftsWorkerDispatchedVersions.delete(docPath)
+    if (!this.ftsWorker) return
+    const msg: FtsWorkerCancelRequest = {
+      type: "cancel",
+      path: docPath,
+      ...(minVersion !== undefined ? { minVersion } : {}),
+    }
+    try {
+      this.ftsWorker.postMessage(msg)
+    } catch {
+      // Worker may already be exiting.
+    }
+  }
+
+  private scheduleFtsDrain(now = Date.now()): void {
+    if (
+      this.closed ||
+      this.closing ||
+      !this.fts5TrigramEnabled ||
+      (this.pendingFtsPaths.size === 0 && !this.pendingFtsOrphanCleanup)
+    ) {
+      return
+    }
+    const needOrphanSchedule =
+      this.pendingFtsOrphanCleanup &&
+      (!this.canUseFtsWorker() || this.ftsWorker === null)
+    let minReadyAt = needOrphanSchedule ? now : Infinity
+    for (const [docPath, readyAt] of this.pendingFtsPaths) {
+      if (
+        this.ftsWorker !== null &&
+        this.ftsWorkerDispatchedVersions.get(docPath) ===
+          this.pendingFtsVersions.get(docPath)
+      ) {
+        continue
+      }
       if (readyAt <= now) {
         minReadyAt = now
         break
@@ -1543,6 +1942,9 @@ export class HavocDatabase {
       if (readyAt < minReadyAt) {
         minReadyAt = readyAt
       }
+    }
+    if (minReadyAt === Infinity) {
+      return
     }
     const delayMs =
       minReadyAt <= now
@@ -1560,9 +1962,57 @@ export class HavocDatabase {
     this.ftsDrainTimer = setTimeout(() => {
       this.ftsDrainTimer = null
       this.ftsDrainTargetAt = 0
-      this.drainFtsSlice()
+      if (this.canUseFtsWorker()) {
+        if (!this.dispatchReadyFtsToWorker(Date.now(), false)) {
+          this.drainFtsSlice()
+        }
+      } else {
+        this.drainFtsSlice()
+      }
     }, delayMs)
     this.ftsDrainTimer.unref?.()
+  }
+
+  private drainFtsOrphansInProcess(limit?: number): number {
+    if (!this.fts5TrigramEnabled || this.closed) return 0
+    const rows = (
+      limit !== undefined
+        ? this.stmt(
+            `SELECT fts_rowid FROM document_search_fts_orphans ORDER BY fts_rowid ASC LIMIT ?`
+          ).all(limit)
+        : this.stmt(
+            `SELECT fts_rowid FROM document_search_fts_orphans ORDER BY fts_rowid ASC`
+          ).all()
+    ) as Array<{ fts_rowid: number }>
+    if (rows.length === 0) {
+      this.pendingFtsOrphanCleanup = false
+      return 0
+    }
+    const delFts = this.stmt(`DELETE FROM document_search_fts WHERE rowid = ?`)
+    const delOrphan = this.stmt(
+      `DELETE FROM document_search_fts_orphans WHERE fts_rowid = ?`
+    )
+    this.db.exec("BEGIN IMMEDIATE")
+    try {
+      for (const row of rows) {
+        const ftsRowid = Number(row.fts_rowid)
+        delFts.run(ftsRowid)
+        delOrphan.run(ftsRowid)
+      }
+      this.db.exec("COMMIT")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
+      throw err
+    }
+    this.ftsChunkDeleteCountValue += rows.length
+    if (limit === undefined || rows.length < limit) {
+      this.pendingFtsOrphanCleanup = false
+    }
+    return rows.length
   }
 
   private deleteFtsChunksForDocRowid(docRowid: number): number {
@@ -1719,7 +2169,7 @@ export class HavocDatabase {
       let mutated = false
       let localWrites = 0
       let localDeletes = 0
-      this.db.exec("BEGIN")
+      this.db.exec("BEGIN IMMEDIATE")
       try {
         for (;;) {
           advancePastUnchanged()
@@ -1873,11 +2323,23 @@ export class HavocDatabase {
   }
 
   private drainFtsSlice(): void {
-    if (
-      this.closed ||
-      !this.fts5TrigramEnabled ||
-      this.pendingFtsPaths.size === 0
-    ) {
+    if (this.closed || !this.fts5TrigramEnabled) {
+      return
+    }
+    if (this.pendingFtsPaths.size === 0) {
+      if (this.pendingFtsOrphanCleanup) {
+        try {
+          this.drainFtsOrphansInProcess(8)
+        } catch (err) {
+          console.error(
+            `[db] Failed to drain FTS5 orphan rows: ${err instanceof Error ? err.message : String(err)}`
+          )
+          return
+        }
+        if (this.pendingFtsOrphanCleanup && !this.closed) {
+          this.scheduleFtsDrain(Date.now())
+        }
+      }
       return
     }
     const startMs = performance.now()
@@ -1940,28 +2402,128 @@ export class HavocDatabase {
       this.pendingFtsVersions.delete(finishedPath)
     }
 
-    if (this.pendingFtsPaths.size > 0 && !this.closed) {
+    if (
+      (this.pendingFtsPaths.size > 0 || this.pendingFtsOrphanCleanup) &&
+      !this.closed
+    ) {
       this.scheduleFtsDrain(Date.now())
     }
   }
 
-  /** Synchronously drains all queued FTS5 trigram index updates. */
+  /** Synchronously drains all queued FTS5 trigram index updates and orphan deletes. */
   flushSearchIndex(): void {
     if (this.ftsDrainTimer) {
       clearTimeout(this.ftsDrainTimer)
       this.ftsDrainTimer = null
     }
     this.ftsDrainTargetAt = 0
+    if (this.closed || !this.fts5TrigramEnabled) {
+      return
+    }
+    const hasOrphans =
+      this.pendingFtsOrphanCleanup || this.pendingFtsOrphanCount > 0
     if (
-      this.closed ||
-      !this.fts5TrigramEnabled ||
-      this.pendingFtsPaths.size === 0
+      this.pendingFtsPaths.size === 0 &&
+      !hasOrphans &&
+      this.ftsWorkerDispatchedVersions.size === 0
     ) {
       return
+    }
+    if (this.ftsWorker !== null) {
+      this.pauseAndCancelFtsWorkerSync()
     }
     const remaining = Array.from(this.pendingFtsPaths.keys())
     for (const docPath of remaining) {
       this.syncDocFtsStep(docPath, true)
+    }
+    if (hasOrphans) {
+      this.drainFtsOrphansInProcess()
+    }
+  }
+
+  /**
+   * Asynchronously drains all queued FTS5 trigram index updates and orphan
+   * deletes via the background FTS5 worker when available, falling back to
+   * synchronous in-process draining otherwise.
+   */
+  async flushSearchIndexAsync(): Promise<void> {
+    if (this.ftsDrainTimer) {
+      clearTimeout(this.ftsDrainTimer)
+      this.ftsDrainTimer = null
+    }
+    this.ftsDrainTargetAt = 0
+    if (this.closed || !this.fts5TrigramEnabled) {
+      return
+    }
+    const hasOrphans =
+      this.pendingFtsOrphanCleanup || this.pendingFtsOrphanCount > 0
+    if (hasOrphans) {
+      this.pendingFtsOrphanCleanup = true
+    }
+    if (
+      this.pendingFtsPaths.size === 0 &&
+      !hasOrphans &&
+      this.ftsWorkerDispatchedVersions.size === 0
+    ) {
+      return
+    }
+
+    if (!this.canUseFtsWorker()) {
+      this.flushSearchIndex()
+      return
+    }
+
+    const sendFlush = async (): Promise<boolean> => {
+      if (!this.dispatchReadyFtsToWorker(Date.now(), true)) {
+        return false
+      }
+      const worker = this.ftsWorker
+      if (!worker) {
+        return false
+      }
+      const id = ++this.ftsWorkerFlushNextId
+      const flushPromise = new Promise<void>((resolve, reject) => {
+        this.pendingFtsFlushes.set(id, { resolve, reject })
+      })
+      worker.ref()
+      try {
+        const msg: FtsWorkerFlushRequest = { type: "flush", id }
+        worker.postMessage(msg)
+      } catch {
+        this.pendingFtsFlushes.delete(id)
+        if (this.pendingFtsFlushes.size === 0 && this.ftsWorker === worker) {
+          worker.unref()
+        }
+        return false
+      }
+      try {
+        await flushPromise
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    const flushed = await sendFlush()
+    if (!flushed) {
+      if (!this.closed) {
+        this.flushSearchIndex()
+      }
+      return
+    }
+
+    if (
+      !this.closed &&
+      !this.closing &&
+      (this.pendingFtsPaths.size > 0 || this.pendingFtsOrphanCount > 0)
+    ) {
+      if (this.pendingFtsOrphanCount > 0) {
+        this.pendingFtsOrphanCleanup = true
+      }
+      const retryFlushed = this.canUseFtsWorker() ? await sendFlush() : false
+      if (!retryFlushed && !this.closed) {
+        this.flushSearchIndex()
+      }
     }
   }
 
@@ -1971,11 +2533,15 @@ export class HavocDatabase {
 
   close(): void {
     if (this.closed) return
+    this.closing = true
     if (this.ftsDrainTimer) {
       clearTimeout(this.ftsDrainTimer)
       this.ftsDrainTimer = null
     }
     this.ftsDrainTargetAt = 0
+    // Shut down the background FTS5 worker first so its SQLite handle is closed
+    // before the final in-process flush and WAL truncate checkpoint.
+    this.shutdownFtsWorker()
     try {
       this.flushSearchIndex()
     } catch {
@@ -1986,6 +2552,8 @@ export class HavocDatabase {
     this.pendingFtsPaths.clear()
     this.pendingFtsVersions.clear()
     this.ftsChunkProgress.clear()
+    this.ftsWorkerDispatchedVersions.clear()
+    this.pendingFtsOrphanCleanup = false
     this.stmtCache.clear()
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -1996,11 +2564,70 @@ export class HavocDatabase {
   }
 
   async closeAsync(): Promise<void> {
-    this.close()
-    if (this.workerTerminatePromise) {
-      await this.workerTerminatePromise
-      this.workerTerminatePromise = null
+    if (this.closeAsyncPromise) {
+      await this.closeAsyncPromise
+      return
     }
+    this.closeAsyncPromise = (async () => {
+      if (!this.closed && !this.closing) {
+        if (
+          this.ftsWorker !== null &&
+          (this.pendingFtsPaths.size > 0 ||
+            this.pendingFtsOrphanCleanup ||
+            this.ftsWorkerDispatchedVersions.size > 0)
+        ) {
+          try {
+            await this.flushSearchIndexAsync()
+          } catch {
+            // Best-effort async flush before terminating the worker.
+          }
+        }
+        this.closing = true
+        if (this.ftsDrainTimer) {
+          clearTimeout(this.ftsDrainTimer)
+          this.ftsDrainTimer = null
+        }
+        this.ftsDrainTargetAt = 0
+        this.shutdownFtsWorker()
+        if (this.ftsWorkerTerminatePromise) {
+          await this.ftsWorkerTerminatePromise
+          this.ftsWorkerTerminatePromise = null
+        }
+        try {
+          this.flushSearchIndex()
+        } catch {
+          // Best-effort fallback flush on shutdown.
+        }
+        this.closed = true
+        this.shutdownSearchWorker()
+        if (this.workerTerminatePromise) {
+          await this.workerTerminatePromise
+          this.workerTerminatePromise = null
+        }
+        this.pendingFtsPaths.clear()
+        this.pendingFtsVersions.clear()
+        this.ftsChunkProgress.clear()
+        this.ftsWorkerDispatchedVersions.clear()
+        this.pendingFtsOrphanCleanup = false
+        this.stmtCache.clear()
+        try {
+          this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+        } catch {
+          // Best-effort WAL truncate checkpoint on shutdown.
+        }
+        this.db.close()
+        return
+      }
+      if (this.ftsWorkerTerminatePromise) {
+        await this.ftsWorkerTerminatePromise
+        this.ftsWorkerTerminatePromise = null
+      }
+      if (this.workerTerminatePromise) {
+        await this.workerTerminatePromise
+        this.workerTerminatePromise = null
+      }
+    })()
+    await this.closeAsyncPromise
   }
 
   private upsertDocumentRow(input: UpsertDocumentInput, updatedAt: number): void {
@@ -2045,7 +2672,7 @@ export class HavocDatabase {
         last_author = COALESCE(excluded.last_author, documents.last_author)
     `)
     const now = Date.now()
-    this.db.exec("BEGIN")
+    this.db.exec("BEGIN IMMEDIATE")
     try {
       for (const input of items) {
         stmt.run(
@@ -2087,32 +2714,59 @@ export class HavocDatabase {
   }
 
   deleteDocument(docPath: string): void {
-    this.db.exec("BEGIN")
+    const deferFtsDelete = this.canUseFtsWorker()
+    let queuedOrphans = false
+    this.db.exec("BEGIN IMMEDIATE")
     try {
       this.stmt(`DELETE FROM documents WHERE path = ?`).run(docPath)
       this.stmt(`DELETE FROM yjs_snapshots WHERE doc_path = ?`).run(docPath)
       this.stmt(`DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`).run(docPath)
       this.stmt(`DELETE FROM revisions WHERE doc_path = ?`).run(docPath)
-      this.deleteSearchContentRow(docPath)
+      const res = this.deleteSearchContentRow(docPath, deferFtsDelete)
+      queuedOrphans = res.queuedOrphans
       this.db.exec("COMMIT")
     } catch (err) {
-      this.db.exec("ROLLBACK")
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
       throw err
+    }
+    this.cancelFtsWorkerPath(docPath)
+    if (queuedOrphans) {
+      this.notifyFtsWorkerOrphans()
     }
   }
 
-  private deleteSearchContentRow(docPath: string): void {
+  private deleteSearchContentRow(
+    docPath: string,
+    deferFtsDelete: boolean
+  ): { queuedOrphans: boolean } {
     this.pendingFtsPaths.delete(docPath)
     this.pendingFtsVersions.delete(docPath)
     this.ftsChunkProgress.delete(docPath)
     const existing = this.stmt(
       `SELECT rowid FROM document_search_content WHERE path = ?`
     ).get(docPath) as { rowid: number } | undefined
-    if (!existing) return
+    if (!existing) return { queuedOrphans: false }
+    let queuedOrphans = false
     if (this.fts5TrigramEnabled) {
-      this.deleteFtsChunksForDocRowid(existing.rowid)
+      if (deferFtsDelete) {
+        const inserted = this.stmt(
+          `INSERT OR IGNORE INTO document_search_fts_orphans (fts_rowid)
+           SELECT fts_rowid FROM document_search_fts_chunks WHERE doc_rowid = ?`
+        ).run(existing.rowid)
+        this.stmt(
+          `DELETE FROM document_search_fts_chunks WHERE doc_rowid = ?`
+        ).run(existing.rowid)
+        queuedOrphans = Number(inserted.changes ?? 0) > 0
+      } else {
+        this.deleteFtsChunksForDocRowid(existing.rowid)
+      }
     }
     this.stmt(`DELETE FROM document_search_content WHERE path = ?`).run(docPath)
+    return { queuedOrphans }
   }
 
   private resolveFtsQuietDebounceMs(ftsQuietDebounceMs?: number): number {
@@ -2123,37 +2777,35 @@ export class HavocDatabase {
       : FTS_QUIET_DEBOUNCE_MS
   }
 
-  private upsertSearchContentSql(entry: SearchContentEntry): void {
+  private upsertSearchContentSql(
+    entry: SearchContentEntry,
+    contentVersion: number
+  ): void {
     const mtimeMs = Math.trunc(entry.mtimeMs)
     const contentBytes = Buffer.byteLength(entry.content, "utf8")
     this.stmt(`
-      INSERT INTO document_search_content (path, mtime_ms, content, content_bytes)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO document_search_content (path, mtime_ms, content, content_bytes, content_version)
+      VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
         mtime_ms = excluded.mtime_ms,
         content = excluded.content,
-        content_bytes = excluded.content_bytes
-    `).run(entry.path, mtimeMs, entry.content, contentBytes)
+        content_bytes = excluded.content_bytes,
+        content_version = excluded.content_version
+    `).run(entry.path, mtimeMs, entry.content, contentBytes, contentVersion)
   }
 
-  private markSearchContentDirty(docPath: string, readyAt: number): void {
+  private markSearchContentDirty(
+    docPath: string,
+    readyAt: number,
+    contentVersion: number
+  ): void {
     if (this.fts5TrigramEnabled) {
       this.pendingFtsPaths.delete(docPath)
       this.pendingFtsPaths.set(docPath, readyAt)
-      this.pendingFtsVersions.set(
-        docPath,
-        (this.pendingFtsVersions.get(docPath) ?? 0) + 1
-      )
+      this.pendingFtsVersions.set(docPath, contentVersion)
       this.ftsChunkProgress.delete(docPath)
+      this.cancelFtsWorkerPath(docPath, contentVersion)
     }
-  }
-
-  private upsertSearchContentRow(
-    entry: SearchContentEntry,
-    readyAt: number
-  ): void {
-    this.upsertSearchContentSql(entry)
-    this.markSearchContentDirty(entry.path, readyAt)
   }
 
   promotePendingFtsPath(
@@ -2182,10 +2834,12 @@ export class HavocDatabase {
     const debounceMs = this.resolveFtsQuietDebounceMs(
       options?.ftsQuietDebounceMs
     )
-    this.upsertSearchContentRow(
+    const contentVersion = ++this.ftsVersionSeq
+    this.upsertSearchContentSql(
       { path: docPath, mtimeMs, content },
-      now + debounceMs
+      contentVersion
     )
+    this.markSearchContentDirty(docPath, now + debounceMs, contentVersion)
     this.scheduleFtsDrain(now)
   }
 
@@ -2200,17 +2854,21 @@ export class HavocDatabase {
 
     const now = Date.now()
     const debounceMs = this.resolveFtsQuietDebounceMs(input.ftsQuietDebounceMs)
+    const contentVersion = ++this.ftsVersionSeq
     let revision: RevisionSummaryRow | null = null
     let revisionQuotaExceeded = false
 
     this.db.exec("BEGIN IMMEDIATE")
     try {
       this.upsertDocumentRow(input.document, now)
-      this.upsertSearchContentSql({
-        path: input.document.path,
-        mtimeMs: input.mtimeMs,
-        content: input.content,
-      })
+      this.upsertSearchContentSql(
+        {
+          path: input.document.path,
+          mtimeMs: input.mtimeMs,
+          content: input.content,
+        },
+        contentVersion
+      )
 
       if (input.revision) {
         this.db.exec("SAVEPOINT persist_doc_save_revision")
@@ -2249,7 +2907,11 @@ export class HavocDatabase {
       throw err
     }
 
-    this.markSearchContentDirty(input.document.path, now + debounceMs)
+    this.markSearchContentDirty(
+      input.document.path,
+      now + debounceMs,
+      contentVersion
+    )
     this.scheduleFtsDrain(now)
 
     return { revision, revisionQuotaExceeded }
@@ -2258,15 +2920,25 @@ export class HavocDatabase {
   upsertSearchContentsBatch(entries: readonly SearchContentEntry[]): void {
     if (entries.length === 0 || this.closed) return
     const now = Date.now()
-    this.db.exec("BEGIN")
+    const versions: Array<{ path: string; contentVersion: number }> = []
+    this.db.exec("BEGIN IMMEDIATE")
     try {
       for (const entry of entries) {
-        this.upsertSearchContentRow(entry, now)
+        const contentVersion = ++this.ftsVersionSeq
+        this.upsertSearchContentSql(entry, contentVersion)
+        versions.push({ path: entry.path, contentVersion })
       }
       this.db.exec("COMMIT")
     } catch (err) {
-      this.db.exec("ROLLBACK")
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
       throw err
+    }
+    for (const item of versions) {
+      this.markSearchContentDirty(item.path, now, item.contentVersion)
     }
     this.scheduleFtsDrain(now)
   }
@@ -2291,27 +2963,51 @@ export class HavocDatabase {
 
   deleteSearchContent(docPath: string): void {
     if (this.closed) return
-    this.db.exec("BEGIN")
+    const deferFtsDelete = this.canUseFtsWorker()
+    let queuedOrphans = false
+    this.db.exec("BEGIN IMMEDIATE")
     try {
-      this.deleteSearchContentRow(docPath)
+      const res = this.deleteSearchContentRow(docPath, deferFtsDelete)
+      queuedOrphans = res.queuedOrphans
       this.db.exec("COMMIT")
     } catch (err) {
-      this.db.exec("ROLLBACK")
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
       throw err
+    }
+    this.cancelFtsWorkerPath(docPath)
+    if (queuedOrphans) {
+      this.notifyFtsWorkerOrphans()
     }
   }
 
   deleteSearchContentsBatch(docPaths: readonly string[]): void {
     if (docPaths.length === 0 || this.closed) return
-    this.db.exec("BEGIN")
+    const deferFtsDelete = this.canUseFtsWorker()
+    let anyQueuedOrphans = false
+    this.db.exec("BEGIN IMMEDIATE")
     try {
       for (const docPath of docPaths) {
-        this.deleteSearchContentRow(docPath)
+        const res = this.deleteSearchContentRow(docPath, deferFtsDelete)
+        if (res.queuedOrphans) anyQueuedOrphans = true
       }
       this.db.exec("COMMIT")
     } catch (err) {
-      this.db.exec("ROLLBACK")
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
       throw err
+    }
+    for (const docPath of docPaths) {
+      this.cancelFtsWorkerPath(docPath)
+    }
+    if (anyQueuedOrphans) {
+      this.notifyFtsWorkerOrphans()
     }
   }
 
@@ -3735,7 +4431,7 @@ export class HavocDatabase {
     assertValidRevisionMessage(input.message)
     const now = Date.now()
 
-    this.db.exec("BEGIN")
+    this.db.exec("BEGIN IMMEDIATE")
     try {
       const created = this.createRevisionInTx(input, now)
       this.db.exec("COMMIT")
@@ -4198,7 +4894,7 @@ export class HavocDatabase {
       const updateSummary = this.db.prepare(
         `UPDATE typer_profiles SET summary_json = ? WHERE id = ?`
       )
-      this.db.exec("BEGIN")
+      this.db.exec("BEGIN IMMEDIATE")
       try {
         for (const row of missing) {
           const raw = selectRaw.get(row.id) as { json_data: string } | undefined

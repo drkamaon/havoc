@@ -2545,9 +2545,13 @@ describe("havoc server hardening", () => {
       expect(db.querySearchIndex("LatestToken").map((row) => row.path)).toEqual(["note-0.md", "note-2.md"])
       expect(db.querySearchIndex("HydrationToken").map((row) => row.path)).toEqual(["note-1.md", "note-3.md", "note-4.md"])
       vi.advanceTimersByTime(1)
-      expect(db.pendingFtsCount).toBeLessThan(2)
-      if (db.pendingFtsCount > 0) {
-        vi.advanceTimersByTime(20)
+      // On-disk WAL DB dispatches ready paths to the background FTS5 worker.
+      const waitDeadline = performance.now() + 5000
+      while (db.pendingFtsCount > 0) {
+        if (performance.now() >= waitDeadline) {
+          throw new Error("Timed out waiting for background FTS5 worker")
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve))
       }
       expect(db.pendingFtsCount).toBe(0)
       expect(db.ftsIndexRebuildCount).toBe(baseline + 2)
@@ -3790,6 +3794,13 @@ describe("havoc server hardening", () => {
       vi.advanceTimersByTime(149)
       expect(db.pendingFtsCount).toBe(1)
       vi.advanceTimersByTime(20)
+      const waitDeadline = performance.now() + 5000
+      while (db.pendingFtsCount > 0) {
+        if (performance.now() >= waitDeadline) {
+          throw new Error("Timed out waiting for background FTS5 worker")
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
       expect(db.pendingFtsCount).toBe(0)
       expect(db.ftsIndexRebuildCount).toBe(baseline + 1)
       expect(
@@ -8039,7 +8050,7 @@ describe("havoc server hardening", () => {
   })
 
   test("drainFtsSlice batches > MAX_PENDING_FTS_PATHS documents in one transaction per slice and guarantees forward progress", async () => {
-    const db = new HavocDatabase(tempDir("havoc-fts-batch-drain-"))
+    const db = new HavocDatabase(":memory:")
     cleanups.push(async () => db.close())
     expect(db.hasFts5Trigram).toBe(true)
 
@@ -8140,8 +8151,8 @@ describe("havoc server hardening", () => {
   })
 
   test("incremental drainFtsSlice matches flushSearchIndex on multi-chunk and shrinking documents", async () => {
-    const dbDrain = new HavocDatabase(tempDir("havoc-fts-multi-drain-"))
-    const dbFlush = new HavocDatabase(tempDir("havoc-fts-multi-flush-"))
+    const dbDrain = new HavocDatabase(":memory:")
+    const dbFlush = new HavocDatabase(":memory:")
     cleanups.push(async () => {
       dbDrain.close()
       dbFlush.close()
@@ -8242,7 +8253,7 @@ describe("havoc server hardening", () => {
   })
 
   test("drainFtsSlice rolls back cleanly on mid-slice write and COMMIT errors without losing paths or inflating counters", async () => {
-    const db = new HavocDatabase(tempDir("havoc-fts-rollback-"))
+    const db = new HavocDatabase(":memory:")
     cleanups.push(async () => db.close())
     const dbInternals = db as unknown as {
       drainFtsSlice: () => void
@@ -8386,7 +8397,7 @@ describe("havoc server hardening", () => {
   })
 
   test("drainFtsSlice does not open SQLite write transactions on idle or unchanged ticks", async () => {
-    const db = new HavocDatabase(tempDir("havoc-fts-idle-tx-"))
+    const db = new HavocDatabase(":memory:")
     cleanups.push(async () => db.close())
     const dbInternals = db as unknown as { drainFtsSlice: () => void }
 
