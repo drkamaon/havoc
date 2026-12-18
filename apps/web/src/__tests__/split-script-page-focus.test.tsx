@@ -3,6 +3,10 @@ import { act, fireEvent, render, screen } from "@testing-library/react"
 import * as React from "react"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { SplitScriptEditor } from "../components/SplitScriptEditor"
+import {
+  createActiveBlockStore,
+  type ActiveBlockStore,
+} from "../lib/activeBlockStore"
 
 const PAGE_COUNT = 20
 const BLOCKS_PER_PAGE = 10
@@ -54,10 +58,16 @@ function Harness({
   initialMarkdown,
   emitted,
   activeBlockId = null,
+  activeBlockStore,
+  onFocusBlock,
+  withMainEditor = false,
 }: {
   initialMarkdown: string
   emitted: string[]
   activeBlockId?: string | null
+  activeBlockStore?: ActiveBlockStore
+  onFocusBlock?: (blockId: string | null) => void
+  withMainEditor?: boolean
 }) {
   const [markdown, setMarkdown] = React.useState(initialMarkdown)
   const handleChange = React.useCallback(
@@ -68,7 +78,7 @@ function Harness({
     [emitted]
   )
 
-  return (
+  const editor = (
     <SplitScriptEditor
       markdown={markdown}
       onChange={handleChange}
@@ -79,9 +89,20 @@ function Harness({
         name: file.name,
       })}
       activeBlockId={activeBlockId}
-      onFocusBlock={() => {}}
+      activeBlockStore={activeBlockStore}
+      onFocusBlock={onFocusBlock ?? (() => {})}
     />
   )
+
+  if (withMainEditor) {
+    return (
+      <main id="main-editor" tabIndex={-1}>
+        {editor}
+      </main>
+    )
+  }
+
+  return editor
 }
 
 // ui-sdk gives the resize handle its tabindex in a microtask after mount, before
@@ -91,6 +112,9 @@ const settleMount = () => act(async () => {})
 async function renderChapter(options: {
   markdown?: string
   activeBlockId?: string | null
+  activeBlockStore?: ActiveBlockStore
+  onFocusBlock?: (blockId: string | null) => void
+  withMainEditor?: boolean
 } = {}) {
   const emitted: string[] = []
   const markdown = options.markdown ?? buildChapter()
@@ -99,6 +123,9 @@ async function renderChapter(options: {
       initialMarkdown={markdown}
       emitted={emitted}
       activeBlockId={options.activeBlockId ?? null}
+      activeBlockStore={options.activeBlockStore}
+      onFocusBlock={options.onFocusBlock}
+      withMainEditor={options.withMainEditor}
     />
   )
   await settleMount()
@@ -333,5 +360,133 @@ describe("SplitScriptEditor surgical page rendering", () => {
       "p03_002",
     ])
     expect(screen.getByLabelText("TL for p03_002")).toBeTruthy()
+  })
+
+  test("deleting the last block on Page 01 when Page 02 exists focuses the previous block on Page 01", async () => {
+    const activeBlockStore = createActiveBlockStore("p01_002")
+    const onFocusBlock = vi.fn((blockId: string | null) => {
+      activeBlockStore.setActiveBlockId(blockId)
+    })
+
+    await renderChapter({
+      markdown: buildChapter(2, 2),
+      activeBlockStore,
+      onFocusBlock,
+      withMainEditor: true,
+    })
+
+    const deleteBtn = screen.getByRole("button", {
+      name: "Delete block p01_002",
+    })
+    deleteBtn.focus()
+    fireEvent.click(deleteBtn)
+
+    expect(document.querySelector('[data-block-id="p01_002"]')).toBeNull()
+    const prevCard = document.querySelector<HTMLElement>(
+      '[data-block-id="p01_001"]'
+    )
+    expect(prevCard).not.toBeNull()
+    expect(prevCard!.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(
+      document.getElementById("main-editor")
+    )
+    expect(activeBlockStore.getSnapshot()).toBe("p01_001")
+    expect(onFocusBlock).toHaveBeenLastCalledWith("p01_001")
+  })
+
+  test("deleting the sole block on Page 01 focuses Page 01 Add Block and clears activeBlockStore", async () => {
+    const activeBlockStore = createActiveBlockStore("p01_001")
+    const onFocusBlock = vi.fn((blockId: string | null) => {
+      activeBlockStore.setActiveBlockId(blockId)
+    })
+
+    await renderChapter({
+      markdown: buildChapter(2, 1),
+      activeBlockStore,
+      onFocusBlock,
+      withMainEditor: true,
+    })
+
+    const deleteBtn = screen.getByRole("button", {
+      name: "Delete block p01_001",
+    })
+    deleteBtn.focus()
+    fireEvent.click(deleteBtn)
+
+    expect(document.querySelector('[data-block-id="p01_001"]')).toBeNull()
+    expect(screen.getByRole("heading", { level: 2 }).textContent).toContain(
+      "Page 01"
+    )
+    const addBlockBtn = document.querySelector<HTMLElement>("[data-add-block]")
+    expect(addBlockBtn).not.toBeNull()
+    expect(document.activeElement).toBe(addBlockBtn)
+    expect(document.activeElement).not.toBe(
+      document.getElementById("main-editor")
+    )
+    expect(onFocusBlock).toHaveBeenCalledWith(null)
+    expect(activeBlockStore.getSnapshot()).toBeNull()
+  })
+
+  test("deleting the last orphan block while viewing Page 02 focuses the first block of Page 02", async () => {
+    const activeBlockStore = createActiveBlockStore(null)
+    const onFocusBlock = vi.fn((blockId: string | null) => {
+      activeBlockStore.setActiveBlockId(blockId)
+    })
+
+    await renderChapter({
+      markdown: buildChapter(2, 2, true),
+      activeBlockStore,
+      onFocusBlock,
+      withMainEditor: true,
+    })
+
+    fireEvent.click(screen.getByLabelText("Next Page"))
+    expect(screen.getByLabelText("TL for p02_001")).toBeTruthy()
+    expect(screen.queryByLabelText("TL for p01_001")).toBeNull()
+
+    const deleteBtn = screen.getByRole("button", {
+      name: "Delete block p00_900",
+    })
+    deleteBtn.focus()
+    fireEvent.click(deleteBtn)
+
+    expect(document.querySelector('[data-block-id="p00_900"]')).toBeNull()
+    const page2FirstCard = document.querySelector<HTMLElement>(
+      '[data-block-id="p02_001"]'
+    )
+    expect(page2FirstCard).not.toBeNull()
+    expect(page2FirstCard!.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(
+      document.getElementById("main-editor")
+    )
+    expect(activeBlockStore.getSnapshot()).toBe("p02_001")
+    expect(onFocusBlock).toHaveBeenLastCalledWith("p02_001")
+  })
+
+  test("deleting the sole orphan block in a document with zero pages falls back to #main-editor and clears activeBlockStore", async () => {
+    const activeBlockStore = createActiveBlockStore("p00_900")
+    const onFocusBlock = vi.fn((blockId: string | null) => {
+      activeBlockStore.setActiveBlockId(blockId)
+    })
+
+    await renderChapter({
+      markdown: buildChapter(0, 0, true),
+      activeBlockStore,
+      onFocusBlock,
+      withMainEditor: true,
+    })
+
+    expect(document.querySelector("[data-add-block]")).toBeNull()
+
+    const deleteBtn = screen.getByRole("button", {
+      name: "Delete block p00_900",
+    })
+    deleteBtn.focus()
+    fireEvent.click(deleteBtn)
+
+    expect(document.querySelector('[data-block-id="p00_900"]')).toBeNull()
+    expect(document.activeElement).toBe(document.getElementById("main-editor"))
+    expect(onFocusBlock).toHaveBeenCalledWith(null)
+    expect(activeBlockStore.getSnapshot()).toBeNull()
   })
 })

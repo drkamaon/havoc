@@ -2720,9 +2720,9 @@ function HavocWorkbench({
     [requestNewDoc]
   )
   const handleFocusBlock = React.useCallback(
-    (blockId: string) => {
+    (blockId: string | null) => {
       setActiveBlockId(blockId)
-      collabRef.current.setActiveBlockAwareness(blockId)
+      collabRef.current.setActiveBlockAwareness(blockId ?? undefined)
     },
     [setActiveBlockId]
   )
