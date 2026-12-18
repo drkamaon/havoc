@@ -36,6 +36,7 @@ import {
 import { loadConfig } from "../config.js"
 import {
   computeRevisionEntryBytes,
+  countLines,
   FTS_CHUNK_CHARS,
   FTS_CHUNK_OVERLAP_CHARS,
   HavocDatabase,
@@ -10065,6 +10066,354 @@ describe("havoc server hardening", () => {
       deltaCount: 0,
     })
     expect(db.getYjsSnapshotStats().totalBytes).toBe(65)
+  })
+
+  test("Issue #73 (5597f2c7): zero-alloc countLines, covering latest-meta index, in-memory createRevision, and POST /api/documents/revisions?fields=metadata", async () => {
+    // 1. Zero-allocation countLines matches content.split("\n").length across edge cases.
+    for (const sample of [
+      "",
+      "a",
+      "\n",
+      "a\n",
+      "\na",
+      "a\nb\nc",
+      "\n\n",
+      "a\r\nb\r\n",
+      "日本語\nテスト🙂\n\nlast",
+    ]) {
+      expect(countLines(sample), JSON.stringify(sample)).toBe(
+        sample.split("\n").length
+      )
+    }
+
+    // 2. Covering index idx_revisions_doc_latest_meta & zero getRevision() calls on insert/dedup/persistDocumentSave.
+    const dbVault = tempDir("havoc-rev-meta-proj-")
+    const db = new HavocDatabase(dbVault, {
+      maxRevisionsPerDoc: 3,
+      maxTotalRevisions: 5,
+      maxRevisionTotalBytes: 2048,
+    })
+    cleanups.push(async () => {
+      db.close()
+    })
+
+    const indexes = (
+      db.db
+        .prepare(`PRAGMA index_list(revisions)`)
+        .all() as Array<{ name: string }>
+    ).map((idx) => idx.name)
+    expect(indexes).toContain("idx_revisions_doc_latest_meta")
+
+    const latestPlan = db.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT id, doc_path, content_hash, message, author, created_at, bytes, lines
+         FROM revisions
+         WHERE doc_path = ?
+         ORDER BY id DESC
+         LIMIT 1`
+      )
+      .all("notes/a.md") as Array<{ detail: string }>
+    expect(latestPlan.map((r) => r.detail).join(" ")).toContain(
+      "COVERING INDEX idx_revisions_doc_latest_meta"
+    )
+
+    const getRevisionSpy = vi.spyOn(db, "getRevision")
+
+    // Default includeContent (true): full RevisionRow constructed in memory without calling getRevision.
+    const contentA = "line1\nline2\n"
+    const fullRev = db.createRevision({
+      docPath: "notes/a.md",
+      message: "snap-1",
+      author: "alice",
+      content: contentA,
+    })
+    expect(getRevisionSpy).not.toHaveBeenCalled()
+    expect(fullRev).not.toBeNull()
+    expect(fullRev!.content).toBe(contentA)
+    expect(fullRev!.content_hash).toHaveLength(64)
+    expect(fullRev!.lines).toBe(3)
+    expect(fullRev!.bytes).toBe(
+      computeRevisionEntryBytes({
+        docPath: "notes/a.md",
+        message: "snap-1",
+        author: "alice",
+        content: contentA,
+      })
+    )
+
+    // Dedup hit with same message & default includeContent returns full RevisionRow without getRevision.
+    const dedupFull = db.createRevision({
+      docPath: "notes/a.md",
+      message: "snap-1",
+      author: "alice",
+      content: contentA,
+    })
+    expect(getRevisionSpy).not.toHaveBeenCalled()
+    expect(dedupFull).toEqual(fullRev)
+
+    // Dedup hit with same message & includeContent: false returns RevisionSummaryRow without content or content_hash.
+    const dedupMeta = db.createRevision({
+      docPath: "notes/a.md",
+      message: "snap-1",
+      author: "alice",
+      content: contentA,
+      includeContent: false,
+    })
+    expect(getRevisionSpy).not.toHaveBeenCalled()
+    expect(dedupMeta).toEqual({
+      id: fullRev!.id,
+      doc_path: "notes/a.md",
+      message: "snap-1",
+      author: "alice",
+      created_at: fullRev!.created_at,
+      bytes: fullRev!.bytes,
+      lines: 3,
+    })
+    expect("content" in dedupMeta!).toBe(false)
+    expect("content_hash" in dedupMeta!).toBe(false)
+
+    // Dedup with different message & force: false returns null; force: true inserts new revision.
+    const skipped = db.createRevision({
+      docPath: "notes/a.md",
+      message: "different-msg",
+      author: "alice",
+      content: contentA,
+      force: false,
+      includeContent: false,
+    })
+    expect(skipped).toBeNull()
+
+    const forcedMeta = db.createRevision({
+      docPath: "notes/a.md",
+      message: "different-msg",
+      author: "alice",
+      content: contentA,
+      force: true,
+      includeContent: false,
+    })
+    expect(getRevisionSpy).not.toHaveBeenCalled()
+    expect(forcedMeta).not.toBeNull()
+    expect(forcedMeta!.id).toBeGreaterThan(fullRev!.id)
+    expect("content" in forcedMeta!).toBe(false)
+    expect("content_hash" in forcedMeta!).toBe(false)
+
+    // persistDocumentSave uses metadata-only path without getRevision.
+    const persisted = db.persistDocumentSave({
+      document: {
+        path: "notes/a.md",
+        title: "a",
+        kind: "note",
+        frontmatterJson: null,
+        author: "alice",
+      },
+      mtimeMs: Date.now(),
+      content: "updated-line-1\nupdated-line-2",
+      revision: {
+        message: "save-checkpoint",
+        author: "alice",
+      },
+    })
+    expect(getRevisionSpy).not.toHaveBeenCalled()
+    expect(persisted.revisionQuotaExceeded).toBe(false)
+    expect(persisted.revision).not.toBeNull()
+    expect("content" in persisted.revision!).toBe(false)
+    expect("content_hash" in persisted.revision!).toBe(false)
+    expect(persisted.revision!.lines).toBe(2)
+
+    // Per-doc cap (3), total cap (5), and byte quota eviction remain intact with includeContent: false.
+    for (let i = 1; i <= 4; i++) {
+      db.createRevision({
+        docPath: "notes/a.md",
+        message: `cap-${i}`,
+        author: "alice",
+        content: `body-a-${i}\n`,
+        includeContent: false,
+      })
+    }
+    expect(db.listRevisions("notes/a.md", 10)).toHaveLength(3)
+    for (let i = 1; i <= 4; i++) {
+      db.createRevision({
+        docPath: "notes/b.md",
+        message: `b-${i}`,
+        author: "bob",
+        content: `body-b-${i}\n`,
+        includeContent: false,
+      })
+    }
+    const totalCount = (
+      db.db.prepare(`SELECT COUNT(*) AS cnt FROM revisions`).get() as {
+        cnt: number
+      }
+    ).cnt
+    expect(totalCount).toBeLessThanOrEqual(5)
+
+    // Byte quota eviction (maxRevisionTotalBytes = 2048): repeated 800B revisions evict oldest FIFO.
+    for (let i = 1; i <= 4; i++) {
+      db.createRevision({
+        docPath: "notes/quota.md",
+        message: `q-${i}`,
+        author: "bob",
+        content: `${i}-${"Z".repeat(798)}`,
+        includeContent: false,
+      })
+      expect(db.getTotalRevisionBytes()).toBeLessThanOrEqual(2048)
+    }
+    expect(getRevisionSpy).not.toHaveBeenCalled()
+    getRevisionSpy.mockRestore()
+
+    // Verify stored content in SQLite is intact when read back explicitly.
+    const latestQuotaId = db.listRevisions("notes/quota.md", 1)[0].id
+    expect(db.getRevision(latestQuotaId)?.content).toBe(`4-${"Z".repeat(798)}`)
+
+    // 3. HTTP endpoint POST /api/documents/revisions?fields=metadata vs default vs invalid fields.
+    const { port, baseUrl, instance } = await boot()
+    const docPath = "chapters/rev-meta-http.md"
+    const seedRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: docPath,
+        content: "# Seed\n",
+        author: "Tester",
+      }),
+    })
+    expect(seedRes.status).toBe(201)
+
+    const largeChunk = "### p01_001 `bubble`\n> 台詞\n\nTranslated line.\n\n"
+    const largeContent =
+      "---\nchapter: ch73\n---\n\n## Page 01\n\n" +
+      largeChunk.repeat(Math.ceil((110 * 1024) / Buffer.byteLength(largeChunk, "utf8")))
+    expect(Buffer.byteLength(largeContent, "utf8")).toBeGreaterThan(100 * 1024)
+
+    const httpGetRevSpy = vi.spyOn(instance.db, "getRevision")
+
+    // 3a. POST with ?fields=metadata + Accept-Encoding: gzip returns tiny uncompressed RevisionSummaryRow JSON.
+    const metaRes = await rawHttpRequest(
+      port,
+      "POST",
+      `/api/documents/revisions?path=${encodeURIComponent(docPath)}&fields=metadata`,
+      {
+        "Content-Type": "application/json",
+        "Accept-Encoding": "gzip",
+      },
+      JSON.stringify({
+        message: "Large metadata snapshot",
+        author: "Tester",
+        content: largeContent,
+      })
+    )
+    expect(metaRes.status).toBe(201)
+    expect(metaRes.headers["content-encoding"]).toBeUndefined()
+    expect(metaRes.headers["content-length"]).toBe(
+      String(metaRes.body.byteLength)
+    )
+    expect(metaRes.body.byteLength).toBeLessThan(512)
+    expect(httpGetRevSpy).not.toHaveBeenCalled()
+
+    const metaJson = JSON.parse(metaRes.body.toString("utf8")) as {
+      revision: Record<string, unknown>
+    }
+    expect("content" in metaJson.revision).toBe(false)
+    expect("content_hash" in metaJson.revision).toBe(false)
+    expect(Object.keys(metaJson.revision).sort()).toEqual([
+      "author",
+      "bytes",
+      "created_at",
+      "doc_path",
+      "id",
+      "lines",
+      "message",
+    ])
+    expect(metaJson.revision.doc_path).toBe(docPath)
+    expect(metaJson.revision.message).toBe("Large metadata snapshot")
+    expect(metaJson.revision.author).toBe("Tester")
+    expect(metaJson.revision.lines).toBe(countLines(largeContent))
+    expect(metaJson.revision.bytes).toBe(
+      computeRevisionEntryBytes({
+        docPath,
+        message: "Large metadata snapshot",
+        author: "Tester",
+        content: largeContent,
+      })
+    )
+
+    // 3b. Dedup hit on ?fields=metadata returns the same revision summary without content or content_hash.
+    const metaDedupRes = await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}&fields=metadata`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "Large metadata snapshot",
+          author: "Tester",
+          content: largeContent,
+        }),
+      }
+    )
+    expect(metaDedupRes.status).toBe(201)
+    const metaDedupJson = (await metaDedupRes.json()) as {
+      revision: Record<string, unknown>
+    }
+    expect(metaDedupJson.revision).toEqual(metaJson.revision)
+    expect("content" in metaDedupJson.revision).toBe(false)
+    expect("content_hash" in metaDedupJson.revision).toBe(false)
+
+    // 3c. Unparameterized POST still returns full RevisionRow with content and content_hash.
+    const fullContent = "# Full response check\nSecond line\n"
+    const fullRes = await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "Full snapshot",
+          author: "Tester",
+          content: fullContent,
+        }),
+      }
+    )
+    expect(fullRes.status).toBe(201)
+    const fullJson = (await fullRes.json()) as {
+      revision: Record<string, unknown>
+    }
+    expect(fullJson.revision.content).toBe(fullContent)
+    expect(typeof fullJson.revision.content_hash).toBe("string")
+    expect((fullJson.revision.content_hash as string).length).toBe(64)
+    expect(fullJson.revision.lines).toBe(3)
+    expect(httpGetRevSpy).not.toHaveBeenCalled()
+    httpGetRevSpy.mockRestore()
+
+    // 3d. Invalid and duplicate fields query values return HTTP 400 with INVALID_FIELDS and create no revision.
+    const revCountBeforeInvalid = instance.db.countRevisions(docPath)
+    for (const invalidQuery of [
+      "fields=foo",
+      "fields=",
+      "fields=metadata&fields=metadata",
+      "fields=metadata&fields=invalid",
+    ]) {
+      const badRes = await fetch(
+        `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}&${invalidQuery}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: "Should be rejected",
+            author: "Tester",
+            content: "# Rejected\n",
+          }),
+        }
+      )
+      expect(badRes.status, invalidQuery).toBe(400)
+      const badBody = (await badRes.json()) as {
+        error?: string
+        code?: string
+      }
+      expect(badBody.code, invalidQuery).toBe("INVALID_FIELDS")
+      expect(typeof badBody.error, invalidQuery).toBe("string")
+      expect(badBody.error!.length, invalidQuery).toBeGreaterThan(0)
+    }
+    expect(instance.db.countRevisions(docPath)).toBe(revCountBeforeInvalid)
   })
 })
 
