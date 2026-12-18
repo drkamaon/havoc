@@ -26,6 +26,36 @@ export function getVirtualItemAriaProps(
   }
 }
 
+export interface VirtualTreeItemAriaOptions {
+  level: number
+  setSize: number
+  posInSet: number
+  isExpanded?: boolean
+}
+
+export interface VirtualTreeItemAriaProps {
+  role: "treeitem"
+  "aria-level": number
+  "aria-setsize": number
+  "aria-posinset": number
+  "aria-expanded"?: boolean
+}
+
+export function getVirtualTreeItemAriaProps({
+  level,
+  setSize,
+  posInSet,
+  isExpanded,
+}: VirtualTreeItemAriaOptions): VirtualTreeItemAriaProps {
+  return {
+    role: "treeitem",
+    "aria-level": level,
+    "aria-setsize": setSize,
+    "aria-posinset": posInSet,
+    ...(isExpanded !== undefined ? { "aria-expanded": isExpanded } : {}),
+  }
+}
+
 export interface VirtualRovingStore {
   getActiveIndex: () => number | null
   subscribe: (listener: () => void) => () => void

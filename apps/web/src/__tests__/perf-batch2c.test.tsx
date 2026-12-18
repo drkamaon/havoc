@@ -296,7 +296,7 @@ describe("Batch 2C-Web-2 performance optimizations", () => {
     expect(screen.getByLabelText("Open chapters/vol01/ch01.md")).toBeTruthy()
     expect(screen.queryByLabelText("Open chapters/vol02/ch10.md")).toBeNull()
 
-    fireEvent.click(screen.getByRole("button", { name: "vol02" }))
+    fireEvent.click(screen.getByRole("treeitem", { name: "vol02" }))
     expect(screen.getByLabelText("Open chapters/vol02/ch10.md")).toBeTruthy()
   })
 })

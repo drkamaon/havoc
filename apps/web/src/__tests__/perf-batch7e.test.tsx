@@ -114,7 +114,7 @@ describe("Batch 7E-Web-Perf-2 regressions", () => {
       const initialNodeCalls = nodeSpy.mock.calls.length
       expect(initialNodeCalls).toBeGreaterThan(2)
 
-      const ch05ButtonBefore = within(container).getByRole("button", {
+      const ch05ButtonBefore = within(container).getByRole("treeitem", {
         name: "Open chapters/ch05.md",
       })
       expect(
@@ -149,7 +149,7 @@ describe("Batch 7E-Web-Perf-2 regressions", () => {
       expect(vaultSpy).toHaveBeenCalledTimes(0)
       expect(nodeSpy).toHaveBeenCalledTimes(0)
       expect(
-        within(container).getByRole("button", { name: "Open chapters/ch05.md" })
+        within(container).getByRole("treeitem", { name: "Open chapters/ch05.md" })
       ).toBe(ch05ButtonBefore)
 
       // Switching activeDocPath from chapters/ch01.md -> chapters/ch02.md re-renders ONLY chapters/, ch01, and ch02 (skipping notes/ and unrelated sibling files).

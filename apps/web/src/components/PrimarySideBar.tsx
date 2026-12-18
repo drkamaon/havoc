@@ -44,6 +44,7 @@ import * as React from "react"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import {
   getVirtualItemAriaProps,
+  getVirtualTreeItemAriaProps,
   useVirtualItemTabIndex,
   useVirtualWindow,
   type VirtualRovingStore,
@@ -305,6 +306,10 @@ interface FlatVaultRow {
   node: VaultTreeNode
   path: string
   depth: number
+  level: number
+  setSize: number
+  posInSet: number
+  parentPath: string | null
   isExpanded: boolean
 }
 
@@ -313,8 +318,16 @@ function flattenVisibleVaultTree(
   expandedPaths: ReadonlySet<string>
 ): FlatVaultRow[] {
   const rows: FlatVaultRow[] = []
-  const walk = (list: VaultTreeNode[], depth: number) => {
-    for (const node of list) {
+  const walk = (
+    list: VaultTreeNode[],
+    depth: number,
+    parentPath: string | null
+  ) => {
+    const setSize = list.length
+    const level = depth + 1
+    for (let siblingIdx = 0; siblingIdx < list.length; siblingIdx++) {
+      const node = list[siblingIdx]
+      const posInSet = siblingIdx + 1
       if (node.kind === "folder") {
         const isExpanded = expandedPaths.has(node.path)
         rows.push({
@@ -322,10 +335,14 @@ function flattenVisibleVaultTree(
           node,
           path: node.path,
           depth,
+          level,
+          setSize,
+          posInSet,
+          parentPath,
           isExpanded,
         })
         if (isExpanded && node.children && node.children.length > 0) {
-          walk(node.children, depth + 1)
+          walk(node.children, depth + 1, node.path)
         }
       } else {
         rows.push({
@@ -333,18 +350,49 @@ function flattenVisibleVaultTree(
           node,
           path: node.path,
           depth,
+          level,
+          setSize,
+          posInSet,
+          parentPath,
           isExpanded: false,
         })
       }
     }
   }
-  walk(nodes, 0)
+  walk(nodes, 0, null)
   return rows
+}
+
+function isVaultDescendantPath(
+  candidatePath: string,
+  folderPath: string
+): boolean {
+  return candidatePath.startsWith(`${folderPath}/`)
+}
+
+function readTreeVirtualIndex(
+  target: EventTarget | null,
+  container: HTMLElement | null,
+  rowCount: number
+): number | null {
+  if (!(target instanceof HTMLElement) || !container) return null
+  const itemEl = target.closest<HTMLElement>("[data-virtual-index]")
+  if (!itemEl || !container.contains(itemEl)) return null
+  const raw = itemEl.getAttribute("data-virtual-index")
+  if (raw === null) return null
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed >= rowCount) {
+    return null
+  }
+  return parsed
 }
 
 export interface ExplorerTreeNodeProps {
   node: VaultTreeNode
   depth: number
+  level?: number
+  setSize?: number
+  posInSet?: number
   isExpanded?: boolean
   smallVault?: boolean
   activeDocPath: string | null
@@ -361,6 +409,9 @@ function areExplorerTreeNodePropsEqual(
   if (
     prev.node !== next.node ||
     prev.depth !== next.depth ||
+    prev.level !== next.level ||
+    prev.setSize !== next.setSize ||
+    prev.posInSet !== next.posInSet ||
     prev.isExpanded !== next.isExpanded ||
     prev.smallVault !== next.smallVault ||
     prev.onToggleFolder !== next.onToggleFolder ||
@@ -386,6 +437,9 @@ function areExplorerTreeNodePropsEqual(
 export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
   node,
   depth,
+  level,
+  setSize,
+  posInSet,
   isExpanded = false,
   activeDocPath,
   onToggleFolder,
@@ -398,18 +452,27 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
     virtualIndex ?? -1,
     0
   )
+  const resolvedLevel = level ?? depth + 1
+  const resolvedSetSize = setSize ?? 1
+  const resolvedPosInSet = posInSet ?? 1
   const indentStyle =
     depth > 0
       ? { paddingInlineStart: `calc(${depth} * 0.875rem + 0.5rem)` }
       : undefined
 
   if (node.kind === "folder") {
+    const treeItemAriaProps = getVirtualTreeItemAriaProps({
+      level: resolvedLevel,
+      setSize: resolvedSetSize,
+      posInSet: resolvedPosInSet,
+      isExpanded,
+    })
     return (
       <Button
         type="button"
         tabIndex={tabIndex}
         data-virtual-index={virtualIndex}
-        aria-expanded={isExpanded}
+        {...treeItemAriaProps}
         data-open={isExpanded ? "" : undefined}
         onClick={() => onToggleFolder?.(node.path)}
         style={indentStyle}
@@ -429,11 +492,17 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
   }
 
   const isActive = node.path === activeDocPath
+  const treeItemAriaProps = getVirtualTreeItemAriaProps({
+    level: resolvedLevel,
+    setSize: resolvedSetSize,
+    posInSet: resolvedPosInSet,
+  })
 
   return (
     <Button
       tabIndex={tabIndex}
       data-virtual-index={virtualIndex}
+      {...treeItemAriaProps}
       aria-label={`Open ${node.path}`}
       data-active={isActive ? "" : undefined}
       aria-current={isActive ? "page" : undefined}
@@ -525,18 +594,6 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
     })
   }, [activeDocPath])
 
-  const handleToggleFolder = React.useCallback((folderPath: string) => {
-    setExpandedPaths((prev) => {
-      const next = new Set(prev)
-      if (next.has(folderPath)) {
-        next.delete(folderPath)
-      } else {
-        next.add(folderPath)
-      }
-      return next
-    })
-  }, [])
-
   const flatRows = React.useMemo(
     () => flattenVisibleVaultTree(tree, expandedPaths),
     [tree, expandedPaths]
@@ -544,11 +601,13 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
 
   const {
     scrollRef,
+    scrollElementRef,
     mountedIndices,
     totalHeight,
     getItemOffset,
     rovingStore,
     containerProps,
+    focusIndex,
   } = useVirtualWindow({
     count: flatRows.length,
     rowHeightRem: EXPLORER_ROW_HEIGHT_REM,
@@ -557,6 +616,130 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
     overscan: EXPLORER_OVERSCAN,
     enableFocusNavigation: true,
   })
+
+  const flatRowsRef = React.useRef(flatRows)
+  flatRowsRef.current = flatRows
+
+  const expandedPathsRef = React.useRef(expandedPaths)
+  expandedPathsRef.current = expandedPaths
+
+  const focusIndexRef = React.useRef(focusIndex)
+  focusIndexRef.current = focusIndex
+
+  const expandFolder = React.useCallback((folderPath: string) => {
+    setExpandedPaths((prev) => {
+      if (prev.has(folderPath)) return prev
+      const next = new Set(prev)
+      next.add(folderPath)
+      return next
+    })
+  }, [])
+
+  const collapseFolderSafely = React.useCallback(
+    (folderPath: string) => {
+      const rows = flatRowsRef.current
+      const folderIndex = rows.findIndex(
+        (candidate) =>
+          candidate.kind === "folder" && candidate.path === folderPath
+      )
+      if (folderIndex !== -1) {
+        const domActiveIndex =
+          typeof document !== "undefined"
+            ? readTreeVirtualIndex(
+                document.activeElement,
+                scrollElementRef.current,
+                rows.length
+              )
+            : null
+        const rovingIndex = rovingStore.getActiveIndex()
+        const domRow = domActiveIndex !== null ? rows[domActiveIndex] : null
+        const rovingRow = rovingIndex !== null ? rows[rovingIndex] : null
+        const activeIsDescendant =
+          (domRow !== null && isVaultDescendantPath(domRow.path, folderPath)) ||
+          (rovingRow !== null &&
+            isVaultDescendantPath(rovingRow.path, folderPath))
+        if (activeIsDescendant) {
+          focusIndexRef.current(folderIndex)
+        }
+      }
+      setExpandedPaths((prev) => {
+        if (!prev.has(folderPath)) return prev
+        const next = new Set(prev)
+        next.delete(folderPath)
+        return next
+      })
+    },
+    [rovingStore, scrollElementRef]
+  )
+
+  const handleToggleFolder = React.useCallback(
+    (folderPath: string) => {
+      if (expandedPathsRef.current.has(folderPath)) {
+        collapseFolderSafely(folderPath)
+      } else {
+        expandFolder(folderPath)
+      }
+    },
+    [collapseFolderSafely, expandFolder]
+  )
+
+  const handleTreeKeyDown = React.useCallback<
+    React.KeyboardEventHandler<HTMLElement>
+  >(
+    (event) => {
+      if (
+        !event.defaultPrevented &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey
+      ) {
+        const key = event.key
+        if (key === "ArrowRight" || key === "ArrowLeft") {
+          const rows = flatRowsRef.current
+          const idx =
+            readTreeVirtualIndex(
+              event.target,
+              event.currentTarget,
+              rows.length
+            ) ?? rovingStore.getActiveIndex()
+          if (idx !== null && idx >= 0 && idx < rows.length) {
+            const row = rows[idx]
+            event.preventDefault()
+            if (key === "ArrowRight") {
+              if (row.kind === "folder") {
+                if (!row.isExpanded) {
+                  expandFolder(row.path)
+                } else {
+                  const nextRow = rows[idx + 1]
+                  if (nextRow && nextRow.parentPath === row.path) {
+                    focusIndexRef.current(idx + 1)
+                  }
+                }
+              }
+              return
+            }
+            if (row.kind === "folder" && row.isExpanded) {
+              collapseFolderSafely(row.path)
+              return
+            }
+            if (row.parentPath !== null) {
+              const parentIdx = rows.findIndex(
+                (candidate) =>
+                  candidate.kind === "folder" &&
+                  candidate.path === row.parentPath
+              )
+              if (parentIdx !== -1) {
+                focusIndexRef.current(parentIdx)
+              }
+            }
+            return
+          }
+        }
+      }
+      containerProps.onKeyDown(event)
+    },
+    [collapseFolderSafely, containerProps, expandFolder, rovingStore]
+  )
 
   return (
     <Collapsible defaultOpen className="flex min-h-0 flex-1 flex-col">
@@ -571,17 +754,19 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
         <div
           ref={scrollRef}
           aria-label="Vault Explorer"
-          role="group"
+          role="tree"
           className="havoc-tree min-h-0 flex-1 overflow-y-auto px-1 py-1"
           {...containerProps}
+          onKeyDown={handleTreeKeyDown}
         >
-          <div style={{ height: totalHeight, position: "relative" }}>
+          <div role="none" style={{ height: totalHeight, position: "relative" }}>
             {mountedIndices.map((idx) => {
               const row = flatRows[idx]
               if (!row) return null
               return (
                 <div
                   key={row.path}
+                  role="none"
                   style={{
                     position: "absolute",
                     top: 0,
@@ -593,6 +778,9 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
                   <ExplorerTreeNode
                     node={row.node}
                     depth={row.depth}
+                    level={row.level}
+                    setSize={row.setSize}
+                    posInSet={row.posInSet}
                     isExpanded={row.isExpanded}
                     smallVault={smallVault}
                     activeDocPath={activeDocPath}
@@ -823,7 +1011,9 @@ const SearchMatchButton = React.memo(function SearchMatchButton({
       <span className="me-2 shrink-0 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
         {line}
       </span>
+      {" "}
       <span className="min-w-0 flex-1 break-words">{text}</span>
+      <span className="sr-only"> — in {path}</span>
     </Button>
   )
 })
@@ -1083,7 +1273,11 @@ export const SearchPanel = React.memo(function SearchPanel({
             className="min-h-0 flex-1 overflow-y-auto"
             {...containerProps}
           >
-            <div style={{ height: totalHeight, position: "relative" }}>
+            <div
+              role="list"
+              aria-label="Search results"
+              style={{ height: totalHeight, position: "relative" }}
+            >
               {mountedIndices.map((rowIndex) => {
                 const row = flatRows[rowIndex]
                 if (!row) return null
@@ -1099,6 +1293,8 @@ export const SearchPanel = React.memo(function SearchPanel({
                     <div
                       key={row.key}
                       ref={getMeasureRef(rowIndex)}
+                      role="listitem"
+                      {...getVirtualItemAriaProps(rowIndex, flatRows.length)}
                       style={rowStyle}
                       className={row.isFirstFile ? "" : "pt-2"}
                     >
@@ -1112,6 +1308,8 @@ export const SearchPanel = React.memo(function SearchPanel({
                   <div
                     key={row.key}
                     ref={getMeasureRef(rowIndex)}
+                    role="listitem"
+                    {...getVirtualItemAriaProps(rowIndex, flatRows.length)}
                     style={rowStyle}
                     className={`border-x border-b border-[var(--ui-border)] bg-[var(--ui-card)] ${
                       row.isLastInFile ? "rounded-b" : ""
@@ -1700,7 +1898,10 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
             className="min-h-0 flex-1 overflow-y-auto"
             {...containerProps}
           >
-            <ul style={{ height: totalHeight, position: "relative" }}>
+            <ul
+              aria-label="Validation problems"
+              style={{ height: totalHeight, position: "relative" }}
+            >
               {mountedIndices.map((idx) => {
                 const issue = issues[idx]
                 if (!issue) return null
@@ -1978,6 +2179,8 @@ export const OutlinePanel = React.memo(function OutlinePanel({
       {...containerProps}
     >
       <div
+        role="list"
+        aria-label="Document outline"
         style={{
           height: totalHeight,
           position: "relative",
@@ -1989,6 +2192,8 @@ export const OutlinePanel = React.memo(function OutlinePanel({
           return (
             <div
               key={sym.id}
+              role="listitem"
+              {...getVirtualItemAriaProps(idx, outline.length)}
               style={{
                 position: "absolute",
                 top: 0,

@@ -94,8 +94,8 @@ describe("Issue #15 (cef11310): Shared active-row accent rail and semibold text 
       />
     )
 
-    const ch01Btn = screen.getByRole("button", { name: "Open chapters/ch01.md" })
-    const ch02Btn = screen.getByRole("button", { name: "Open chapters/ch02.md" })
+    const ch01Btn = screen.getByRole("treeitem", { name: "Open chapters/ch01.md" })
+    const ch02Btn = screen.getByRole("treeitem", { name: "Open chapters/ch02.md" })
 
     expect(ch01Btn.classList.contains("havoc-sidebar-row")).toBe(true)
     expect(ch01Btn.hasAttribute("data-active")).toBe(true)

@@ -466,7 +466,7 @@ describe("Issue #57: ExplorerVaultTree O(1) virtualization and expansion rules",
 
     // Ancestor folders of activeDocPath are auto-expanded; unrelated large folder starts collapsed.
     expect(screen.getByLabelText("Open notes/vol/guide.md")).toBeTruthy()
-    const chaptersBtn = screen.getByRole("button", { name: "chapters" })
+    const chaptersBtn = screen.getByRole("treeitem", { name: "chapters" })
     expect(chaptersBtn.getAttribute("aria-expanded")).toBe("false")
     expect(screen.queryByLabelText("Open chapters/ch0001.md")).toBeNull()
 
