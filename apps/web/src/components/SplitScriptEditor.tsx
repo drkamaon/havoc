@@ -29,8 +29,10 @@ import {
 import { buildBlockByIdMap, type BlockByIdLookup } from "../lib/blockIndex"
 import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import {
+  createFrameScheduler,
   createScrollContainerController,
   useVirtualizedScrollWindow,
+  type FrameScheduler,
   type ScrollContainerController,
 } from "../lib/useVirtualizedScrollWindow"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
@@ -1050,6 +1052,11 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
   const nodeToBlockIdRef = React.useRef(new Map<Element, string>())
   const blockIdToNodeRef = React.useRef(new Map<string, HTMLDivElement>())
   const itemResizeObserverRef = React.useRef<ResizeObserver | null>(null)
+  const measureSchedulerRef = React.useRef<FrameScheduler | null>(null)
+  const pendingFallbackNodesRef = React.useRef(
+    new Map<string, HTMLDivElement>()
+  )
+  const fallbackRafIdRef = React.useRef<number | null>(null)
   const pendingScrollFocusRef = React.useRef<{
     blockId: string
     onMounted: () => void
@@ -1179,32 +1186,102 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
     })
   }, [scrollController, scheduleScrollWindow, syncScroll])
 
+  const commitMeasureVersion = React.useCallback(() => {
+    setMeasureVersion((v) => v + 1)
+  }, [])
+
+  const scheduleMeasureCommit = React.useCallback(() => {
+    if (!measureSchedulerRef.current) {
+      measureSchedulerRef.current = createFrameScheduler()
+    }
+    measureSchedulerRef.current.schedule(commitMeasureVersion)
+  }, [commitMeasureVersion])
+
+  const recordMeasuredHeightSilent = React.useCallback(
+    (blockId: string, measured: number): boolean => {
+      if (!Number.isFinite(measured) || measured <= 0) return false
+      const prev = measuredHeightsRef.current.get(blockId)
+      if (prev !== undefined && Math.abs(prev - measured) < 1) return false
+      measuredHeightsRef.current.set(blockId, measured)
+      return true
+    },
+    []
+  )
+
+  const cancelFallbackMeasurements = React.useCallback(() => {
+    pendingFallbackNodesRef.current.clear()
+    if (fallbackRafIdRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(fallbackRafIdRef.current)
+      }
+      fallbackRafIdRef.current = null
+    }
+  }, [])
+
+  const scheduleFallbackMeasure = React.useCallback(
+    (blockId: string, node: HTMLDivElement) => {
+      pendingFallbackNodesRef.current.set(blockId, node)
+      if (fallbackRafIdRef.current !== null) return
+      if (typeof requestAnimationFrame !== "function") return
+      fallbackRafIdRef.current = requestAnimationFrame(() => {
+        fallbackRafIdRef.current = null
+        const pending = Array.from(pendingFallbackNodesRef.current.entries())
+        pendingFallbackNodesRef.current.clear()
+        let changed = false
+        for (const [id, target] of pending) {
+          if (blockIdToNodeRef.current.get(id) !== target) continue
+          const measured = target.getBoundingClientRect().height
+          if (recordMeasuredHeightSilent(id, measured)) {
+            changed = true
+          }
+        }
+        if (changed) {
+          commitMeasureVersion()
+        }
+      })
+    },
+    [recordMeasuredHeightSilent, commitMeasureVersion]
+  )
+
+  React.useLayoutEffect(() => {
+    return () => {
+      cancelFallbackMeasurements()
+      measureSchedulerRef.current?.cancel()
+    }
+  }, [resetKey, estimatedCardHeight, cancelFallbackMeasurements])
+
   React.useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        cancelFallbackMeasurements()
+        measureSchedulerRef.current?.cancel()
+      }
+    }
     const observer = new ResizeObserver((entries) => {
       let changed = false
       for (const entry of entries) {
         const blockId = nodeToBlockIdRef.current.get(entry.target)
         if (!blockId) continue
         const borderSize = entry.borderBoxSize?.[0]?.blockSize
+        const contentHeight = entry.contentRect?.height
         const measured =
           typeof borderSize === "number" &&
           Number.isFinite(borderSize) &&
           borderSize > 0
             ? borderSize
-            : entry.contentRect.height > 0
-              ? entry.contentRect.height
-              : entry.target.getBoundingClientRect().height
-        if (measured > 0) {
-          const prev = measuredHeightsRef.current.get(blockId)
-          if (prev === undefined || Math.abs(prev - measured) >= 1) {
-            measuredHeightsRef.current.set(blockId, measured)
-            changed = true
-          }
+            : typeof contentHeight === "number" &&
+                Number.isFinite(contentHeight) &&
+                contentHeight > 0
+              ? contentHeight
+              : borderSize === undefined && contentHeight === undefined
+                ? entry.target.getBoundingClientRect().height
+                : 0
+        if (recordMeasuredHeightSilent(blockId, measured)) {
+          changed = true
         }
       }
       if (changed) {
-        setMeasureVersion((v) => v + 1)
+        scheduleMeasureCommit()
       }
     })
     itemResizeObserverRef.current = observer
@@ -1216,31 +1293,46 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
       if (itemResizeObserverRef.current === observer) {
         itemResizeObserverRef.current = null
       }
+      cancelFallbackMeasurements()
+      measureSchedulerRef.current?.cancel()
     }
-  }, [])
+  }, [
+    recordMeasuredHeightSilent,
+    scheduleMeasureCommit,
+    cancelFallbackMeasurements,
+  ])
 
   const registerItemNode = React.useCallback(
     (blockId: string, node: HTMLDivElement | null) => {
       const prevNode = blockIdToNodeRef.current.get(blockId)
-      if (prevNode && prevNode !== node) {
+      if (prevNode === node) return
+      if (!prevNode && !node) return
+      if (prevNode) {
         itemResizeObserverRef.current?.unobserve(prevNode)
         nodeToBlockIdRef.current.delete(prevNode)
         blockIdToNodeRef.current.delete(blockId)
       }
+      if (pendingFallbackNodesRef.current.delete(blockId)) {
+        if (
+          pendingFallbackNodesRef.current.size === 0 &&
+          fallbackRafIdRef.current !== null
+        ) {
+          if (typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(fallbackRafIdRef.current)
+          }
+          fallbackRafIdRef.current = null
+        }
+      }
       if (!node) return
       blockIdToNodeRef.current.set(blockId, node)
       nodeToBlockIdRef.current.set(node, blockId)
-      itemResizeObserverRef.current?.observe(node)
-      const measured = node.getBoundingClientRect().height
-      if (measured > 0) {
-        const prev = measuredHeightsRef.current.get(blockId)
-        if (prev === undefined || Math.abs(prev - measured) >= 1) {
-          measuredHeightsRef.current.set(blockId, measured)
-          setMeasureVersion((v) => v + 1)
-        }
+      if (typeof ResizeObserver !== "undefined") {
+        itemResizeObserverRef.current?.observe(node)
+        return
       }
+      scheduleFallbackMeasure(blockId, node)
     },
-    []
+    [scheduleFallbackMeasure]
   )
 
   const scrollToBlock = React.useCallback(

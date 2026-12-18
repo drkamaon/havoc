@@ -38,6 +38,7 @@ export interface VirtualWindowResult {
   offsetY: number
   rowHeight: number
   measureElement: (index: number, el: HTMLElement | null) => void
+  getMeasureRef: (index: number) => React.RefCallback<HTMLElement>
   scrollToIndex: (
     index: number,
     align?: "start" | "center" | "end" | "nearest"
@@ -111,6 +112,10 @@ export function useVirtualWindow({
   )
   const itemResizeObserverRef = React.useRef<ResizeObserver | null>(null)
   const measureSchedulerRef = React.useRef<FrameScheduler | null>(null)
+  const pendingFallbackElementsRef = React.useRef<Map<number, HTMLElement>>(
+    new Map()
+  )
+  const fallbackRafIdRef = React.useRef<number | null>(null)
   const [measureVersion, setMeasureVersion] = React.useState(0)
 
   const prevResetKeyRef = React.useRef(resetKey)
@@ -269,25 +274,72 @@ export function useVirtualWindow({
     scrollWindowRef.current.flush()
   }, [count, fixedStride, overscan, fallbackViewportHeight, variableLayout])
 
+  const commitMeasureVersion = React.useCallback(() => {
+    setMeasureVersion((v) => v + 1)
+  }, [])
+
   const scheduleMeasureCommit = React.useCallback(() => {
     if (!measureSchedulerRef.current) {
       measureSchedulerRef.current = createFrameScheduler()
     }
-    measureSchedulerRef.current.schedule(() => {
-      setMeasureVersion((v) => v + 1)
-    })
-  }, [])
+    measureSchedulerRef.current.schedule(commitMeasureVersion)
+  }, [commitMeasureVersion])
+
+  const recordMeasuredHeightSilent = React.useCallback(
+    (index: number, rawHeight: number): boolean => {
+      // Ignore 0px reads in jsdom or hidden containers so estimates stay intact.
+      if (!Number.isFinite(rawHeight) || rawHeight <= 0) return false
+      const prev = measuredHeightsRef.current.get(index)
+      if (prev !== undefined && Math.abs(prev - rawHeight) < 0.5) return false
+      measuredHeightsRef.current.set(index, rawHeight)
+      return true
+    },
+    []
+  )
 
   const recordMeasuredHeight = React.useCallback(
     (index: number, rawHeight: number) => {
-      // Ignore 0px reads in jsdom or hidden containers so estimates stay intact.
-      if (!Number.isFinite(rawHeight) || rawHeight <= 0) return
-      const prev = measuredHeightsRef.current.get(index)
-      if (prev !== undefined && Math.abs(prev - rawHeight) < 0.5) return
-      measuredHeightsRef.current.set(index, rawHeight)
-      scheduleMeasureCommit()
+      if (recordMeasuredHeightSilent(index, rawHeight)) {
+        scheduleMeasureCommit()
+      }
     },
-    [scheduleMeasureCommit]
+    [recordMeasuredHeightSilent, scheduleMeasureCommit]
+  )
+
+  const cancelFallbackMeasurements = React.useCallback(() => {
+    pendingFallbackElementsRef.current.clear()
+    if (fallbackRafIdRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(fallbackRafIdRef.current)
+      }
+      fallbackRafIdRef.current = null
+    }
+  }, [])
+
+  const scheduleFallbackMeasure = React.useCallback(
+    (index: number, el: HTMLElement) => {
+      pendingFallbackElementsRef.current.set(index, el)
+      if (fallbackRafIdRef.current !== null) return
+      if (typeof requestAnimationFrame !== "function") return
+      fallbackRafIdRef.current = requestAnimationFrame(() => {
+        fallbackRafIdRef.current = null
+        const pending = Array.from(pendingFallbackElementsRef.current.entries())
+        pendingFallbackElementsRef.current.clear()
+        let changed = false
+        for (const [idx, target] of pending) {
+          if (observedElementsRef.current.get(idx) !== target) continue
+          const measured =
+            target.getBoundingClientRect().height || target.offsetHeight
+          if (recordMeasuredHeightSilent(idx, measured)) {
+            changed = true
+          }
+        }
+        if (changed) {
+          commitMeasureVersion()
+        }
+      })
+    },
+    [recordMeasuredHeightSilent, commitMeasureVersion]
   )
 
   const ensureItemResizeObserver = React.useCallback((): ResizeObserver | null => {
@@ -312,32 +364,70 @@ export function useVirtualWindow({
   const measureElement = React.useCallback(
     (index: number, el: HTMLElement | null) => {
       if (!isVariable) return
-      const observer = ensureItemResizeObserver()
       const prevEl = observedElementsRef.current.get(index)
-      if (prevEl && prevEl !== el) {
+      if (prevEl === el) return
+      if (!prevEl && !el) return
+      const observer = ensureItemResizeObserver()
+      if (prevEl) {
         observer?.unobserve(prevEl)
         observedElementsRef.current.delete(index)
+        elementToIndexRef.current.delete(prevEl)
+      }
+      if (pendingFallbackElementsRef.current.delete(index)) {
+        if (
+          pendingFallbackElementsRef.current.size === 0 &&
+          fallbackRafIdRef.current !== null
+        ) {
+          if (typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(fallbackRafIdRef.current)
+          }
+          fallbackRafIdRef.current = null
+        }
       }
       if (!el) return
       observedElementsRef.current.set(index, el)
       elementToIndexRef.current.set(el, index)
-      observer?.observe(el)
-      const measured = el.getBoundingClientRect().height || el.offsetHeight
-      recordMeasuredHeight(index, measured)
+      if (observer) {
+        observer.observe(el)
+        return
+      }
+      scheduleFallbackMeasure(index, el)
     },
-    [isVariable, ensureItemResizeObserver, recordMeasuredHeight]
+    [isVariable, ensureItemResizeObserver, scheduleFallbackMeasure]
   )
+
+  const getMeasureRef = React.useMemo(() => {
+    const cache = new Map<number, React.RefCallback<HTMLElement>>()
+    return (index: number): React.RefCallback<HTMLElement> => {
+      let refCallback = cache.get(index)
+      if (!refCallback) {
+        refCallback = (el: HTMLElement | null) => {
+          measureElement(index, el)
+        }
+        cache.set(index, refCallback)
+      }
+      return refCallback
+    }
+  }, [measureElement, resetKey])
+
+  React.useLayoutEffect(() => {
+    return () => {
+      cancelFallbackMeasurements()
+      measureSchedulerRef.current?.cancel()
+    }
+  }, [resetKey, cancelFallbackMeasurements])
 
   React.useEffect(() => {
     return () => {
       itemResizeObserverRef.current?.disconnect()
       itemResizeObserverRef.current = null
       observedElementsRef.current.clear()
+      cancelFallbackMeasurements()
       measureSchedulerRef.current?.cancel()
       controllerRef.current?.setScrollElement(null)
       controllerRef.current?.cancel()
     }
-  }, [])
+  }, [cancelFallbackMeasurements])
 
   const getItemOffset = React.useCallback(
     (index: number): number => {
@@ -416,6 +506,7 @@ export function useVirtualWindow({
     offsetY,
     rowHeight: resolvedRowHeight,
     measureElement,
+    getMeasureRef,
     scrollToIndex,
     getItemOffset,
     getItemSize,

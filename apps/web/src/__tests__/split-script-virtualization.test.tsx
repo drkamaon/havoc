@@ -164,6 +164,7 @@ async function flushAnimationFrame(): Promise<void> {
 afterEach(() => {
   document.documentElement.style.fontSize = ""
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -431,34 +432,53 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
   })
 
   test("resets cached height measurements and scroll position on chapter change", async () => {
-    let tallFirstBlock = true
-    const origGetRect = HTMLElement.prototype.getBoundingClientRect
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: HTMLElement) {
-        if (
-          tallFirstBlock &&
-          this.getAttribute("data-virtual-block-item") === "p01_001"
-        ) {
-          return {
-            top: 0,
-            left: 0,
-            bottom: 640,
-            right: 400,
-            width: 400,
-            height: 640,
-            x: 0,
-            y: 0,
-            toJSON: () => ({}),
-          } as DOMRect
-        }
-        return origGetRect.call(this)
+    const observers: Array<{
+      cb: ResizeObserverCallback
+      targets: Set<Element>
+    }> = []
+    class MockResizeObserver {
+      private record: { cb: ResizeObserverCallback; targets: Set<Element> }
+      constructor(cb: ResizeObserverCallback) {
+        this.record = { cb, targets: new Set() }
+        observers.push(this.record)
       }
-    )
+      observe(el: Element) {
+        this.record.targets.add(el)
+      }
+      unobserve(el: Element) {
+        this.record.targets.delete(el)
+      }
+      disconnect() {
+        this.record.targets.clear()
+      }
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver)
 
     const ch01 = makeLongPageMarkdown(40, { chapter: "ch01" })
     const ch02 = makeLongPageMarkdown(40, { chapter: "ch02" })
 
     const { rerender } = render(<Harness initialMarkdown={ch01} />)
+
+    // Deliver a 640px height observation for p01_001 via ResizeObserver (async frame-batched).
+    const firstItem = document.querySelector<HTMLElement>(
+      '[data-virtual-block-item="p01_001"]'
+    )!
+    expect(firstItem).toBeTruthy()
+    const itemObserver = observers.find((o) => o.targets.has(firstItem))
+    expect(itemObserver).toBeTruthy()
+    act(() => {
+      itemObserver!.cb(
+        [
+          {
+            target: firstItem,
+            borderBoxSize: [{ blockSize: 640, inlineSize: 400 }],
+            contentRect: { height: 640, width: 400 } as DOMRectReadOnly,
+          } as unknown as ResizeObserverEntry,
+        ],
+        {} as ResizeObserver
+      )
+    })
+    await flushAnimationFrame()
 
     // Scroll past the 40-card list so top spacer equals totalHeight (includes measured 640px for p01_001).
     const scrollEl = getScrollContainer()
@@ -469,7 +489,6 @@ describe("Issue #33 — SplitScriptEditor card virtualization & memoized TypeR o
     expect(getMountedBlockIds()).toHaveLength(0)
 
     // Switch to ch02 with default (non-tall) card height.
-    tallFirstBlock = false
     rerender(<Harness initialMarkdown={ch02} />)
 
     expect(getScrollContainer().scrollTop).toBe(0)

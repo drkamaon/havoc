@@ -84,6 +84,7 @@ async function flushAnimationFrame(): Promise<void> {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -158,6 +159,28 @@ describe("Issue #57: useVirtualWindow shared virtualization hook", () => {
   })
 
   test("supports variable-height prefix-sum measurement while ignoring 0px jsdom reads", async () => {
+    const observers: Array<{
+      cb: ResizeObserverCallback
+      targets: Set<Element>
+    }> = []
+    class MockResizeObserver {
+      private record: { cb: ResizeObserverCallback; targets: Set<Element> }
+      constructor(cb: ResizeObserverCallback) {
+        this.record = { cb, targets: new Set() }
+        observers.push(this.record)
+      }
+      observe(el: Element) {
+        this.record.targets.add(el)
+      }
+      unobserve(el: Element) {
+        this.record.targets.delete(el)
+      }
+      disconnect() {
+        this.record.targets.clear()
+      }
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver)
+
     let latestWindow: VirtualWindowResult | null = null
 
     function VariableHarness({
@@ -184,7 +207,7 @@ describe("Issue #57: useVirtualWindow shared virtualization hook", () => {
               (_, offset) => {
                 const idx = win.startIndex + offset
                 return (
-                  <div key={idx} ref={(el) => win.measureElement(idx, el)}>
+                  <div key={idx} ref={win.getMeasureRef(idx)}>
                     Item {idx}
                   </div>
                 )
@@ -199,25 +222,44 @@ describe("Issue #57: useVirtualWindow shared virtualization hook", () => {
     // 100 * 40 + 99 * 4 = 4396 (0px jsdom heights must NOT clobber estimates)
     expect(latestWindow!.totalHeight).toBe(4396)
 
-    // Measure a taller wrapped row (100px instead of 40px => +60px delta)
+    // Measure a taller wrapped row (100px instead of 40px => +60px delta) via ResizeObserver.
     const fakeEl = document.createElement("div")
-    vi.spyOn(fakeEl, "getBoundingClientRect").mockReturnValue({
-      height: 100,
-      width: 200,
-      top: 0,
-      left: 0,
-      bottom: 100,
-      right: 200,
-      x: 0,
-      y: 0,
-      toJSON: () => ({}),
-    })
     act(() => {
       latestWindow!.measureElement(0, fakeEl)
+    })
+    const itemObserver = observers.find((o) => o.targets.has(fakeEl))
+    expect(itemObserver).toBeTruthy()
+    act(() => {
+      itemObserver!.cb(
+        [
+          {
+            target: fakeEl,
+            borderBoxSize: [{ blockSize: 100, inlineSize: 200 }],
+            contentRect: { height: 100, width: 200 } as DOMRectReadOnly,
+          } as unknown as ResizeObserverEntry,
+        ],
+        {} as ResizeObserver
+      )
     })
     await flushAnimationFrame()
     expect(latestWindow!.totalHeight).toBe(4456)
     expect(latestWindow!.getItemOffset(1)).toBe(104)
+
+    // 0px observer entries must NOT clobber measured or estimated heights.
+    act(() => {
+      itemObserver!.cb(
+        [
+          {
+            target: fakeEl,
+            borderBoxSize: [{ blockSize: 0, inlineSize: 0 }],
+            contentRect: { height: 0, width: 0 } as DOMRectReadOnly,
+          } as unknown as ResizeObserverEntry,
+        ],
+        {} as ResizeObserver
+      )
+    })
+    await flushAnimationFrame()
+    expect(latestWindow!.totalHeight).toBe(4456)
 
     // Changing resetKey clears stale measurements back to estimates.
     rerender(<VariableHarness count={100} resetKey={2} />)

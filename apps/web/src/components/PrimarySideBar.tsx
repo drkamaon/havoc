@@ -930,7 +930,7 @@ export const SearchPanel = React.memo(function SearchPanel({
     [flatRows]
   )
 
-  const { scrollRef, startIndex, endIndex, totalHeight, offsetY, measureElement } =
+  const { scrollRef, startIndex, endIndex, totalHeight, offsetY, getMeasureRef } =
     useVirtualWindow({
       count: flatRows.length,
       estimateRowHeight,
@@ -1013,7 +1013,7 @@ export const SearchPanel = React.memo(function SearchPanel({
                     return (
                       <div
                         key={row.key}
-                        ref={(el) => measureElement(rowIndex, el)}
+                        ref={getMeasureRef(rowIndex)}
                         className={row.isFirstFile ? "" : "pt-2"}
                       >
                         <div className="break-words rounded-t border border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
@@ -1025,7 +1025,7 @@ export const SearchPanel = React.memo(function SearchPanel({
                   return (
                     <div
                       key={row.key}
-                      ref={(el) => measureElement(rowIndex, el)}
+                      ref={getMeasureRef(rowIndex)}
                       className={`border-x border-b border-[var(--ui-border)] bg-[var(--ui-card)] ${
                         row.isLastInFile ? "rounded-b" : ""
                       }`}
@@ -1530,7 +1530,7 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
     issuesVersionRef.current += 1
   }
 
-  const { scrollRef, startIndex, endIndex, totalHeight, offsetY, measureElement } =
+  const { scrollRef, startIndex, endIndex, totalHeight, offsetY, getMeasureRef } =
     useVirtualWindow({
       count: issues.length,
       estimateRowHeightRem: VALIDATOR_ROW_ESTIMATE_REM,
@@ -1573,7 +1573,7 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
                   return (
                     <li
                       key={`${issue.line}-${idx}`}
-                      ref={(el) => measureElement(idx, el)}
+                      ref={getMeasureRef(idx)}
                     >
                       <Button
                         className="h-auto w-full min-w-0 items-start justify-start gap-2 whitespace-normal break-words border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
