@@ -29,6 +29,7 @@ import * as encoding from "lib0/encoding"
 import * as Y from "yjs"
 import {
   applyMinimalYTextDiff,
+  CollabDocTooLargeError,
   CollabHub,
   DEFAULT_YJS_COMPACT_DELTA_BYTES,
   DEFAULT_YJS_COMPACT_DELTA_COUNT,
@@ -3006,7 +3007,7 @@ describe("havoc server hardening", () => {
     const send = vi.spyOn(serverSocket, "send")
     try {
       const closed = collabCloseInfo(ws)
-      instance.collab.pushExternalContent(docPath, "replacement")
+      await instance.collab.pushExternalContent(docPath, "replacement")
       expect(await withTimeout(closed, 2000)).toEqual({
         code: 1008, reason: "Outbound buffer limit exceeded",
       })
@@ -6900,7 +6901,7 @@ describe("havoc server hardening", () => {
 
     // Direct pushExternalContent with oversized content refuses cleanly without mutating room.doc.
     const activeRoom = instance.collab["rooms"].get(compactPath)!
-    instance.collab.pushExternalContent(
+    await instance.collab.pushExternalContent(
       compactPath,
       "Z".repeat(maxYjsDocBytes + 500)
     )
@@ -10723,6 +10724,484 @@ describe("havoc server hardening", () => {
     expect(db.isClosed()).toBe(true)
     expect(db.hasActiveSearchWorker).toBe(false)
     expect(db.pendingWorkerScanCount).toBe(0)
+  })
+
+  test("[#85] hydrates persisted base snapshot with uncompacted deltas and reconciles newer disk content via collab worker", async () => {
+    const { instance, port, tmpVault } = await boot()
+
+    // Case A: base snapshot + 3 uncompacted deltas, disk is older than latest delta.
+    const deltaPath = "worker-hydrate-deltas.md"
+    const now = Date.now()
+    const seedDoc = new Y.Doc()
+    cleanups.push(async () => seedDoc.destroy())
+    seedDoc.getText("markdown").insert(0, "base")
+    const baseState = Y.encodeStateAsUpdate(seedDoc)
+    instance.db.saveYjsSnapshot(deltaPath, baseState, { updatedAt: now - 5_000 })
+
+    const deltas: Uint8Array[] = []
+    const onDeltaUpdate = (update: Uint8Array) => {
+      deltas.push(update.slice())
+    }
+    seedDoc.on("update", onDeltaUpdate)
+    seedDoc.getText("markdown").insert(seedDoc.getText("markdown").length, "-delta-1")
+    seedDoc.getText("markdown").insert(seedDoc.getText("markdown").length, "-delta-2")
+    seedDoc.getText("markdown").insert(seedDoc.getText("markdown").length, "-delta-3")
+    seedDoc.off("update", onDeltaUpdate)
+    expect(deltas.length).toBe(3)
+    instance.db.appendYjsSnapshotUpdates(deltaPath, deltas, {
+      updatedAt: now - 2_000,
+    })
+
+    const fullDeltaPath = path.join(tmpVault, deltaPath)
+    writeFileSync(fullDeltaPath, "base-delta-1-delta-2-delta-3", "utf8")
+    const pastTime = new Date(now - 10_000)
+    utimesSync(fullDeltaPath, pastTime, pastTime)
+
+    const persistedBefore = instance.db.getYjsSnapshotWithUpdates(deltaPath)!
+    expect(persistedBefore.updates.length).toBe(3)
+
+    const beforeHydrations = instance.collab.collabWorkerHydrationCount
+    const clientA = new Y.Doc()
+    cleanups.push(async () => clientA.destroy())
+    const wsA = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(deltaPath)}`,
+      clientA
+    )
+    cleanups.push(async () => wsA.terminate())
+
+    await vi.waitFor(() =>
+      expect(clientA.getText("markdown").toString()).toBe(
+        "base-delta-1-delta-2-delta-3"
+      )
+    )
+    expect(instance.collab.hasActiveCollabWorker).toBe(true)
+    expect(instance.collab.collabWorkerHydrationCount).toBe(beforeHydrations + 1)
+
+    const roomA = instance.collab["rooms"].get(deltaPath)!
+    expect(roomA.uncompactedDeltaCount).toBe(3)
+    expect(roomA.uncompactedDeltaBytes).toBe(persistedBefore.deltaBytes)
+    expect(roomA.doc.getText("markdown").toString()).toBe(
+      "base-delta-1-delta-2-delta-3"
+    )
+
+    // Case B: disk file is newer than persisted snapshot + deltas -> worker reconciles and main thread persists compacted snapshot.
+    const reconcilePath = "worker-hydrate-reconcile.md"
+    const oldDoc = new Y.Doc()
+    cleanups.push(async () => oldDoc.destroy())
+    oldDoc.getText("markdown").insert(0, "older-snapshot-text")
+    instance.db.saveYjsSnapshot(
+      reconcilePath,
+      Y.encodeStateAsUpdate(oldDoc),
+      { updatedAt: now - 5_000 }
+    )
+    const extraDeltas: Uint8Array[] = []
+    oldDoc.on("update", (u: Uint8Array) => extraDeltas.push(u.slice()))
+    oldDoc.getText("markdown").insert(oldDoc.getText("markdown").length, "!")
+    instance.db.appendYjsSnapshotUpdates(reconcilePath, extraDeltas, {
+      updatedAt: now - 4_000,
+    })
+
+    const fullReconcilePath = path.join(tmpVault, reconcilePath)
+    writeFileSync(fullReconcilePath, "newer-disk-content-from-editor", "utf8")
+    const futureTime = new Date(now + 5_000)
+    utimesSync(fullReconcilePath, futureTime, futureTime)
+
+    const clientB = new Y.Doc()
+    cleanups.push(async () => clientB.destroy())
+    const wsB = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(reconcilePath)}`,
+      clientB
+    )
+    cleanups.push(async () => wsB.terminate())
+
+    await vi.waitFor(() =>
+      expect(clientB.getText("markdown").toString()).toBe(
+        "newer-disk-content-from-editor"
+      )
+    )
+    expect(instance.collab.collabWorkerHydrationCount).toBe(beforeHydrations + 2)
+
+    const roomB = instance.collab["rooms"].get(reconcilePath)!
+    expect(roomB.uncompactedDeltaCount).toBe(0)
+    const persistedAfter = instance.db.getYjsSnapshotWithUpdates(reconcilePath)!
+    expect(persistedAfter.updates.length).toBe(0)
+    const verifyDoc = new Y.Doc()
+    cleanups.push(async () => verifyDoc.destroy())
+    Y.applyUpdate(verifyDoc, persistedAfter.baseSnapshot!)
+    expect(verifyDoc.getText("markdown").toString()).toBe(
+      "newer-disk-content-from-editor"
+    )
+  })
+
+  test("[#85] cancels in-flight worker hydration on withRoomDiscarded without resurrecting room", async () => {
+    const { instance, port, tmpVault } = await boot()
+    const docPath = "worker-cancel-discard.md"
+    const now = Date.now()
+    const seedDoc = new Y.Doc()
+    cleanups.push(async () => seedDoc.destroy())
+    seedDoc.getText("markdown").insert(0, "p".repeat(128 * 1024))
+    instance.db.saveYjsSnapshot(
+      docPath,
+      Y.encodeStateAsUpdate(seedDoc),
+      { updatedAt: now - 5_000 }
+    )
+    const deltas: Uint8Array[] = []
+    seedDoc.on("update", (u: Uint8Array) => deltas.push(u.slice()))
+    for (let i = 0; i < 6; i++) {
+      seedDoc.getText("markdown").insert(i, `d${i}`)
+    }
+    instance.db.appendYjsSnapshotUpdates(docPath, deltas, {
+      updatedAt: now - 2_000,
+    })
+    const diskPath = path.join(tmpVault, docPath)
+    writeFileSync(diskPath, seedDoc.getText("markdown").toString(), "utf8")
+    const past = new Date(now - 10_000)
+    utimesSync(diskPath, past, past)
+
+    // Warm up the worker thread first so hydration immediately enters the worker queue.
+    const warmupWs = await openCollabSocket(port, "chapters/ch01.md")
+    warmupWs.close()
+    await vi.waitFor(() => expect(instance.collab.hasActiveCollabWorker).toBe(true))
+
+    // Hook runWorkerHydrateOnce to signal right when the cancel SharedArrayBuffer is registered.
+    let workerStartedResolve!: () => void
+    const workerStarted = new Promise<void>((resolve) => {
+      workerStartedResolve = resolve
+    })
+    const origRegister = instance.collab["registerOpeningHydrateCancel"].bind(
+      instance.collab
+    )
+    let observedCancelView: Int32Array | null = null
+    const registerSpy = vi
+      .spyOn(instance.collab as unknown as Record<string, (...args: unknown[]) => unknown>, "registerOpeningHydrateCancel")
+      .mockImplementation((...args: unknown[]) => {
+        const [p, view] = args as [string, Int32Array]
+        origRegister(p, view)
+        if (p === docPath) {
+          observedCancelView = view
+          workerStartedResolve()
+        }
+      })
+
+    try {
+      const openPromise = instance.collab["getOrCreateRoomAsync"](docPath)
+      // Prevent unhandled rejection while awaiting discard.
+      openPromise.catch(() => undefined)
+
+      await withTimeout(workerStarted, 3000)
+
+      let insideDiscard = false
+      await instance.collab.withRoomDiscarded(docPath, async () => {
+        insideDiscard = true
+        expect(observedCancelView).not.toBeNull()
+        expect(Atomics.load(observedCancelView!, 0)).toBe(1)
+        expect(instance.collab["rooms"].has(docPath)).toBe(false)
+        writeFileSync(diskPath, "fresh-content-after-discard", "utf8")
+        instance.db.deleteDocument(docPath)
+      })
+      expect(insideDiscard).toBe(true)
+
+      await expect(openPromise).rejects.toThrow("Room discarded")
+      expect(instance.collab["rooms"].has(docPath)).toBe(false)
+      expect(instance.collab["openingRooms"].has(docPath)).toBe(false)
+      expect(instance.collab.pendingCollabWorkerJobCount).toBe(0)
+
+      // Subsequent open recovers cleanly with the post-discard disk content.
+      const freshClient = new Y.Doc()
+      cleanups.push(async () => freshClient.destroy())
+      const freshWs = await connectYjsClient(
+        `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+        freshClient
+      )
+      cleanups.push(async () => freshWs.terminate())
+      await vi.waitFor(() =>
+        expect(freshClient.getText("markdown").toString()).toBe(
+          "fresh-content-after-discard"
+        )
+      )
+    } finally {
+      registerSpy.mockRestore()
+    }
+  })
+
+  test("[#85] orders near-cap WebSocket frames via per-room queue, enforces 1008/1009, bounds queue, and fails closed on worker crash", async () => {
+    const maxYjsDocBytes = 16 * 1024
+    const { instance, port, tmpVault } = await boot({
+      maxYjsDocBytes,
+      maxUpdatesPerConnPerWindow: 200,
+      maxUpdatesPerRoomPerWindow: 200,
+    })
+
+    const docPath = "worker-near-cap.md"
+    const baseText = "x".repeat(15_900)
+    writeFileSync(path.join(tmpVault, docPath), baseText, "utf8")
+
+    const clientDoc = new Y.Doc()
+    cleanups.push(async () => clientDoc.destroy())
+    const ws = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+      clientDoc
+    )
+    cleanups.push(async () => ws.terminate())
+    await vi.waitFor(() =>
+      expect(clientDoc.getText("markdown").length).toBe(baseText.length)
+    )
+
+    const room = instance.collab["rooms"].get(docPath)!
+    // Ensure updates immediately cross the near-cap threshold into the worker probe queue.
+    room.encodedStateBytes = maxYjsDocBytes - 8
+
+    const beforeProbes = instance.collab.collabWorkerSyncProbeCount
+
+    // Burst 6 ordered updates in one synchronous turn while near cap.
+    const tokens = ["A", "B", "C", "D", "E", "F"]
+    for (const token of tokens) {
+      const yText = clientDoc.getText("markdown")
+      yText.insert(yText.length, token)
+    }
+    // Interleave a SyncStep1 frame behind the queued updates.
+    const step1Encoder = encoding.createEncoder()
+    encoding.writeVarUint(step1Encoder, 0)
+    syncProtocol.writeSyncStep1(step1Encoder, clientDoc)
+    ws.send(encoding.toUint8Array(step1Encoder))
+
+    await vi.waitFor(() =>
+      expect(room.doc.getText("markdown").toString()).toBe(`${baseText}ABCDEF`)
+    )
+    expect(instance.collab.collabWorkerSyncProbeCount).toBeGreaterThan(beforeProbes)
+    expect(room.workerAckedSeq).not.toBeNull()
+
+    // Unsupported shared root on near-cap room -> 1008 without mutating room.doc.
+    room.encodedStateBytes = maxYjsDocBytes - 4
+    const badRootWs = await openCollabSocket(port, docPath)
+    const badRootClosed = collabCloseInfo(badRootWs)
+    const badRootDoc = new Y.Doc()
+    cleanups.push(async () => badRootDoc.destroy())
+    badRootDoc.getMap("rogue").set("k", "v")
+    sendCollabUpdate(badRootWs, Y.encodeStateAsUpdate(badRootDoc))
+    expect(await withTimeout(badRootClosed, 3000)).toEqual({
+      code: 1008,
+      reason: "Unsupported shared type",
+    })
+    expect([...room.doc.share.keys()]).toEqual(["markdown"])
+    expect(room.doc.getText("markdown").toString()).toBe(`${baseText}ABCDEF`)
+
+    // Oversized update on near-cap room -> 1009 without mutating room.doc.
+    const oversizeWs = await openCollabSocket(port, docPath)
+    const oversizeClosed = collabCloseInfo(oversizeWs)
+    const oversizeDoc = new Y.Doc()
+    cleanups.push(async () => oversizeDoc.destroy())
+    oversizeDoc.getText("markdown").insert(0, "Z".repeat(2048))
+    sendCollabUpdate(oversizeWs, Y.encodeStateAsUpdate(oversizeDoc))
+    expect(await withTimeout(oversizeClosed, 3000)).toEqual({
+      code: 1009,
+      reason: "Document size limit exceeded",
+    })
+    expect(room.doc.getText("markdown").toString()).toBe(`${baseText}ABCDEF`)
+
+    // Worker crash mid-probe fails closed (1011, no unverified mutation) and subsequent probe respawns cleanly.
+    const crashWs = await openCollabSocket(port, docPath)
+    const crashClosed = collabCloseInfo(crashWs)
+    room.encodedStateBytes = maxYjsDocBytes - 4
+    const activeWorker = instance.collab["collabWorker"]!
+    expect(activeWorker).not.toBeNull()
+    const crashDoc = new Y.Doc()
+    cleanups.push(async () => crashDoc.destroy())
+    crashDoc.getText("markdown").insert(0, "SHOULD_NOT_APPLY_ON_CRASH")
+    sendCollabUpdate(crashWs, Y.encodeStateAsUpdate(crashDoc))
+    await activeWorker.terminate()
+    expect(await withTimeout(crashClosed, 3000)).toEqual({
+      code: 1011,
+      reason: "Cap verification failed",
+    })
+    expect(room.doc.getText("markdown").toString()).toBe(`${baseText}ABCDEF`)
+
+    // Next near-cap update respawns worker and succeeds cleanly.
+    const probesBeforeRecovery = instance.collab.collabWorkerSyncProbeCount
+    room.encodedStateBytes = maxYjsDocBytes - 4
+    clientDoc.getText("markdown").insert(clientDoc.getText("markdown").length, "G")
+    await vi.waitFor(() =>
+      expect(room.doc.getText("markdown").toString()).toBe(`${baseText}ABCDEFG`)
+    )
+    expect(instance.collab.hasActiveCollabWorker).toBe(true)
+    expect(instance.collab.collabWorkerSyncProbeCount).toBeGreaterThan(
+      probesBeforeRecovery
+    )
+
+    // Bounded per-room queue overflow closes offending socket with 1009.
+    const hubMutable = instance.collab as unknown as { maxRoomQueueDepth: number }
+    const origMaxDepth = hubMutable.maxRoomQueueDepth
+    hubMutable.maxRoomQueueDepth = 2
+    try {
+      const overflowWs = await openCollabSocket(port, docPath)
+      const overflowClosed = collabCloseInfo(overflowWs)
+      room.encodedStateBytes = maxYjsDocBytes - 4
+      const burstDocs: Y.Doc[] = []
+      for (let i = 0; i < 6; i++) {
+        const d = new Y.Doc()
+        burstDocs.push(d)
+        d.getText("markdown").insert(0, `q${i}`)
+        sendCollabUpdate(overflowWs, Y.encodeStateAsUpdate(d))
+      }
+      for (const d of burstDocs) d.destroy()
+      expect(await withTimeout(overflowClosed, 3000)).toEqual({
+        code: 1009,
+        reason: "Update queue limit exceeded",
+      })
+    } finally {
+      hubMutable.maxRoomQueueDepth = origMaxDepth
+    }
+  })
+
+  test("[#85] pushExternalContent skips cap probe for small edits above 2 MiB, offloads near-cap probes, and loadRoomAsync rejects oversized docs", async () => {
+    const maxYjsDocBytes = 4 * 1024 * 1024
+    const { instance, port, baseUrl, tmpVault } = await boot({
+      maxYjsDocBytes,
+      maxJsonBodyBytes: 5 * 1024 * 1024,
+      maxVaultTotalBytes: 32 * 1024 * 1024,
+    })
+
+    const docPath = "notes/worker-large-ext.md"
+    const initialBody = "a".repeat(2_500_000)
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: docPath, content: initialBody }),
+    })
+    expect(createRes.status).toBe(201)
+
+    const ws = await openCollabSocket(port, docPath)
+    const room = instance.collab["rooms"].get(docPath)!
+    expect(room).toBeDefined()
+    expect(room.doc.getText("markdown").length).toBe(initialBody.length)
+    expect(room.encodedStateBytes).toBeGreaterThan(2 * 1024 * 1024)
+
+    // Small external edit on a >2 MiB doc skips the cap probe via minimal-diff estimator.
+    const probesBeforeSmall = instance.collab.collabWorkerExternalProbeCount
+    const smallEdited = `${initialBody}\nsmall-tail`
+    const smallPut = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: smallEdited }),
+      }
+    )
+    expect(smallPut.status).toBe(200)
+    expect(room.doc.getText("markdown").toString().endsWith("\nsmall-tail")).toBe(
+      true
+    )
+    expect(instance.collab.collabWorkerExternalProbeCount).toBe(probesBeforeSmall)
+
+    // Oversized pushExternalContent refuses cleanly without mutating room.doc.
+    await instance.collab.pushExternalContent(
+      docPath,
+      "Z".repeat(maxYjsDocBytes + 1024)
+    )
+    expect(room.doc.getText("markdown").length).toBe(smallEdited.length)
+
+    // Genuine near-cap external edit triggers worker probe (2.5 MiB + 1.6942 MiB + 256B margin > 4 MiB)
+    // while keeping the delta under the 2 MiB outbound WS buffer cap so the client stays connected.
+    const nearCapContent = `${smallEdited}${"b".repeat(1_694_200)}`
+    const nearCapPut = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: nearCapContent }),
+      }
+    )
+    expect(nearCapPut.status).toBe(200)
+    expect(instance.collab.collabWorkerExternalProbeCount).toBeGreaterThan(
+      probesBeforeSmall
+    )
+    expect(room.doc.getText("markdown").length).toBe(nearCapContent.length)
+    expect(room.encodedStateBytes).toBeLessThanOrEqual(maxYjsDocBytes)
+    expect(ws.readyState).toBe(WebSocket.OPEN)
+
+    // Opening an oversized disk document rejects with CollabDocTooLargeError.
+    const oversizedPath = "notes/worker-oversized-open.md"
+    writeFileSync(
+      path.join(tmpVault, oversizedPath),
+      "x".repeat(maxYjsDocBytes + 2048),
+      "utf8"
+    )
+    await expect(
+      instance.collab["getOrCreateRoomAsync"](oversizedPath)
+    ).rejects.toThrow(CollabDocTooLargeError)
+  })
+
+  test("[#85] CollabHub.close() completes cleanly while worker hydrations and cap probes are in flight", async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on("unhandledRejection", onUnhandled)
+
+    try {
+      const { instance, port, tmpVault } = await boot({
+        maxYjsDocBytes: 64 * 1024,
+      })
+
+      const now = Date.now()
+      const docPaths: string[] = []
+      for (let i = 0; i < 6; i++) {
+        const docPath = `close-inflight-${i}.md`
+        docPaths.push(docPath)
+        const d = new Y.Doc()
+        d.getText("markdown").insert(0, `${i}-` + "m".repeat(48 * 1024))
+        instance.db.saveYjsSnapshot(
+          docPath,
+          Y.encodeStateAsUpdate(d),
+          { updatedAt: now - 5_000 }
+        )
+        const updates: Uint8Array[] = []
+        d.on("update", (u: Uint8Array) => updates.push(u.slice()))
+        d.getText("markdown").insert(0, "delta-a")
+        d.getText("markdown").insert(0, "delta-b")
+        instance.db.appendYjsSnapshotUpdates(docPath, updates, {
+          updatedAt: now - 2_000,
+        })
+        const fp = path.join(tmpVault, docPath)
+        writeFileSync(fp, d.getText("markdown").toString(), "utf8")
+        const past = new Date(now - 10_000)
+        utimesSync(fp, past, past)
+        d.destroy()
+      }
+
+      // Open one live near-cap room so we can also have an active probe in flight during close().
+      const activePath = "close-inflight-active.md"
+      writeFileSync(path.join(tmpVault, activePath), "k".repeat(60 * 1024), "utf8")
+      const activeWs = await openCollabSocket(port, activePath)
+      const activeRoom = instance.collab["rooms"].get(activePath)!
+      activeRoom.encodedStateBytes = 64 * 1024 - 4
+
+      // Fire multiple hydrations + near-cap probe + external push concurrently without awaiting.
+      const inflight: Array<Promise<unknown>> = docPaths.map((p) =>
+        instance.collab["getOrCreateRoomAsync"](p)
+      )
+      inflight.push(
+        instance.collab.pushExternalContent(activePath, "n".repeat(61 * 1024))
+      )
+      const probeDoc = new Y.Doc()
+      probeDoc.getText("markdown").insert(0, "inflight-probe")
+      sendCollabUpdate(activeWs, Y.encodeStateAsUpdate(probeDoc))
+      probeDoc.destroy()
+
+      // Immediately close hub & server while worker jobs are in flight.
+      await withTimeout(instance.collab.close(), 5000)
+      await Promise.allSettled(inflight)
+      await withTimeout(instance.close(), 5000)
+
+      // Allow any microtasks/timers to flush so unhandledRejection would fire if present.
+      await new Promise((resolve) => setTimeout(resolve, 25))
+
+      expect(instance.collab.hasActiveCollabWorker).toBe(false)
+      expect(instance.collab.pendingCollabWorkerJobCount).toBe(0)
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off("unhandledRejection", onUnhandled)
+    }
   })
 })
 

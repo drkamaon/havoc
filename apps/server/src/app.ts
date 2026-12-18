@@ -495,7 +495,7 @@ export function createApp(deps: {
           snapshotMessage: body.snapshotMessage ?? "Created document",
         }
       )
-      collab.pushExternalContent(saved.path, saved.content)
+      await collab.pushExternalContent(saved.path, saved.content)
       return c.json({ ...saved, revisionCount: db.countRevisions(saved.path) }, 201)
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -559,7 +559,7 @@ export function createApp(deps: {
           snapshotMessage: body.snapshotMessage,
         }
       )
-      collab.pushExternalContent(saved.path, saved.content)
+      await collab.pushExternalContent(saved.path, saved.content)
       const revisionCount = db.countRevisions(saved.path)
       if (fields === "metadata") {
         const payload = JSON.stringify({
@@ -748,7 +748,7 @@ export function createApp(deps: {
           snapshotMessage: restoreMessage,
         }
       )
-      collab.pushExternalContent(saved.path, saved.content)
+      await collab.pushExternalContent(saved.path, saved.content)
       return c.json({ ...saved, revisionCount: db.countRevisions(saved.path) })
     } catch (err) {
       return respondWithSafeError(c, err)
