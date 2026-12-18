@@ -18,15 +18,10 @@ import { Textarea } from "@ui-sdk/react/textarea"
 import { FileUpIcon } from "lucide-react"
 import * as React from "react"
 import { InlineFormError } from "../components/InlineFormError"
+import { PagedTextPreview } from "../components/PagedTextPreview"
 import { useAsyncFormFocus } from "../hooks/useAsyncFormFocus"
 import { normalizeBcp47Lang } from "../lib/a11y"
-import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
-
-const PREVIEW_ROW_HEIGHT_REM = 1.125
-const PREVIEW_FALLBACK_ROW_HEIGHT = 18
-const PREVIEW_DEFAULT_VIEWPORT_HEIGHT = 160
-const PREVIEW_OVERSCAN = 6
 
 export const LegacyImporterPanel = React.memo(
   function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
@@ -42,11 +37,6 @@ export const LegacyImporterPanel = React.memo(
     const [sourceError, setSourceError] = React.useState("")
     const [importError, setImportError] = React.useState("")
     const [saving, setSaving] = React.useState(false)
-    const [scrollTop, setScrollTop] = React.useState(0)
-    const [viewportHeight, setViewportHeight] = React.useState(
-      PREVIEW_DEFAULT_VIEWPORT_HEIGHT
-    )
-    const previewRef = React.useRef<HTMLPreElement | null>(null)
     const chapterInputRef = React.useRef<HTMLInputElement | null>(null)
     const srcLangInputRef = React.useRef<HTMLInputElement | null>(null)
     const tgtLangInputRef = React.useRef<HTMLInputElement | null>(null)
@@ -97,40 +87,21 @@ export const LegacyImporterPanel = React.memo(
       deferredTlText,
     ])
 
-    const hasPreview = Boolean(previewResult)
-    React.useEffect(() => {
-      const el = previewRef.current
-      if (!el) return
-      const updateHeight = () => {
-        const measured = el.clientHeight
-        if (measured > 0) setViewportHeight(measured)
-      }
-      updateHeight()
-      if (typeof ResizeObserver === "undefined") return
-      const observer = new ResizeObserver(updateHeight)
-      observer.observe(el)
-      return () => observer.disconnect()
-    }, [hasPreview])
-
-    const previewRowHeight = useScaledRowHeight(
-      PREVIEW_ROW_HEIGHT_REM,
-      PREVIEW_FALLBACK_ROW_HEIGHT
-    )
     const previewLines = previewResult?.lines ?? []
     const previewRoles = previewResult?.lineRoles ?? []
-    const totalHeight = previewLines.length * previewRowHeight
-    const maxScrollTop = Math.max(0, totalHeight - viewportHeight)
-    const effectiveScrollTop = Math.min(scrollTop, maxScrollTop)
-    const startIndex = Math.max(
-      0,
-      Math.floor(effectiveScrollTop / previewRowHeight) - PREVIEW_OVERSCAN
-    )
-    const visibleCount =
-      Math.ceil(viewportHeight / previewRowHeight) + PREVIEW_OVERSCAN * 2
-    const endIndex = Math.min(previewLines.length, startIndex + visibleCount)
-    const offsetY = startIndex * previewRowHeight
     const previewSrcLang = normalizeBcp47Lang(deferredSrcLang)
     const previewTgtLang = normalizeBcp47Lang(deferredTgtLang)
+    const getPreviewLineLang = React.useCallback(
+      (lineIndex: number) => {
+        const role = previewRoles[lineIndex]
+        return role === "src"
+          ? previewSrcLang
+          : role === "tl"
+            ? previewTgtLang
+            : undefined
+      },
+      [previewRoles, previewSrcLang, previewTgtLang]
+    )
 
     const handleSaveChapter = async () => {
       if (saving) return
@@ -213,7 +184,6 @@ export const LegacyImporterPanel = React.memo(
             if (saving) return
             setOpen(next)
             if (!next) {
-              setScrollTop(0)
               setChapterError("")
               setSrcLangError("")
               setTgtLangError("")
@@ -326,48 +296,15 @@ export const LegacyImporterPanel = React.memo(
             </div>
 
             {previewResult ? (
-              <pre
-                ref={previewRef}
-                tabIndex={0}
-                role="region"
-                aria-label="Imported chapter preview"
-                onScroll={(event) => {
-                  setScrollTop(event.currentTarget.scrollTop)
-                }}
-                className="mt-3 max-h-40 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] p-2 font-mono text-xs leading-[1.125rem]"
-              >
-                <div
-                  className="relative"
-                  style={{ height: `${totalHeight}px` }}
-                >
-                  <div
-                    style={{
-                      transform: `translateY(${offsetY}px)`,
-                      willChange: "transform",
-                    }}
-                  >
-                    {previewLines.slice(startIndex, endIndex).map((line, idx) => {
-                      const lineIndex = startIndex + idx
-                      const role = previewRoles[lineIndex]
-                      const lang =
-                        role === "src"
-                          ? previewSrcLang
-                          : role === "tl"
-                            ? previewTgtLang
-                            : undefined
-                      return (
-                        <div
-                          key={lineIndex}
-                          data-preview-line={lineIndex}
-                          className="h-[1.125rem] whitespace-pre leading-[1.125rem]"
-                        >
-                          {lang ? <span lang={lang}>{line}</span> : line}
-                        </div>
-                      )
-                    })}
-                  </div>
-                </div>
-              </pre>
+              <PagedTextPreview
+                lines={previewLines}
+                ariaLabel="Imported chapter preview"
+                getLineLang={getPreviewLineLang}
+                lineDataAttr="data-preview-line"
+                resetKey={open ? "open" : "closed"}
+                className="mt-3 shrink-0"
+                preClassName="min-h-24 max-h-40 rounded border border-[var(--ui-border)] bg-[var(--ui-muted)] p-2 font-mono text-xs leading-[1.125rem]"
+              />
             ) : null}
 
             <InlineFormError id={importErrorId} message={importError} />

@@ -185,7 +185,7 @@ describe("Batch 7E-Web-Perf-2 regressions", () => {
     }
   })
 
-  test("[d2f4e2ed] LegacyImporterPanel does zero parseComicScript calls, virtualizes large previews, preserves lang tags, and ignores unrelated ctx updates", async () => {
+  test("[d2f4e2ed] LegacyImporterPanel does zero parseComicScript calls, bounds large previews via pagination, preserves phrasing lang spans, and ignores unrelated ctx updates", async () => {
     const parseSpy = vi.spyOn(shared, "parseComicScript")
     const importerSpy = vi.spyOn(
       LegacyImporterPanel as unknown as { type: (...args: unknown[]) => React.ReactNode },
@@ -235,29 +235,41 @@ describe("Batch 7E-Web-Perf-2 regressions", () => {
       const preview = await within(dialog).findByRole("region", {
         name: "Imported chapter preview",
       })
+      expect(preview.tagName).toBe("PRE")
       expect(preview.getAttribute("tabindex")).toBe("0")
+      expect(preview.querySelectorAll("div")).toHaveLength(0)
 
       // Zero YAML/script re-parses during live preview.
       expect(parseSpy).not.toHaveBeenCalled()
 
-      // Bounded DOM line count despite 6,000+ total lines.
+      // Bounded DOM line count (<= 40) despite 6,000+ total lines.
       const initialRows = preview.querySelectorAll<HTMLElement>("[data-preview-line]")
       expect(initialRows.length).toBeGreaterThan(0)
-      expect(initialRows.length).toBeLessThan(50)
+      expect(initialRows.length).toBeLessThanOrEqual(40)
+      for (const row of initialRows) {
+        expect(row.tagName).toBe("SPAN")
+      }
 
-      // Visible source and translation lines preserve BCP-47 lang spans.
+      // Visible source and translation lines preserve phrasing-only BCP-47 lang spans.
       expect(preview.querySelector('span[lang="ja"]')?.textContent).toContain("セリフ番号1")
       expect(preview.querySelector('span[lang="vi"]')?.textContent).toContain("Dòng dịch 1")
 
-      // Scrolling advances the virtualized line window while staying bounded.
-      fireEvent.scroll(preview, { target: { scrollTop: 9000 } })
-      const scrolledRows = preview.querySelectorAll<HTMLElement>("[data-preview-line]")
-      expect(scrolledRows.length).toBeGreaterThan(0)
-      expect(scrolledRows.length).toBeLessThan(50)
-      const firstScrolledLine = Number(scrolledRows[0].dataset.previewLine)
-      expect(firstScrolledLine).toBeGreaterThan(400)
+      // Paginating advances the line window while staying strictly <= 40 phrasing lines.
+      fireEvent.click(within(dialog).getByRole("button", { name: "Next preview page" }))
+      const page2Rows = preview.querySelectorAll<HTMLElement>("[data-preview-line]")
+      expect(page2Rows.length).toBeGreaterThan(0)
+      expect(page2Rows.length).toBeLessThanOrEqual(40)
+      expect(Number(page2Rows[0].dataset.previewLine)).toBe(40)
+      expect(preview.querySelectorAll("div")).toHaveLength(0)
       expect(preview.querySelector('span[lang="ja"]')).toBeTruthy()
       expect(preview.querySelector('span[lang="vi"]')).toBeTruthy()
+
+      const jumpInput = within(dialog).getByLabelText<HTMLInputElement>("Go to page")
+      fireEvent.change(jumpInput, { target: { value: "25" } })
+      const jumpedRows = preview.querySelectorAll<HTMLElement>("[data-preview-line]")
+      expect(jumpedRows.length).toBeGreaterThan(0)
+      expect(jumpedRows.length).toBeLessThanOrEqual(40)
+      expect(Number(jumpedRows[0].dataset.previewLine)).toBe(24 * 40)
 
       // Clicking Create Chapter File submits fresh live Markdown matching importLegacyScript.
       const expectedMarkdown = importLegacyScript({
