@@ -313,11 +313,9 @@ export const CommandPalette = React.memo(function CommandPalette({
 
   const totalMatches = matchedDocCount + matchedCommands.length
   const statusText =
-    matchedDocCount > MAX_VISIBLE_VAULT_FILES
-      ? `Showing ${visibleDocs.length} of ${matchedDocCount.toLocaleString()} files — type to narrow`
-      : totalMatches === 0
-        ? "No matching results"
-        : `${totalMatches} ${totalMatches === 1 ? "result" : "results"}`
+    trimmedQuery.length > 0 && totalMatches > 0
+      ? `${totalMatches} ${totalMatches === 1 ? "result" : "results"}`
+      : ""
 
   const handleAction = React.useCallback(
     (value: string) => {
@@ -358,10 +356,16 @@ export const CommandPalette = React.memo(function CommandPalette({
             <CommandStatus
               aria-live="polite"
               aria-atomic="true"
-              className="border-b border-[var(--ui-border)] px-3 py-1 text-[0.6875rem] text-[var(--ui-muted-foreground)]"
+              className="sr-only"
             >
               {statusText}
             </CommandStatus>
+            {matchedDocCount > MAX_VISIBLE_VAULT_FILES ? (
+              <div className="border-b border-[var(--ui-border)] px-3 py-1 text-[0.6875rem] text-[var(--ui-muted-foreground)]">
+                Showing {visibleDocs.length} of{" "}
+                {matchedDocCount.toLocaleString()} files — type to narrow
+              </div>
+            ) : null}
             <CommandEmpty className="p-4 text-center text-xs text-[var(--ui-muted-foreground)]">
               No matching files or commands.
             </CommandEmpty>

@@ -267,7 +267,12 @@ describe("Issue #57: CommandPalette bounded rendering, filtering, and keyboard n
     const status = container.querySelector('[data-slot="command-status"]')
     expect(status?.getAttribute("role")).toBe("status")
     expect(status?.getAttribute("aria-live")).toBe("polite")
-    expect(status?.textContent).toContain("Showing 50 of 2,000 files")
+    expect(status?.getAttribute("aria-atomic")).toBe("true")
+    expect(status?.className).toContain("sr-only")
+    expect(status?.textContent).toBe("")
+    expect(
+      screen.getByText(/Showing 50 of 2,000 files — type to narrow/)
+    ).toBeTruthy()
 
     // Filtering searches across ALL 2,000 files, including ch1999.md beyond the 50-row cap.
     const input = screen.getByRole("combobox", { name: "Command Palette Input" })
@@ -286,7 +291,7 @@ describe("Issue #57: CommandPalette bounded rendering, filtering, and keyboard n
     expect(onOpenChange).toHaveBeenCalledWith(false)
   })
 
-  test("announces zero matches and keeps aria-activedescendant pointing to a mounted option across Arrow/Home/End keys", () => {
+  test("announces zero matches and keeps aria-activedescendant pointing to a mounted option across Arrow/Home/End keys", async () => {
     const tree2000 = makeChapterTree(2000)
     const { container } = render(
       <CommandPalette
@@ -326,7 +331,13 @@ describe("Issue #57: CommandPalette bounded rendering, filtering, and keyboard n
 
     fireEvent.input(input, { target: { value: "zzzz-no-match-99999" } })
     const status = container.querySelector('[data-slot="command-status"]')
-    expect(status?.textContent).toBe("No matching results")
+    const empty = container.querySelector('[data-slot="command-empty"]')
+    expect(status?.textContent).toBe("")
+    expect(empty?.getAttribute("role")).toBe("status")
+    expect(empty?.hasAttribute("hidden")).toBe(false)
+    await waitFor(() => {
+      expect(empty?.textContent).toContain("No matching files or commands.")
+    })
     expect(container.querySelectorAll('[role="option"]').length).toBe(0)
   })
 })
