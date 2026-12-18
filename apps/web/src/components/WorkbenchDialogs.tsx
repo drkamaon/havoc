@@ -20,11 +20,11 @@ import { Input } from "@ui-sdk/react/input"
 import {
   Select,
   SelectContent,
-  SelectItem,
 } from "@ui-sdk/react/select"
 import * as React from "react"
 import { InlineFormError } from "./InlineFormError"
 import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
+import { WorkbenchSelectItem } from "./WorkbenchSelectItem"
 
 const TEMPLATE_ITEMS = [
   { value: "script", label: "Comic Script (.md)" },
@@ -218,9 +218,9 @@ export function NewDocDialog({
               />
               <SelectContent>
                 {TEMPLATE_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
+                  <WorkbenchSelectItem key={item.value} value={item.value}>
                     {item.label}
-                  </SelectItem>
+                  </WorkbenchSelectItem>
                 ))}
               </SelectContent>
             </Select>

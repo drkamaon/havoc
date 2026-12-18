@@ -1,4 +1,5 @@
 import { SelectTrigger, SelectValue } from "@ui-sdk/react/select"
+import { ChevronDownIcon } from "lucide-react"
 import * as React from "react"
 import {
   formatSelectTriggerName,
@@ -33,6 +34,10 @@ export function LabeledSelectTrigger({
   return (
     <SelectTrigger {...triggerProps} aria-label={accessibleName}>
       <SelectValue placeholder={placeholder} />
+      <ChevronDownIcon
+        className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+        aria-hidden="true"
+      />
     </SelectTrigger>
   )
 }

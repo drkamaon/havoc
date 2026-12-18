@@ -6,7 +6,6 @@ import {
   MenuItem,
   MenuItemIndicator,
   MenuRadioGroup,
-  MenuRadioItem,
   MenuSeparator,
   MenuSub,
   MenuSubContent,
@@ -50,6 +49,7 @@ import {
 import { useCursorPosition, type CursorStore } from "../lib/cursorStore"
 import { useMediaQuery } from "../lib/mediaQuery"
 import { PANEL_IDS, PANEL_META } from "../lib/panelLayout"
+import { WorkbenchMenuRadioItem } from "./WorkbenchMenuRadioItem"
 import type {
   EditorMode,
   NotificationEntry,
@@ -152,9 +152,9 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
           if (typeof value === "string") onMenuAction(`mode:${value}`)
         }}
       >
-        <MenuRadioItem value="split">Mode: Split</MenuRadioItem>
-        <MenuRadioItem value="rich">Mode: Rich</MenuRadioItem>
-        <MenuRadioItem value="markdown">Mode: Code</MenuRadioItem>
+        <WorkbenchMenuRadioItem value="split">Mode: Split</WorkbenchMenuRadioItem>
+        <WorkbenchMenuRadioItem value="rich">Mode: Rich</WorkbenchMenuRadioItem>
+        <WorkbenchMenuRadioItem value="markdown">Mode: Code</WorkbenchMenuRadioItem>
       </MenuRadioGroup>
       <MenuSeparator />
       <MenuItem value="add-page" disabled={!hasActiveDoc}>
@@ -218,9 +218,9 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
         }}
       >
         {THEME_ITEMS.map((item) => (
-          <MenuRadioItem key={item.value} value={item.value}>
+          <WorkbenchMenuRadioItem key={item.value} value={item.value}>
             {item.label}
-          </MenuRadioItem>
+          </WorkbenchMenuRadioItem>
         ))}
       </MenuRadioGroup>
     </>

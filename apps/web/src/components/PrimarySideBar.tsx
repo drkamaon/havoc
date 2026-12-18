@@ -18,7 +18,6 @@ import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import {
   Select,
   SelectContent,
-  SelectItem,
 } from "@ui-sdk/react/select"
 import { Toggle } from "@ui-sdk/react/toggle"
 import {
@@ -51,6 +50,7 @@ import {
 } from "../lib/activeBlockStore"
 import { InlineFormError } from "./InlineFormError"
 import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
+import { WorkbenchSelectItem } from "./WorkbenchSelectItem"
 import type {
   ApiClient,
   RevisionDetail,
@@ -473,9 +473,9 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
               />
               <SelectContent>
                 {STATUS_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
+                  <WorkbenchSelectItem key={item.value} value={item.value}>
                     {item.label}
-                  </SelectItem>
+                  </WorkbenchSelectItem>
                 ))}
               </SelectContent>
             </Select>
