@@ -10,6 +10,12 @@ import {
   parseTyperExport,
 } from "@havoc/shared"
 import {
+  DEFAULT_SEARCH_MAX_MATCHES,
+  extractMatchesFromContent,
+  type SearchLineMatch,
+  type SearchMatchRow,
+} from "./searchMatches.js"
+import {
   CONTROL_BUFFER_BYTES,
   CONTROL_DB_OPEN_IDX,
   CONTROL_SHUTDOWN_IDX,
@@ -31,9 +37,12 @@ import {
   type SearchWorkerNextRequest,
   type SearchWorkerRequest,
   type SearchWorkerResponse,
+  type SearchWorkerResponseMode,
   type SearchWorkerScanRequest,
   type SqlFilterMode,
 } from "./searchWorker.js"
+
+export type { SearchLineMatch, SearchMatchRow }
 
 const DEFAULT_MAX_REVISIONS_PER_DOC = 100
 const DEFAULT_MAX_TOTAL_REVISIONS = 2000
@@ -188,6 +197,12 @@ export interface SearchQueryOptions {
   maxScanBytes?: number
   signal?: AbortSignal
   scanChunkSize?: number
+}
+
+export interface SearchMatchQueryOptions extends SearchQueryOptions {
+  maxResults?: number
+  streamBatchRows?: number
+  streamBatchBytes?: number
 }
 
 export interface FtsContentChunk {
@@ -430,6 +445,13 @@ class SearchWorkerFtsQueryError extends Error {
 }
 
 type WorkerStreamMessage = SearchWorkerBatchResult | SearchWorkerDoneResult
+
+interface WorkerStreamExtraOptions {
+  responseMode?: SearchWorkerResponseMode
+  maxResults?: number
+  streamBatchRows?: number
+  streamBatchBytes?: number
+}
 
 interface PendingWorkerStream {
   readonly id: number
@@ -1054,7 +1076,9 @@ export class HavocDatabase {
       if (msg.type === "batch") {
         this.searchWorkerEverSucceeded = true
         stream.batchCount++
-        stream.transferredRows += msg.rows.length
+        stream.transferredRows += msg.matches
+          ? msg.matches.length
+          : msg.rows.length
         stream.lastPageQueries = msg.pageQueries
         if (msg.ftsCandidateCount !== undefined) {
           stream.lastFtsCandidateCount = msg.ftsCandidateCount
@@ -1073,10 +1097,11 @@ export class HavocDatabase {
       if (msg.type === "done") {
         this.searchWorkerEverSucceeded = true
         stream.closed = true
-        if (msg.rows.length > 0 || stream.batchCount === 0) {
+        const itemCount = msg.matches ? msg.matches.length : msg.rows.length
+        if (itemCount > 0 || stream.batchCount === 0) {
           stream.batchCount++
         }
-        stream.transferredRows += msg.rows.length
+        stream.transferredRows += itemCount
         stream.lastPageQueries = msg.pageQueries
         if (msg.ftsCandidateCount !== undefined) {
           stream.lastFtsCandidateCount = msg.ftsCandidateCount
@@ -1290,7 +1315,8 @@ export class HavocDatabase {
     limit: number,
     maxScanBytes: number,
     pageSize: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    extra?: WorkerStreamExtraOptions
   ): PendingWorkerStream | null {
     return this.openWorkerSearchStream(
       (id, cancelBuffer): SearchWorkerScanRequest => ({
@@ -1302,6 +1328,18 @@ export class HavocDatabase {
         limit,
         maxScanBytes,
         pageSize,
+        ...(extra?.streamBatchRows !== undefined
+          ? { streamBatchRows: extra.streamBatchRows }
+          : {}),
+        ...(extra?.streamBatchBytes !== undefined
+          ? { streamBatchBytes: extra.streamBatchBytes }
+          : {}),
+        ...(extra?.responseMode !== undefined
+          ? { responseMode: extra.responseMode }
+          : {}),
+        ...(extra?.maxResults !== undefined
+          ? { maxResults: extra.maxResults }
+          : {}),
         cancelBuffer,
       }),
       signal
@@ -1317,7 +1355,8 @@ export class HavocDatabase {
     limit: number,
     maxScanBytes: number,
     batchSize: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    extra?: WorkerStreamExtraOptions
   ): PendingWorkerStream | null {
     return this.openWorkerSearchStream(
       (id, cancelBuffer): SearchWorkerFtsRequest => ({
@@ -1331,16 +1370,29 @@ export class HavocDatabase {
         limit,
         maxScanBytes,
         batchSize,
+        ...(extra?.streamBatchRows !== undefined
+          ? { streamBatchRows: extra.streamBatchRows }
+          : {}),
+        ...(extra?.streamBatchBytes !== undefined
+          ? { streamBatchBytes: extra.streamBatchBytes }
+          : {}),
+        ...(extra?.responseMode !== undefined
+          ? { responseMode: extra.responseMode }
+          : {}),
+        ...(extra?.maxResults !== undefined
+          ? { maxResults: extra.maxResults }
+          : {}),
         cancelBuffer,
       }),
       signal
     )
   }
 
-  private async consumeWorkerSearchStream(
+  private async consumeWorkerSearchStream<T>(
     stream: PendingWorkerStream,
     signal: AbortSignal | undefined,
-    visitor: (row: SearchCandidateRow) => boolean | void
+    extractItems: (msg: WorkerStreamMessage) => readonly T[],
+    visitor: (row: T) => boolean | void
   ): Promise<{
     scannedBytes: number
     budgetExhausted: boolean
@@ -1375,7 +1427,7 @@ export class HavocDatabase {
         }
 
         let stoppedByVisitor = false
-        for (const row of msg.rows) {
+        for (const row of extractItems(msg)) {
           if (this.closed || signal?.aborted) {
             this.cancelWorkerStream(stream, true)
             return {
@@ -2304,7 +2356,7 @@ export class HavocDatabase {
     maxScanBytes: number,
     pageSize: number,
     signal: AbortSignal | undefined,
-    visitor: (row: SearchCandidateRow) => boolean | void
+    visitor: (row: SearchCandidateRow) => boolean | "skip" | void
   ): Promise<{ scannedBytes: number; budgetExhausted: boolean; aborted: boolean }> {
     const matchesContent = (content: string): boolean =>
       caseSensitive
@@ -2358,16 +2410,19 @@ export class HavocDatabase {
             (sqlFilterMode !== "js-unicode-lower" ||
               matchesContent(row.matched_content))
           ) {
-            emitted++
-            if (
-              visitor({ path: row.path, content: row.matched_content }) ===
-              false
-            ) {
-              stopped = true
-              break
-            }
-            if (emitted >= safeLimit) {
-              break
+            const outcome = visitor({
+              path: row.path,
+              content: row.matched_content,
+            })
+            if (outcome !== "skip") {
+              emitted++
+              if (outcome === false) {
+                stopped = true
+                break
+              }
+              if (emitted >= safeLimit) {
+                break
+              }
             }
           }
         }
@@ -2650,7 +2705,7 @@ export class HavocDatabase {
     batchSize: number,
     yieldChunkSize: number,
     signal: AbortSignal | undefined,
-    visitor: (row: SearchCandidateRow) => boolean | void
+    visitor: (row: SearchCandidateRow) => boolean | "skip" | void
   ): Promise<{
     scannedBytes: number
     budgetExhausted: boolean
@@ -2874,16 +2929,17 @@ export class HavocDatabase {
           }
           scannedBytes += rowBytes
           if (body.matched_content !== null) {
-            seenPaths.add(headFts.path)
-            emitted++
-            if (
-              visitor({
-                path: headFts.path,
-                content: body.matched_content,
-              }) === false
-            ) {
-              stopped = true
-              break
+            const outcome = visitor({
+              path: headFts.path,
+              content: body.matched_content,
+            })
+            if (outcome !== "skip") {
+              seenPaths.add(headFts.path)
+              emitted++
+              if (outcome === false) {
+                stopped = true
+                break
+              }
             }
           }
         }
@@ -2912,16 +2968,17 @@ export class HavocDatabase {
             (sqlFilterMode !== "js-unicode-lower" ||
               matchesContent(body.matched_content))
           ) {
-            seenPaths.add(headDirtyPath)
-            emitted++
-            if (
-              visitor({
-                path: headDirtyPath,
-                content: body.matched_content,
-              }) === false
-            ) {
-              stopped = true
-              break
+            const outcome = visitor({
+              path: headDirtyPath,
+              content: body.matched_content,
+            })
+            if (outcome !== "skip") {
+              seenPaths.add(headDirtyPath)
+              emitted++
+              if (outcome === false) {
+                stopped = true
+                break
+              }
             }
           }
         }
@@ -3156,6 +3213,7 @@ export class HavocDatabase {
           return await this.consumeWorkerSearchStream(
             workerFtsStream,
             signal,
+            (msg) => msg.rows,
             (row) => {
               workerEmitted++
               return visitor(row)
@@ -3225,6 +3283,7 @@ export class HavocDatabase {
         return await this.consumeWorkerSearchStream(
           workerScanStream,
           signal,
+          (msg) => msg.rows,
           (row) => {
             workerEmitted++
             return visitor(row)
@@ -3256,6 +3315,223 @@ export class HavocDatabase {
       pageSize,
       signal,
       visitor
+    )
+  }
+
+  async forEachSearchMatchResultAsync(
+    needle: string,
+    options: SearchMatchQueryOptions | undefined,
+    visitor: (row: SearchMatchRow) => boolean | void
+  ): Promise<{ scannedBytes: number; budgetExhausted: boolean; aborted: boolean }> {
+    const signal = options?.signal
+    if (signal?.aborted || this.closed) {
+      return {
+        scannedBytes: 0,
+        budgetExhausted: false,
+        aborted: Boolean(signal?.aborted),
+      }
+    }
+
+    const trimmed = needle.trim()
+    if (!trimmed) {
+      return { scannedBytes: 0, budgetExhausted: false, aborted: false }
+    }
+    const rawLimit = options?.limit ?? DEFAULT_SEARCH_MAX_DOCS
+    if (rawLimit <= 0) {
+      return { scannedBytes: 0, budgetExhausted: false, aborted: false }
+    }
+    const rawMaxResults = options?.maxResults ?? DEFAULT_SEARCH_MAX_MATCHES
+    if (rawMaxResults <= 0) {
+      return { scannedBytes: 0, budgetExhausted: false, aborted: false }
+    }
+    const safeLimit = Math.min(Math.floor(rawLimit), MAX_SEARCH_LIMIT)
+    const safeMaxResults = Math.floor(rawMaxResults)
+    const maxScanBytes =
+      options?.maxScanBytes !== undefined && options.maxScanBytes > 0
+        ? Math.floor(options.maxScanBytes)
+        : DEFAULT_SEARCH_MAX_SCAN_BYTES
+    const caseSensitive = options?.caseSensitive ?? false
+    const needleCmp = caseSensitive ? trimmed : trimmed.toLowerCase()
+    const codePointCount = Array.from(trimmed).length
+    const sqlFilterMode = classifySqlFilterMode(trimmed, caseSensitive)
+
+    const workerExtra: WorkerStreamExtraOptions = {
+      responseMode: "matches",
+      maxResults: safeMaxResults,
+      ...(options?.streamBatchRows !== undefined && options.streamBatchRows > 0
+        ? { streamBatchRows: Math.floor(options.streamBatchRows) }
+        : {}),
+      ...(options?.streamBatchBytes !== undefined && options.streamBatchBytes > 0
+        ? { streamBatchBytes: Math.floor(options.streamBatchBytes) }
+        : {}),
+    }
+
+    const createInProcessMatchVisitor = (): ((
+      candidate: SearchCandidateRow
+    ) => boolean | "skip" | void) => {
+      let remainingMatches = safeMaxResults
+      return (candidate: SearchCandidateRow): boolean | "skip" | void => {
+        if (remainingMatches <= 0) return false
+        const matches = extractMatchesFromContent(
+          candidate.content,
+          trimmed,
+          caseSensitive,
+          remainingMatches
+        )
+        if (matches.length === 0) {
+          return "skip"
+        }
+        remainingMatches -= matches.length
+        if (visitor({ path: candidate.path, matches }) === false) {
+          return false
+        }
+        return remainingMatches > 0
+      }
+    }
+
+    const canUseFts5 =
+      this.fts5TrigramEnabled &&
+      codePointCount >= 3 &&
+      trimmed.length <= FTS_CHUNK_OVERLAP_CHARS &&
+      this.pendingFtsPaths.size <= MAX_PENDING_FTS_PATHS
+
+    if (canUseFts5) {
+      const ftsQuery = `"${trimmed.replace(/"/g, '""')}"`
+      const yieldChunkSize =
+        options?.scanChunkSize !== undefined && options.scanChunkSize > 0
+          ? Math.floor(options.scanChunkSize)
+          : 0
+      const ftsBatchSize =
+        yieldChunkSize > 0
+          ? Math.min(yieldChunkSize, MAX_SEARCH_LIMIT)
+          : DEFAULT_FTS_BATCH_SIZE
+      const dirtyPaths =
+        this.pendingFtsPaths.size > 0
+          ? Array.from(this.pendingFtsPaths.keys()).sort()
+          : []
+
+      let ftsFailed = false
+      const workerFtsStream = this.openWorkerFtsSearchStream(
+        ftsQuery,
+        trimmed,
+        dirtyPaths,
+        caseSensitive,
+        sqlFilterMode,
+        safeLimit,
+        maxScanBytes,
+        ftsBatchSize,
+        signal,
+        workerExtra
+      )
+      if (workerFtsStream) {
+        let workerEmitted = 0
+        try {
+          return await this.consumeWorkerSearchStream(
+            workerFtsStream,
+            signal,
+            (msg) => msg.matches ?? [],
+            (row) => {
+              workerEmitted++
+              return visitor(row)
+            }
+          )
+        } catch (err) {
+          if (this.closed || signal?.aborted) {
+            return {
+              scannedBytes: 0,
+              budgetExhausted: false,
+              aborted: true,
+            }
+          }
+          if (err instanceof SearchWorkerFtsQueryError && workerEmitted === 0) {
+            ftsFailed = true
+          } else if (
+            !(err instanceof SearchWorkerFallbackError && workerEmitted === 0)
+          ) {
+            throw err
+          }
+        }
+      }
+
+      if (!ftsFailed) {
+        const inProcRes = await this.runInProcessFtsSearchAsync(
+          ftsQuery,
+          trimmed,
+          dirtyPaths,
+          caseSensitive,
+          sqlFilterMode,
+          safeLimit,
+          maxScanBytes,
+          ftsBatchSize,
+          yieldChunkSize,
+          signal,
+          createInProcessMatchVisitor()
+        )
+        if (!inProcRes.ftsFailed) {
+          return {
+            scannedBytes: inProcRes.scannedBytes,
+            budgetExhausted: inProcRes.budgetExhausted,
+            aborted: inProcRes.aborted,
+          }
+        }
+      }
+    }
+
+    const pageSize =
+      options?.scanChunkSize !== undefined && options.scanChunkSize > 0
+        ? Math.floor(options.scanChunkSize)
+        : sqlFilterMode === "js-unicode-lower"
+          ? SEARCH_SCAN_UNICODE_PAGE_SIZE
+          : SEARCH_SCAN_PAGE_SIZE
+
+    const workerScanStream = this.openWorkerFallbackScanStream(
+      trimmed,
+      caseSensitive,
+      sqlFilterMode,
+      safeLimit,
+      maxScanBytes,
+      pageSize,
+      signal,
+      workerExtra
+    )
+    if (workerScanStream) {
+      let workerEmitted = 0
+      try {
+        return await this.consumeWorkerSearchStream(
+          workerScanStream,
+          signal,
+          (msg) => msg.matches ?? [],
+          (row) => {
+            workerEmitted++
+            return visitor(row)
+          }
+        )
+      } catch (err) {
+        if (this.closed || signal?.aborted) {
+          return {
+            scannedBytes: 0,
+            budgetExhausted: false,
+            aborted: true,
+          }
+        }
+        if (
+          !(err instanceof SearchWorkerFallbackError && workerEmitted === 0)
+        ) {
+          throw err
+        }
+      }
+    }
+
+    return this.runInProcessFallbackScanAsync(
+      sqlFilterMode,
+      trimmed,
+      needleCmp,
+      caseSensitive,
+      safeLimit,
+      maxScanBytes,
+      pageSize,
+      signal,
+      createInProcessMatchVisitor()
     )
   }
 

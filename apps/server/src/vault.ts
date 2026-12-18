@@ -45,6 +45,15 @@ import {
   type UpsertDocumentInput,
 } from "./db.js"
 
+import {
+  DEFAULT_SEARCH_MAX_MATCHES,
+  extractMatchesFromContent,
+  type VaultSearchMatch,
+  type VaultSearchResult,
+} from "./searchMatches.js"
+
+export type { VaultSearchMatch, VaultSearchResult }
+
 export interface VaultTreeNode {
   name: string
   path: string
@@ -76,7 +85,6 @@ const ASSET_EXTENSIONS = new Set([
 const DEFAULT_FS_CONCURRENCY = 8
 const DEFAULT_SEARCH_SYNC_TTL_MS = 30_000
 const DEFAULT_SEARCH_FULL_STAT_INTERVAL_MS = 5 * 60_000
-const DEFAULT_SEARCH_MAX_MATCHES = 200
 export const DEFAULT_VAULT_TREE_STAT_TTL_MS = 5_000
 export const ASSET_INDEX_WALK_COOLDOWN_MS = 15_000
 export const MAX_VAULT_PATH_DEPTH = 12
@@ -2962,16 +2970,6 @@ export async function findAssetPathAsync(
   )
 }
 
-export interface VaultSearchMatch {
-  line: number
-  text: string
-}
-
-export interface VaultSearchResult {
-  path: string
-  matches: VaultSearchMatch[]
-}
-
 export function searchVaultDocuments(
   vaultDir: string,
   query: string,
@@ -3036,68 +3034,6 @@ export interface SearchVaultOptions {
   syncTtlMs?: number
   signal?: AbortSignal
   scanChunkSize?: number
-}
-
-function extractMatchesFromContent(
-  content: string,
-  needleCmp: string,
-  caseSensitive: boolean,
-  limit: number
-): VaultSearchMatch[] {
-  if (limit <= 0 || !content || !needleCmp) return []
-  const matches: VaultSearchMatch[] = []
-  const hay = caseSensitive ? content : content.toLowerCase()
-
-  if (caseSensitive || hay.length === content.length) {
-    let pos = 0
-    let lineNum = 1
-    let countedUpTo = 0
-    let currentLineStart = 0
-
-    while (matches.length < limit && pos <= hay.length) {
-      const hit = hay.indexOf(needleCmp, pos)
-      if (hit === -1) break
-
-      let nl = hay.indexOf("\n", countedUpTo)
-      while (nl !== -1 && nl < hit) {
-        lineNum++
-        currentLineStart = nl + 1
-        nl = hay.indexOf("\n", currentLineStart)
-      }
-
-      const lineEnd = hay.indexOf("\n", hit)
-      const endIdx = lineEnd === -1 ? content.length : lineEnd
-      matches.push({
-        line: lineNum,
-        text: content.slice(currentLineStart, endIdx).trim(),
-      })
-
-      if (lineEnd === -1) break
-      pos = lineEnd + 1
-      countedUpTo = pos
-      currentLineStart = pos
-      lineNum++
-    }
-    return matches
-  }
-
-  // Fallback for rare Unicode characters whose lowercase expansion alters
-  // UTF-16 length (e.g. U+0130): scan line bounds with indexOf("\n") without
-  // allocating an array of all lines via split().
-  let lineStart = 0
-  let lineNum = 1
-  while (matches.length < limit && lineStart <= content.length) {
-    const lineEnd = content.indexOf("\n", lineStart)
-    const endIdx = lineEnd === -1 ? content.length : lineEnd
-    const lineText = content.slice(lineStart, endIdx)
-    if (lineText.toLowerCase().includes(needleCmp)) {
-      matches.push({ line: lineNum, text: lineText.trim() })
-    }
-    if (lineEnd === -1) break
-    lineStart = lineEnd + 1
-    lineNum++
-  }
-  return matches
 }
 
 async function collectMarkdownFilesAsync(
@@ -3551,28 +3487,27 @@ export async function searchVaultDocumentsAsync(
 
     const results: VaultSearchResult[] = []
     let totalMatches = 0
-    await db.forEachSearchCandidateAsync(
+    await db.forEachSearchMatchResultAsync(
       needle,
       {
         caseSensitive,
         limit: maxDocs,
+        maxResults,
         maxScanBytes,
         signal: options?.signal,
         scanChunkSize: options?.scanChunkSize,
       },
-      (candidate) => {
+      (result) => {
         if (options?.signal?.aborted) return false
         const remaining = maxResults - totalMatches
         if (remaining <= 0 || results.length >= maxDocs) return false
-        const matches = extractMatchesFromContent(
-          candidate.content,
-          needleCmp,
-          caseSensitive,
-          remaining
-        )
-        if (matches.length > 0) {
-          totalMatches += matches.length
-          results.push({ path: candidate.path, matches })
+        const cappedMatches =
+          result.matches.length > remaining
+            ? result.matches.slice(0, remaining)
+            : result.matches
+        if (cappedMatches.length > 0) {
+          totalMatches += cappedMatches.length
+          results.push({ path: result.path, matches: cappedMatches })
         }
         return totalMatches < maxResults && results.length < maxDocs
       }

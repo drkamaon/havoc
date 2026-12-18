@@ -51,7 +51,9 @@ import {
 import {
   DEFAULT_STREAM_BATCH_BYTES,
   DEFAULT_STREAM_BATCH_ROWS,
+  type SearchWorkerResponse,
 } from "../searchWorker.js"
+import type { SearchMatchRow } from "../searchMatches.js"
 import { startServer } from "../index.js"
 import {
   assertVaultAssetQuotaAsync,
@@ -11201,6 +11203,686 @@ describe("havoc server hardening", () => {
       expect(unhandled).toEqual([])
     } finally {
       process.off("unhandledRejection", onUnhandled)
+    }
+  })
+
+  test("[abfd72ad] streams compact extracted match snippets over searchWorker without cloning raw bodies, and cleans up on completion, early stop, and AbortSignal", async () => {
+    const { baseUrl, tmpVault, instance } = await boot()
+    const db = instance.db
+
+    const fillerLine = "x".repeat(40 * 1024)
+    const entries = Array.from({ length: 16 }, (_, i) => {
+      const num = String(i + 1).padStart(3, "0")
+      const content = [
+        `# Doc ${num}`,
+        fillerLine,
+        `   SnippetStreamToken SS alpha ${num}   `,
+        fillerLine,
+        `\tSnippetStreamToken SS beta ${num}\t`,
+      ].join("\n")
+      const rel = `snippets/doc-${num}.md`
+      const abs = path.join(tmpVault, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+      return { path: rel, mtimeMs: 10_000 + i, content }
+    })
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    // Warm up the search worker so we can tap its raw IPC messages directly.
+    await db.forEachSearchMatchResultAsync(
+      "SnippetStreamToken",
+      { caseSensitive: true, limit: 1, maxResults: 1 },
+      () => {}
+    )
+    expect(db.hasActiveSearchWorker).toBe(true)
+
+    const workerRef = (
+      db as unknown as {
+        searchWorker: {
+          on: (event: string, listener: (msg: SearchWorkerResponse) => void) => void
+          off: (event: string, listener: (msg: SearchWorkerResponse) => void) => void
+        } | null
+      }
+    ).searchWorker
+    expect(workerRef).not.toBeNull()
+
+    const capturedMessages: SearchWorkerResponse[] = []
+    const onWorkerMessage = (msg: SearchWorkerResponse) => {
+      capturedMessages.push(msg)
+    }
+    workerRef!.on("message", onWorkerMessage)
+
+    try {
+      // 1. Full FTS5 snippet stream: compact IPC payloads, zero raw content rows, multi-batch.
+      const ftsResults: SearchMatchRow[] = []
+      const ftsCountBefore = db.searchWorkerFtsSearchCount
+      const ftsRes = await db.forEachSearchMatchResultAsync(
+        "SnippetStreamToken",
+        {
+          caseSensitive: true,
+          limit: 16,
+          maxResults: 200,
+          maxScanBytes: 8 * 1024 * 1024,
+        },
+        (row) => {
+          expect("content" in (row as unknown as Record<string, unknown>)).toBe(false)
+          ftsResults.push(row)
+        }
+      )
+
+      expect(ftsRes.aborted).toBe(false)
+      expect(ftsRes.budgetExhausted).toBe(false)
+      expect(ftsRes.scannedBytes).toBeGreaterThan(1_200_000)
+      expect(ftsResults.length).toBe(16)
+      expect(ftsResults[0]).toEqual({
+        path: "snippets/doc-001.md",
+        matches: [
+          { line: 3, text: "SnippetStreamToken SS alpha 001" },
+          { line: 5, text: "SnippetStreamToken SS beta 001" },
+        ],
+      })
+      expect(db.searchWorkerFtsSearchCount).toBe(ftsCountBefore + 1)
+      expect(db.lastSearchWorkerBatchCount).toBeGreaterThan(1)
+      expect(db.lastSearchWorkerTransferredRows).toBe(16)
+      expect(db.pendingWorkerScanCount).toBe(0)
+
+      expect(capturedMessages.length).toBeGreaterThan(1)
+      let totalIpcBytes = 0
+      for (const msg of capturedMessages) {
+        expect(msg.type === "batch" || msg.type === "done").toBe(true)
+        if (msg.type === "batch" || msg.type === "done") {
+          expect(msg.rows).toEqual([])
+          expect(Array.isArray(msg.matches)).toBe(true)
+          for (const item of msg.matches ?? []) {
+            expect("content" in (item as unknown as Record<string, unknown>)).toBe(false)
+          }
+        }
+        totalIpcBytes += Buffer.byteLength(JSON.stringify(msg), "utf8")
+      }
+      // Snippets across all 16 docs (~80 KiB each = ~1.28 MiB corpus) transfer in < 8 KiB total IPC!
+      expect(totalIpcBytes).toBeLessThan(8 * 1024)
+
+      // 2. Fallback scan (<3 chars) snippet stream also transfers zero raw bodies.
+      capturedMessages.length = 0
+      const scanResults: SearchMatchRow[] = []
+      const scanRes = await db.forEachSearchMatchResultAsync(
+        "SS",
+        {
+          caseSensitive: true,
+          limit: 16,
+          maxResults: 200,
+          maxScanBytes: 8 * 1024 * 1024,
+        },
+        (row) => {
+          expect("content" in (row as unknown as Record<string, unknown>)).toBe(false)
+          scanResults.push(row)
+        }
+      )
+      expect(scanRes.aborted).toBe(false)
+      expect(scanRes.budgetExhausted).toBe(false)
+      expect(scanResults).toEqual(ftsResults)
+      expect(db.pendingWorkerScanCount).toBe(0)
+      for (const msg of capturedMessages) {
+        if (msg.type === "batch" || msg.type === "done") {
+          expect(msg.rows).toEqual([])
+          expect(Array.isArray(msg.matches)).toBe(true)
+        }
+      }
+    } finally {
+      workerRef!.off("message", onWorkerMessage)
+    }
+
+    // 3. Early visitor stop cancels after first small batch and drains pendingWorkerScanCount to 0.
+    const earlyRows: SearchMatchRow[] = []
+    const earlyRes = await db.forEachSearchMatchResultAsync(
+      "SnippetStreamToken",
+      {
+        caseSensitive: true,
+        limit: 16,
+        maxResults: 200,
+        maxScanBytes: 8 * 1024 * 1024,
+      },
+      (row) => {
+        earlyRows.push(row)
+        if (earlyRows.length >= 2) return false
+      }
+    )
+    expect(earlyRes.aborted).toBe(false)
+    expect(earlyRes.budgetExhausted).toBe(false)
+    expect(earlyRows.map((r) => r.path)).toEqual([
+      "snippets/doc-001.md",
+      "snippets/doc-002.md",
+    ])
+    expect(db.lastSearchWorkerBatchCount).toBe(1)
+    expect(db.lastSearchWorkerTransferredRows).toBeLessThanOrEqual(
+      DEFAULT_STREAM_BATCH_ROWS
+    )
+    expect(db.pendingWorkerScanCount).toBe(0)
+
+    // 4. AbortSignal cancellation stops stream cleanly and leaves worker healthy.
+    const abortCtrl = new AbortController()
+    const abortedRows: SearchMatchRow[] = []
+    const abortRes = await db.forEachSearchMatchResultAsync(
+      "SnippetStreamToken",
+      {
+        caseSensitive: true,
+        limit: 16,
+        maxResults: 200,
+        maxScanBytes: 8 * 1024 * 1024,
+        signal: abortCtrl.signal,
+      },
+      (row) => {
+        abortedRows.push(row)
+        if (abortedRows.length >= 2) {
+          abortCtrl.abort()
+        }
+      }
+    )
+    expect(abortRes.aborted).toBe(true)
+    expect(abortedRows.length).toBeLessThanOrEqual(2)
+    expect(db.pendingWorkerScanCount).toBe(0)
+
+    // 5. End-to-end searchVaultDocumentsAsync and GET /api/vault/search preserve response contract.
+    const vaultResults = await searchVaultDocumentsAsync(
+      tmpVault,
+      db,
+      "SnippetStreamToken",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024 }
+    )
+    expect(vaultResults.length).toBe(16)
+    expect(vaultResults[0]).toEqual({
+      path: "snippets/doc-001.md",
+      matches: [
+        { line: 3, text: "SnippetStreamToken SS alpha 001" },
+        { line: 5, text: "SnippetStreamToken SS beta 001" },
+      ],
+    })
+
+    const httpResp = await fetch(
+      `${baseUrl}/api/vault/search?q=SnippetStreamToken&caseSensitive=1`
+    )
+    expect(httpResp.status).toBe(200)
+    const httpBody = (await httpResp.json()) as {
+      results: Array<{ path: string; matches: Array<{ line: number; text: string }> }>
+    }
+    expect(httpBody.results.length).toBe(16)
+    expect(httpBody.results[0]).toEqual(vaultResults[0])
+    expect(db.pendingWorkerScanCount).toBe(0)
+  })
+
+  test("[abfd72ad] guarantees exact parity between worker snippet streaming and in-process fallback across FTS5, dirty paths, fallback scan, case sensitivity, Unicode expansion, and FTS_ERROR recovery", async () => {
+    const root = tempDir("havoc-snippet-parity-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.closeAsync())
+
+    const pad8k = "p".repeat(8 * 1024)
+    const cleanEntries = Array.from({ length: 12 }, (_, i) => {
+      const num = String(i + 1).padStart(2, "0")
+      const token = i % 2 === 0 ? "ParityWord" : "parityword"
+      return {
+        path: `parity/doc-${num}.md`,
+        mtimeMs: 1_000 + i,
+        content: [
+          `Header ${num}`,
+          `  ${token} line two  `,
+          pad8k,
+          `  AB ab ケイ ${token} line four  `,
+        ].join("\n"),
+      }
+    })
+    // Unicode length-expansion (Turkish İ -> i\u0307), German ß/ẞ, and CJK.
+    cleanEntries.push(
+      {
+        path: "parity/doc-13-unicode-turkish.md",
+        mtimeMs: 2_001,
+        content: [
+          "İSTANBUL İZMİR",
+          "  after dotted-I ParityWord target  ",
+          "  third line with İ and ab  ",
+        ].join("\n"),
+      },
+      {
+        path: "parity/doc-14-unicode-sharp-s.md",
+        mtimeMs: 2_002,
+        content: [
+          "  Große Straße  ",
+          "  GROẞE STRASSE ß  ",
+          "  ケイのセリフ ß  ",
+        ].join("\n"),
+      }
+    )
+    db.upsertSearchContentsBatch(cleanEntries)
+    db.flushSearchIndex()
+
+    // Add dirty (pending FTS5) documents interleaved alphabetically with clean docs.
+    db.upsertSearchContent(
+      "parity/doc-02b-dirty.md",
+      3_001,
+      "Dirty top\n  ParityWord dirty hit  \n  AB dirty hit  \n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+    db.upsertSearchContent(
+      "parity/doc-06b-dirty-unicode.md",
+      3_002,
+      "İSTANBUL dirty\n  after İ ParityWord dirty  \n  Große Straße dirty  \n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+
+    const dbInternal = db as unknown as { searchWorkerUnavailable: boolean }
+
+    const runPair = async (
+      needle: string,
+      options: Parameters<HavocDatabase["forEachSearchMatchResultAsync"]>[1]
+    ) => {
+      dbInternal.searchWorkerUnavailable = false
+      const workerScansBefore = db.searchWorkerScanCount
+      const workerRows: SearchMatchRow[] = []
+      const workerRes = await db.forEachSearchMatchResultAsync(
+        needle,
+        options,
+        (row) => {
+          workerRows.push(row)
+        }
+      )
+      expect(db.searchWorkerScanCount).toBe(workerScansBefore + 1)
+      expect(db.pendingWorkerScanCount).toBe(0)
+
+      dbInternal.searchWorkerUnavailable = true
+      const fallbackRows: SearchMatchRow[] = []
+      const fallbackRes = await db.forEachSearchMatchResultAsync(
+        needle,
+        options,
+        (row) => {
+          fallbackRows.push(row)
+        }
+      )
+      dbInternal.searchWorkerUnavailable = false
+
+      expect(workerRows).toEqual(fallbackRows)
+      expect(workerRes).toEqual(fallbackRes)
+      return { rows: workerRows, res: workerRes }
+    }
+
+    // Multi-batch FTS5 + dirty merge, case-insensitive & case-sensitive.
+    const ftsCi = await runPair("ParityWord", {
+      caseSensitive: false,
+      limit: 50,
+      maxResults: 200,
+      streamBatchRows: 2,
+    })
+    expect(ftsCi.rows.some((r) => r.path === "parity/doc-02b-dirty.md")).toBe(true)
+    expect(ftsCi.rows.some((r) => r.path === "parity/doc-13-unicode-turkish.md")).toBe(
+      true
+    )
+    const turkishRow = ftsCi.rows.find(
+      (r) => r.path === "parity/doc-13-unicode-turkish.md"
+    )!
+    expect(turkishRow.matches).toEqual([
+      { line: 2, text: "after dotted-I ParityWord target" },
+    ])
+
+    const ftsCs = await runPair("ParityWord", {
+      caseSensitive: true,
+      limit: 50,
+      maxResults: 200,
+      streamBatchRows: 2,
+    })
+    expect(ftsCs.rows.length).toBeGreaterThan(0)
+    expect(ftsCs.rows.every((r) => r.matches.every((m) => m.text.includes("ParityWord")))).toBe(
+      true
+    )
+
+    // Fallback scan (<3 chars): ASCII case-insensitive, case-sensitive, CJK, Turkish İ, German ß.
+    await runPair("ab", { caseSensitive: false, limit: 50, maxResults: 200, streamBatchRows: 3 })
+    await runPair("AB", { caseSensitive: true, limit: 50, maxResults: 200, streamBatchRows: 3 })
+    const cjk = await runPair("ケイ", {
+      caseSensitive: false,
+      limit: 50,
+      maxResults: 200,
+      streamBatchRows: 2,
+    })
+    expect(cjk.rows.some((r) => r.path === "parity/doc-14-unicode-sharp-s.md")).toBe(true)
+
+    const turkishLower = await runPair("İ", {
+      caseSensitive: false,
+      limit: 50,
+      maxResults: 200,
+    })
+    expect(turkishLower.rows).toEqual([
+      {
+        path: "parity/doc-06b-dirty-unicode.md",
+        matches: [
+          { line: 1, text: "İSTANBUL dirty" },
+          { line: 2, text: "after İ ParityWord dirty" },
+        ],
+      },
+      {
+        path: "parity/doc-13-unicode-turkish.md",
+        matches: [
+          { line: 1, text: "İSTANBUL İZMİR" },
+          { line: 3, text: "third line with İ and ab" },
+        ],
+      },
+    ])
+
+    const sharpS = await runPair("ß", {
+      caseSensitive: false,
+      limit: 50,
+      maxResults: 200,
+    })
+    expect(sharpS.rows).toEqual([
+      {
+        path: "parity/doc-06b-dirty-unicode.md",
+        matches: [{ line: 3, text: "Große Straße dirty" }],
+      },
+      {
+        path: "parity/doc-14-unicode-sharp-s.md",
+        matches: [
+          { line: 1, text: "Große Straße" },
+          { line: 2, text: "GROẞE STRASSE ß" },
+          { line: 3, text: "ケイのセリフ ß" },
+        ],
+      },
+    ])
+
+    // Budget exhaustion parity.
+    const budgeted = await runPair("ParityWord", {
+      caseSensitive: false,
+      limit: 50,
+      maxResults: 200,
+      maxScanBytes: 30 * 1024,
+      streamBatchRows: 2,
+    })
+    expect(budgeted.res.budgetExhausted).toBe(true)
+    expect(budgeted.res.scannedBytes).toBeLessThanOrEqual(30 * 1024)
+
+    // FTS_ERROR recovery before first snippet batch falls back cleanly to non-FTS5 scan without duplicates.
+    const ftsErrRoot = tempDir("havoc-snippet-fts-err-")
+    const ftsErrDb = new HavocDatabase(ftsErrRoot)
+    try {
+      ftsErrDb.upsertSearchContentsBatch([
+        {
+          path: "err/a.md",
+          mtimeMs: 1,
+          content: "line one\n  FallbackSnippetNeedle alpha  \n",
+        },
+        {
+          path: "err/b.md",
+          mtimeMs: 2,
+          content: "no match here\n",
+        },
+        {
+          path: "err/c.md",
+          mtimeMs: 3,
+          content: "  FallbackSnippetNeedle gamma  \n",
+        },
+      ])
+      ftsErrDb.flushSearchIndex()
+      ftsErrDb.db.exec("DROP TABLE document_search_fts;")
+
+      const recovered: SearchMatchRow[] = []
+      const recoverRes = await ftsErrDb.forEachSearchMatchResultAsync(
+        "FallbackSnippetNeedle",
+        { caseSensitive: true, limit: 10, maxResults: 50 },
+        (row) => {
+          recovered.push(row)
+        }
+      )
+      expect(recoverRes.aborted).toBe(false)
+      expect(recoverRes.budgetExhausted).toBe(false)
+      expect(recovered).toEqual([
+        {
+          path: "err/a.md",
+          matches: [{ line: 2, text: "FallbackSnippetNeedle alpha" }],
+        },
+        {
+          path: "err/c.md",
+          matches: [{ line: 1, text: "FallbackSnippetNeedle gamma" }],
+        },
+      ])
+      expect(ftsErrDb.pendingWorkerScanCount).toBe(0)
+    } finally {
+      await ftsErrDb.closeAsync()
+    }
+
+    // WORKER_ERROR before first snippet batch falls back cleanly to in-process without duplicates.
+    const workerErrRoot = tempDir("havoc-snippet-worker-err-")
+    const workerErrDb = new HavocDatabase(workerErrRoot)
+    try {
+      workerErrDb.upsertSearchContentsBatch([
+        {
+          path: "werr/a.md",
+          mtimeMs: 1,
+          content: "  WorkerFallbackNeedle one  \n",
+        },
+        {
+          path: "werr/b.md",
+          mtimeMs: 2,
+          content: "  WorkerFallbackNeedle two  \n",
+        },
+      ])
+      workerErrDb.flushSearchIndex()
+      // Warm up worker, then force a pre-batch WORKER_ERROR on the next stream request.
+      await workerErrDb.forEachSearchMatchResultAsync(
+        "WorkerFallbackNeedle",
+        { caseSensitive: true, limit: 1, maxResults: 1 },
+        () => {}
+      )
+      const workerHandle = (
+        workerErrDb as unknown as {
+          searchWorker: {
+            postMessage: (msg: unknown) => void
+            emit: (event: string, payload: unknown) => boolean
+          } | null
+        }
+      ).searchWorker
+      expect(workerHandle).not.toBeNull()
+      const origPostMessage = workerHandle!.postMessage.bind(workerHandle)
+      let injectedError = false
+      workerHandle!.postMessage = (msg: unknown) => {
+        const req = msg as { type?: string; id?: number }
+        if (!injectedError && req.type === "fts-search" && typeof req.id === "number") {
+          injectedError = true
+          queueMicrotask(() => {
+            workerHandle!.emit("message", {
+              type: "error",
+              id: req.id,
+              message: "Simulated pre-batch worker failure",
+              code: "WORKER_ERROR",
+            })
+          })
+          return
+        }
+        origPostMessage(msg)
+      }
+
+      const recovered: SearchMatchRow[] = []
+      const res = await workerErrDb.forEachSearchMatchResultAsync(
+        "WorkerFallbackNeedle",
+        { caseSensitive: true, limit: 10, maxResults: 50 },
+        (row) => {
+          recovered.push(row)
+        }
+      )
+      expect(injectedError).toBe(true)
+      expect(res.aborted).toBe(false)
+      expect(res.budgetExhausted).toBe(false)
+      expect(recovered).toEqual([
+        {
+          path: "werr/a.md",
+          matches: [{ line: 1, text: "WorkerFallbackNeedle one" }],
+        },
+        {
+          path: "werr/b.md",
+          matches: [{ line: 1, text: "WorkerFallbackNeedle two" }],
+        },
+      ])
+      expect(workerErrDb.pendingWorkerScanCount).toBe(0)
+    } finally {
+      await workerErrDb.closeAsync()
+    }
+  })
+
+  test("[abfd72ad] enforces maxResults across single-doc and multi-batch caps and guarantees single-row forward progress when snippets exceed streamBatchBytes", async () => {
+    const root = tempDir("havoc-snippet-caps-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.closeAsync())
+
+    const makeLines = (tag: string, count: number): string =>
+      Array.from({ length: count }, (_, i) => `${tag} MC line ${i + 1}`).join("\n")
+
+    db.upsertSearchContentsBatch([
+      {
+        path: "caps/doc-01.md",
+        mtimeMs: 1,
+        content: makeLines("CapToken", 7),
+      },
+      {
+        path: "caps/doc-02.md",
+        mtimeMs: 2,
+        content: makeLines("CapToken", 6),
+      },
+      {
+        path: "caps/doc-03.md",
+        mtimeMs: 3,
+        content: makeLines("CapToken", 5),
+      },
+    ])
+    db.flushSearchIndex()
+
+    const dbInternal = db as unknown as { searchWorkerUnavailable: boolean }
+
+    // 1. Single document crosses maxResults cap (both FTS5 and fallback scan).
+    for (const needle of ["CapToken", "MC"]) {
+      dbInternal.searchWorkerUnavailable = false
+      const workerRows: SearchMatchRow[] = []
+      const workerRes = await db.forEachSearchMatchResultAsync(
+        needle,
+        { caseSensitive: true, limit: 10, maxResults: 4, streamBatchRows: 2 },
+        (row) => {
+          workerRows.push(row)
+        }
+      )
+
+      dbInternal.searchWorkerUnavailable = true
+      const fallbackRows: SearchMatchRow[] = []
+      const fallbackRes = await db.forEachSearchMatchResultAsync(
+        needle,
+        { caseSensitive: true, limit: 10, maxResults: 4, streamBatchRows: 2 },
+        (row) => {
+          fallbackRows.push(row)
+        }
+      )
+      dbInternal.searchWorkerUnavailable = false
+
+      expect(workerRows.length).toBe(1)
+      expect(workerRows[0]!.path).toBe("caps/doc-01.md")
+      expect(workerRows[0]!.matches.length).toBe(4)
+      expect(workerRows).toEqual(fallbackRows)
+      expect(workerRes).toEqual(fallbackRes)
+      expect(db.pendingWorkerScanCount).toBe(0)
+    }
+
+    // 2. Multi-batch search crosses maxResults cap mid-document (7 + 3 = 10 matches, doc-03 never scanned).
+    for (const needle of ["CapToken", "MC"]) {
+      dbInternal.searchWorkerUnavailable = false
+      const workerRows: SearchMatchRow[] = []
+      const workerRes = await db.forEachSearchMatchResultAsync(
+        needle,
+        { caseSensitive: true, limit: 10, maxResults: 10, streamBatchRows: 1 },
+        (row) => {
+          workerRows.push(row)
+        }
+      )
+      expect(db.lastSearchWorkerBatchCount).toBe(2)
+
+      dbInternal.searchWorkerUnavailable = true
+      const fallbackRows: SearchMatchRow[] = []
+      const fallbackRes = await db.forEachSearchMatchResultAsync(
+        needle,
+        { caseSensitive: true, limit: 10, maxResults: 10, streamBatchRows: 1 },
+        (row) => {
+          fallbackRows.push(row)
+        }
+      )
+      dbInternal.searchWorkerUnavailable = false
+
+      expect(workerRows.map((r) => [r.path, r.matches.length])).toEqual([
+        ["caps/doc-01.md", 7],
+        ["caps/doc-02.md", 3],
+      ])
+      expect(workerRows).toEqual(fallbackRows)
+      expect(workerRes).toEqual(fallbackRes)
+      expect(db.pendingWorkerScanCount).toBe(0)
+    }
+
+    // 3. Single-row forward progress when extracted snippets exceed streamBatchBytes
+    // (both when oversized snippet doc is second/deferred and when it is first in a batch).
+    const bigLine = `OversizedSnippetToken OS ${"z".repeat(DEFAULT_STREAM_BATCH_BYTES + 32 * 1024)}`
+    db.upsertSearchContentsBatch([
+      {
+        path: "oversized/doc-01-small.md",
+        mtimeMs: 10,
+        content: "OversizedSnippetToken OS small first\n",
+      },
+      {
+        path: "oversized/doc-02-huge-snippet.md",
+        mtimeMs: 11,
+        content: `${bigLine}\n`,
+      },
+      {
+        path: "oversized/doc-03-trailing.md",
+        mtimeMs: 12,
+        content: "OversizedSnippetToken OS small third\n",
+      },
+    ])
+    db.flushSearchIndex()
+
+    for (const needle of ["OversizedSnippetToken", "OS"]) {
+      dbInternal.searchWorkerUnavailable = false
+      const workerRows: SearchMatchRow[] = []
+      const workerRes = await db.forEachSearchMatchResultAsync(
+        needle,
+        {
+          caseSensitive: true,
+          limit: 10,
+          maxResults: 50,
+          maxScanBytes: 8 * 1024 * 1024,
+        },
+        (row) => {
+          workerRows.push(row)
+        }
+      )
+      expect(db.lastSearchWorkerBatchCount).toBeGreaterThanOrEqual(3)
+
+      dbInternal.searchWorkerUnavailable = true
+      const fallbackRows: SearchMatchRow[] = []
+      const fallbackRes = await db.forEachSearchMatchResultAsync(
+        needle,
+        {
+          caseSensitive: true,
+          limit: 10,
+          maxResults: 50,
+          maxScanBytes: 8 * 1024 * 1024,
+        },
+        (row) => {
+          fallbackRows.push(row)
+        }
+      )
+      dbInternal.searchWorkerUnavailable = false
+
+      expect(workerRows.map((r) => r.path)).toEqual([
+        "oversized/doc-01-small.md",
+        "oversized/doc-02-huge-snippet.md",
+        "oversized/doc-03-trailing.md",
+      ])
+      expect(workerRows[1]!.matches[0]!.text.length).toBeGreaterThan(
+        DEFAULT_STREAM_BATCH_BYTES
+      )
+      expect(workerRows).toEqual(fallbackRows)
+      expect(workerRes).toEqual(fallbackRes)
+      expect(db.pendingWorkerScanCount).toBe(0)
     }
   })
 })
