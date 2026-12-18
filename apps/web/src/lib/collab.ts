@@ -88,14 +88,6 @@ export function isServerStateVectorRegressed(
   return false
 }
 
-function measureYDocBytes(yDoc: Y.Doc): number {
-  try {
-    return Y.encodeStateAsUpdate(yDoc).byteLength
-  } catch {
-    return 0
-  }
-}
-
 export function createYDocPool(options?: YDocPoolOptions): YDocPool {
   const maxEntries = Math.max(
     1,
@@ -106,9 +98,25 @@ export function createYDocPool(options?: YDocPoolOptions): YDocPool {
     options?.maxTotalBytes ?? DEFAULT_MAX_POOLED_YDOC_BYTES
   )
   const entries = new Map<string, PooledYDocEntry>()
+  const entryTracking = new WeakMap<
+    PooledYDocEntry,
+    { trackedBytes: number; onUpdate: (update: Uint8Array) => void }
+  >()
   let totalBytes = 0
 
+  const detachTracking = (entry: PooledYDocEntry) => {
+    const state = entryTracking.get(entry)
+    if (!state) return
+    entryTracking.delete(entry)
+    try {
+      entry.yDoc.off("update", state.onUpdate)
+    } catch {
+      // Ignore if yDoc was already destroyed externally.
+    }
+  }
+
   const destroyEntry = (entry: PooledYDocEntry) => {
+    detachTracking(entry)
     totalBytes = Math.max(0, totalBytes - entry.estimatedBytes)
     try {
       entry.yDoc.destroy()
@@ -148,6 +156,14 @@ export function createYDocPool(options?: YDocPoolOptions): YDocPool {
         lastKnownText: "",
         lastSyncedStateVector: null,
       }
+      const state = {
+        trackedBytes: 0,
+        onUpdate(update: Uint8Array) {
+          state.trackedBytes += update.byteLength
+        },
+      }
+      yDoc.on("update", state.onUpdate)
+      entryTracking.set(entry, state)
       entries.set(docPath, entry)
       enforceBounds(docPath)
       return { entry, reused: false }
@@ -160,7 +176,8 @@ export function createYDocPool(options?: YDocPoolOptions): YDocPool {
         destroyEntry(entry)
         return
       }
-      const nextBytes = measureYDocBytes(entry.yDoc)
+      const nextBytes =
+        entryTracking.get(entry)?.trackedBytes ?? entry.estimatedBytes
       totalBytes = Math.max(0, totalBytes - entry.estimatedBytes) + nextBytes
       entry.estimatedBytes = nextBytes
       touch(entry)
@@ -171,6 +188,7 @@ export function createYDocPool(options?: YDocPoolOptions): YDocPool {
       if (!entry) return false
       entries.delete(docPath)
       if (docPath === activeDocPath) {
+        detachTracking(entry)
         totalBytes = Math.max(0, totalBytes - entry.estimatedBytes)
       } else {
         destroyEntry(entry)
