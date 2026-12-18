@@ -47,6 +47,10 @@ import {
   ValidationError,
   YjsSnapshotQuotaError,
 } from "../db.js"
+import {
+  DEFAULT_STREAM_BATCH_BYTES,
+  DEFAULT_STREAM_BATCH_ROWS,
+} from "../searchWorker.js"
 import { startServer } from "../index.js"
 import {
   assertVaultAssetQuotaAsync,
@@ -10414,6 +10418,311 @@ describe("havoc server hardening", () => {
       expect(badBody.error!.length, invalidQuery).toBeGreaterThan(0)
     }
     expect(instance.db.countRevisions(docPath)).toBe(revCountBeforeInvalid)
+  })
+
+  test("[ca3d1585] cancels streamed FTS5 and fallback worker searches after first small batch on early visitor termination and yields between batches", async () => {
+    const root = tempDir("havoc-stream-early-stop-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.closeAsync())
+
+    const pad80k = "x".repeat(80 * 1024)
+    const entries = Array.from({ length: 40 }, (_, i) => {
+      const num = String(i + 1).padStart(3, "0")
+      return {
+        path: `stream-early/doc-${num}.md`,
+        mtimeMs: 10_000 + i,
+        content: `Doc ${num} StreamBatchToken SB ${pad80k}\n`,
+      }
+    })
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    // 1. Early visitor termination on FTS5 worker stream cancels after first small batch
+    // (capped at DEFAULT_STREAM_BATCH_ROWS=4 and DEFAULT_STREAM_BATCH_BYTES=256 KiB -> 3 x 80 KiB docs).
+    const ftsCountBefore = db.searchWorkerFtsSearchCount
+    const scanCountBefore = db.searchWorkerScanCount
+    const ftsStoppedPaths: string[] = []
+    const ftsEarlyRes = await db.forEachSearchCandidateAsync(
+      "StreamBatchToken",
+      { caseSensitive: false, limit: 40, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        ftsStoppedPaths.push(row.path)
+        if (ftsStoppedPaths.length >= 2) return false
+      }
+    )
+    expect(ftsEarlyRes.aborted).toBe(false)
+    expect(ftsEarlyRes.budgetExhausted).toBe(false)
+    expect(ftsStoppedPaths).toEqual([
+      "stream-early/doc-001.md",
+      "stream-early/doc-002.md",
+    ])
+    expect(db.searchWorkerFtsSearchCount).toBe(ftsCountBefore + 1)
+    expect(db.searchWorkerScanCount).toBe(scanCountBefore + 1)
+    expect(db.lastSearchWorkerBatchCount).toBe(1)
+    expect(db.lastSearchWorkerTransferredRows).toBeLessThanOrEqual(
+      DEFAULT_STREAM_BATCH_ROWS
+    )
+    expect(db.lastSearchWorkerTransferredRows).toBeLessThanOrEqual(3)
+    expect(db.lastSearchWorkerQueryCount).toBeLessThanOrEqual(2)
+    expect(db.pendingWorkerScanCount).toBe(0)
+
+    // 2. Early visitor termination on fallback scan (< 3 chars) also stops after first small batch.
+    const fallbackScansBefore = db.searchWorkerScanCount
+    const fallbackStoppedPaths: string[] = []
+    const fallbackEarlyRes = await db.forEachSearchCandidateAsync(
+      "SB",
+      { caseSensitive: true, limit: 40, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        fallbackStoppedPaths.push(row.path)
+        if (fallbackStoppedPaths.length >= 2) return false
+      }
+    )
+    expect(fallbackEarlyRes.aborted).toBe(false)
+    expect(fallbackEarlyRes.budgetExhausted).toBe(false)
+    expect(fallbackStoppedPaths).toEqual([
+      "stream-early/doc-001.md",
+      "stream-early/doc-002.md",
+    ])
+    expect(db.searchWorkerScanCount).toBe(fallbackScansBefore + 1)
+    expect(db.lastSearchWorkerBatchCount).toBe(1)
+    expect(db.lastSearchWorkerTransferredRows).toBeLessThanOrEqual(
+      DEFAULT_STREAM_BATCH_ROWS
+    )
+    expect(db.lastSearchWorkerTransferredRows).toBeLessThanOrEqual(3)
+    expect(db.pendingWorkerScanCount).toBe(0)
+
+    // 3. Single oversized doc (> 256 KiB) still makes forward progress, multi-batch streaming
+    // matches sync parity, and yields to the event loop between batches.
+    const oversizedBytes = DEFAULT_STREAM_BATCH_BYTES + 48 * 1024
+    db.upsertSearchContent(
+      "stream-early/doc-000-oversized.md",
+      20_000,
+      `Oversized StreamBatchToken SB ${"z".repeat(oversizedBytes)}\n`
+    )
+    db.flushSearchIndex()
+
+    const syncPaths: string[] = []
+    const syncRes = db.forEachSearchCandidate(
+      "StreamBatchToken",
+      { caseSensitive: false, limit: 10, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        syncPaths.push(row.path)
+      }
+    )
+
+    let interleavedTurns = 0
+    let searchActive = true
+    const pumpImmediate = () => {
+      if (!searchActive) return
+      interleavedTurns++
+      setImmediate(pumpImmediate)
+    }
+    setImmediate(pumpImmediate)
+
+    const asyncPaths: string[] = []
+    const asyncRes = await db.forEachSearchCandidateAsync(
+      "StreamBatchToken",
+      { caseSensitive: false, limit: 10, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        asyncPaths.push(row.path)
+      }
+    )
+    searchActive = false
+
+    expect(asyncRes.aborted).toBe(false)
+    expect(asyncRes.budgetExhausted).toBe(syncRes.budgetExhausted)
+    expect(asyncRes.scannedBytes).toBe(syncRes.scannedBytes)
+    expect(asyncPaths[0]).toBe("stream-early/doc-000-oversized.md")
+    expect(asyncPaths).toEqual(syncPaths)
+    expect(db.lastSearchWorkerBatchCount).toBeGreaterThan(1)
+    expect(db.lastSearchWorkerTransferredRows).toBe(10)
+    expect(interleavedTurns).toBeGreaterThanOrEqual(1)
+    expect(db.pendingWorkerScanCount).toBe(0)
+  })
+
+  test("[ca3d1585] multiplexes 4 simultaneous streamed searches with interleaved AbortSignal cancellations and exact ordering", async () => {
+    const root = tempDir("havoc-stream-concurrent-4-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.closeAsync())
+
+    const pad16k = "m".repeat(16 * 1024)
+    const entries = Array.from({ length: 36 }, (_, i) => {
+      const num = String(i + 1).padStart(3, "0")
+      const ftsTag = i % 2 === 0 ? "ConcStreamA" : "ConcStreamB"
+      const shortTag = i % 2 === 0 ? "CA" : "CB"
+      return {
+        path: `stream-conc/doc-${num}.md`,
+        mtimeMs: 10_000 + i,
+        content: `Doc ${num} ${ftsTag} ${shortTag} ${pad16k}\n`,
+      }
+    })
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    const expectedFtsA: string[] = []
+    const syncFtsARes = db.forEachSearchCandidate(
+      "ConcStreamA",
+      { caseSensitive: true, limit: 36, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        expectedFtsA.push(row.path)
+      }
+    )
+    const expectedScanA: string[] = []
+    const syncScanARes = db.forEachSearchCandidate(
+      "CA",
+      { caseSensitive: true, limit: 36, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        expectedScanA.push(row.path)
+      }
+    )
+
+    const abortFtsB = new AbortController()
+    const abortScanB = new AbortController()
+    const hitsFtsA: string[] = []
+    const hitsFtsB: string[] = []
+    const hitsScanA: string[] = []
+    const hitsScanB: string[] = []
+
+    const pFtsA = db.forEachSearchCandidateAsync(
+      "ConcStreamA",
+      { caseSensitive: true, limit: 36, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        hitsFtsA.push(row.path)
+      }
+    )
+    const pFtsB = db.forEachSearchCandidateAsync(
+      "ConcStreamB",
+      {
+        caseSensitive: true,
+        limit: 36,
+        maxScanBytes: 8 * 1024 * 1024,
+        signal: abortFtsB.signal,
+      },
+      (row) => {
+        hitsFtsB.push(row.path)
+        if (hitsFtsB.length >= 2) {
+          abortFtsB.abort()
+        }
+      }
+    )
+    const pScanA = db.forEachSearchCandidateAsync(
+      "CA",
+      { caseSensitive: true, limit: 36, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        hitsScanA.push(row.path)
+      }
+    )
+    const pScanB = db.forEachSearchCandidateAsync(
+      "CB",
+      {
+        caseSensitive: true,
+        limit: 36,
+        maxScanBytes: 8 * 1024 * 1024,
+        signal: abortScanB.signal,
+      },
+      (row) => {
+        hitsScanB.push(row.path)
+        if (hitsScanB.length >= 3) {
+          abortScanB.abort()
+        }
+      }
+    )
+
+    const [resFtsA, resFtsB, resScanA, resScanB] = await Promise.all([
+      pFtsA,
+      pFtsB,
+      pScanA,
+      pScanB,
+    ])
+
+    expect(resFtsA.aborted).toBe(false)
+    expect(resFtsA.scannedBytes).toBe(syncFtsARes.scannedBytes)
+    expect(resFtsA.budgetExhausted).toBe(syncFtsARes.budgetExhausted)
+    expect(hitsFtsA).toEqual(expectedFtsA)
+
+    expect(resScanA.aborted).toBe(false)
+    expect(resScanA.scannedBytes).toBe(syncScanARes.scannedBytes)
+    expect(resScanA.budgetExhausted).toBe(syncScanARes.budgetExhausted)
+    expect(hitsScanA).toEqual(expectedScanA)
+
+    expect(resFtsB.aborted).toBe(true)
+    expect(hitsFtsB.length).toBeLessThanOrEqual(2)
+    expect(resScanB.aborted).toBe(true)
+    expect(hitsScanB.length).toBeLessThanOrEqual(3)
+
+    expect(db.pendingWorkerScanCount).toBe(0)
+    expect(db.hasActiveSearchWorker).toBe(true)
+
+    // Follow-up query confirms worker stream table remained completely healthy after cancellations.
+    const followUpHits: string[] = []
+    const followUpRes = await db.forEachSearchCandidateAsync(
+      "ConcStreamB",
+      { caseSensitive: true, limit: 5, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        followUpHits.push(row.path)
+      }
+    )
+    expect(followUpRes.aborted).toBe(false)
+    expect(followUpHits.length).toBe(5)
+    expect(db.pendingWorkerScanCount).toBe(0)
+  })
+
+  test("[ca3d1585] closing HavocDatabase while streamed FTS5 and fallback searches are actively mid-flight terminates cleanly", async () => {
+    const root = tempDir("havoc-stream-close-midflight-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.closeAsync())
+
+    const pad32k = "q".repeat(32 * 1024)
+    const entries = Array.from({ length: 32 }, (_, i) => {
+      const num = String(i + 1).padStart(3, "0")
+      return {
+        path: `stream-close/doc-${num}.md`,
+        mtimeMs: 10_000 + i,
+        content: `Doc ${num} CloseStreamToken CS ${pad32k}\n`,
+      }
+    })
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    let closedMidFlight = false
+    const ftsHits: string[] = []
+    const scanHits: string[] = []
+
+    const pFts = db.forEachSearchCandidateAsync(
+      "CloseStreamToken",
+      { caseSensitive: false, limit: 32, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        ftsHits.push(row.path)
+        // Close database after receiving rows from the first batch while more batches remain.
+        if (!closedMidFlight && ftsHits.length >= DEFAULT_STREAM_BATCH_ROWS) {
+          closedMidFlight = true
+          db.close()
+        }
+      }
+    )
+    const pScan = db.forEachSearchCandidateAsync(
+      "CS",
+      { caseSensitive: true, limit: 32, maxScanBytes: 8 * 1024 * 1024 },
+      (row) => {
+        scanHits.push(row.path)
+        if (!closedMidFlight && scanHits.length >= DEFAULT_STREAM_BATCH_ROWS) {
+          closedMidFlight = true
+          db.close()
+        }
+      }
+    )
+
+    const [ftsRes, scanRes] = await Promise.all([pFts, pScan])
+    await db.closeAsync()
+
+    expect(closedMidFlight).toBe(true)
+    expect(ftsRes.aborted).toBe(true)
+    expect(scanRes.aborted).toBe(true)
+    expect(ftsHits.length).toBeLessThan(32)
+    expect(scanHits.length).toBeLessThan(32)
+    expect(db.isClosed()).toBe(true)
+    expect(db.hasActiveSearchWorker).toBe(false)
+    expect(db.pendingWorkerScanCount).toBe(0)
   })
 })
 

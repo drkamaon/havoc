@@ -23,12 +23,15 @@ import {
   type FtsCleanBodyRow,
   type FtsDirtyBodyRow,
   type SearchScanPageRow,
+  type SearchWorkerBatchResult,
+  type SearchWorkerCancelRequest,
+  type SearchWorkerDoneResult,
   type SearchWorkerFtsRequest,
   type SearchWorkerInitData,
+  type SearchWorkerNextRequest,
   type SearchWorkerRequest,
   type SearchWorkerResponse,
   type SearchWorkerScanRequest,
-  type SearchWorkerScanResult,
   type SqlFilterMode,
 } from "./searchWorker.js"
 
@@ -426,11 +429,23 @@ class SearchWorkerFtsQueryError extends Error {
   }
 }
 
-interface PendingWorkerScan {
-  kind: "scan" | "fts-search"
-  cancelView: Int32Array
-  resolve: (result: SearchWorkerScanResult) => void
-  reject: (err: Error) => void
+type WorkerStreamMessage = SearchWorkerBatchResult | SearchWorkerDoneResult
+
+interface PendingWorkerStream {
+  readonly id: number
+  readonly kind: "scan" | "fts-search"
+  readonly worker: Worker
+  readonly cancelView: Int32Array
+  closed: boolean
+  statsRecorded: boolean
+  transferredRows: number
+  batchCount: number
+  lastPageQueries: number
+  lastFtsCandidateCount?: number
+  waitingResolve: ((msg: WorkerStreamMessage) => void) | null
+  waitingReject: ((err: Error) => void) | null
+  queuedMessages: WorkerStreamMessage[]
+  terminalError: Error | null
   cleanupAbort?: () => void
 }
 
@@ -497,13 +512,14 @@ export class HavocDatabase {
   private searchWorkerUnavailable = false
   private searchWorkerEverSucceeded = false
   private searchWorkerNextId = 1
-  private searchWorkerInFlightCount = 0
   private searchWorkerScanCountValue = 0
   private searchWorkerFtsSearchCountValue = 0
   private searchWorkerAbortedScanCountValue = 0
   private lastSearchWorkerQueryCountValue = 0
   private lastSearchWorkerFtsCandidateCountValue = 0
-  private readonly pendingWorkerScans = new Map<number, PendingWorkerScan>()
+  private lastSearchWorkerTransferredRowsValue = 0
+  private lastSearchWorkerBatchCountValue = 0
+  private readonly pendingWorkerScans = new Map<number, PendingWorkerStream>()
   private workerTerminatePromise: Promise<number> | null = null
   private closed = false
 
@@ -828,6 +844,18 @@ export class HavocDatabase {
     return this.lastSearchWorkerFtsCandidateCountValue
   }
 
+  get pendingWorkerScanCount(): number {
+    return this.pendingWorkerScans.size
+  }
+
+  get lastSearchWorkerTransferredRows(): number {
+    return this.lastSearchWorkerTransferredRowsValue
+  }
+
+  get lastSearchWorkerBatchCount(): number {
+    return this.lastSearchWorkerBatchCountValue
+  }
+
   private canUseSearchWorker(): boolean {
     return (
       !this.closed &&
@@ -837,6 +865,137 @@ export class HavocDatabase {
       this.dbPath !== ":memory:" &&
       !this.dbPath.startsWith("file::memory:")
     )
+  }
+
+  private registerPendingStream(stream: PendingWorkerStream): void {
+    this.pendingWorkerScans.set(stream.id, stream)
+    if (this.pendingWorkerScans.size === 1 && this.searchWorker === stream.worker) {
+      stream.worker.ref()
+    }
+  }
+
+  private removePendingStream(stream: PendingWorkerStream): void {
+    const removed = this.pendingWorkerScans.delete(stream.id)
+    stream.cleanupAbort?.()
+    stream.cleanupAbort = undefined
+    if (
+      removed &&
+      this.pendingWorkerScans.size === 0 &&
+      this.searchWorker === stream.worker
+    ) {
+      stream.worker.unref()
+    }
+  }
+
+  private recordStreamStats(
+    stream: PendingWorkerStream,
+    aborted: boolean
+  ): void {
+    if (stream.statsRecorded) return
+    stream.statsRecorded = true
+    this.searchWorkerScanCountValue++
+    if (stream.kind === "fts-search") {
+      this.searchWorkerFtsSearchCountValue++
+    }
+    if (aborted) {
+      this.searchWorkerAbortedScanCountValue++
+    }
+    this.lastSearchWorkerQueryCountValue = stream.lastPageQueries
+    if (stream.lastFtsCandidateCount !== undefined) {
+      this.lastSearchWorkerFtsCandidateCountValue = stream.lastFtsCandidateCount
+    }
+    this.lastSearchWorkerTransferredRowsValue = stream.transferredRows
+    this.lastSearchWorkerBatchCountValue = stream.batchCount
+  }
+
+  private cancelWorkerStream(
+    stream: PendingWorkerStream,
+    aborted: boolean
+  ): void {
+    if (stream.closed) return
+    stream.closed = true
+    Atomics.store(stream.cancelView, 0, 1)
+    this.removePendingStream(stream)
+    this.recordStreamStats(stream, aborted)
+
+    if (this.searchWorker === stream.worker && !this.closed) {
+      try {
+        const cancelMsg: SearchWorkerCancelRequest = {
+          type: "cancel",
+          id: stream.id,
+        }
+        stream.worker.postMessage(cancelMsg)
+      } catch {
+        // Worker may already be exiting.
+      }
+    }
+
+    const resolve = stream.waitingResolve
+    stream.waitingResolve = null
+    stream.waitingReject = null
+    if (resolve) {
+      resolve({
+        type: "done",
+        id: stream.id,
+        rows: [],
+        scannedBytes: 0,
+        budgetExhausted: false,
+        aborted: true,
+        scannedRows: 0,
+        pageQueries: stream.lastPageQueries,
+        ftsCandidateCount: stream.lastFtsCandidateCount,
+      })
+    }
+  }
+
+  private nextWorkerStreamMessage(
+    stream: PendingWorkerStream
+  ): Promise<WorkerStreamMessage> {
+    if (stream.queuedMessages.length > 0) {
+      return Promise.resolve(stream.queuedMessages.shift()!)
+    }
+    if (stream.terminalError) {
+      return Promise.reject(stream.terminalError)
+    }
+    if (stream.closed) {
+      return Promise.resolve({
+        type: "done",
+        id: stream.id,
+        rows: [],
+        scannedBytes: 0,
+        budgetExhausted: false,
+        aborted: true,
+        scannedRows: 0,
+        pageQueries: stream.lastPageQueries,
+        ftsCandidateCount: stream.lastFtsCandidateCount,
+      })
+    }
+    return new Promise<WorkerStreamMessage>((resolve, reject) => {
+      stream.waitingResolve = resolve
+      stream.waitingReject = reject
+    })
+  }
+
+  private requestNextWorkerBatch(stream: PendingWorkerStream): void {
+    if (stream.closed) return
+    if (this.searchWorker !== stream.worker) {
+      stream.closed = true
+      this.removePendingStream(stream)
+      throw new SearchWorkerFallbackError("Search worker is no longer active")
+    }
+    try {
+      const nextMsg: SearchWorkerNextRequest = {
+        type: "next",
+        id: stream.id,
+      }
+      stream.worker.postMessage(nextMsg)
+    } catch (err) {
+      stream.closed = true
+      this.removePendingStream(stream)
+      throw new SearchWorkerFallbackError(
+        err instanceof Error ? err.message : String(err)
+      )
+    }
   }
 
   private ensureSearchWorker(): Worker | null {
@@ -880,48 +1039,70 @@ export class HavocDatabase {
     worker.unref()
     this.searchWorker = worker
     this.searchWorkerControl = controlView
-    this.searchWorkerInFlightCount = 0
 
     worker.on("message", (msg: SearchWorkerResponse) => {
       if (this.searchWorker !== worker) return
-      if (this.searchWorkerInFlightCount > 0) {
-        this.searchWorkerInFlightCount--
-      }
-      if (this.searchWorkerInFlightCount === 0) {
-        worker.unref()
+      const stream = this.pendingWorkerScans.get(msg.id)
+      if (!stream || stream.closed) {
+        return
       }
 
-      if (msg.type === "result") {
+      if (msg.type === "batch") {
         this.searchWorkerEverSucceeded = true
-        this.searchWorkerScanCountValue++
-        this.lastSearchWorkerQueryCountValue = msg.pageQueries
+        stream.batchCount++
+        stream.transferredRows += msg.rows.length
+        stream.lastPageQueries = msg.pageQueries
         if (msg.ftsCandidateCount !== undefined) {
-          this.lastSearchWorkerFtsCandidateCountValue = msg.ftsCandidateCount
+          stream.lastFtsCandidateCount = msg.ftsCandidateCount
         }
-        if (msg.aborted) {
-          this.searchWorkerAbortedScanCountValue++
-        }
-        const pending = this.pendingWorkerScans.get(msg.id)
-        if (pending) {
-          if (pending.kind === "fts-search") {
-            this.searchWorkerFtsSearchCountValue++
-          }
-          this.pendingWorkerScans.delete(msg.id)
-          pending.cleanupAbort?.()
-          pending.resolve(msg)
+        const resolve = stream.waitingResolve
+        if (resolve) {
+          stream.waitingResolve = null
+          stream.waitingReject = null
+          resolve(msg)
+        } else {
+          stream.queuedMessages.push(msg)
         }
         return
       }
 
-      const pending = this.pendingWorkerScans.get(msg.id)
-      if (pending) {
-        this.pendingWorkerScans.delete(msg.id)
-        pending.cleanupAbort?.()
-        pending.reject(
-          msg.code === "FTS_ERROR"
-            ? new SearchWorkerFtsQueryError(msg.message)
-            : new SearchWorkerFallbackError(msg.message)
-        )
+      if (msg.type === "done") {
+        this.searchWorkerEverSucceeded = true
+        stream.closed = true
+        if (msg.rows.length > 0 || stream.batchCount === 0) {
+          stream.batchCount++
+        }
+        stream.transferredRows += msg.rows.length
+        stream.lastPageQueries = msg.pageQueries
+        if (msg.ftsCandidateCount !== undefined) {
+          stream.lastFtsCandidateCount = msg.ftsCandidateCount
+        }
+        this.removePendingStream(stream)
+        this.recordStreamStats(stream, msg.aborted)
+        const resolve = stream.waitingResolve
+        if (resolve) {
+          stream.waitingResolve = null
+          stream.waitingReject = null
+          resolve(msg)
+        } else {
+          stream.queuedMessages.push(msg)
+        }
+        return
+      }
+
+      stream.closed = true
+      this.removePendingStream(stream)
+      const err =
+        msg.code === "FTS_ERROR"
+          ? new SearchWorkerFtsQueryError(msg.message)
+          : new SearchWorkerFallbackError(msg.message)
+      const reject = stream.waitingReject
+      if (reject) {
+        stream.waitingResolve = null
+        stream.waitingReject = null
+        reject(err)
+      } else {
+        stream.terminalError = err
       }
     })
 
@@ -929,26 +1110,40 @@ export class HavocDatabase {
       if (this.searchWorker !== worker) return
       this.searchWorker = null
       this.searchWorkerControl = null
-      this.searchWorkerInFlightCount = 0
       if (!this.closed && !this.searchWorkerEverSucceeded) {
         this.searchWorkerUnavailable = true
       }
-      for (const [id, pending] of this.pendingWorkerScans) {
-        this.pendingWorkerScans.delete(id)
-        pending.cleanupAbort?.()
+      for (const stream of Array.from(this.pendingWorkerScans.values())) {
+        stream.closed = true
+        this.removePendingStream(stream)
+        const resolve = stream.waitingResolve
+        const reject = stream.waitingReject
+        stream.waitingResolve = null
+        stream.waitingReject = null
         if (this.closed) {
-          pending.resolve({
-            type: "result",
-            id,
+          const doneMsg: SearchWorkerDoneResult = {
+            type: "done",
+            id: stream.id,
             rows: [],
             scannedBytes: 0,
             budgetExhausted: false,
             aborted: true,
             scannedRows: 0,
-            pageQueries: 0,
-          })
+            pageQueries: stream.lastPageQueries,
+            ftsCandidateCount: stream.lastFtsCandidateCount,
+          }
+          if (resolve) {
+            resolve(doneMsg)
+          } else {
+            stream.queuedMessages.push(doneMsg)
+          }
         } else {
-          pending.reject(new SearchWorkerFallbackError(reason))
+          const err = new SearchWorkerFallbackError(reason)
+          if (reject) {
+            reject(err)
+          } else {
+            stream.terminalError = err
+          }
         }
       }
     }
@@ -971,22 +1166,30 @@ export class HavocDatabase {
     const control = this.searchWorkerControl
     this.searchWorker = null
     this.searchWorkerControl = null
-    this.searchWorkerInFlightCount = 0
 
-    for (const [id, pending] of this.pendingWorkerScans) {
-      this.pendingWorkerScans.delete(id)
-      Atomics.store(pending.cancelView, 0, 1)
-      pending.cleanupAbort?.()
-      pending.resolve({
-        type: "result",
-        id,
+    for (const stream of Array.from(this.pendingWorkerScans.values())) {
+      stream.closed = true
+      Atomics.store(stream.cancelView, 0, 1)
+      this.removePendingStream(stream)
+      const resolve = stream.waitingResolve
+      stream.waitingResolve = null
+      stream.waitingReject = null
+      const doneMsg: SearchWorkerDoneResult = {
+        type: "done",
+        id: stream.id,
         rows: [],
         scannedBytes: 0,
         budgetExhausted: false,
         aborted: true,
         scannedRows: 0,
-        pageQueries: 0,
-      })
+        pageQueries: stream.lastPageQueries,
+        ftsCandidateCount: stream.lastFtsCandidateCount,
+      }
+      if (resolve) {
+        resolve(doneMsg)
+      } else {
+        stream.queuedMessages.push(doneMsg)
+      }
     }
 
     if (control) {
@@ -1014,13 +1217,13 @@ export class HavocDatabase {
     this.workerTerminatePromise = worker.terminate().catch(() => 0)
   }
 
-  private dispatchSearchWorkerRequest(
+  private openWorkerSearchStream(
     buildReq: (
       id: number,
       cancelBuffer: SharedArrayBuffer
     ) => SearchWorkerScanRequest | SearchWorkerFtsRequest,
     signal?: AbortSignal
-  ): Promise<SearchWorkerScanResult> | null {
+  ): PendingWorkerStream | null {
     const worker = this.ensureSearchWorker()
     if (!worker) return null
 
@@ -1029,78 +1232,54 @@ export class HavocDatabase {
     const cancelView = new Int32Array(cancelBuffer)
     const req = buildReq(id, cancelBuffer)
 
-    return new Promise<SearchWorkerScanResult>((resolve, reject) => {
-      if (this.closed || signal?.aborted) {
-        resolve({
-          type: "result",
-          id,
-          rows: [],
-          scannedBytes: 0,
-          budgetExhausted: false,
-          aborted: true,
-          scannedRows: 0,
-          pageQueries: 0,
-        })
-        return
-      }
+    const stream: PendingWorkerStream = {
+      id,
+      kind: req.type,
+      worker,
+      cancelView,
+      closed: false,
+      statsRecorded: false,
+      transferredRows: 0,
+      batchCount: 0,
+      lastPageQueries: 0,
+      waitingResolve: null,
+      waitingReject: null,
+      queuedMessages: [],
+      terminalError: null,
+    }
 
-      const pending: PendingWorkerScan = {
-        kind: req.type,
-        cancelView,
-        resolve,
-        reject,
-      }
+    if (this.closed || signal?.aborted) {
+      stream.closed = true
+      Atomics.store(cancelView, 0, 1)
+      return stream
+    }
 
-      if (signal) {
-        const onAbort = (): void => {
-          Atomics.store(cancelView, 0, 1)
-          if (this.pendingWorkerScans.delete(id)) {
-            pending.cleanupAbort?.()
-            resolve({
-              type: "result",
-              id,
-              rows: [],
-              scannedBytes: 0,
-              budgetExhausted: false,
-              aborted: true,
-              scannedRows: 0,
-              pageQueries: 0,
-            })
-          }
-        }
-        signal.addEventListener("abort", onAbort, { once: true })
-        pending.cleanupAbort = () => {
-          signal.removeEventListener("abort", onAbort)
-        }
+    if (signal) {
+      const onAbort = (): void => {
+        this.cancelWorkerStream(stream, true)
       }
+      signal.addEventListener("abort", onAbort, { once: true })
+      stream.cleanupAbort = () => {
+        signal.removeEventListener("abort", onAbort)
+      }
+    }
 
-      this.pendingWorkerScans.set(id, pending)
-      if (this.searchWorkerInFlightCount === 0) {
-        worker.ref()
-      }
-      this.searchWorkerInFlightCount++
+    this.registerPendingStream(stream)
 
-      try {
-        worker.postMessage(req)
-      } catch (err) {
-        this.pendingWorkerScans.delete(id)
-        pending.cleanupAbort?.()
-        if (this.searchWorkerInFlightCount > 0) {
-          this.searchWorkerInFlightCount--
-        }
-        if (this.searchWorkerInFlightCount === 0) {
-          worker.unref()
-        }
-        reject(
-          new SearchWorkerFallbackError(
-            err instanceof Error ? err.message : String(err)
-          )
-        )
-      }
-    })
+    try {
+      worker.postMessage(req)
+    } catch (err) {
+      stream.closed = true
+      this.removePendingStream(stream)
+      stream.terminalError = new SearchWorkerFallbackError(
+        err instanceof Error ? err.message : String(err)
+      )
+    }
+
+    return stream
   }
 
-  private runWorkerFallbackScan(
+  private openWorkerFallbackScanStream(
     trimmed: string,
     caseSensitive: boolean,
     sqlFilterMode: SqlFilterMode,
@@ -1108,8 +1287,8 @@ export class HavocDatabase {
     maxScanBytes: number,
     pageSize: number,
     signal?: AbortSignal
-  ): Promise<SearchWorkerScanResult> | null {
-    return this.dispatchSearchWorkerRequest(
+  ): PendingWorkerStream | null {
+    return this.openWorkerSearchStream(
       (id, cancelBuffer): SearchWorkerScanRequest => ({
         type: "scan",
         id,
@@ -1125,7 +1304,7 @@ export class HavocDatabase {
     )
   }
 
-  private runWorkerFtsSearch(
+  private openWorkerFtsSearchStream(
     ftsQuery: string,
     trimmed: string,
     dirtyPaths: string[],
@@ -1135,8 +1314,8 @@ export class HavocDatabase {
     maxScanBytes: number,
     batchSize: number,
     signal?: AbortSignal
-  ): Promise<SearchWorkerScanResult> | null {
-    return this.dispatchSearchWorkerRequest(
+  ): PendingWorkerStream | null {
+    return this.openWorkerSearchStream(
       (id, cancelBuffer): SearchWorkerFtsRequest => ({
         type: "fts-search",
         id,
@@ -1152,6 +1331,117 @@ export class HavocDatabase {
       }),
       signal
     )
+  }
+
+  private async consumeWorkerSearchStream(
+    stream: PendingWorkerStream,
+    signal: AbortSignal | undefined,
+    visitor: (row: SearchCandidateRow) => boolean | void
+  ): Promise<{
+    scannedBytes: number
+    budgetExhausted: boolean
+    aborted: boolean
+  }> {
+    let scannedBytes = 0
+    let budgetExhausted = false
+
+    try {
+      for (;;) {
+        const msg = await this.nextWorkerStreamMessage(stream)
+        if (msg.type === "done" && msg.aborted) {
+          return {
+            scannedBytes: msg.scannedBytes > 0 ? msg.scannedBytes : scannedBytes,
+            budgetExhausted: msg.budgetExhausted || budgetExhausted,
+            aborted: true,
+          }
+        }
+
+        scannedBytes = msg.scannedBytes
+        if (msg.type === "done") {
+          budgetExhausted = msg.budgetExhausted
+        }
+
+        if (this.closed || signal?.aborted) {
+          this.cancelWorkerStream(stream, true)
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: true,
+          }
+        }
+
+        let stoppedByVisitor = false
+        for (const row of msg.rows) {
+          if (this.closed || signal?.aborted) {
+            this.cancelWorkerStream(stream, true)
+            return {
+              scannedBytes,
+              budgetExhausted,
+              aborted: true,
+            }
+          }
+          if (visitor(row) === false) {
+            stoppedByVisitor = true
+            break
+          }
+          if (this.closed || signal?.aborted) {
+            this.cancelWorkerStream(stream, true)
+            return {
+              scannedBytes,
+              budgetExhausted,
+              aborted: true,
+            }
+          }
+        }
+
+        if (stoppedByVisitor) {
+          if (msg.type !== "done") {
+            this.cancelWorkerStream(stream, false)
+          }
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: Boolean(signal?.aborted),
+          }
+        }
+
+        if (msg.type === "done") {
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: Boolean(signal?.aborted),
+          }
+        }
+
+        await new Promise<void>((resolve) => setImmediate(resolve))
+
+        if (stream.terminalError) {
+          throw stream.terminalError
+        }
+        if (this.closed || signal?.aborted) {
+          this.cancelWorkerStream(stream, true)
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: true,
+          }
+        }
+        if (stream.closed) {
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: true,
+          }
+        }
+
+        this.requestNextWorkerBatch(stream)
+      }
+    } catch (err) {
+      if (!stream.closed) {
+        this.cancelWorkerStream(stream, Boolean(signal?.aborted) || this.closed)
+      }
+      throw err
+    }
   }
 
   countFtsChunks(docPath?: string): number {
@@ -2845,7 +3135,7 @@ export class HavocDatabase {
           : []
 
       let ftsFailed = false
-      const workerFtsPromise = this.runWorkerFtsSearch(
+      const workerFtsStream = this.openWorkerFtsSearchStream(
         ftsQuery,
         trimmed,
         dirtyPaths,
@@ -2856,40 +3146,17 @@ export class HavocDatabase {
         ftsBatchSize,
         signal
       )
-      if (workerFtsPromise) {
+      if (workerFtsStream) {
+        let workerEmitted = 0
         try {
-          const workerRes = await workerFtsPromise
-          if (workerRes.aborted || this.closed || signal?.aborted) {
-            return {
-              scannedBytes: workerRes.scannedBytes,
-              budgetExhausted: workerRes.budgetExhausted,
-              aborted: true,
+          return await this.consumeWorkerSearchStream(
+            workerFtsStream,
+            signal,
+            (row) => {
+              workerEmitted++
+              return visitor(row)
             }
-          }
-          for (const row of workerRes.rows) {
-            if (this.closed || signal?.aborted) {
-              return {
-                scannedBytes: workerRes.scannedBytes,
-                budgetExhausted: workerRes.budgetExhausted,
-                aborted: Boolean(signal?.aborted) || this.closed,
-              }
-            }
-            if (visitor(row) === false) {
-              break
-            }
-            if (this.closed || signal?.aborted) {
-              return {
-                scannedBytes: workerRes.scannedBytes,
-                budgetExhausted: workerRes.budgetExhausted,
-                aborted: Boolean(signal?.aborted) || this.closed,
-              }
-            }
-          }
-          return {
-            scannedBytes: workerRes.scannedBytes,
-            budgetExhausted: workerRes.budgetExhausted,
-            aborted: Boolean(signal?.aborted),
-          }
+          )
         } catch (err) {
           if (this.closed || signal?.aborted) {
             return {
@@ -2898,9 +3165,11 @@ export class HavocDatabase {
               aborted: true,
             }
           }
-          if (err instanceof SearchWorkerFtsQueryError) {
+          if (err instanceof SearchWorkerFtsQueryError && workerEmitted === 0) {
             ftsFailed = true
-          } else if (!(err instanceof SearchWorkerFallbackError)) {
+          } else if (
+            !(err instanceof SearchWorkerFallbackError && workerEmitted === 0)
+          ) {
             throw err
           }
         }
@@ -2937,7 +3206,7 @@ export class HavocDatabase {
           ? SEARCH_SCAN_UNICODE_PAGE_SIZE
           : SEARCH_SCAN_PAGE_SIZE
 
-    const workerPromise = this.runWorkerFallbackScan(
+    const workerScanStream = this.openWorkerFallbackScanStream(
       trimmed,
       caseSensitive,
       sqlFilterMode,
@@ -2946,40 +3215,17 @@ export class HavocDatabase {
       pageSize,
       signal
     )
-    if (workerPromise) {
+    if (workerScanStream) {
+      let workerEmitted = 0
       try {
-        const workerRes = await workerPromise
-        if (workerRes.aborted || this.closed || signal?.aborted) {
-          return {
-            scannedBytes: workerRes.scannedBytes,
-            budgetExhausted: workerRes.budgetExhausted,
-            aborted: true,
+        return await this.consumeWorkerSearchStream(
+          workerScanStream,
+          signal,
+          (row) => {
+            workerEmitted++
+            return visitor(row)
           }
-        }
-        for (const row of workerRes.rows) {
-          if (this.closed || signal?.aborted) {
-            return {
-              scannedBytes: workerRes.scannedBytes,
-              budgetExhausted: workerRes.budgetExhausted,
-              aborted: Boolean(signal?.aborted) || this.closed,
-            }
-          }
-          if (visitor(row) === false) {
-            break
-          }
-          if (this.closed || signal?.aborted) {
-            return {
-              scannedBytes: workerRes.scannedBytes,
-              budgetExhausted: workerRes.budgetExhausted,
-              aborted: Boolean(signal?.aborted) || this.closed,
-            }
-          }
-        }
-        return {
-          scannedBytes: workerRes.scannedBytes,
-          budgetExhausted: workerRes.budgetExhausted,
-          aborted: Boolean(signal?.aborted),
-        }
+        )
       } catch (err) {
         if (this.closed || signal?.aborted) {
           return {
@@ -2988,7 +3234,9 @@ export class HavocDatabase {
             aborted: true,
           }
         }
-        if (!(err instanceof SearchWorkerFallbackError)) {
+        if (
+          !(err instanceof SearchWorkerFallbackError && workerEmitted === 0)
+        ) {
           throw err
         }
       }
