@@ -37,11 +37,17 @@ import {
 import * as React from "react"
 import { formatLabelInName } from "../lib/a11y"
 import {
+  useActiveBlockId,
+  useHasActiveBlock,
+  type ActiveBlockStore,
+} from "../lib/activeBlockStore"
+import {
   useCollabPeerCount,
   type AwarenessPeerStore,
   type CollabPeer,
   type SyncStatus,
 } from "../lib/collabStore"
+import { useCursorPosition, type CursorStore } from "../lib/cursorStore"
 import { useMediaQuery } from "../lib/mediaQuery"
 import { PANEL_IDS, PANEL_META } from "../lib/panelLayout"
 import type {
@@ -69,18 +75,13 @@ function isPanelOpen(panelLayout: PanelLayoutState, id: PanelId): boolean {
   return panelLayout.left.activeId === id || panelLayout.right.activeId === id
 }
 
-/**
- * The menu trees live behind their own memo boundary. `TitleBar` re-renders on
- * every cursor move; the menus must not, so this component receives only the
- * values that actually change their contents — booleans for document/block
- * presence, never the raw path or block id.
- */
 export const TitleBarMenus = React.memo(function TitleBarMenus({
   compact,
   theme,
   mode,
   hasActiveDoc,
   hasActiveBlock,
+  activeBlockStore,
   panelLayout,
   onMenuAction,
 }: {
@@ -88,10 +89,15 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
   theme: WorkbenchTheme
   mode: EditorMode
   hasActiveDoc: boolean
-  hasActiveBlock: boolean
+  hasActiveBlock?: boolean
+  activeBlockStore?: ActiveBlockStore
   panelLayout: PanelLayoutState
   onMenuAction: (action: string) => void
 }) {
+  const resolvedHasActiveBlock = useHasActiveBlock(
+    activeBlockStore,
+    hasActiveBlock
+  )
   const fileMenu = (
     <>
       <MenuItem value="new-script" shortcut="mod+alt+n">
@@ -157,7 +163,7 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
       <MenuItem value="add-block" disabled={!hasActiveDoc}>
         Add Block
       </MenuItem>
-      <MenuItem value="toggle-skip" disabled={!hasActiveBlock}>
+      <MenuItem value="toggle-skip" disabled={!resolvedHasActiveBlock}>
         Toggle #skip on Active Block
       </MenuItem>
       <MenuItem value="insert-tn" disabled={!hasActiveDoc}>
@@ -278,14 +284,66 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
   )
 })
 
+export const TitleBarReadout = React.memo(function TitleBarReadout({
+  hasActiveDoc,
+  mode,
+  pageIndex,
+  pageCount,
+  cursorStore,
+  activeBlockStore,
+  cursorLine,
+  cursorCol,
+  activeBlockId,
+}: {
+  hasActiveDoc: boolean
+  mode: EditorMode
+  pageIndex: number
+  pageCount: number
+  cursorStore?: CursorStore
+  activeBlockStore?: ActiveBlockStore
+  cursorLine?: number
+  cursorCol?: number
+  activeBlockId?: string | null
+}) {
+  const cursor = useCursorPosition(
+    mode === "split" ? undefined : cursorStore,
+    cursorLine,
+    cursorCol
+  )
+  const resolvedActiveBlockId = useActiveBlockId(
+    mode === "split" ? activeBlockStore : undefined,
+    activeBlockId
+  )
+
+  if (!hasActiveDoc) return null
+
+  const readout =
+    mode === "split"
+      ? `PG ${String(pageIndex + 1).padStart(2, "0")}/${String(
+          Math.max(1, pageCount)
+        ).padStart(2, "0")}${resolvedActiveBlockId ? ` · ${resolvedActiveBlockId}` : ""}`
+      : `Ln ${cursor.line}, Col ${cursor.col}`
+
+  return (
+    <output
+      aria-label="Cursor Readout"
+      className="havoc-stamp havoc-stamp-readout tabular-nums"
+    >
+      {readout}
+    </output>
+  )
+})
+
 export const TitleBar = React.memo(function TitleBar({
   theme,
   activeDocPath,
   mode,
+  cursorStore,
   cursorLine,
   cursorCol,
   pageIndex,
   pageCount,
+  activeBlockStore,
   activeBlockId,
   issueCount,
   syncStatus,
@@ -304,11 +362,13 @@ export const TitleBar = React.memo(function TitleBar({
   theme: WorkbenchTheme
   activeDocPath: string | null
   mode: EditorMode
-  cursorLine: number
-  cursorCol: number
+  cursorStore?: CursorStore
+  cursorLine?: number
+  cursorCol?: number
   pageIndex: number
   pageCount: number
-  activeBlockId: string | null
+  activeBlockStore?: ActiveBlockStore
+  activeBlockId?: string | null
   issueCount: number
   syncStatus: SyncStatus
   awarenessStore?: AwarenessPeerStore
@@ -335,19 +395,11 @@ export const TitleBar = React.memo(function TitleBar({
           ? "Connecting…"
           : "Local"
 
-  const readout = !activeDocPath
-    ? null
-    : mode === "split"
-      ? `PG ${String(pageIndex + 1).padStart(2, "0")}/${String(
-          Math.max(1, pageCount)
-        ).padStart(2, "0")}${activeBlockId ? ` · ${activeBlockId}` : ""}`
-      : `Ln ${cursorLine}, Col ${cursorCol}`
-
   // Visible labels lead every accessible name (WCAG 2.2 SC 2.5.3).
   const pathLabel = breadcrumb(activeDocPath)
   const flagsLabel = `${issueCount} FLAGS`
   const hasActiveDoc = Boolean(activeDocPath)
-  const hasActiveBlock = Boolean(activeBlockId)
+  const hasActiveBlock = activeBlockStore ? undefined : Boolean(activeBlockId)
   const validatorOpen = isPanelOpen(panelLayout, "validator")
   const collabOpen = isPanelOpen(panelLayout, "collab")
 
@@ -373,6 +425,7 @@ export const TitleBar = React.memo(function TitleBar({
           mode={mode}
           hasActiveDoc={hasActiveDoc}
           hasActiveBlock={hasActiveBlock}
+          activeBlockStore={activeBlockStore}
           panelLayout={panelLayout}
           onMenuAction={onMenuAction}
         />
@@ -429,14 +482,17 @@ export const TitleBar = React.memo(function TitleBar({
             {pathLabel}
           </span>
         </Button>
-        {readout ? (
-          <output
-            aria-label="Cursor Readout"
-            className="havoc-stamp havoc-stamp-readout tabular-nums"
-          >
-            {readout}
-          </output>
-        ) : null}
+        <TitleBarReadout
+          hasActiveDoc={hasActiveDoc}
+          mode={mode}
+          pageIndex={pageIndex}
+          pageCount={pageCount}
+          cursorStore={cursorStore}
+          activeBlockStore={activeBlockStore}
+          cursorLine={cursorLine}
+          cursorCol={cursorCol}
+          activeBlockId={activeBlockId}
+        />
         <Button
           aria-label={formatLabelInName(flagsLabel, "open Proof Validator")}
           aria-pressed={validatorOpen}

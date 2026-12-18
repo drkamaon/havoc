@@ -46,6 +46,7 @@ import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
 import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import {
   useActiveBlockId,
+  useIsBlockActive,
   type ActiveBlockStore,
 } from "../lib/activeBlockStore"
 import { InlineFormError } from "./InlineFormError"
@@ -114,7 +115,8 @@ export interface TyperPanelProps {
 export interface OutlinePanelProps {
   outline: OutlineSymbol[]
   onJumpToOutline: (symbol: OutlineSymbol) => void
-  activeBlockId: string | null
+  activeBlockId?: string | null
+  activeBlockStore?: ActiveBlockStore
 }
 
 export interface CollabPanelProps {
@@ -148,7 +150,7 @@ export interface PanelBodyProps {
   awarenessStore?: AwarenessPeerStore
   peers?: CollabPeer[]
   syncStatus: SyncStatus
-  activeBlockId: string | null
+  activeBlockId?: string | null
   activeBlockStore?: ActiveBlockStore
   scriptStatus: string
   onSetStatus: (status: string) => void
@@ -1373,10 +1375,57 @@ const OUTLINE_FALLBACK_ROW_HEIGHT = 24
 const OUTLINE_OVERSCAN = 8
 const OUTLINE_FALLBACK_HEIGHT = 480
 
+const OutlineRow = React.memo(function OutlineRow({
+  sym,
+  activeBlockStore,
+  fallbackActiveBlockId,
+  onJumpToOutline,
+}: {
+  sym: OutlineSymbol
+  activeBlockStore?: ActiveBlockStore
+  fallbackActiveBlockId?: string | null
+  onJumpToOutline: (symbol: OutlineSymbol) => void
+}) {
+  const isActive = useIsBlockActive(
+    activeBlockStore,
+    sym.blockId ?? null,
+    Boolean(sym.blockId && sym.blockId === fallbackActiveBlockId)
+  )
+
+  return (
+    <Button
+      aria-label={formatLabelInName(
+        `${sym.label} :${sym.line}`,
+        "Jump to outline"
+      )}
+      data-active={isActive ? "" : undefined}
+      aria-current={isActive ? "location" : undefined}
+      onClick={() => onJumpToOutline(sym)}
+      className={`havoc-sidebar-row min-h-6 h-6 w-full min-w-0 justify-start gap-1.5 ps-2 pe-1 text-left text-xs ${
+        isActive
+          ? "bg-[var(--ui-secondary)] font-semibold text-[var(--ui-foreground)]"
+          : "bg-transparent font-normal text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
+      }`}
+    >
+      <TimelineIcon
+        className="size-3 shrink-0 text-[var(--havoc-teal)]"
+        aria-hidden="true"
+      />
+      <span className="truncate font-mono text-[0.6875rem]">
+        {sym.label}
+      </span>
+      <span className="ms-auto shrink-0 text-[0.625rem] text-[var(--ui-muted-foreground)]">
+        :{sym.line}
+      </span>
+    </Button>
+  )
+})
+
 export const OutlinePanel = React.memo(function OutlinePanel({
   outline,
   onJumpToOutline,
   activeBlockId,
+  activeBlockStore,
 }: OutlinePanelProps) {
   const scrollRef = React.useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = React.useState(0)
@@ -1440,37 +1489,15 @@ export const OutlinePanel = React.memo(function OutlinePanel({
             transform: `translateY(${startIndex * rowHeight}px)`,
           }}
         >
-          {visibleRows.map((sym) => {
-            const isActive = Boolean(sym.blockId && sym.blockId === activeBlockId)
-            return (
-              <Button
-                key={sym.id}
-                aria-label={formatLabelInName(
-                  `${sym.label} :${sym.line}`,
-                  "Jump to outline"
-                )}
-                data-active={isActive ? "" : undefined}
-                aria-current={isActive ? "location" : undefined}
-                onClick={() => onJumpToOutline(sym)}
-                className={`havoc-sidebar-row min-h-6 h-6 w-full min-w-0 justify-start gap-1.5 ps-2 pe-1 text-left text-xs ${
-                  isActive
-                    ? "bg-[var(--ui-secondary)] font-semibold text-[var(--ui-foreground)]"
-                    : "bg-transparent font-normal text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
-                }`}
-              >
-                <TimelineIcon
-                  className="size-3 shrink-0 text-[var(--havoc-teal)]"
-                  aria-hidden="true"
-                />
-                <span className="truncate font-mono text-[0.6875rem]">
-                  {sym.label}
-                </span>
-                <span className="ms-auto shrink-0 text-[0.625rem] text-[var(--ui-muted-foreground)]">
-                  :{sym.line}
-                </span>
-              </Button>
-            )
-          })}
+          {visibleRows.map((sym) => (
+            <OutlineRow
+              key={sym.id}
+              sym={sym}
+              activeBlockStore={activeBlockStore}
+              fallbackActiveBlockId={activeBlockId}
+              onJumpToOutline={onJumpToOutline}
+            />
+          ))}
         </div>
       </div>
     </div>
@@ -1673,6 +1700,7 @@ export const PanelBody = React.memo(function PanelBody(props: PanelBodyProps) {
           outline={props.outline}
           onJumpToOutline={props.onJumpToOutline}
           activeBlockId={props.activeBlockId}
+          activeBlockStore={props.activeBlockStore}
         />
       )
     case "collab":

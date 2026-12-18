@@ -9,6 +9,8 @@ import type {
 } from "../editor/richTypes"
 import type { StoredTyperProfile } from "../lib/api"
 import { normalizeBcp47Lang } from "../lib/a11y"
+import type { ActiveBlockStore } from "../lib/activeBlockStore"
+import type { BlockByIdLookup } from "../lib/blockIndex"
 import { LoadingStatusFallback } from "./LoadingStatusFallback"
 import type {
   EditorFocusRequest,
@@ -37,7 +39,7 @@ export function preloadSplitScriptEditor(): Promise<{
 
 const LazySplitScriptEditor = React.lazy(preloadSplitScriptEditor)
 
-function SplitScriptEditorHost(
+const SplitScriptEditorHost = React.memo(function SplitScriptEditorHost(
   props: React.ComponentProps<SplitScriptEditorComponent>
 ) {
   const [SyncComponent] = React.useState<SplitScriptEditorComponent | null>(
@@ -51,7 +53,7 @@ function SplitScriptEditorHost(
       <LazySplitScriptEditor {...props} />
     </React.Suspense>
   )
-}
+})
 
 const LexicalObsidianEditor = React.lazy(() =>
   import("../editor/LexicalObsidianEditor").then((m) => ({
@@ -153,6 +155,8 @@ export const EditorArea = React.memo(function EditorArea({
   wordWrap,
   activeProfile,
   activeBlockId,
+  activeBlockStore,
+  blockById,
   focusRequest,
   enableObsidian,
   extraActions,
@@ -183,7 +187,9 @@ export const EditorArea = React.memo(function EditorArea({
   mode: EditorMode
   wordWrap: boolean
   activeProfile: StoredTyperProfile | null
-  activeBlockId: string | null
+  activeBlockId?: string | null
+  activeBlockStore?: ActiveBlockStore
+  blockById?: BlockByIdLookup
   focusRequest?: EditorFocusRequest | null
   enableObsidian: boolean
   extraActions: EditorToolbarAction[]
@@ -255,6 +261,8 @@ export const EditorArea = React.memo(function EditorArea({
         resolveAssetUrl={resolveAssetUrl}
         onUploadAsset={onUploadAsset}
         activeBlockId={activeBlockId}
+        activeBlockStore={activeBlockStore}
+        blockById={blockById}
         focusRequest={focusRequest}
         onFocusBlock={onFocusBlock}
         embeddedInShell
