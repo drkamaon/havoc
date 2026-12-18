@@ -222,7 +222,6 @@ tags:
       }
       return {
         path: docPath,
-        content: input.content,
         kind: isComicScript(input.content) ? "script" : "note",
         revisionCount: (revisions.get(docPath) ?? []).length,
       }

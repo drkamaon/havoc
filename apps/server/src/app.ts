@@ -505,6 +505,20 @@ export function createApp(deps: {
   app.put("/api/documents", async (c) => {
     const rawPath = c.req.query("path")
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
+    const fields = c.req.query("fields")
+    const fieldsValues = c.req.queries("fields")
+    if (
+      (fields !== undefined && fields !== "metadata") ||
+      (fieldsValues !== undefined && fieldsValues.length > 1)
+    ) {
+      return c.json(
+        {
+          error: "Invalid fields query parameter; supported value: metadata",
+          code: "INVALID_FIELDS",
+        },
+        400
+      )
+    }
     let targetPath: string
     try {
       targetPath = requireMarkdownPath(rawPath)
@@ -546,7 +560,19 @@ export function createApp(deps: {
         }
       )
       collab.pushExternalContent(saved.path, saved.content)
-      return c.json({ ...saved, revisionCount: db.countRevisions(saved.path) })
+      const revisionCount = db.countRevisions(saved.path)
+      if (fields === "metadata") {
+        const payload = JSON.stringify({
+          path: saved.path,
+          kind: saved.kind,
+          revisionCount,
+        })
+        return c.body(payload, 200, {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(payload, "utf8")),
+        })
+      }
+      return c.json({ ...saved, revisionCount })
     } catch (err) {
       return respondWithSafeError(c, err)
     }
