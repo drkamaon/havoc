@@ -397,6 +397,133 @@ function makeSingleFallbackSection(
   ]
 }
 
+let fullPartitionCallCount = 0
+
+export function getFullPartitionCallCount(): number {
+  return fullPartitionCallCount
+}
+
+export function resetFullPartitionCallCount(): void {
+  fullPartitionCallCount = 0
+}
+
+export function bodyPatchToDiffRange(patch: TextRangePatch): BodyDiffRange {
+  return {
+    changeStart: patch.index,
+    oldChangeEnd: patch.index + patch.remove,
+    newChangeEnd: patch.index + patch.insert.length,
+    delta: patch.insert.length - patch.remove,
+  }
+}
+
+/**
+ * Verifies a body-level `TextRangePatch` against `prevCommittedMarkdown` and
+ * `nextMarkdown` in O(frontmatterPrefix.length + candidate.insert.length) time
+ * without concatenating full-document slices. Returns `null` when any
+ * precondition fails so the caller can fall back to `computeSurrogateSafeDiff`.
+ */
+export function resolveFastFullMarkdownPatch(params: {
+  prevCommittedMarkdown: string
+  nextMarkdown: string
+  prevCanonicalBody: string
+  lastCommittedBody: string
+  frontmatterPrefix: string
+  bodyPatch: TextRangePatch | null
+}): TextRangePatch | null {
+  const {
+    prevCommittedMarkdown,
+    nextMarkdown,
+    prevCanonicalBody,
+    lastCommittedBody,
+    frontmatterPrefix,
+    bodyPatch,
+  } = params
+  if (
+    !bodyPatch ||
+    prevCanonicalBody !== lastCommittedBody ||
+    bodyPatch.index < 0 ||
+    bodyPatch.remove < 0 ||
+    bodyPatch.index + bodyPatch.remove > prevCanonicalBody.length ||
+    !prevCommittedMarkdown.startsWith(frontmatterPrefix) ||
+    !prevCommittedMarkdown.endsWith("\n") ||
+    !nextMarkdown.endsWith("\n")
+  ) {
+    return null
+  }
+  const prevTailLen = prevCanonicalBody.endsWith("\n") ? 0 : 1
+  if (
+    prevCommittedMarkdown.length !==
+    frontmatterPrefix.length + prevCanonicalBody.length + prevTailLen
+  ) {
+    return null
+  }
+  const candidate: TextRangePatch = {
+    index: frontmatterPrefix.length + bodyPatch.index,
+    remove: bodyPatch.remove,
+    insert: bodyPatch.insert,
+  }
+  if (
+    candidate.index + candidate.remove > prevCommittedMarkdown.length ||
+    prevCommittedMarkdown.length - candidate.remove + candidate.insert.length !==
+      nextMarkdown.length ||
+    !nextMarkdown.startsWith(candidate.insert, candidate.index)
+  ) {
+    return null
+  }
+  return candidate
+}
+
+function scanSliceForPageBoundaries(
+  text: string,
+  sliceStart: number,
+  sliceEnd: number
+): {
+  boundaries: Array<{ relOffset: number; startOffset: number; heading: string }>
+  hasUnclosedFence: boolean
+} {
+  const boundaries: Array<{
+    relOffset: number
+    startOffset: number
+    heading: string
+  }> = []
+  let pos = sliceStart
+  let inFenceLen = 0
+  while (pos < sliceEnd) {
+    const nl = text.indexOf("\n", pos)
+    const end = nl === -1 || nl >= sliceEnd ? sliceEnd : nl
+    const line = text.slice(pos, end)
+
+    if (inFenceLen > 0) {
+      const trimmed = line.trim()
+      if (trimmed.length >= inFenceLen && /^`+$/.test(trimmed)) {
+        inFenceLen = 0
+      }
+    } else {
+      const fenceMatch = CODE_FENCE_START_RE.exec(line)
+      if (fenceMatch) {
+        const fenceTicks = fenceMatch[1].trim().length
+        const afterFence = line.slice(fenceMatch[1].length)
+        if (!new RegExp("`{" + fenceTicks + ",}$").test(afterFence)) {
+          inFenceLen = fenceTicks
+        }
+      } else {
+        const pageMatch = PAGE_HEADING_RE.exec(line)
+        if (pageMatch) {
+          boundaries.push({
+            relOffset: pos - sliceStart,
+            startOffset: pos,
+            heading: pageMatch[1].trim(),
+          })
+        }
+      }
+    }
+
+    if (nl === -1 || nl >= sliceEnd) break
+    pos = nl + 1
+  }
+  return { boundaries, hasUnclosedFence: inFenceLen > 0 }
+}
+
 /**
  * Partitions normalized body markdown (without YAML frontmatter) into ordered,
  * contiguous sections whose slices join byte-for-byte back to `normalizedBody`.
@@ -410,6 +537,7 @@ export function partitionDocumentSections(
   bodyMarkdown: string,
   options?: PartitionOptions
 ): DocumentSection[] {
+  fullPartitionCallCount++
   const normalizedBody = bodyMarkdown.includes("\r")
     ? normalizeNewlines(bodyMarkdown)
     : bodyMarkdown
@@ -526,6 +654,484 @@ export function partitionDocumentSections(
   }
 
   return sections
+}
+
+/**
+ * Incrementally patches `prevSections` after an edit described by `diff`
+ * (`{ changeStart, oldChangeEnd, newChangeEnd, delta }`) without rescanning
+ * untouched prefix or suffix text.
+ *
+ * - Untouched prefix sections (`0..startSec-1`) are reused by reference (`===`).
+ * - Only the edited section window `[startSec, endSec]` is repartitioned.
+ * - Untouched downstream suffix sections (`endSec+1..prevSections.length-1`)
+ *   are shifted in O(S_after) time (offsets, lines, indices, and comic
+ *   `pageIndex` / `page:${pageIndex}:${heading}` IDs).
+ * - Falls back to `partitionDocumentSections(nextBody, options)` for small
+ *   documents, empty body, full-document spans, unclosed code fences, or
+ *   comic <-> prose mode transitions.
+ */
+export function patchDocumentSectionsIncremental(
+  prevSections: readonly DocumentSection[],
+  nextBody: string,
+  diff: BodyDiffRange,
+  options?: PartitionOptions
+): DocumentSection[] {
+  const prevCount = prevSections.length
+  if (
+    prevCount <= VIRTUALIZATION_SECTION_THRESHOLD ||
+    nextBody.length === 0 ||
+    nextBody.includes("\r")
+  ) {
+    return partitionDocumentSections(nextBody, options)
+  }
+
+  const prevTotalLen = prevSections[prevCount - 1].endOffset
+  const bodyStartLine = options?.bodyStartLine ?? prevSections[0].startLine
+  const blocksPerSection = Math.max(
+    1,
+    options?.blocksPerSection ?? DEFAULT_BLOCKS_PER_SECTION
+  )
+
+  if (
+    bodyStartLine !== prevSections[0].startLine ||
+    prevSections[0].startOffset !== 0 ||
+    diff.changeStart < 0 ||
+    diff.oldChangeEnd < diff.changeStart ||
+    diff.oldChangeEnd > prevTotalLen ||
+    diff.newChangeEnd < diff.changeStart ||
+    diff.newChangeEnd > nextBody.length ||
+    diff.newChangeEnd - diff.oldChangeEnd !== diff.delta ||
+    prevTotalLen + diff.delta !== nextBody.length
+  ) {
+    return partitionDocumentSections(nextBody, options)
+  }
+
+  if (diff.changeStart === diff.oldChangeEnd && diff.delta === 0) {
+    return prevSections.slice()
+  }
+
+  const wasComicMode = prevSections[prevCount - 1].kind === "page"
+  let startSec = findSectionIndexAtOffset(prevSections, diff.changeStart)
+  let endSec =
+    diff.oldChangeEnd > diff.changeStart
+      ? findSectionIndexAtOffset(prevSections, diff.oldChangeEnd - 1)
+      : startSec
+  if (endSec < startSec) endSec = startSec
+
+  // Expand left if edit touches the start boundary of startSec
+  if (startSec > 0 && diff.changeStart <= prevSections[startSec].startOffset) {
+    startSec--
+  }
+
+  // Expand right if edit touches the trailing separator / end boundary of endSec
+  if (
+    endSec < prevCount - 1 &&
+    (diff.oldChangeEnd > prevSections[endSec].contentEndOffset ||
+      diff.oldChangeEnd >= prevSections[endSec].endOffset)
+  ) {
+    endSec++
+  }
+
+  if (wasComicMode) {
+    // If edit touched the first line of a `page` section at startSec > 0 and
+    // removed/altered its `## Page` heading, expand left so it merges into startSec - 1.
+    if (startSec > 0 && prevSections[startSec].kind === "page") {
+      const secStart = prevSections[startSec].startOffset
+      const nl = nextBody.indexOf("\n", secStart)
+      const firstLineEnd = nl === -1 ? nextBody.length : nl
+      if (
+        diff.changeStart <= firstLineEnd &&
+        !PAGE_HEADING_RE.test(nextBody.slice(secStart, firstLineEnd))
+      ) {
+        startSec--
+      }
+    }
+  }
+
+  while (true) {
+    if (startSec === 0 && endSec === prevCount - 1) {
+      return partitionDocumentSections(nextBody, options)
+    }
+
+    const sliceStart = prevSections[startSec].startOffset
+    const sliceEnd = prevSections[endSec].endOffset + diff.delta
+    if (sliceEnd < sliceStart) {
+      return partitionDocumentSections(nextBody, options)
+    }
+
+    // Empty slice: absorb a neighbor so we never leave an empty gap and so a
+    // newly-last section recalculates its untrimmed contentEndOffset/endLine.
+    if (sliceEnd === sliceStart) {
+      if (startSec > 0) {
+        startSec--
+        continue
+      }
+      if (endSec < prevCount - 1) {
+        endSec++
+        continue
+      }
+      return partitionDocumentSections(nextBody, options)
+    }
+
+    const hasSuffix = endSec < prevCount - 1
+    // When a suffix follows, the edited slice must end with `\n` so the suffix
+    // still begins at a line start.
+    if (hasSuffix && nextBody.charCodeAt(sliceEnd - 1) !== 10) {
+      endSec++
+      continue
+    }
+
+    const sliceStartLine = prevSections[startSec].startLine
+
+    if (wasComicMode) {
+      const scan = scanSliceForPageBoundaries(nextBody, sliceStart, sliceEnd)
+      if (scan.hasUnclosedFence) {
+        return partitionDocumentSections(nextBody, options)
+      }
+
+      // Leading non-heading text when startSec > 0 merges into startSec - 1.
+      if (
+        startSec > 0 &&
+        (scan.boundaries.length === 0 || scan.boundaries[0].relOffset > 0)
+      ) {
+        startSec--
+        continue
+      }
+
+      const hasPrefixPreamble =
+        startSec > 0 && prevSections[0].kind === "preamble"
+      const prefixPageCount =
+        startSec === 0 ? 0 : hasPrefixPreamble ? startSec - 1 : startSec
+      const suffixPageCount = prevCount - 1 - endSec
+
+      // Comic -> prose mode transition (no `## Page` headings left anywhere)
+      if (prefixPageCount + scan.boundaries.length + suffixPageCount === 0) {
+        return partitionDocumentSections(nextBody, options)
+      }
+
+      let lineCursor = sliceStartLine
+      let offsetCursor = sliceStart
+      const advanceLineTo = (targetOffset: number): number => {
+        if (targetOffset > offsetCursor) {
+          lineCursor += countNewlinesInRange(
+            nextBody,
+            offsetCursor,
+            targetOffset
+          )
+          offsetCursor = targetOffset
+        }
+        return lineCursor
+      }
+
+      const midSections: DocumentSection[] = []
+
+      if (
+        startSec === 0 &&
+        (scan.boundaries.length === 0 || scan.boundaries[0].relOffset > 0)
+      ) {
+        const preambleEnd =
+          scan.boundaries.length > 0 ? scan.boundaries[0].startOffset : sliceEnd
+        const contentEndOffset = trimTrailingNewlinesOffset(
+          nextBody,
+          0,
+          preambleEnd
+        )
+        const nextLine = advanceLineTo(preambleEnd)
+        const endLine = Math.max(sliceStartLine, nextLine - 1)
+        const slice = nextBody.slice(0, contentEndOffset)
+        midSections.push({
+          id: "preamble",
+          kind: "preamble",
+          index: 0,
+          pageIndex: null,
+          heading: null,
+          startOffset: 0,
+          contentEndOffset,
+          endOffset: preambleEnd,
+          startLine: sliceStartLine,
+          endLine,
+          blockIds: extractBlockIdsFromSlice(slice),
+          blockCount: 0,
+          estimatedHeight: estimateSectionHeight(
+            slice,
+            endLine - sliceStartLine + 1
+          ),
+        })
+      }
+
+      for (let i = 0; i < scan.boundaries.length; i++) {
+        const boundary = scan.boundaries[i]
+        const isDocLast = !hasSuffix && i === scan.boundaries.length - 1
+        const secStartOffset = boundary.startOffset
+        const secEndOffset =
+          i + 1 < scan.boundaries.length
+            ? scan.boundaries[i + 1].startOffset
+            : sliceEnd
+        const secContentEndOffset = isDocLast
+          ? secEndOffset
+          : trimTrailingNewlinesOffset(nextBody, secStartOffset, secEndOffset)
+        const secStartLine = advanceLineTo(secStartOffset)
+        const secEndLine = isDocLast
+          ? secStartLine +
+            countNewlinesInRange(nextBody, secStartOffset, secEndOffset)
+          : Math.max(secStartLine, advanceLineTo(secEndOffset) - 1)
+        const secSlice = nextBody.slice(secStartOffset, secContentEndOffset)
+        const pageIndex = prefixPageCount + i
+        const sectionIndex = startSec + midSections.length
+        midSections.push({
+          id: `page:${pageIndex}:${boundary.heading}`,
+          kind: "page",
+          index: sectionIndex,
+          pageIndex,
+          heading: boundary.heading,
+          startOffset: secStartOffset,
+          contentEndOffset: secContentEndOffset,
+          endOffset: secEndOffset,
+          startLine: secStartLine,
+          endLine: secEndLine,
+          blockIds: extractBlockIdsFromSlice(secSlice),
+          blockCount: 0,
+          estimatedHeight: estimateSectionHeight(
+            secSlice,
+            secEndLine - secStartLine + 1
+          ),
+        })
+      }
+
+      const result: DocumentSection[] = []
+      for (let i = 0; i < startSec; i++) {
+        result.push(prevSections[i])
+      }
+      for (let i = 0; i < midSections.length; i++) {
+        result.push(midSections[i])
+      }
+
+      if (hasSuffix) {
+        const charDelta = diff.delta
+        const nextSuffixStartLine =
+          midSections.length > 0
+            ? midSections[midSections.length - 1].endLine + 1
+            : sliceStartLine
+        const lineDelta = nextSuffixStartLine - prevSections[endSec + 1].startLine
+        const replacedCount = endSec - startSec + 1
+        const indexDelta = midSections.length - replacedCount
+        const oldSlicePageCount =
+          replacedCount -
+          (startSec === 0 && prevSections[0].kind === "preamble" ? 1 : 0)
+        const pageIndexDelta = scan.boundaries.length - oldSlicePageCount
+
+        for (let k = endSec + 1; k < prevCount; k++) {
+          const s = prevSections[k]
+          if (
+            charDelta === 0 &&
+            lineDelta === 0 &&
+            indexDelta === 0 &&
+            pageIndexDelta === 0
+          ) {
+            result.push(s)
+            continue
+          }
+          const nextPageIndex =
+            s.pageIndex !== null ? s.pageIndex + pageIndexDelta : null
+          const nextId =
+            s.kind === "page" && nextPageIndex !== null && s.heading !== null
+              ? `page:${nextPageIndex}:${s.heading}`
+              : s.id
+          result.push({
+            ...s,
+            id: nextId,
+            index: s.index + indexDelta,
+            pageIndex: nextPageIndex,
+            startOffset: s.startOffset + charDelta,
+            contentEndOffset: s.contentEndOffset + charDelta,
+            endOffset: s.endOffset + charDelta,
+            startLine: s.startLine + lineDelta,
+            endLine: s.endLine + lineDelta,
+          })
+        }
+      }
+
+      return result
+    }
+
+    // Non-comic `blocks` mode
+    const scan = scanSliceForPageBoundaries(nextBody, sliceStart, sliceEnd)
+    if (scan.hasUnclosedFence || scan.boundaries.length > 0) {
+      // Unclosed code fence OR `blocks` -> comic `page` mode transition
+      return partitionDocumentSections(nextBody, options)
+    }
+
+    const editedSlice = nextBody.slice(sliceStart, sliceEnd)
+    const split = splitTopLevelMarkdownBlocks(editedSlice)
+    if (split.hasUnclosedFence) {
+      return partitionDocumentSections(nextBody, options)
+    }
+    if (split.blocks.length === 0) {
+      if (startSec > 0) {
+        startSec--
+        continue
+      }
+      if (hasSuffix) {
+        endSec++
+        continue
+      }
+      return partitionDocumentSections(nextBody, options)
+    }
+
+    const blocks = split.blocks
+    const blockStarts = new Int32Array(blocks.length)
+    const blockEnds = new Int32Array(blocks.length)
+    let cursor = 0
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i]
+      let found = editedSlice.indexOf(block, cursor)
+      while (
+        found !== -1 &&
+        found > 0 &&
+        editedSlice.charCodeAt(found - 1) !== 10
+      ) {
+        found = editedSlice.indexOf(block, found + 1)
+      }
+      if (found === -1) {
+        return partitionDocumentSections(nextBody, options)
+      }
+      blockStarts[i] = sliceStart + found
+      blockEnds[i] = sliceStart + found + block.length
+      cursor = found + block.length
+    }
+
+    // Leading blank lines in a non-first section belong to startSec - 1's separator.
+    if (startSec > 0 && blockStarts[0] > sliceStart) {
+      startSec--
+      continue
+    }
+
+    // If the separator before startSec had < 2 chars (single `\n`, no blank line)
+    // and the edit touched the first block of startSec, expand left to handle
+    // possible block merging with startSec - 1.
+    if (
+      startSec > 0 &&
+      prevSections[startSec - 1].endOffset -
+        prevSections[startSec - 1].contentEndOffset <
+        2 &&
+      diff.changeStart <= blockEnds[0]
+    ) {
+      startSec--
+      continue
+    }
+
+    // If a suffix follows with < 2 separator chars and the edit touched the
+    // last block of the slice, expand right to handle possible block merging.
+    if (
+      hasSuffix &&
+      sliceEnd - blockEnds[blocks.length - 1] < 2 &&
+      diff.newChangeEnd >= blockStarts[blocks.length - 1]
+    ) {
+      endSec++
+      continue
+    }
+
+    const origCount = endSec - startSec + 1
+    const ranges: Array<[number, number]> = []
+    let firstIdx = 0
+    while (firstIdx < blocks.length) {
+      const remaining = blocks.length - firstIdx
+      if (
+        remaining <= blocksPerSection ||
+        (ranges.length + 1 >= origCount && remaining < blocksPerSection * 2)
+      ) {
+        ranges.push([firstIdx, blocks.length - 1])
+        break
+      }
+      ranges.push([firstIdx, firstIdx + blocksPerSection - 1])
+      firstIdx += blocksPerSection
+    }
+
+    let lineCursor = sliceStartLine
+    let offsetCursor = sliceStart
+    const advanceLineTo = (targetOffset: number): number => {
+      if (targetOffset > offsetCursor) {
+        lineCursor += countNewlinesInRange(nextBody, offsetCursor, targetOffset)
+        offsetCursor = targetOffset
+      }
+      return lineCursor
+    }
+
+    const midSections: DocumentSection[] = []
+    for (let r = 0; r < ranges.length; r++) {
+      const [firstBlockIdx, lastBlockIdx] = ranges[r]
+      const isDocFirst = startSec === 0 && r === 0
+      const isDocLast = !hasSuffix && r === ranges.length - 1
+      const secStartOffset = isDocFirst ? 0 : blockStarts[firstBlockIdx]
+      const secEndOffset =
+        r + 1 < ranges.length ? blockStarts[ranges[r + 1][0]] : sliceEnd
+      const secContentEndOffset = isDocLast
+        ? sliceEnd
+        : blockEnds[lastBlockIdx]
+      const secStartLine = advanceLineTo(secStartOffset)
+      const secEndLine = isDocLast
+        ? secStartLine +
+          countNewlinesInRange(nextBody, secStartOffset, secEndOffset)
+        : Math.max(secStartLine, advanceLineTo(secEndOffset) - 1)
+      const secSlice = nextBody.slice(secStartOffset, secContentEndOffset)
+      const sectionIndex = startSec + r
+      midSections.push({
+        id: `blocks:${sectionIndex}`,
+        kind: "blocks",
+        index: sectionIndex,
+        pageIndex: null,
+        heading: null,
+        startOffset: secStartOffset,
+        contentEndOffset: secContentEndOffset,
+        endOffset: secEndOffset,
+        startLine: secStartLine,
+        endLine: secEndLine,
+        blockIds: extractBlockIdsFromSlice(secSlice),
+        blockCount: lastBlockIdx - firstBlockIdx + 1,
+        estimatedHeight: estimateSectionHeight(
+          secSlice,
+          secEndLine - secStartLine + 1
+        ),
+      })
+    }
+
+    const result: DocumentSection[] = []
+    for (let i = 0; i < startSec; i++) {
+      result.push(prevSections[i])
+    }
+    for (let i = 0; i < midSections.length; i++) {
+      result.push(midSections[i])
+    }
+
+    if (hasSuffix) {
+      const charDelta = diff.delta
+      const nextSuffixStartLine =
+        midSections[midSections.length - 1].endLine + 1
+      const lineDelta = nextSuffixStartLine - prevSections[endSec + 1].startLine
+      const indexDelta = midSections.length - origCount
+
+      for (let k = endSec + 1; k < prevCount; k++) {
+        const s = prevSections[k]
+        if (charDelta === 0 && lineDelta === 0 && indexDelta === 0) {
+          result.push(s)
+          continue
+        }
+        const nextIndex = s.index + indexDelta
+        result.push({
+          ...s,
+          id: `blocks:${nextIndex}`,
+          index: nextIndex,
+          startOffset: s.startOffset + charDelta,
+          contentEndOffset: s.contentEndOffset + charDelta,
+          endOffset: s.endOffset + charDelta,
+          startLine: s.startLine + lineDelta,
+          endLine: s.endLine + lineDelta,
+        })
+      }
+    }
+
+    return result
+  }
 }
 
 export function shouldVirtualizeSections(
