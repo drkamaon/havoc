@@ -300,14 +300,22 @@ interface CachedValidationEntry {
   blockLines: number[]
 }
 
-function collectBlockLines(doc: ComicScriptDocument): number[] {
+export function collectBlockLines(
+  doc: ComicScriptDocument,
+  engine?: Pick<DocumentEngine, "getBlockLine"> | null
+): number[] {
   const lines: number[] = []
   for (const block of doc.orphanBlocks) {
     lines.push(block.line)
   }
-  for (const page of doc.pages) {
-    for (const block of page.blocks) {
-      lines.push(block.line)
+  for (let pageIndex = 0; pageIndex < doc.pages.length; pageIndex++) {
+    const blocks = doc.pages[pageIndex].blocks
+    for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
+      lines.push(
+        engine
+          ? engine.getBlockLine(doc, pageIndex, blockIndex)
+          : blocks[blockIndex].line
+      )
     }
   }
   return lines
@@ -573,10 +581,11 @@ function inferFrontmatterField(message?: string): FrontmatterFocusField | null {
   return null
 }
 
-function resolveJumpTarget(
+export function resolveJumpTarget(
   doc: ComicScriptDocument,
   target: { blockId?: string; line?: number; message?: string },
-  blockById?: BlockByIdMap
+  blockById?: BlockByIdMap,
+  engine?: Pick<DocumentEngine, "getBlockLine"> | null
 ): Omit<EditorFocusRequest, "seq"> {
   if (target.blockId) {
     if (blockById) {
@@ -586,7 +595,11 @@ function resolveJumpTarget(
           ? {
               blockId: entry.block.id,
               pageIndex: entry.pageIndex,
-              line: target.line ?? entry.block.line,
+              line:
+                target.line ??
+                (engine
+                  ? engine.getBlockLine(doc, entry.pageIndex, entry.blockIndex)
+                  : entry.block.line),
             }
           : {
               blockId: entry.block.id,
@@ -599,14 +612,17 @@ function resolveJumpTarget(
       }
     }
     for (let pageIdx = 0; pageIdx < doc.pages.length; pageIdx++) {
-      const block = doc.pages[pageIdx].blocks.find(
-        (b) => b.id === target.blockId
-      )
-      if (block) {
-        return {
-          blockId: block.id,
-          pageIndex: pageIdx,
-          line: target.line ?? block.line,
+      const blocks = doc.pages[pageIdx].blocks
+      for (let blockIdx = 0; blockIdx < blocks.length; blockIdx++) {
+        const block = blocks[blockIdx]
+        if (block.id === target.blockId) {
+          return {
+            blockId: block.id,
+            pageIndex: pageIdx,
+            line:
+              target.line ??
+              (engine ? engine.getBlockLine(doc, pageIdx, blockIdx) : block.line),
+          }
         }
       }
     }
@@ -657,8 +673,11 @@ function resolveJumpTarget(
       return { pageIndex: matchedPageIdx, line: targetLine }
     }
     let matchedBlock: ScriptBlock | null = null
-    for (const block of page.blocks) {
-      if (block.line <= targetLine) matchedBlock = block
+    for (let blockIdx = 0; blockIdx < page.blocks.length; blockIdx++) {
+      const blockLine = engine
+        ? engine.getBlockLine(doc, matchedPageIdx, blockIdx)
+        : page.blocks[blockIdx].line
+      if (blockLine <= targetLine) matchedBlock = page.blocks[blockIdx]
     }
     if (matchedBlock) {
       return {
@@ -1395,7 +1414,12 @@ function HavocWorkbench({
         blockByIdEntryRef.current.doc === doc
           ? blockByIdEntryRef.current.map
           : undefined
-      const resolved = resolveJumpTarget(doc, target, lookup)
+      const resolved = resolveJumpTarget(
+        doc,
+        target,
+        lookup,
+        cachedDocumentEngine
+      )
       if (resolved.line) {
         cursorStore.set(resolved.line, 1)
       }
@@ -1694,8 +1718,8 @@ function HavocWorkbench({
       if (cached.issues.length === 0) {
         return cached.issues
       }
-      const nextTotalLines = deferredParsedDoc.bodyLines?.length ?? 0
-      const nextBlockLines = collectBlockLines(deferredParsedDoc)
+      const nextTotalLines = engine.getBodyLineCount(deferredParsedDoc)
+      const nextBlockLines = collectBlockLines(deferredParsedDoc, engine)
       if (nextBlockLines.length === cached.blockLines.length) {
         const nextIssues = shiftValidationIssuesForBodyEdit(
           cached,
@@ -1723,8 +1747,11 @@ function HavocWorkbench({
         docPath: activeDocPath,
         structuralRevision: revision,
         issues: nextIssues,
-        totalLines: deferredParsedDoc.bodyLines?.length ?? 0,
-        blockLines: nextIssues.length > 0 ? collectBlockLines(deferredParsedDoc) : [],
+        totalLines: engine.getBodyLineCount(deferredParsedDoc),
+        blockLines:
+          nextIssues.length > 0
+            ? collectBlockLines(deferredParsedDoc, engine)
+            : [],
       }
     } else {
       validationCacheRef.current = null
@@ -2415,7 +2442,8 @@ function HavocWorkbench({
         },
         blockByIdEntryRef.current.doc === doc
           ? blockByIdEntryRef.current.map
-          : undefined
+          : undefined,
+        cachedDocumentEngine
       )
       const needsMarkdown =
         !resolved.blockId &&

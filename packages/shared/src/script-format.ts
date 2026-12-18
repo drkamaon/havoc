@@ -628,6 +628,7 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
   if (frontmatterSpan !== undefined) {
     doc.frontmatterSpan = frontmatterSpan
   }
+  chunkedLineStoreMap.set(doc, createChunkedLineStore(lines, lines))
   return doc
 }
 
@@ -719,6 +720,420 @@ function hasStructuralHeadingOrFence(text: string): boolean {
   return false
 }
 
+const BODY_LINE_CHUNK_SIZE = 64
+const BODY_LINE_CHUNK_SPLIT_THRESHOLD = 128
+const BODY_LINE_CHUNK_MERGE_THRESHOLD = 32
+
+interface ChunkedLineStore {
+  chunks: string[][]
+  totalLines: number
+  flattened?: string[]
+}
+
+interface PageShiftDelta {
+  charShift: number
+  lineShift: number
+  suffixStart: number
+  suffixCharShift: number
+  suffixLineShift: number
+}
+
+const chunkedLineStoreMap = new WeakMap<ComicScriptDocument, ChunkedLineStore>()
+const pageShiftDeltaMap = new WeakMap<ScriptPage, PageShiftDelta>()
+
+function createChunkedLineStore(
+  lines: string[],
+  flattened?: string[]
+): ChunkedLineStore {
+  const chunks: string[][] = []
+  for (let i = 0; i < lines.length; i += BODY_LINE_CHUNK_SIZE) {
+    chunks.push(lines.slice(i, i + BODY_LINE_CHUNK_SIZE))
+  }
+  return {
+    chunks,
+    totalLines: lines.length,
+    flattened,
+  }
+}
+
+function copyChunksToFlatArray(store: ChunkedLineStore): string[] {
+  const flat = new Array<string>(store.totalLines)
+  let offset = 0
+  for (let c = 0; c < store.chunks.length; c++) {
+    const chunk = store.chunks[c]
+    for (let i = 0; i < chunk.length; i++) {
+      flat[offset++] = chunk[i]
+    }
+  }
+  return flat
+}
+
+function flattenChunkedLineStore(store: ChunkedLineStore): string[] {
+  if (store.flattened !== undefined) return store.flattened
+  const flat = copyChunksToFlatArray(store)
+  store.flattened = flat
+  return flat
+}
+
+function hasBodyLinesStore(doc: ComicScriptDocument): boolean {
+  if (chunkedLineStoreMap.has(doc)) return true
+  return doc.bodyLines !== undefined
+}
+
+function getOrCreateChunkedLineStore(
+  doc: ComicScriptDocument
+): ChunkedLineStore | null {
+  const existing = chunkedLineStoreMap.get(doc)
+  if (existing) return existing
+  if (doc.bodyLines === undefined) return null
+  const created = createChunkedLineStore(doc.bodyLines, doc.bodyLines)
+  chunkedLineStoreMap.set(doc, created)
+  return created
+}
+
+function getChunkedLineAt(
+  store: ChunkedLineStore,
+  lineIndex: number
+): string | undefined {
+  if (lineIndex < 0 || lineIndex >= store.totalLines) return undefined
+  let remaining = lineIndex
+  for (let c = 0; c < store.chunks.length; c++) {
+    const chunk = store.chunks[c]
+    if (remaining < chunk.length) {
+      return chunk[remaining]
+    }
+    remaining -= chunk.length
+  }
+  return undefined
+}
+
+function forEachDocBodyLine(
+  doc: ComicScriptDocument,
+  visitor: (line: string, lineIndex: number) => void
+): boolean {
+  const store = chunkedLineStoreMap.get(doc)
+  if (store) {
+    let lineIndex = 0
+    for (let c = 0; c < store.chunks.length; c++) {
+      const chunk = store.chunks[c]
+      for (let i = 0; i < chunk.length; i++) {
+        visitor(chunk[i], lineIndex++)
+      }
+    }
+    return true
+  }
+  if (doc.bodyLines !== undefined) {
+    const lines = doc.bodyLines
+    for (let i = 0; i < lines.length; i++) {
+      visitor(lines[i], i)
+    }
+    return true
+  }
+  return false
+}
+
+function spliceChunkedLineStore(
+  store: ChunkedLineStore,
+  startLine: number,
+  deleteCount: number,
+  insertLines: string[]
+): ChunkedLineStore {
+  if (deleteCount === 0 && insertLines.length === 0) {
+    return store
+  }
+
+  const nextTotalLines = store.totalLines - deleteCount + insertLines.length
+  if (store.chunks.length === 0) {
+    return createChunkedLineStore(insertLines)
+  }
+
+  let firstChunkIdx = store.chunks.length - 1
+  let firstChunkStart = store.totalLines - store.chunks[firstChunkIdx].length
+  let startOffset = store.chunks[firstChunkIdx].length
+
+  let running = 0
+  for (let c = 0; c < store.chunks.length; c++) {
+    const len = store.chunks[c].length
+    if (startLine < running + len) {
+      firstChunkIdx = c
+      firstChunkStart = running
+      startOffset = startLine - running
+      break
+    }
+    running += len
+  }
+
+  let lastChunkIdx = firstChunkIdx
+  let endOffset = startOffset
+  if (deleteCount > 0) {
+    const endLine = startLine + deleteCount
+    let cRunning = firstChunkStart
+    for (let c = firstChunkIdx; c < store.chunks.length; c++) {
+      const len = store.chunks[c].length
+      if (endLine <= cRunning + len) {
+        lastChunkIdx = c
+        endOffset = endLine - cRunning
+        break
+      }
+      cRunning += len
+    }
+  }
+
+  // Fast path: edit stays strictly inside a single chunk with bounded size.
+  if (firstChunkIdx === lastChunkIdx) {
+    const chunk = store.chunks[firstChunkIdx]
+    const newLen = chunk.length - deleteCount + insertLines.length
+    if (
+      newLen > 0 &&
+      newLen <= BODY_LINE_CHUNK_SPLIT_THRESHOLD &&
+      (newLen >= BODY_LINE_CHUNK_MERGE_THRESHOLD || store.chunks.length === 1)
+    ) {
+      let nextChunk: string[]
+      if (deleteCount === insertLines.length) {
+        nextChunk = chunk.slice()
+        for (let k = 0; k < insertLines.length; k++) {
+          nextChunk[startOffset + k] = insertLines[k]
+        }
+      } else {
+        nextChunk = new Array<string>(newLen)
+        let out = 0
+        for (let i = 0; i < startOffset; i++) nextChunk[out++] = chunk[i]
+        for (let i = 0; i < insertLines.length; i++) {
+          nextChunk[out++] = insertLines[i]
+        }
+        for (let i = endOffset; i < chunk.length; i++) {
+          nextChunk[out++] = chunk[i]
+        }
+      }
+      const nextChunks = store.chunks.slice()
+      nextChunks[firstChunkIdx] = nextChunk
+      return {
+        chunks: nextChunks,
+        totalLines: nextTotalLines,
+      }
+    }
+  }
+
+  // General path: cross-chunk splice, split oversized chunks (> 128), merge small chunks, or prune empty chunks.
+  let leftChunkIdx = firstChunkIdx
+  let rightChunkIdx = lastChunkIdx
+  const prefixChunk = store.chunks[firstChunkIdx]
+  const suffixChunk = store.chunks[lastChunkIdx]
+  const mergedLen =
+    startOffset + insertLines.length + (suffixChunk.length - endOffset)
+  let merged = new Array<string>(mergedLen)
+  let out = 0
+  for (let i = 0; i < startOffset; i++) merged[out++] = prefixChunk[i]
+  for (let i = 0; i < insertLines.length; i++) merged[out++] = insertLines[i]
+  for (let i = endOffset; i < suffixChunk.length; i++) {
+    merged[out++] = suffixChunk[i]
+  }
+
+  if (merged.length > 0 && merged.length < BODY_LINE_CHUNK_MERGE_THRESHOLD) {
+    if (
+      leftChunkIdx > 0 &&
+      store.chunks[leftChunkIdx - 1].length + merged.length <=
+        BODY_LINE_CHUNK_SIZE
+    ) {
+      merged = store.chunks[leftChunkIdx - 1].concat(merged)
+      leftChunkIdx -= 1
+    } else if (
+      rightChunkIdx + 1 < store.chunks.length &&
+      merged.length + store.chunks[rightChunkIdx + 1].length <=
+        BODY_LINE_CHUNK_SIZE
+    ) {
+      merged = merged.concat(store.chunks[rightChunkIdx + 1])
+      rightChunkIdx += 1
+    }
+  }
+
+  const replacementChunks: string[][] = []
+  if (merged.length > 0) {
+    if (merged.length <= BODY_LINE_CHUNK_SPLIT_THRESHOLD) {
+      replacementChunks.push(merged)
+    } else {
+      for (let i = 0; i < merged.length; i += BODY_LINE_CHUNK_SIZE) {
+        replacementChunks.push(merged.slice(i, i + BODY_LINE_CHUNK_SIZE))
+      }
+    }
+  }
+
+  const nextChunks = new Array<string[]>(
+    leftChunkIdx +
+      replacementChunks.length +
+      (store.chunks.length - rightChunkIdx - 1)
+  )
+  let cOut = 0
+  for (let c = 0; c < leftChunkIdx; c++) nextChunks[cOut++] = store.chunks[c]
+  for (let c = 0; c < replacementChunks.length; c++) {
+    nextChunks[cOut++] = replacementChunks[c]
+  }
+  for (let c = rightChunkIdx + 1; c < store.chunks.length; c++) {
+    nextChunks[cOut++] = store.chunks[c]
+  }
+
+  return {
+    chunks: nextChunks,
+    totalLines: nextTotalLines,
+  }
+}
+
+function createIncrementalDoc(
+  base: ComicScriptDocument,
+  pages: ScriptPage[],
+  orphanBlocks: ScriptBlock[],
+  structuralRevision: number,
+  nextLineStore: ChunkedLineStore | null
+): ComicScriptDocument {
+  // Construct explicitly without `{ ...base }` spread so lazy `bodyLines` getters are never triggered.
+  const nextDoc: ComicScriptDocument = {
+    hasFrontmatter: base.hasFrontmatter,
+    frontmatter: base.frontmatter,
+    rawFrontmatter: base.rawFrontmatter,
+    preamble: base.preamble,
+    pages,
+    orphanBlocks,
+    bodyStartLine: base.bodyStartLine,
+    frontmatterError: base.frontmatterError,
+    structuralRevision,
+  }
+  if (base.frontmatterSpan !== undefined) {
+    nextDoc.frontmatterSpan = base.frontmatterSpan
+  }
+  if (nextLineStore !== null) {
+    chunkedLineStoreMap.set(nextDoc, nextLineStore)
+    Object.defineProperty(nextDoc, "bodyLines", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return flattenChunkedLineStore(nextLineStore)
+      },
+    })
+  }
+  return nextDoc
+}
+
+function getBlockCharShift(
+  delta: PageShiftDelta | undefined,
+  blockIndex: number
+): number {
+  if (!delta) return 0
+  return blockIndex >= delta.suffixStart
+    ? delta.charShift + delta.suffixCharShift
+    : delta.charShift
+}
+
+function getBlockLineShift(
+  delta: PageShiftDelta | undefined,
+  blockIndex: number
+): number {
+  if (!delta) return 0
+  return blockIndex >= delta.suffixStart
+    ? delta.lineShift + delta.suffixLineShift
+    : delta.lineShift
+}
+
+/**
+ * Returns the total number of body lines in `doc` in O(1) without flattening
+ * chunked `bodyLines`.
+ */
+export function getBodyLineCount(doc: ComicScriptDocument): number {
+  const store = chunkedLineStoreMap.get(doc)
+  if (store) return store.totalLines
+  return doc.bodyLines?.length ?? 0
+}
+
+/**
+ * Resolves the exact UTF-16 `TextSpan` of a block in O(1), applying any
+ * page-relative shift deltas without materializing downstream `ScriptBlock`s.
+ * Pass `pageIndex = -1` to resolve an orphan block.
+ */
+export function getBlockSpan(
+  doc: ComicScriptDocument,
+  pageIndex: number,
+  blockIndex: number
+): TextSpan | undefined {
+  if (pageIndex === -1) {
+    return doc.orphanBlocks[blockIndex]?.span
+  }
+  const page = doc.pages[pageIndex]
+  const block = page?.blocks[blockIndex]
+  if (!block?.span) return undefined
+  const charShift = getBlockCharShift(pageShiftDeltaMap.get(page), blockIndex)
+  return charShift === 0
+    ? block.span
+    : { start: block.span.start + charShift, end: block.span.end + charShift }
+}
+
+/**
+ * Resolves the exact 1-based line number of a block in O(1), applying any
+ * page-relative shift deltas without materializing downstream `ScriptBlock`s.
+ * Pass `pageIndex = -1` to resolve an orphan block.
+ */
+export function getBlockLine(
+  doc: ComicScriptDocument,
+  pageIndex: number,
+  blockIndex: number
+): number {
+  if (pageIndex === -1) {
+    return doc.orphanBlocks[blockIndex]?.line ?? 0
+  }
+  const page = doc.pages[pageIndex]
+  const block = page?.blocks[blockIndex]
+  if (!block) return 0
+  const lineShift = getBlockLineShift(pageShiftDeltaMap.get(page), blockIndex)
+  return block.line + lineShift
+}
+
+/**
+ * Returns a fully materialized `ComicScriptDocument` where every `ScriptBlock`'s
+ * `line`/`span` and `doc.bodyLines` have all deferred page-relative shifts and
+ * chunked lines applied. Does not mutate `doc`.
+ */
+export function materializeComicScriptOffsets(
+  doc: ComicScriptDocument
+): ComicScriptDocument {
+  const pages = doc.pages.map((page) => {
+    const delta = pageShiftDeltaMap.get(page)
+    if (!delta) return page
+    const blocks = page.blocks.map((block, blockIndex) => {
+      const charShift = getBlockCharShift(delta, blockIndex)
+      const lineShift = getBlockLineShift(delta, blockIndex)
+      return shiftBlock(block, charShift, lineShift)
+    })
+    return {
+      ...page,
+      blocks,
+    }
+  })
+
+  const store = chunkedLineStoreMap.get(doc)
+  const bodyLines = store
+    ? store.flattened !== undefined
+      ? store.flattened
+      : copyChunksToFlatArray(store)
+    : doc.bodyLines
+
+  const materialized: ComicScriptDocument = {
+    hasFrontmatter: doc.hasFrontmatter,
+    frontmatter: doc.frontmatter,
+    rawFrontmatter: doc.rawFrontmatter,
+    preamble: doc.preamble,
+    pages,
+    orphanBlocks: doc.orphanBlocks,
+    bodyStartLine: doc.bodyStartLine,
+    frontmatterError: doc.frontmatterError,
+    structuralRevision: doc.structuralRevision,
+  }
+  if (bodyLines !== undefined) {
+    materialized.bodyLines = bodyLines
+  }
+  if (doc.frontmatterSpan !== undefined) {
+    materialized.frontmatterSpan = doc.frontmatterSpan
+  }
+  return materialized
+}
+
 function shiftSpan(span: TextSpan | undefined, delta: number): TextSpan | undefined {
   if (!span) return undefined
   return delta === 0 ? span : { start: span.start + delta, end: span.end + delta }
@@ -743,11 +1158,117 @@ function shiftPage(
   lineDelta: number
 ): ScriptPage {
   if (delta === 0 && lineDelta === 0) return page
-  return {
+  const nextPage: ScriptPage = {
     ...page,
     line: page.line + lineDelta,
     span: shiftSpan(page.span, delta),
-    blocks: page.blocks.map((block) => shiftBlock(block, delta, lineDelta)),
+  }
+  const prev = pageShiftDeltaMap.get(page)
+  const nextCharShift = (prev?.charShift ?? 0) + delta
+  const nextLineShift = (prev?.lineShift ?? 0) + lineDelta
+  const nextSuffixStart = prev?.suffixStart ?? Number.POSITIVE_INFINITY
+  const nextSuffixCharShift = prev?.suffixCharShift ?? 0
+  const nextSuffixLineShift = prev?.suffixLineShift ?? 0
+  if (
+    nextCharShift !== 0 ||
+    nextLineShift !== 0 ||
+    nextSuffixCharShift !== 0 ||
+    nextSuffixLineShift !== 0
+  ) {
+    pageShiftDeltaMap.set(nextPage, {
+      charShift: nextCharShift,
+      lineShift: nextLineShift,
+      suffixStart: nextSuffixStart,
+      suffixCharShift: nextSuffixCharShift,
+      suffixLineShift: nextSuffixLineShift,
+    })
+  }
+  return nextPage
+}
+
+function updatePageWithReplacedBlock(
+  page: ScriptPage,
+  blockIndex: number,
+  nextBlockAbsolute: ScriptBlock,
+  delta: number,
+  lineDelta: number,
+  nextPageSpan: TextSpan | undefined
+): ScriptPage {
+  const prev = pageShiftDeltaMap.get(page)
+  const hasSuffixShift =
+    prev !== undefined &&
+    (prev.suffixCharShift !== 0 || prev.suffixLineShift !== 0)
+  const canUseInPlaceSuffix =
+    !hasSuffixShift || prev.suffixStart === blockIndex + 1
+
+  if (canUseInPlaceSuffix) {
+    const baseCharShift = prev?.charShift ?? 0
+    const baseLineShift = prev?.lineShift ?? 0
+    const storedNextBlock =
+      baseCharShift === 0 && baseLineShift === 0
+        ? nextBlockAbsolute
+        : shiftBlock(nextBlockAbsolute, -baseCharShift, -baseLineShift)
+
+    const nextBlocks = page.blocks.slice()
+    nextBlocks[blockIndex] = storedNextBlock
+
+    const nextPage: ScriptPage = {
+      ...page,
+      span: nextPageSpan,
+      blocks: nextBlocks,
+    }
+
+    const hasTrailingBlocks = blockIndex + 1 < nextBlocks.length
+    const nextSuffixCharShift = hasTrailingBlocks
+      ? (prev?.suffixCharShift ?? 0) + delta
+      : 0
+    const nextSuffixLineShift = hasTrailingBlocks
+      ? (prev?.suffixLineShift ?? 0) + lineDelta
+      : 0
+    const nextSuffixStart =
+      nextSuffixCharShift !== 0 || nextSuffixLineShift !== 0
+        ? blockIndex + 1
+        : Number.POSITIVE_INFINITY
+
+    if (
+      baseCharShift !== 0 ||
+      baseLineShift !== 0 ||
+      nextSuffixCharShift !== 0 ||
+      nextSuffixLineShift !== 0
+    ) {
+      pageShiftDeltaMap.set(nextPage, {
+        charShift: baseCharShift,
+        lineShift: baseLineShift,
+        suffixStart: nextSuffixStart,
+        suffixCharShift: nextSuffixCharShift,
+        suffixLineShift: nextSuffixLineShift,
+      })
+    }
+    return nextPage
+  }
+
+  const nextBlocks = new Array<ScriptBlock>(page.blocks.length)
+  for (let j = 0; j < page.blocks.length; j++) {
+    if (j === blockIndex) {
+      nextBlocks[j] = nextBlockAbsolute
+    } else if (j < blockIndex) {
+      nextBlocks[j] = shiftBlock(
+        page.blocks[j],
+        getBlockCharShift(prev, j),
+        getBlockLineShift(prev, j)
+      )
+    } else {
+      nextBlocks[j] = shiftBlock(
+        page.blocks[j],
+        getBlockCharShift(prev, j) + delta,
+        getBlockLineShift(prev, j) + lineDelta
+      )
+    }
+  }
+  return {
+    ...page,
+    span: nextPageSpan,
+    blocks: nextBlocks,
   }
 }
 
@@ -776,20 +1297,24 @@ function findPageIndexForSpan(
 function findBlockIndexForSpan(
   blocks: ScriptBlock[],
   start: number,
-  oldEnd: number
+  oldEnd: number,
+  pageDelta?: PageShiftDelta
 ): number {
   let lo = 0
   let hi = blocks.length - 1
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1
-    const span = blocks[mid].span
-    if (!span) return -1
-    if (start < span.start) {
+    const rawSpan = blocks[mid].span
+    if (!rawSpan) return -1
+    const charShift = getBlockCharShift(pageDelta, mid)
+    const spanStart = rawSpan.start + charShift
+    const spanEnd = rawSpan.end + charShift
+    if (start < spanStart) {
       hi = mid - 1
-    } else if (start > span.end) {
+    } else if (start > spanEnd) {
       lo = mid + 1
     } else {
-      return oldEnd <= span.end ? mid : -1
+      return oldEnd <= spanEnd ? mid : -1
     }
   }
   return -1
@@ -807,6 +1332,29 @@ function findPrecedingSpanIndex(
     const span = items[mid].span
     if (!span) return -1
     if (span.start <= offset) {
+      result = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return result
+}
+
+function findPrecedingBlockIndex(
+  blocks: readonly ScriptBlock[],
+  offset: number,
+  pageDelta?: PageShiftDelta
+): number {
+  let lo = 0
+  let hi = blocks.length - 1
+  let result = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const rawSpan = blocks[mid].span
+    if (!rawSpan) return -1
+    const spanStart = rawSpan.start + getBlockCharShift(pageDelta, mid)
+    if (spanStart <= offset) {
       result = mid
       lo = mid + 1
     } else {
@@ -865,7 +1413,8 @@ function findPrecedingBlockForTrailingGap(
 
   if (usePage) {
     const page = doc.pages[prevPageIdx]
-    const prevBlockIdx = findPrecedingSpanIndex(page.blocks, start)
+    const pageDelta = pageShiftDeltaMap.get(page)
+    const prevBlockIdx = findPrecedingBlockIndex(page.blocks, start, pageDelta)
     if (prevBlockIdx === -1) {
       return null
     }
@@ -873,7 +1422,8 @@ function findPrecedingBlockForTrailingGap(
     if (prevBlockIdx + 1 < page.blocks.length) {
       const nextBlockSpan = page.blocks[prevBlockIdx + 1].span
       if (!nextBlockSpan) return null
-      nextBlockStart = nextBlockSpan.start
+      nextBlockStart =
+        nextBlockSpan.start + getBlockCharShift(pageDelta, prevBlockIdx + 1)
     }
     const nextBoundaryStart = Math.min(
       nextBlockStart,
@@ -996,7 +1546,19 @@ export function patchComicScriptBlock(
   if (blockIndex < 0 || blockIndex >= page.blocks.length) return null
 
   const targetBlock = page.blocks[blockIndex]
-  const span = targetBlock.span
+  const pageDelta = pageShiftDeltaMap.get(page)
+  const targetCharShift = getBlockCharShift(pageDelta, blockIndex)
+  const targetLineShift = getBlockLineShift(pageDelta, blockIndex)
+  const rawSpan = targetBlock.span
+  const span = rawSpan
+    ? targetCharShift === 0
+      ? rawSpan
+      : {
+          start: rawSpan.start + targetCharShift,
+          end: rawSpan.end + targetCharShift,
+        }
+    : undefined
+  const targetBlockLine = targetBlock.line + targetLineShift
   if (
     !span ||
     span.start < 0 ||
@@ -1015,7 +1577,11 @@ export function patchComicScriptBlock(
     return null
   }
 
-  const rawNextBlock = updater(targetBlock)
+  const effectiveTargetBlock =
+    targetCharShift === 0 && targetLineShift === 0
+      ? targetBlock
+      : { ...targetBlock, line: targetBlockLine, span }
+  const rawNextBlock = updater(effectiveTargetBlock)
   if (!VALID_BLOCK_ID_RE.test(rawNextBlock.id)) return null
   if (rawNextBlock.src.includes("\r") || rawNextBlock.tl.includes("\r")) {
     return null
@@ -1041,51 +1607,45 @@ export function patchComicScriptBlock(
   const newLines = serializedNextBlock.split("\n")
   const lineDelta = newLines.length - oldLines.length
 
-  let nextBodyLines = doc.bodyLines
-  if (doc.bodyLines !== undefined) {
+  const prevLineStore = getOrCreateChunkedLineStore(doc)
+  let nextLineStore: ChunkedLineStore | null = null
+  if (prevLineStore !== null) {
     const bodyStartLine = doc.bodyStartLine ?? 1
-    const bodyLineStart = targetBlock.line - bodyStartLine
+    const bodyLineStart = targetBlockLine - bodyStartLine
     if (
       bodyLineStart < 0 ||
-      bodyLineStart + oldLines.length > doc.bodyLines.length ||
-      doc.bodyLines[bodyLineStart] !== oldLines[0]
+      bodyLineStart + oldLines.length > prevLineStore.totalLines ||
+      getChunkedLineAt(prevLineStore, bodyLineStart) !== oldLines[0]
     ) {
       return null
     }
-    if (lineDelta === 0) {
-      nextBodyLines = doc.bodyLines.slice()
-      for (let k = 0; k < newLines.length; k++) {
-        nextBodyLines[bodyLineStart + k] = newLines[k]
-      }
-    } else {
-      nextBodyLines = doc.bodyLines
-        .slice(0, bodyLineStart)
-        .concat(newLines, doc.bodyLines.slice(bodyLineStart + oldLines.length))
-    }
+    nextLineStore = spliceChunkedLineStore(
+      prevLineStore,
+      bodyLineStart,
+      oldLines.length,
+      newLines
+    )
   }
 
   const nextBlock: ScriptBlock = {
     ...nextBlockCandidate,
-    line: targetBlock.line,
+    line: targetBlockLine,
     span: { start, end: start + serializedNextBlock.length },
   }
 
-  const nextBlocks = new Array<ScriptBlock>(page.blocks.length)
-  for (let j = 0; j < page.blocks.length; j++) {
-    if (j < blockIndex) nextBlocks[j] = page.blocks[j]
-    else if (j === blockIndex) nextBlocks[j] = nextBlock
-    else nextBlocks[j] = shiftBlock(page.blocks[j], delta, lineDelta)
-  }
-
-  const nextPage: ScriptPage = {
-    ...page,
-    span: page.span
-      ? delta === 0
-        ? page.span
-        : { start: page.span.start, end: page.span.end + delta }
-      : undefined,
-    blocks: nextBlocks,
-  }
+  const nextPageSpan = page.span
+    ? delta === 0
+      ? page.span
+      : { start: page.span.start, end: page.span.end + delta }
+    : undefined
+  const nextPage = updatePageWithReplacedBlock(
+    page,
+    blockIndex,
+    nextBlock,
+    delta,
+    lineDelta,
+    nextPageSpan
+  )
 
   const nextPages = new Array<ScriptPage>(doc.pages.length)
   for (let p = 0; p < doc.pages.length; p++) {
@@ -1126,15 +1686,15 @@ export function patchComicScriptBlock(
   const nextMarkdown =
     markdown.slice(0, start) + serializedNextBlock + markdown.slice(end)
   const headingChanged = oldLines[0] !== newLines[0]
-  const nextDoc: ComicScriptDocument = {
-    ...doc,
-    pages: nextPages,
-    orphanBlocks: nextOrphanBlocks,
-    bodyLines: nextBodyLines,
-    structuralRevision: headingChanged
+  const nextDoc = createIncrementalDoc(
+    doc,
+    nextPages,
+    nextOrphanBlocks,
+    headingChanged
       ? bumpStructuralRevision(doc.structuralRevision)
       : (doc.structuralRevision ?? allocateStructuralRevision()),
-  }
+    nextLineStore
+  )
 
   return {
     markdown: nextMarkdown,
@@ -1200,7 +1760,13 @@ export function reparseComicScriptIncremental(
   const resolveExactBlock = (s: number, oe: number) => {
     const pIdx = findPageIndexForSpan(prevDoc.pages, s, oe)
     if (pIdx !== -1) {
-      const bIdx = findBlockIndexForSpan(prevDoc.pages[pIdx].blocks, s, oe)
+      const page = prevDoc.pages[pIdx]
+      const bIdx = findBlockIndexForSpan(
+        page.blocks,
+        s,
+        oe,
+        pageShiftDeltaMap.get(page)
+      )
       if (bIdx !== -1) {
         return { isOrphan: false, pageIndex: pIdx, blockIndex: bIdx }
       }
@@ -1218,7 +1784,7 @@ export function reparseComicScriptIncremental(
     exactMatch !== null &&
     (exactMatch.isOrphan
       ? prevDoc.orphanBlocks[exactMatch.blockIndex].span?.start === start
-      : prevDoc.pages[exactMatch.pageIndex].blocks[exactMatch.blockIndex].span
+      : getBlockSpan(prevDoc, exactMatch.pageIndex, exactMatch.blockIndex)
           ?.start === start)
 
   // When a diff (such as computeSurrogateSafeDiff) slides a trailing blank-line
@@ -1291,7 +1857,12 @@ export function reparseComicScriptIncremental(
   const targetBlock = isOrphan
     ? prevDoc.orphanBlocks[blockIndex]
     : prevDoc.pages[pageIndex].blocks[blockIndex]
-  const span = targetBlock.span
+  const span = isOrphan
+    ? targetBlock.span
+    : getBlockSpan(prevDoc, pageIndex, blockIndex)
+  const targetBlockLine = isOrphan
+    ? targetBlock.line
+    : getBlockLine(prevDoc, pageIndex, blockIndex)
   if (
     !span ||
     span.start < 0 ||
@@ -1376,30 +1947,24 @@ export function reparseComicScriptIncremental(
   const oldBlockLinesCount = prevBlockLines.length
   const lineDelta = nextBlockLines.length - oldBlockLinesCount
 
-  let nextBodyLines = prevDoc.bodyLines
-  if (prevDoc.bodyLines !== undefined) {
+  const prevLineStore = getOrCreateChunkedLineStore(prevDoc)
+  let nextLineStore: ChunkedLineStore | null = null
+  if (prevLineStore !== null) {
     const bodyStartLine = prevDoc.bodyStartLine ?? 1
-    const bodyLineStart = targetBlock.line - bodyStartLine
+    const bodyLineStart = targetBlockLine - bodyStartLine
     if (
       bodyLineStart < 0 ||
-      bodyLineStart + oldBlockLinesCount > prevDoc.bodyLines.length ||
-      prevDoc.bodyLines[bodyLineStart] !== prevHeading
+      bodyLineStart + oldBlockLinesCount > prevLineStore.totalLines ||
+      getChunkedLineAt(prevLineStore, bodyLineStart) !== prevHeading
     ) {
       return fallbackFullParse()
     }
-    if (lineDelta === 0) {
-      nextBodyLines = prevDoc.bodyLines.slice()
-      for (let k = 0; k < nextBlockLines.length; k++) {
-        nextBodyLines[bodyLineStart + k] = nextBlockLines[k]
-      }
-    } else {
-      nextBodyLines = prevDoc.bodyLines
-        .slice(0, bodyLineStart)
-        .concat(
-          nextBlockLines,
-          prevDoc.bodyLines.slice(bodyLineStart + oldBlockLinesCount)
-        )
-    }
+    nextLineStore = spliceChunkedLineStore(
+      prevLineStore,
+      bodyLineStart,
+      oldBlockLinesCount,
+      nextBlockLines
+    )
   }
 
   const { src, tl } = parseBlockLines(nextBlockLines.slice(1))
@@ -1420,6 +1985,7 @@ export function reparseComicScriptIncremental(
     ...targetBlock,
     src,
     tl,
+    line: targetBlockLine,
     span: { start: span.start, end: actualBlockSpanEnd },
   }
 
@@ -1445,36 +2011,33 @@ export function reparseComicScriptIncremental(
       })
       if (pageChanged) nextPages = shifted
     }
-    return {
-      ...prevDoc,
-      pages: nextPages,
-      orphanBlocks: nextOrphanBlocks,
-      bodyLines: nextBodyLines,
-      structuralRevision: preservedRevision,
-    }
+    return createIncrementalDoc(
+      prevDoc,
+      nextPages,
+      nextOrphanBlocks,
+      preservedRevision,
+      nextLineStore
+    )
   }
 
   const page = prevDoc.pages[pageIndex]
-  const nextBlocks = new Array<ScriptBlock>(page.blocks.length)
-  for (let j = 0; j < page.blocks.length; j++) {
-    if (j < blockIndex) nextBlocks[j] = page.blocks[j]
-    else if (j === blockIndex) nextBlocks[j] = nextBlock
-    else nextBlocks[j] = shiftBlock(page.blocks[j], delta, lineDelta)
-  }
-
   const nextPageSpanEnd =
     blockIndex === page.blocks.length - 1
       ? actualBlockSpanEnd
       : page.span
         ? page.span.end + delta
         : actualBlockSpanEnd
-  const nextPage: ScriptPage = {
-    ...page,
-    span: page.span
-      ? { start: page.span.start, end: nextPageSpanEnd }
-      : undefined,
-    blocks: nextBlocks,
-  }
+  const nextPageSpan = page.span
+    ? { start: page.span.start, end: nextPageSpanEnd }
+    : undefined
+  const nextPage = updatePageWithReplacedBlock(
+    page,
+    blockIndex,
+    nextBlock,
+    delta,
+    lineDelta,
+    nextPageSpan
+  )
 
   const nextPages = new Array<ScriptPage>(prevDoc.pages.length)
   for (let p = 0; p < prevDoc.pages.length; p++) {
@@ -1496,13 +2059,13 @@ export function reparseComicScriptIncremental(
     if (orphanChanged) nextOrphanBlocks = shifted
   }
 
-  return {
-    ...prevDoc,
-    pages: nextPages,
-    orphanBlocks: nextOrphanBlocks,
-    bodyLines: nextBodyLines,
-    structuralRevision: preservedRevision,
-  }
+  return createIncrementalDoc(
+    prevDoc,
+    nextPages,
+    nextOrphanBlocks,
+    preservedRevision,
+    nextLineStore
+  )
 }
 
 export function validateComicScript(
@@ -1510,10 +2073,12 @@ export function validateComicScript(
   filePath?: string
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = []
+  const hasDocBodyLines =
+    typeof input !== "string" && hasBodyLinesStore(input)
   const fm =
     typeof input === "string"
       ? parseFrontmatter(input)
-      : input.bodyLines !== undefined
+      : hasDocBodyLines
         ? {
             hasFrontmatter: input.hasFrontmatter,
             frontmatter: input.frontmatter,
@@ -1569,13 +2134,10 @@ export function validateComicScript(
     }
   }
 
-  const lines = typeof input === "string" ? fm.body.split("\n") : input.bodyLines ?? fm.body.split("\n")
   const seenIds = new Map<string, number>()
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
+  const visitLine = (line: string, i: number) => {
     const lineNum = fm.bodyStartLine + i
-    if (!ANY_H3_RE.test(line)) continue
+    if (!ANY_H3_RE.test(line)) return
 
     const match = BLOCK_HEADING_RE.exec(line)
     if (!match) {
@@ -1585,7 +2147,7 @@ export function validateComicScript(
         filePath,
         message: `Malformed block heading '${line.trim()}'. Expected: ### <id> [\`bubble|free\`] [#skip].`,
       })
-      continue
+      return
     }
 
     const blockId = match[1]
@@ -1600,6 +2162,18 @@ export function validateComicScript(
       })
     } else {
       seenIds.set(blockId, lineNum)
+    }
+  }
+
+  if (typeof input === "string") {
+    const lines = fm.body.split("\n")
+    for (let i = 0; i < lines.length; i++) {
+      visitLine(lines[i], i)
+    }
+  } else if (!forEachDocBodyLine(input, visitLine)) {
+    const lines = fm.body.split("\n")
+    for (let i = 0; i < lines.length; i++) {
+      visitLine(lines[i], i)
     }
   }
 
@@ -1619,15 +2193,8 @@ export function extractComicScriptOutline(
 ): ScriptOutlineSymbol[] {
   const doc = typeof input === "string" ? parseComicScript(input) : input
   const symbols: ScriptOutlineSymbol[] = []
-  let lines = doc.bodyLines
   let bodyStartLine = doc.bodyStartLine ?? 1
-  if (lines === undefined) {
-    const fm = parseFrontmatter(serializeComicScript(doc))
-    lines = fm.body.split("\n")
-    bodyStartLine = fm.bodyStartLine
-  }
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
+  const visitLine = (line: string, i: number) => {
     const lineNum = bodyStartLine + i
     const h1 = /^#\s+(.+)$/.exec(line)
     if (h1) symbols.push({ id: `h1-${lineNum}`, label: h1[1].trim(), level: 1, line: lineNum })
@@ -1638,6 +2205,14 @@ export function extractComicScriptOutline(
         const h3 = /^###\s+([A-Za-z0-9_-]+)(.*)$/.exec(line)
         if (h3) symbols.push({ id: `h3-${lineNum}`, label: `${h3[1]} ${h3[2].trim()}`.trim(), level: 3, line: lineNum, blockId: h3[1] })
       }
+    }
+  }
+  if (!forEachDocBodyLine(doc, visitLine)) {
+    const fm = parseFrontmatter(serializeComicScript(doc))
+    bodyStartLine = fm.bodyStartLine
+    const lines = fm.body.split("\n")
+    for (let i = 0; i < lines.length; i++) {
+      visitLine(lines[i], i)
     }
   }
   return symbols
