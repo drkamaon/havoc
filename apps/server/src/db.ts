@@ -25,7 +25,6 @@ const FTS_HYDRATION_CHUNK_SIZE = 20
 const SEARCH_SCAN_PAGE_SIZE = 32
 const SEARCH_SCAN_UNICODE_PAGE_SIZE = 16
 const SEARCH_SCAN_SLICE_BUDGET_MS = 4
-const FTS_ASYNC_CANDIDATE_BATCH_SIZE = 64
 export const FTS_CHUNK_CHARS = 8192
 export const FTS_CHUNK_OVERLAP_CHARS = 256
 const FTS_CHUNK_STEP_CHARS = FTS_CHUNK_CHARS - FTS_CHUNK_OVERLAP_CHARS
@@ -1596,67 +1595,53 @@ export class HavocDatabase {
       | undefined
   }
 
-  private fetchFtsCandidateBatch(
+  private fetchFtsCandidates(
     ftsQuery: string,
     pendingJson: string | null,
-    afterPath: string | null,
-    limit: number
+    caseSensitive: boolean,
+    safeLimit: number
   ): Array<{ doc_rowid: number; path: string }> {
     if (pendingJson === null) {
-      return (afterPath === null
+      return (caseSensitive
         ? this.stmt(`
             SELECT c.rowid AS doc_rowid, c.path
             FROM (
-              SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+              SELECT DISTINCT fc.doc_rowid AS doc_rowid
               FROM document_search_fts
+              JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
               WHERE document_search_fts MATCH ?
             ) matched
             JOIN document_search_content c ON c.rowid = matched.doc_rowid
             ORDER BY c.path ASC
-            LIMIT ?
-          `).all(ftsQuery, limit)
+          `).all(ftsQuery)
         : this.stmt(`
             SELECT c.rowid AS doc_rowid, c.path
             FROM (
-              SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+              SELECT DISTINCT fc.doc_rowid AS doc_rowid
               FROM document_search_fts
+              JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
               WHERE document_search_fts MATCH ?
             ) matched
             JOIN document_search_content c ON c.rowid = matched.doc_rowid
-            WHERE c.path > ?
             ORDER BY c.path ASC
             LIMIT ?
-          `).all(ftsQuery, afterPath, limit)) as Array<{
+          `).all(ftsQuery, safeLimit)) as Array<{
         doc_rowid: number
         path: string
       }>
     }
-    return (afterPath === null
-      ? this.stmt(`
-          SELECT c.rowid AS doc_rowid, c.path
-          FROM (
-            SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
-            FROM document_search_fts
-            WHERE document_search_fts MATCH ?
-          ) matched
-          JOIN document_search_content c ON c.rowid = matched.doc_rowid
-          WHERE c.path NOT IN (SELECT value FROM json_each(?))
-          ORDER BY c.path ASC
-          LIMIT ?
-        `).all(ftsQuery, pendingJson, limit)
-      : this.stmt(`
-          SELECT c.rowid AS doc_rowid, c.path
-          FROM (
-            SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
-            FROM document_search_fts
-            WHERE document_search_fts MATCH ?
-          ) matched
-          JOIN document_search_content c ON c.rowid = matched.doc_rowid
-          WHERE c.path NOT IN (SELECT value FROM json_each(?))
-            AND c.path > ?
-          ORDER BY c.path ASC
-          LIMIT ?
-        `).all(ftsQuery, pendingJson, afterPath, limit)) as Array<{
+    return this.stmt(`
+      SELECT c.rowid AS doc_rowid, c.path
+      FROM (
+        SELECT DISTINCT fc.doc_rowid AS doc_rowid
+        FROM document_search_fts
+        JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
+        WHERE document_search_fts MATCH ?
+      ) matched
+      JOIN document_search_content c ON c.rowid = matched.doc_rowid
+      WHERE c.path NOT IN (SELECT value FROM json_each(?))
+      ORDER BY c.path ASC
+    `).all(ftsQuery, pendingJson) as Array<{
       doc_rowid: number
       path: string
     }>
@@ -1710,8 +1695,9 @@ export class HavocDatabase {
             ? this.stmt(`
                 SELECT c.rowid AS doc_rowid, c.path
                 FROM (
-                  SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+                  SELECT DISTINCT fc.doc_rowid AS doc_rowid
                   FROM document_search_fts
+                  JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
                   WHERE document_search_fts MATCH ?
                 ) matched
                 JOIN document_search_content c ON c.rowid = matched.doc_rowid
@@ -1720,8 +1706,9 @@ export class HavocDatabase {
             : this.stmt(`
                 SELECT c.rowid AS doc_rowid, c.path
                 FROM (
-                  SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+                  SELECT DISTINCT fc.doc_rowid AS doc_rowid
                   FROM document_search_fts
+                  JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
                   WHERE document_search_fts MATCH ?
                 ) matched
                 JOIN document_search_content c ON c.rowid = matched.doc_rowid
@@ -1768,8 +1755,9 @@ export class HavocDatabase {
           ? this.stmt(`
               SELECT c.rowid AS doc_rowid, c.path
               FROM (
-                SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+                SELECT DISTINCT fc.doc_rowid AS doc_rowid
                 FROM document_search_fts
+                JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
                 WHERE document_search_fts MATCH ?
               ) matched
               JOIN document_search_content c ON c.rowid = matched.doc_rowid
@@ -1779,8 +1767,9 @@ export class HavocDatabase {
           : this.stmt(`
               SELECT c.rowid AS doc_rowid, c.path
               FROM (
-                SELECT DISTINCT CAST(doc_rowid AS INTEGER) AS doc_rowid
+                SELECT DISTINCT fc.doc_rowid AS doc_rowid
                 FROM document_search_fts
+                JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
                 WHERE document_search_fts MATCH ?
               ) matched
               JOIN document_search_content c ON c.rowid = matched.doc_rowid
@@ -1993,10 +1982,10 @@ export class HavocDatabase {
 
     if (canUseFts5) {
       const ftsQuery = `"${trimmed.replace(/"/g, '""')}"`
-      const batchSize =
+      const yieldChunkSize =
         options?.scanChunkSize !== undefined && options.scanChunkSize > 0
           ? Math.floor(options.scanChunkSize)
-          : FTS_ASYNC_CANDIDATE_BATCH_SIZE
+          : 0
       const dirtyPaths =
         this.pendingFtsPaths.size > 0
           ? Array.from(this.pendingFtsPaths.keys()).sort()
@@ -2010,22 +1999,39 @@ export class HavocDatabase {
       let budgetExhausted = false
       let stopped = false
       let ftsFailed = false
-      let ftsNoMoreBatches = false
-      let lastFtsPath: string | null = null
-      let ftsBatch: Array<{ doc_rowid: number; path: string }> = []
+      let ftsCandidates: Array<{ doc_rowid: number; path: string }> = []
       let ftsIdx = 0
       let dirtyIdx = 0
-      let ftsBatchesFetched = 0
       const seenPaths = new Set<string>()
-      let sliceStart = performance.now()
 
-      const nextFtsCandidate = async (): Promise<{
-        doc_rowid: number
-        path: string
-      } | null> => {
-        for (;;) {
-          while (ftsIdx < ftsBatch.length) {
-            const candidate = ftsBatch[ftsIdx]
+      try {
+        ftsCandidates = this.fetchFtsCandidates(
+          ftsQuery,
+          pendingJson,
+          caseSensitive,
+          safeLimit
+        )
+      } catch {
+        if (this.closed || signal?.aborted) {
+          return {
+            scannedBytes: 0,
+            budgetExhausted: false,
+            aborted: Boolean(signal?.aborted),
+          }
+        }
+        ftsFailed = true
+      }
+
+      if (!ftsFailed) {
+        let sliceStart = performance.now()
+        let sliceDocsScanned = 0
+
+        const nextFtsCandidate = (): {
+          doc_rowid: number
+          path: string
+        } | null => {
+          while (ftsIdx < ftsCandidates.length) {
+            const candidate = ftsCandidates[ftsIdx]!
             if (
               dirtyPathSet?.has(candidate.path) ||
               seenPaths.has(candidate.path)
@@ -2035,153 +2041,10 @@ export class HavocDatabase {
             }
             return candidate
           }
-          if (ftsNoMoreBatches || this.closed || signal?.aborted) {
-            return null
-          }
-          if (ftsBatchesFetched > 0) {
-            await new Promise<void>((resolve) => setImmediate(resolve))
-            if (this.closed || signal?.aborted) return null
-            sliceStart = performance.now()
-          }
-          const remaining = safeLimit - emitted
-          const limit = caseSensitive
-            ? batchSize
-            : Math.min(batchSize, Math.max(1, remaining))
-          try {
-            ftsBatch = this.fetchFtsCandidateBatch(
-              ftsQuery,
-              pendingJson,
-              lastFtsPath,
-              limit
-            )
-          } catch (err) {
-            if (this.closed || signal?.aborted) return null
-            if (ftsBatchesFetched === 0 && emitted === 0) {
-              ftsFailed = true
-              return null
-            }
-            throw err
-          }
-          ftsBatchesFetched++
-          ftsIdx = 0
-          if (ftsBatch.length === 0) {
-            ftsNoMoreBatches = true
-            return null
-          }
-          lastFtsPath = ftsBatch[ftsBatch.length - 1].path
-          if (ftsBatch.length < limit) {
-            ftsNoMoreBatches = true
-          }
-        }
-      }
-
-      while (!stopped && !budgetExhausted && !ftsFailed && emitted < safeLimit) {
-        if (this.closed || signal?.aborted) {
-          return {
-            scannedBytes,
-            budgetExhausted,
-            aborted: Boolean(signal?.aborted),
-          }
+          return null
         }
 
-        while (
-          dirtyIdx < dirtyPaths.length &&
-          seenPaths.has(dirtyPaths[dirtyIdx])
-        ) {
-          dirtyIdx++
-        }
-
-        const headFts = await nextFtsCandidate()
-        if (ftsFailed) break
-        if (this.closed || signal?.aborted) {
-          return {
-            scannedBytes,
-            budgetExhausted,
-            aborted: Boolean(signal?.aborted),
-          }
-        }
-        const headDirtyPath =
-          dirtyIdx < dirtyPaths.length ? dirtyPaths[dirtyIdx] : null
-
-        if (!headFts && headDirtyPath === null) break
-
-        if (
-          headFts &&
-          (headDirtyPath === null || headFts.path <= headDirtyPath)
-        ) {
-          ftsIdx++
-          const body = this.fetchFtsBodyByRowid(
-            Number(headFts.doc_rowid),
-            trimmed,
-            caseSensitive
-          )
-          if (body) {
-            const rowBytes = Number(body.byte_len)
-            if (scannedBytes + rowBytes > maxScanBytes) {
-              budgetExhausted = true
-              break
-            }
-            scannedBytes += rowBytes
-            if (body.matched_content !== null) {
-              seenPaths.add(headFts.path)
-              emitted++
-              if (
-                visitor({
-                  path: headFts.path,
-                  content: body.matched_content,
-                }) === false
-              ) {
-                stopped = true
-                break
-              }
-            }
-          }
-        } else if (headDirtyPath !== null) {
-          dirtyIdx++
-          const body = this.fetchDirtySearchRow(
-            sqlFilterMode,
-            trimmed,
-            headDirtyPath
-          )
-          if (body) {
-            const rowBytes = Number(body.byte_len)
-            if (scannedBytes + rowBytes > maxScanBytes) {
-              budgetExhausted = true
-              break
-            }
-            scannedBytes += rowBytes
-            if (
-              body.matched_content !== null &&
-              (sqlFilterMode !== "js-unicode-lower" ||
-                matchesContent(body.matched_content))
-            ) {
-              seenPaths.add(headDirtyPath)
-              emitted++
-              if (
-                visitor({
-                  path: headDirtyPath,
-                  content: body.matched_content,
-                }) === false
-              ) {
-                stopped = true
-                break
-              }
-            }
-          }
-        }
-
-        if (
-          stopped ||
-          budgetExhausted ||
-          emitted >= safeLimit ||
-          this.closed ||
-          signal?.aborted
-        ) {
-          break
-        }
-
-        if (performance.now() - sliceStart >= SEARCH_SCAN_SLICE_BUDGET_MS) {
-          await new Promise<void>((resolve) => setImmediate(resolve))
+        while (!stopped && !budgetExhausted && emitted < safeLimit) {
           if (this.closed || signal?.aborted) {
             return {
               scannedBytes,
@@ -2189,11 +2052,114 @@ export class HavocDatabase {
               aborted: Boolean(signal?.aborted),
             }
           }
-          sliceStart = performance.now()
-        }
-      }
 
-      if (!ftsFailed) {
+          while (
+            dirtyIdx < dirtyPaths.length &&
+            seenPaths.has(dirtyPaths[dirtyIdx]!)
+          ) {
+            dirtyIdx++
+          }
+
+          const headFts = nextFtsCandidate()
+          const headDirtyPath =
+            dirtyIdx < dirtyPaths.length ? dirtyPaths[dirtyIdx]! : null
+
+          if (!headFts && headDirtyPath === null) break
+
+          if (
+            headFts &&
+            (headDirtyPath === null || headFts.path <= headDirtyPath)
+          ) {
+            ftsIdx++
+            const body = this.fetchFtsBodyByRowid(
+              Number(headFts.doc_rowid),
+              trimmed,
+              caseSensitive
+            )
+            sliceDocsScanned++
+            if (body) {
+              const rowBytes = Number(body.byte_len)
+              if (scannedBytes + rowBytes > maxScanBytes) {
+                budgetExhausted = true
+                break
+              }
+              scannedBytes += rowBytes
+              if (body.matched_content !== null) {
+                seenPaths.add(headFts.path)
+                emitted++
+                if (
+                  visitor({
+                    path: headFts.path,
+                    content: body.matched_content,
+                  }) === false
+                ) {
+                  stopped = true
+                  break
+                }
+              }
+            }
+          } else if (headDirtyPath !== null) {
+            dirtyIdx++
+            const body = this.fetchDirtySearchRow(
+              sqlFilterMode,
+              trimmed,
+              headDirtyPath
+            )
+            sliceDocsScanned++
+            if (body) {
+              const rowBytes = Number(body.byte_len)
+              if (scannedBytes + rowBytes > maxScanBytes) {
+                budgetExhausted = true
+                break
+              }
+              scannedBytes += rowBytes
+              if (
+                body.matched_content !== null &&
+                (sqlFilterMode !== "js-unicode-lower" ||
+                  matchesContent(body.matched_content))
+              ) {
+                seenPaths.add(headDirtyPath)
+                emitted++
+                if (
+                  visitor({
+                    path: headDirtyPath,
+                    content: body.matched_content,
+                  }) === false
+                ) {
+                  stopped = true
+                  break
+                }
+              }
+            }
+          }
+
+          if (
+            stopped ||
+            budgetExhausted ||
+            emitted >= safeLimit ||
+            this.closed ||
+            signal?.aborted
+          ) {
+            break
+          }
+
+          if (
+            (yieldChunkSize > 0 && sliceDocsScanned >= yieldChunkSize) ||
+            performance.now() - sliceStart >= SEARCH_SCAN_SLICE_BUDGET_MS
+          ) {
+            await new Promise<void>((resolve) => setImmediate(resolve))
+            if (this.closed || signal?.aborted) {
+              return {
+                scannedBytes,
+                budgetExhausted,
+                aborted: Boolean(signal?.aborted),
+              }
+            }
+            sliceStart = performance.now()
+            sliceDocsScanned = 0
+          }
+        }
+
         return {
           scannedBytes,
           budgetExhausted,
