@@ -334,6 +334,11 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
     expect(format3.get("p01_001")?.block.type).toBe("free")
   })
 
+  function getCursorReadoutValue(): string {
+    const readout = screen.getByTestId("cursor-readout")
+    return readout.querySelector("span:not(.sr-only)")?.textContent ?? ""
+  }
+
   test("Code-mode cursor moves update Cursor Readout with zero workbench shell re-renders", async () => {
     const api = createMemoryApiClient({
       docs: { "chapters/ch01.md": TWO_PAGE_CHAPTER },
@@ -349,9 +354,7 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
       "Obsidian Markdown Source"
     )
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-        "Ln 1, Col 1"
-      )
+      expect(getCursorReadoutValue()).toBe("Ln 1, Col 1")
     })
 
     resetCounts()
@@ -362,9 +365,7 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
     fireEvent.select(codeBox)
 
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-        "Ln 3, Col 5"
-      )
+      expect(getCursorReadoutValue()).toBe("Ln 3, Col 5")
     })
 
     const page2Offset = TWO_PAGE_CHAPTER.indexOf("## Page 02") + 3
@@ -373,9 +374,7 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
     fireEvent.keyUp(codeBox)
 
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toContain(
-        ", Col 4"
-      )
+      expect(getCursorReadoutValue()).toContain(", Col 4")
     })
 
     expect(renderCounts.resizable).toBe(0)
@@ -414,9 +413,7 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
 
     fireEvent.focus(tl1)
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-        "PG 01/02 · p01_001"
-      )
+      expect(getCursorReadoutValue()).toBe("PG 01/02 · p01_001")
     })
 
     const regionGroup = screen.getByRole("group", {
@@ -445,9 +442,7 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
     fireEvent.focus(tl2)
 
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-        "PG 01/02 · p01_002"
-      )
+      expect(getCursorReadoutValue()).toBe("PG 01/02 · p01_002")
     })
 
     expect(bubbleBtn.getAttribute("aria-pressed")).toBe("false")
@@ -492,9 +487,7 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
     )
     fireEvent.focus(tl2)
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-        "PG 01/02 · p01_002"
-      )
+      expect(getCursorReadoutValue()).toBe("PG 01/02 · p01_002")
     })
 
     fireEvent.click(screen.getByText("Code"))
@@ -506,16 +499,12 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
     codeBox.selectionEnd = offset
     fireEvent.select(codeBox)
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).not.toBe(
-        "Ln 1, Col 1"
-      )
+      expect(getCursorReadoutValue()).not.toBe("Ln 1, Col 1")
     })
 
     fireEvent.click(await screen.findByText("ch02.md"))
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-        "PG 01/01"
-      )
+      expect(getCursorReadoutValue()).toBe("PG 01/01")
     })
 
     const regionGroup = screen.getByRole("group", {
@@ -546,9 +535,7 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
 
     fireEvent.click(screen.getByText("Code"))
     await screen.findByLabelText("Obsidian Markdown Source")
-    expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-      "Ln 1, Col 1"
-    )
+    expect(getCursorReadoutValue()).toBe("Ln 1, Col 1")
   })
 
   test("cross-page outline jump navigates via blockById and manual page navigation is not overridden", async () => {
@@ -568,9 +555,7 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
 
     fireEvent.click(page2BlockRow)
     await screen.findByLabelText("TL for p02_001")
-    expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-      "PG 02/02 · p02_001"
-    )
+    expect(getCursorReadoutValue()).toBe("PG 02/02 · p02_001")
     expect(
       (page2BlockRow.closest("button") as HTMLButtonElement).getAttribute(
         "aria-current"
@@ -581,8 +566,6 @@ describe("Issue #31 — cursor and active-block leaf store subscribers", () => {
     fireEvent.click(prevPageButtons[0])
     await screen.findByLabelText("TL for p01_001")
     expect(screen.queryByLabelText("TL for p02_001")).toBeNull()
-    expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
-      "PG 01/02 · p02_001"
-    )
+    expect(getCursorReadoutValue()).toBe("PG 01/02 · p02_001")
   })
 })

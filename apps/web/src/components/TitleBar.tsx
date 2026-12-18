@@ -329,12 +329,13 @@ export const TitleBarReadout = React.memo(function TitleBarReadout({
       : `Ln ${cursor.line}, Col ${cursor.col}`
 
   return (
-    <output
-      aria-label="Cursor Readout"
+    <span
+      data-testid="cursor-readout"
       className="havoc-stamp havoc-stamp-readout tabular-nums"
     >
-      {readout}
-    </output>
+      <span className="sr-only">Cursor position: </span>
+      <span>{readout}</span>
+    </span>
   )
 })
 

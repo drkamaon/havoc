@@ -212,7 +212,8 @@ describe("Issue #51 web offset helpers, validation shifting, and jump-to-line", 
     // Click the shifted Page 02 duplicate issue in Split mode -> jumps to Page 02 / p02_002
     fireEvent.click(within(validatorPanel).getByText(expectedDup.message))
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
+      const readout = screen.getByTestId("cursor-readout")
+      expect(readout.querySelector("span:not(.sr-only)")?.textContent).toBe(
         "PG 02/02 · p02_002"
       )
       // Wait for SplitScriptEditor's focus RAF to consume the jump and focus the target block
@@ -232,7 +233,8 @@ describe("Issue #51 web offset helpers, validation shifting, and jump-to-line", 
       within(codeValidatorPanel).getByText(expectedMalformed.message)
     )
     await waitFor(() => {
-      expect(screen.getByLabelText("Cursor Readout").textContent).toBe(
+      const readout = screen.getByTestId("cursor-readout")
+      expect(readout.querySelector("span:not(.sr-only)")?.textContent).toBe(
         `Ln ${expectedMalformed.line}, Col 1`
       )
       expect(codeArea.value.slice(codeArea.selectionStart).startsWith("### ???")).toBe(
