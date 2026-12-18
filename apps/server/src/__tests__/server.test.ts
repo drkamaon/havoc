@@ -7906,6 +7906,336 @@ describe("havoc server hardening", () => {
       vi.useRealTimers()
     }
   })
+
+  test("FTS5 candidate queries join document_search_fts_chunks via INTEGER PRIMARY KEY and prefetch once per async search (afe4dcd4)", async () => {
+    const db = new HavocDatabase(tempDir("havoc-fts-chunk-join-"))
+    cleanups.push(async () => db.close())
+
+    // Seed 150 matching documents (>100 and >64), including a multi-chunk doc
+    // so DISTINCT fc.doc_rowid deduplication is exercised alongside path ASC order.
+    const entries: Array<{ path: string; mtimeMs: number; content: string }> = []
+    for (let i = 0; i < 150; i++) {
+      const rel = `notes/doc-${String(i).padStart(3, "0")}.md`
+      const isExactCase = i % 5 === 0
+      const token = isExactCase ? "JoinPrefetchEquiv" : "joinprefetchequiv"
+      const content =
+        i === 70
+          ? `${token} chunk0 ${"z".repeat(FTS_CHUNK_CHARS + 512)} ${token} chunk1\n`
+          : `Line for ${rel}: ${token} marker-${i}\n`
+      entries.push({ path: rel, mtimeMs: 10_000 + i, content })
+    }
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+    expect(db.pendingFtsCount).toBe(0)
+    expect(db.countFtsChunks("notes/doc-070.md")).toBeGreaterThanOrEqual(2)
+
+    const dbInternal = db as unknown as {
+      db: {
+        prepare: (sql: string) => {
+          all: (...args: unknown[]) => unknown[]
+        }
+      }
+      stmt: (sql: string) => {
+        get: (...args: unknown[]) => unknown
+        all: (...args: unknown[]) => unknown[]
+        iterate: (...args: unknown[]) => IterableIterator<unknown>
+      }
+    }
+    const origStmt = dbInternal.stmt.bind(db)
+
+    let ftsMatchExecutions = 0
+    const capturedFtsSql: Array<{ sql: string; args: unknown[] }> = []
+
+    const stmtSpy = vi
+      .spyOn(dbInternal, "stmt")
+      .mockImplementation((sql: string) => {
+        const prepared = origStmt(sql)
+        if (/FROM document_search_fts\b/i.test(sql) && /\bMATCH\b/i.test(sql)) {
+          return {
+            ...prepared,
+            get: (...args: unknown[]) => {
+              ftsMatchExecutions++
+              capturedFtsSql.push({ sql, args })
+              return prepared.get(...args)
+            },
+            all: (...args: unknown[]) => {
+              ftsMatchExecutions++
+              capturedFtsSql.push({ sql, args })
+              return prepared.all(...args)
+            },
+            iterate: (...args: unknown[]) => {
+              ftsMatchExecutions++
+              capturedFtsSql.push({ sql, args })
+              return prepared.iterate(...args)
+            },
+          }
+        }
+        return prepared
+      })
+
+    const assertJoinedPlan = (sql: string, args: unknown[]) => {
+      expect(sql).not.toMatch(/CAST\s*\(\s*doc_rowid/i)
+      expect(sql).toMatch(/SELECT\s+DISTINCT\s+fc\.doc_rowid\s+AS\s+doc_rowid/i)
+      expect(sql).toMatch(
+        /JOIN\s+document_search_fts_chunks\s+fc\s+ON\s+fc\.fts_rowid\s*=\s*document_search_fts\.rowid/i
+      )
+      const planRows = dbInternal.db
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...args) as Array<{ detail: string }>
+      const planText = planRows.map((r) => r.detail).join(" | ")
+      expect(planText).toMatch(/document_search_fts/i)
+      expect(planText).toContain(
+        "SEARCH fc USING INTEGER PRIMARY KEY (rowid=?)"
+      )
+      expect(planText).toContain(
+        "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)"
+      )
+    }
+
+    try {
+      // 1. Case-insensitive across 150 docs (safeLimit > 64): exact sync/async equivalence & single FTS5 MATCH.
+      const syncCiAll: Array<{ path: string; content: string }> = []
+      capturedFtsSql.length = 0
+      const syncCiRes = db.forEachSearchCandidate(
+        "JoinPrefetchEquiv",
+        { caseSensitive: false, limit: 150 },
+        (row) => {
+          syncCiAll.push(row)
+        }
+      )
+      expect(capturedFtsSql.length).toBe(1)
+      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+
+      const asyncCiAll: Array<{ path: string; content: string }> = []
+      ftsMatchExecutions = 0
+      capturedFtsSql.length = 0
+      const asyncCiRes = await db.forEachSearchCandidateAsync(
+        "JoinPrefetchEquiv",
+        { caseSensitive: false, limit: 150 },
+        (row) => {
+          asyncCiAll.push(row)
+        }
+      )
+      expect(ftsMatchExecutions).toBe(1)
+      expect(capturedFtsSql[0]!.sql).toMatch(/\bLIMIT\s+\?/i)
+      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+      expect(asyncCiAll.length).toBe(150)
+      expect(asyncCiAll).toEqual(syncCiAll)
+      expect(asyncCiRes.scannedBytes).toBe(syncCiRes.scannedBytes)
+      expect(asyncCiRes.budgetExhausted).toBe(syncCiRes.budgetExhausted)
+      expect(asyncCiRes.aborted).toBe(false)
+
+      // 2. Case-insensitive with limit=90 (>64, <150): exact equivalence & single FTS5 MATCH with LIMIT.
+      const syncCi90: string[] = []
+      const syncCi90Res = db.forEachSearchCandidate(
+        "JoinPrefetchEquiv",
+        { caseSensitive: false, limit: 90 },
+        (row) => {
+          syncCi90.push(row.path)
+        }
+      )
+      const asyncCi90: string[] = []
+      ftsMatchExecutions = 0
+      capturedFtsSql.length = 0
+      const asyncCi90Res = await db.forEachSearchCandidateAsync(
+        "JoinPrefetchEquiv",
+        { caseSensitive: false, limit: 90 },
+        (row) => {
+          asyncCi90.push(row.path)
+        }
+      )
+      expect(ftsMatchExecutions).toBe(1)
+      expect(capturedFtsSql[0]!.sql).toMatch(/\bLIMIT\s+\?/i)
+      expect(asyncCi90.length).toBe(90)
+      expect(asyncCi90).toEqual(syncCi90)
+      expect(asyncCi90Res.scannedBytes).toBe(syncCi90Res.scannedBytes)
+      expect(asyncCi90Res.budgetExhausted).toBe(syncCi90Res.budgetExhausted)
+
+      // 3. Case-sensitive across 150 trigram-matching docs (120 misses, 30 exact hits):
+      // exact sync/async equivalence, single FTS5 MATCH, no LIMIT in SQL.
+      const syncCs: Array<{ path: string; content: string }> = []
+      capturedFtsSql.length = 0
+      const syncCsRes = db.forEachSearchCandidate(
+        "JoinPrefetchEquiv",
+        { caseSensitive: true, limit: 150 },
+        (row) => {
+          syncCs.push(row)
+        }
+      )
+      expect(capturedFtsSql.length).toBe(1)
+      expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
+      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+
+      const asyncCs: Array<{ path: string; content: string }> = []
+      ftsMatchExecutions = 0
+      capturedFtsSql.length = 0
+      const asyncCsRes = await db.forEachSearchCandidateAsync(
+        "JoinPrefetchEquiv",
+        { caseSensitive: true, limit: 150 },
+        (row) => {
+          asyncCs.push(row)
+        }
+      )
+      expect(ftsMatchExecutions).toBe(1)
+      expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
+      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+      expect(asyncCs.length).toBe(30)
+      expect(asyncCs).toEqual(syncCs)
+      expect(asyncCsRes.scannedBytes).toBe(syncCsRes.scannedBytes)
+      expect(asyncCsRes.budgetExhausted).toBe(syncCsRes.budgetExhausted)
+      expect(asyncCsRes.aborted).toBe(false)
+
+      // 4. With pending dirty paths (pendingFtsPaths > 0):
+      // add early exact hit, mutate mid doc to remove token, mutate late doc to exact case, add trailing CI hit.
+      db.upsertSearchContent(
+        "notes/doc-000-dirty.md",
+        20_000,
+        "Dirty early JoinPrefetchEquiv hit\n",
+        { ftsQuietDebounceMs: 60_000 }
+      )
+      db.upsertSearchContent(
+        "notes/doc-075.md",
+        20_001,
+        "Dirty removed token from doc 075\n",
+        { ftsQuietDebounceMs: 60_000 }
+      )
+      db.upsertSearchContent(
+        "notes/doc-121.md",
+        20_002,
+        "Dirty upgraded JoinPrefetchEquiv in doc 121\n",
+        { ftsQuietDebounceMs: 60_000 }
+      )
+      db.upsertSearchContent(
+        "notes/doc-999-dirty.md",
+        20_003,
+        "Dirty trailing joinprefetchequiv hit\n",
+        { ftsQuietDebounceMs: 60_000 }
+      )
+      expect(db.pendingFtsCount).toBe(4)
+
+      // 4a. Pending + case-insensitive (limit=150 and limit=80): exact equivalence, single FTS5 MATCH, no SQL LIMIT in async loader.
+      for (const limit of [150, 80]) {
+        const syncPendingCi: Array<{ path: string; content: string }> = []
+        capturedFtsSql.length = 0
+        const syncPendingCiRes = db.forEachSearchCandidate(
+          "JoinPrefetchEquiv",
+          { caseSensitive: false, limit },
+          (row) => {
+            syncPendingCi.push(row)
+          }
+        )
+        expect(capturedFtsSql.length).toBe(1)
+        assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+
+        const asyncPendingCi: Array<{ path: string; content: string }> = []
+        ftsMatchExecutions = 0
+        capturedFtsSql.length = 0
+        const asyncPendingCiRes = await db.forEachSearchCandidateAsync(
+          "JoinPrefetchEquiv",
+          { caseSensitive: false, limit },
+          (row) => {
+            asyncPendingCi.push(row)
+          }
+        )
+        expect(ftsMatchExecutions).toBe(1)
+        expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
+        assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+        expect(asyncPendingCi).toEqual(syncPendingCi)
+        expect(asyncPendingCiRes.scannedBytes).toBe(
+          syncPendingCiRes.scannedBytes
+        )
+        expect(asyncPendingCiRes.budgetExhausted).toBe(
+          syncPendingCiRes.budgetExhausted
+        )
+        expect(asyncPendingCi.some((r) => r.path === "notes/doc-075.md")).toBe(
+          false
+        )
+        expect(asyncPendingCi[0]?.path).toBe("notes/doc-000-dirty.md")
+      }
+
+      // 4b. Pending + case-sensitive (limit=150): exact equivalence, single FTS5 MATCH, no SQL LIMIT.
+      const syncPendingCs: Array<{ path: string; content: string }> = []
+      capturedFtsSql.length = 0
+      const syncPendingCsRes = db.forEachSearchCandidate(
+        "JoinPrefetchEquiv",
+        { caseSensitive: true, limit: 150 },
+        (row) => {
+          syncPendingCs.push(row)
+        }
+      )
+      expect(capturedFtsSql.length).toBe(1)
+      expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
+      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+
+      const asyncPendingCs: Array<{ path: string; content: string }> = []
+      ftsMatchExecutions = 0
+      capturedFtsSql.length = 0
+      const asyncPendingCsRes = await db.forEachSearchCandidateAsync(
+        "JoinPrefetchEquiv",
+        { caseSensitive: true, limit: 150 },
+        (row) => {
+          asyncPendingCs.push(row)
+        }
+      )
+      expect(ftsMatchExecutions).toBe(1)
+      expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
+      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+      expect(asyncPendingCs).toEqual(syncPendingCs)
+      expect(asyncPendingCsRes.scannedBytes).toBe(syncPendingCsRes.scannedBytes)
+      expect(asyncPendingCsRes.budgetExhausted).toBe(
+        syncPendingCsRes.budgetExhausted
+      )
+      // 30 initial exact-case hits - doc-075 + doc-000-dirty + doc-121 = 31 exact-case hits.
+      expect(asyncPendingCs.length).toBe(31)
+      expect(asyncPendingCs[0]?.path).toBe("notes/doc-000-dirty.md")
+      expect(asyncPendingCs.some((r) => r.path === "notes/doc-075.md")).toBe(
+        false
+      )
+      expect(asyncPendingCs.some((r) => r.path === "notes/doc-121.md")).toBe(
+        true
+      )
+      expect(
+        asyncPendingCs.some((r) => r.path === "notes/doc-999-dirty.md")
+      ).toBe(false)
+
+      // 5. Initial FTS5 candidate error falls back cleanly to non-FTS5 scan.
+      stmtSpy.mockRestore()
+      const errSpy = vi
+        .spyOn(dbInternal, "stmt")
+        .mockImplementation((sql: string) => {
+          const prepared = origStmt(sql)
+          if (
+            /FROM document_search_fts\b/i.test(sql) &&
+            /\bMATCH\b/i.test(sql)
+          ) {
+            return {
+              ...prepared,
+              all: () => {
+                throw new Error("simulated FTS5 syntax error")
+              },
+            }
+          }
+          return prepared
+        })
+      try {
+        const fallbackHits: string[] = []
+        const fallbackRes = await db.forEachSearchCandidateAsync(
+          "JoinPrefetchEquiv",
+          { caseSensitive: true, limit: 150 },
+          (row) => {
+            fallbackHits.push(row.path)
+          }
+        )
+        expect(fallbackRes.aborted).toBe(false)
+        expect(fallbackRes.budgetExhausted).toBe(false)
+        expect(fallbackHits).toEqual(syncPendingCs.map((r) => r.path))
+      } finally {
+        errSpy.mockRestore()
+      }
+    } finally {
+      stmtSpy.mockRestore()
+    }
+  })
 })
 
 function directoryExists(target: string): boolean {
