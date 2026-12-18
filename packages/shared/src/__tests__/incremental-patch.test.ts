@@ -3,6 +3,10 @@ import {
   computeSurrogateSafeDiff,
   extractComicScriptOutline,
   extractDatasetPairs,
+  getBlockLine,
+  getBlockSpan,
+  getBodyLineCount,
+  materializeComicScriptOffsets,
   parseComicScript,
   patchComicScriptBlock,
   reparseComicScriptIncremental,
@@ -62,9 +66,31 @@ function expectFullDocParity(
   actualMarkdown: string
 ) {
   const expectedDoc = parseComicScript(actualMarkdown)
-  expect(stripStructuralRevision(actualDoc)).toEqual(
-    stripStructuralRevision(expectedDoc)
-  )
+  expect(getBodyLineCount(actualDoc)).toBe(expectedDoc.bodyLines?.length ?? 0)
+  expect(actualDoc.pages.length).toBe(expectedDoc.pages.length)
+  for (let p = 0; p < expectedDoc.pages.length; p++) {
+    expect(actualDoc.pages[p].line).toBe(expectedDoc.pages[p].line)
+    expect(actualDoc.pages[p].span).toEqual(expectedDoc.pages[p].span)
+    expect(actualDoc.pages[p].blocks.length).toBe(
+      expectedDoc.pages[p].blocks.length
+    )
+    for (let b = 0; b < expectedDoc.pages[p].blocks.length; b++) {
+      expect(getBlockLine(actualDoc, p, b)).toBe(
+        expectedDoc.pages[p].blocks[b].line
+      )
+      expect(getBlockSpan(actualDoc, p, b)).toEqual(
+        expectedDoc.pages[p].blocks[b].span
+      )
+    }
+  }
+  for (let o = 0; o < expectedDoc.orphanBlocks.length; o++) {
+    expect(getBlockLine(actualDoc, -1, o)).toBe(
+      expectedDoc.orphanBlocks[o].line
+    )
+    expect(getBlockSpan(actualDoc, -1, o)).toEqual(
+      expectedDoc.orphanBlocks[o].span
+    )
+  }
   expect(validateComicScript(actualDoc, "chapters/ch07.md")).toEqual(
     validateComicScript(actualMarkdown, "chapters/ch07.md")
   )
@@ -74,6 +100,9 @@ function expectFullDocParity(
   expect(extractDatasetPairs(actualDoc, "chapters/ch07.md")).toEqual(
     extractDatasetPairs(actualMarkdown, "chapters/ch07.md")
   )
+  expect(
+    stripStructuralRevision(materializeComicScriptOffsets(actualDoc))
+  ).toEqual(stripStructuralRevision(expectedDoc))
 }
 
 function isHighSurrogate(code: number): boolean {
@@ -709,8 +738,7 @@ describe("span-indexed ComicScriptDocument & incremental patch/re-parse", () => 
     expectFullDocParity(doc, md)
 
     // 2. Starting a first translation on the blank line below `>` in an untranslated last block of Page 01
-    const lastBlockP1 = doc.pages[0].blocks[2]
-    const lastBlockP1End = lastBlockP1.span!.end
+    const lastBlockP1End = getBlockSpan(doc, 0, 2)!.end
     expect(doc.pages[0].span!.end).toBe(lastBlockP1End)
 
     // 2a: Add a blank line in the trailing gap -> page.span.end stays anchored to lastNonBlankEnd
@@ -723,7 +751,7 @@ describe("span-indexed ComicScriptDocument & incremental patch/re-parse", () => 
     })
     md = afterP1Blank
     expect(doc.structuralRevision).toBe(baseRev)
-    expect(doc.pages[0].blocks[2].span!.end).toBe(lastBlockP1End)
+    expect(getBlockSpan(doc, 0, 2)!.end).toBe(lastBlockP1End)
     expect(doc.pages[0].span!.end).toBe(lastBlockP1End)
     expectFullDocParity(doc, md)
 
@@ -739,7 +767,7 @@ describe("span-indexed ComicScriptDocument & incremental patch/re-parse", () => 
     md = afterFirstTl
     expect(doc.structuralRevision).toBe(baseRev)
     expect(doc.pages[0].blocks[2].tl).toBe(firstTl)
-    expect(doc.pages[0].span!.end).toBe(doc.pages[0].blocks[2].span!.end)
+    expect(doc.pages[0].span!.end).toBe(getBlockSpan(doc, 0, 2)!.end)
     expectFullDocParity(doc, md)
 
     // 2c: Delete that translation back to blank -> block & page span shrink back to `> ドゴォォン`
@@ -779,7 +807,7 @@ describe("span-indexed ComicScriptDocument & incremental patch/re-parse", () => 
     md = afterEofType
     expect(doc.structuralRevision).toBe(baseRev)
     expect(doc.pages[1].blocks[0].tl).toBe(`[n]Trang hai\n${eofText}`)
-    expect(doc.pages[1].span!.end).toBe(doc.pages[1].blocks[0].span!.end)
+    expect(doc.pages[1].span!.end).toBe(getBlockSpan(doc, 1, 0)!.end)
     expectFullDocParity(doc, md)
 
     // Add trailing blank lines at EOF and delete one -> page.span.end remains anchored
@@ -868,7 +896,7 @@ Non-page note line
     expectFullDocParity(doc, md)
 
     // 3. Blank-line edit on last block of Page 01 strictly BEFORE `## Notes` stays incremental
-    const p01End = doc.pages[0].blocks[0].span!.end
+    const p01End = getBlockSpan(doc, 0, 0)!.end
     const p01InsertAt = p01End + 1
     const next3 = md.slice(0, p01InsertAt) + "page tl line 2\n" + md.slice(p01InsertAt)
     doc = reparseComicScriptIncremental(md, doc, next3, {
@@ -1015,5 +1043,285 @@ status: draft
     )
     expect(p2HeaderDoc.structuralRevision).toBeGreaterThan(noOrphanRev)
     expectFullDocParity(p2HeaderDoc, withP2HeaderText)
+  })
+
+  test("O(1) page-relative block offsets: single-character edit in block 1 of a 2,000-block script replaces at most 1 ScriptBlock and reuses downstream pages by reference", () => {
+    const pageCount = 100
+    const blocksPerPage = 20
+    const sections: string[] = [
+      "---",
+      "chapter: ch51",
+      "src: ja",
+      "tgt: vi",
+      "status: done",
+      "---",
+      "",
+    ]
+    for (let p = 1; p <= pageCount; p++) {
+      const pLabel = String(p).padStart(3, "0")
+      sections.push(`## Page ${pLabel}`)
+      sections.push(`![[p${pLabel}.png]]`)
+      sections.push("")
+      for (let b = 1; b <= blocksPerPage; b++) {
+        const bLabel = String(b).padStart(3, "0")
+        sections.push(`### p${pLabel}_${bLabel} \`bubble\``)
+        sections.push(`> ソース行 ${p}-${b}`)
+        sections.push("")
+        sections.push(`[n]Translation ${p}-${b}`)
+        sections.push("")
+      }
+    }
+    const baseMd = sections.join("\n")
+    const baseDoc = parseComicScript(baseMd)
+    const baseRev = baseDoc.structuralRevision!
+    expect(baseDoc.pages).toHaveLength(pageCount)
+    expect(
+      baseDoc.pages.reduce((sum, page) => sum + page.blocks.length, 0)
+    ).toBe(2000)
+
+    const countReplacedBlocks = (
+      prev: ComicScriptDocument,
+      next: ComicScriptDocument
+    ): number => {
+      let replaced = 0
+      for (let p = 0; p < prev.pages.length; p++) {
+        const prevBlocks = prev.pages[p].blocks
+        const nextBlocks = next.pages[p].blocks
+        for (let b = 0; b < prevBlocks.length; b++) {
+          if (prevBlocks[b] !== nextBlocks[b]) replaced++
+        }
+      }
+      return replaced
+    }
+
+    // 1. Single-character edit in block 1 via patchComicScriptBlock
+    const patch1 = patchComicScriptBlock(baseMd, baseDoc, 0, 0, (b) => ({
+      ...b,
+      tl: `${b.tl}!`,
+    }))
+    expect(patch1).not.toBeNull()
+    const doc1 = patch1!.doc
+    const md1 = patch1!.markdown
+    expect(doc1.structuralRevision).toBe(baseRev)
+    expect(countReplacedBlocks(baseDoc, doc1)).toBe(1)
+
+    // All downstream pages (1..99) reuse `page.blocks` array and every ScriptBlock strictly by reference
+    for (let p = 1; p < pageCount; p++) {
+      expect(doc1.pages[p].blocks).toBe(baseDoc.pages[p].blocks)
+      for (let b = 0; b < blocksPerPage; b++) {
+        expect(doc1.pages[p].blocks[b]).toBe(baseDoc.pages[p].blocks[b])
+      }
+    }
+
+    // Page spans/lines and getBlockLine/getBlockSpan match full parse exactly
+    const full1 = parseComicScript(md1)
+    for (let p = 0; p < pageCount; p++) {
+      expect(doc1.pages[p].line).toBe(full1.pages[p].line)
+      expect(doc1.pages[p].span).toEqual(full1.pages[p].span)
+    }
+    for (const [p, b] of [
+      [0, 0],
+      [0, 1],
+      [0, 19],
+      [1, 0],
+      [1, 19],
+      [50, 10],
+      [99, 0],
+      [99, 19],
+    ] as const) {
+      expect(getBlockLine(doc1, p, b)).toBe(full1.pages[p].blocks[b].line)
+      expect(getBlockSpan(doc1, p, b)).toEqual(full1.pages[p].blocks[b].span)
+    }
+
+    // 2. Second multi-line edit to the SAME block 1 via reparseComicScriptIncremental
+    // STILL replaces at most 1 ScriptBlock across all 2,000 blocks!
+    const marker = "[n]Translation 1-1!"
+    const idx = md1.indexOf(marker)
+    const replacement = "[n]Translation 1-1!\nExtra line A\nExtra line B"
+    const md2 = md1.slice(0, idx) + replacement + md1.slice(idx + marker.length)
+    const doc2 = reparseComicScriptIncremental(md1, doc1, md2, {
+      start: idx,
+      oldEnd: idx + marker.length,
+      newEnd: idx + replacement.length,
+    })
+    expect(doc2.structuralRevision).toBe(baseRev)
+    expect(countReplacedBlocks(doc1, doc2)).toBe(1)
+    for (let p = 1; p < pageCount; p++) {
+      expect(doc2.pages[p].blocks).toBe(baseDoc.pages[p].blocks)
+    }
+
+    // 3. Subsequent edit on a downstream page (page 50, block 0) also replaces only 1 ScriptBlock
+    // while keeping pages 0..49 and 51..99 completely untouched by reference
+    const patch3 = patchComicScriptBlock(md2, doc2, 50, 0, (b) => ({
+      ...b,
+      tl: `${b.tl}\nPage 51 extra line`,
+    }))
+    expect(patch3).not.toBeNull()
+    const doc3 = patch3!.doc
+    const md3 = patch3!.markdown
+    expect(doc3.structuralRevision).toBe(baseRev)
+    expect(countReplacedBlocks(doc2, doc3)).toBe(1)
+    for (let p = 0; p < 50; p++) {
+      expect(doc3.pages[p]).toBe(doc2.pages[p])
+    }
+    for (let p = 51; p < pageCount; p++) {
+      expect(doc3.pages[p].blocks).toBe(baseDoc.pages[p].blocks)
+    }
+
+    // 4. Editing a second different block on page 0 (block 5) materializes ONLY page 0
+    // while all downstream pages 1..99 remain untouched by reference
+    const patch4 = patchComicScriptBlock(md3, doc3, 0, 5, (b) => ({
+      ...b,
+      tl: `${b.tl} edited`,
+    }))
+    expect(patch4).not.toBeNull()
+    const doc4 = patch4!.doc
+    const md4 = patch4!.markdown
+    expect(doc4.structuralRevision).toBe(baseRev)
+    for (let p = 1; p < pageCount; p++) {
+      expect(doc4.pages[p].blocks).toBe(doc3.pages[p].blocks)
+    }
+
+    // Materialized document matches full parse on every single field except structuralRevision
+    const full4 = parseComicScript(md4)
+    expect(
+      stripStructuralRevision(materializeComicScriptOffsets(doc4))
+    ).toEqual(stripStructuralRevision(full4))
+  })
+
+  test("chunked bodyLines supports insertions, deletions, multi-line replacements, and chunk splits/merges without flattening on hot reads", () => {
+    // Build a multi-chunk document (> 300 body lines across > 5 chunks of 64 lines)
+    const parts: string[] = [
+      "---",
+      "chapter: ch52",
+      "src: ja",
+      "tgt: vi",
+      "status: done",
+      "---",
+      "",
+    ]
+    for (let p = 1; p <= 8; p++) {
+      const pLabel = String(p).padStart(2, "0")
+      parts.push(`## Page ${pLabel}`)
+      parts.push(`![[p${pLabel}.png]]`)
+      parts.push("")
+      for (let b = 1; b <= 8; b++) {
+        const bLabel = String(b).padStart(3, "0")
+        parts.push(`### p${pLabel}_${bLabel} \`bubble\``)
+        parts.push(`> src ${p}-${b}`)
+        parts.push("")
+        parts.push(`tl ${p}-${b}`)
+        parts.push("")
+      }
+    }
+    let md = parts.join("\n")
+    let doc = parseComicScript(md)
+    expect(getBodyLineCount(doc)).toBeGreaterThan(300)
+
+    // 1. Huge multi-line insertion (+160 lines) into block (0, 0) triggers chunk split (> 128)
+    const longLines = Array.from({ length: 160 }, (_, i) => `split line ${i + 1}`)
+    const step1 = patchComicScriptBlock(md, doc, 0, 0, (b) => ({
+      ...b,
+      tl: longLines.join("\n"),
+    }))
+    expect(step1).not.toBeNull()
+    md = step1!.markdown
+    doc = step1!.doc
+
+    // Install a getter spy on `doc.bodyLines` to verify hot paths NEVER trigger flattening
+    const desc1 = Object.getOwnPropertyDescriptor(doc, "bodyLines")
+    expect(desc1?.enumerable).toBe(true)
+    expect(typeof desc1?.get).toBe("function")
+    let flattenCalls = 0
+    Object.defineProperty(doc, "bodyLines", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        flattenCalls++
+        return desc1!.get!.call(doc)
+      },
+    })
+
+    // None of getBodyLineCount, validateComicScript, extractComicScriptOutline,
+    // or a chained incremental edit may flatten `doc.bodyLines`!
+    const expected1 = parseComicScript(md)
+    expect(getBodyLineCount(doc)).toBe(expected1.bodyLines!.length)
+    expect(validateComicScript(doc, "chapters/ch52.md")).toEqual(
+      validateComicScript(md, "chapters/ch52.md")
+    )
+    expect(extractComicScriptOutline(doc)).toEqual(
+      extractComicScriptOutline(md)
+    )
+
+    // 2. Chained deletion back to 1 line triggers chunk merge/prune without flattening previous `doc`
+    const step2 = patchComicScriptBlock(md, doc, 0, 0, (b) => ({
+      ...b,
+      tl: "compact line",
+    }))
+    expect(step2).not.toBeNull()
+    expect(flattenCalls).toBe(0)
+
+    // Explicit read of `doc.bodyLines` flattens once and caches the exact array reference
+    const firstRead = doc.bodyLines
+    const secondRead = doc.bodyLines
+    expect(flattenCalls).toBe(2) // getter invoked twice, but underlying array is cached
+    expect(firstRead).toBe(secondRead)
+    expect(firstRead).toEqual(expected1.bodyLines)
+
+    md = step2!.markdown
+    doc = step2!.doc
+
+    // 3. Cross-chunk replacement via reparseComicScriptIncremental spanning multiple chunks
+    // Insert 75 lines into a block near chunk boundary (page 1, block 7), then shrink it back
+    const boundaryMarker = "tl 2-8"
+    const boundaryIdx = md.indexOf(boundaryMarker)
+    const boundaryExpansion = Array.from(
+      { length: 75 },
+      (_, i) => `boundary line ${i + 1}`
+    ).join("\n")
+    const md3 =
+      md.slice(0, boundaryIdx) +
+      boundaryExpansion +
+      md.slice(boundaryIdx + boundaryMarker.length)
+    doc = reparseComicScriptIncremental(md, doc, md3, {
+      start: boundaryIdx,
+      oldEnd: boundaryIdx + boundaryMarker.length,
+      newEnd: boundaryIdx + boundaryExpansion.length,
+    })
+    md = md3
+
+    // Verify zero flattening during hot reads on step 3 doc too
+    const desc3 = Object.getOwnPropertyDescriptor(doc, "bodyLines")
+    let flattenCalls3 = 0
+    Object.defineProperty(doc, "bodyLines", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        flattenCalls3++
+        return desc3!.get!.call(doc)
+      },
+    })
+    expect(getBodyLineCount(doc)).toBe(parseComicScript(md).bodyLines!.length)
+    expect(validateComicScript(doc, "chapters/ch52.md")).toEqual(
+      validateComicScript(md, "chapters/ch52.md")
+    )
+    expect(extractComicScriptOutline(doc)).toEqual(
+      extractComicScriptOutline(md)
+    )
+    expect(flattenCalls3).toBe(0)
+
+    // Now delete all 75 lines back down to empty TL via reparseComicScriptIncremental
+    const md4 =
+      md.slice(0, boundaryIdx) + md.slice(boundaryIdx + boundaryExpansion.length)
+    doc = reparseComicScriptIncremental(md, doc, md4, {
+      start: boundaryIdx,
+      oldEnd: boundaryIdx + boundaryExpansion.length,
+      newEnd: boundaryIdx,
+    })
+    md = md4
+    expect(flattenCalls3).toBe(0)
+
+    expectFullDocParity(doc, md)
+    expect(doc.bodyLines).toEqual(parseComicScript(md).bodyLines)
   })
 })

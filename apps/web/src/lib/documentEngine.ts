@@ -10,8 +10,17 @@ export const documentEngine = {
   extractComicScriptOutline: (
     ...args: Parameters<typeof shared.extractComicScriptOutline>
   ) => shared.extractComicScriptOutline(...args),
+  getBlockLine: (...args: Parameters<typeof shared.getBlockLine>) =>
+    shared.getBlockLine(...args),
+  getBlockSpan: (...args: Parameters<typeof shared.getBlockSpan>) =>
+    shared.getBlockSpan(...args),
+  getBodyLineCount: (...args: Parameters<typeof shared.getBodyLineCount>) =>
+    shared.getBodyLineCount(...args),
   isComicScript: (...args: Parameters<typeof shared.isComicScript>) =>
     shared.isComicScript(...args),
+  materializeComicScriptOffsets: (
+    ...args: Parameters<typeof shared.materializeComicScriptOffsets>
+  ) => shared.materializeComicScriptOffsets(...args),
   parseComicScript: (...args: Parameters<typeof shared.parseComicScript>) =>
     shared.parseComicScript(...args),
   patchComicScriptBlock: (
