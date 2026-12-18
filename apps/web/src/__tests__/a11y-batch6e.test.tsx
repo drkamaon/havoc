@@ -321,21 +321,33 @@ describe("Batch 6E-Web-A11y-2", () => {
         ).toBe(true)
       })
 
-      // Jump back to Page 01 heading from Outline in Split mode
+      // Jump back to Page 01 block from Outline in Split mode -> stays in Split mode
       fireEvent.click(screen.getByLabelText("Panel: Outline"))
-      fireEvent.click(await screen.findByRole("button", { name: /Page 01/ }))
+      fireEvent.click(await screen.findByRole("button", { name: /p01_001/ }))
 
       await waitFor(() => {
         const tl1 = screen.getByLabelText("TL for p01_001")
         expect(document.activeElement).toBe(tl1)
       })
 
-      // Switch to Markdown Code mode and jump via Outline
-      fireEvent.click(screen.getByText("Code"))
+      // Jump to unrendered Page 01 heading from Outline in Split mode -> switches to Code mode at ## Page 01
+      fireEvent.click(screen.getByLabelText("Panel: Outline"))
+      fireEvent.click(await screen.findByRole("button", { name: /Page 01/ }))
+
       const sourceBox = await screen.findByLabelText<HTMLTextAreaElement>(
         "Obsidian Markdown Source"
       )
+      await waitFor(() => {
+        expect(document.activeElement).toBe(sourceBox)
+        expect(
+          sourceBox.value.slice(
+            sourceBox.selectionStart,
+            sourceBox.selectionStart + 12
+          )
+        ).toContain("## Page 01")
+      })
 
+      // Jump via Outline while in Markdown Code mode
       fireEvent.click(screen.getByLabelText("Panel: Outline"))
       fireEvent.click(await screen.findByRole("button", { name: /p02_001/ }))
 

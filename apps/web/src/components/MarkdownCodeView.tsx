@@ -995,11 +995,11 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
     ) {
       return
     }
-    lastHandledFocusSeqRef.current = focusRequest.seq
     const targetLine = Math.max(1, focusRequest.line ?? 1)
     const run = () => {
       const textarea = getTextarea()
       if (!textarea) return
+      lastHandledFocusSeqRef.current = focusRequest.seq
       focusRequest.consumed = true
       const text = textarea.value || draftRef.current
       const anchor = lineStartAnchor(text, targetLine)
