@@ -3500,13 +3500,18 @@ describe("havoc server hardening", () => {
       ).toBe("saved seed content\n")
     )
     seedWs.close()
-    await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+    await vi.waitFor(() => {
+      expect(instance.collab["rooms"].has(docPath)).toBe(false)
+      expect(instance.collab["closingPersists"].has(docPath)).toBe(false)
+    })
     expect(readFileSync(absPath, "utf8")).toBe("saved seed content\n")
 
     const persistSaveSpy = vi.spyOn(instance.db, "persistDocumentSave")
     const upsertDocSpy = vi.spyOn(instance.db, "upsertDocument")
     const upsertSearchSpy = vi.spyOn(instance.db, "upsertSearchContent")
     const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
+    const workerCompactsBefore = instance.collab.collabWorkerCompactionCount
+    const encodesBefore = instance.collab.yjsFullSnapshotEncodeCount
     try {
       // 1. Clean read-only connect -> disconnect triggers 0 disk writes and 0 snapshot writes.
       const mtimeBefore = statSync(absPath).mtimeMs
@@ -3520,11 +3525,15 @@ describe("havoc server hardening", () => {
         expect(roClient.getText("markdown").toString()).toBe("saved seed content\n")
       )
       roWs.close()
-      await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+      await vi.waitFor(() => {
+        expect(instance.collab["rooms"].has(docPath)).toBe(false)
+        expect(instance.collab["closingPersists"].has(docPath)).toBe(false)
+      })
       expect(persistSaveSpy).not.toHaveBeenCalled()
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
       expect(saveSnapSpy).not.toHaveBeenCalled()
+      expect(instance.collab.collabWorkerCompactionCount).toBe(workerCompactsBefore)
       expect(statSync(absPath).mtimeMs).toBe(mtimeBefore)
 
       // 2. Edit -> autosave persistRoomAsync -> disconnect triggers 0 redundant writes on disconnect.
@@ -3550,13 +3559,19 @@ describe("havoc server hardening", () => {
       expect(upsertSearchSpy).not.toHaveBeenCalled()
       // Non-teardown autosave defers Yjs snapshot persistence until quiet period or teardown.
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(instance.collab.collabWorkerCompactionCount).toBe(workerCompactsBefore)
 
       editWs.close()
-      await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+      await vi.waitFor(() => {
+        expect(instance.collab["rooms"].has(docPath)).toBe(false)
+        expect(instance.collab["closingPersists"].has(docPath)).toBe(false)
+      })
       expect(persistSaveSpy).toHaveBeenCalledTimes(1)
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
-      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(instance.collab.collabWorkerCompactionCount).toBe(workerCompactsBefore + 1)
+      expect(instance.collab.yjsFullSnapshotEncodeCount).toBe(encodesBefore + 1)
 
       // 3. Type-and-undo back to saved markdown skips disk & FTS write while persisting updated CRDT state vector.
       persistSaveSpy.mockClear()
@@ -3588,11 +3603,16 @@ describe("havoc server hardening", () => {
         )
       )
       undoWs.close()
-      await vi.waitFor(() => expect(instance.collab["rooms"].has(docPath)).toBe(false))
+      await vi.waitFor(() => {
+        expect(instance.collab["rooms"].has(docPath)).toBe(false)
+        expect(instance.collab["closingPersists"].has(docPath)).toBe(false)
+      })
       expect(persistSaveSpy).not.toHaveBeenCalled()
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
-      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(instance.collab.collabWorkerCompactionCount).toBe(workerCompactsBefore + 2)
+      expect(instance.collab.yjsFullSnapshotEncodeCount).toBe(encodesBefore + 2)
       expect(readFileSync(absPath, "utf8")).toBe("saved seed content\nv2\n")
 
       // 4. Real edit persists reliably on CollabHub.close().
@@ -5405,11 +5425,14 @@ describe("havoc server hardening", () => {
       expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
 
       ws.close()
-      await vi.waitFor(() =>
+      await vi.waitFor(() => {
         expect(instance.collab["rooms"].has(docPath)).toBe(false)
-      )
-      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+        expect(instance.collab["closingPersists"].has(docPath)).toBe(false)
+      })
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(instance.collab.collabWorkerCompactionCount).toBe(1)
       expect(instance.db.getYjsSnapshotStats(docPath).deltaCount).toBe(0)
+      expect(instance.db.getYjsSnapshotStats(docPath).snapshotCount).toBe(1)
 
       // Reopening the room reconciles the exact latest text with zero data loss.
       const reopened = new Y.Doc()
@@ -7065,6 +7088,7 @@ describe("havoc server hardening", () => {
     )
 
     const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
+    const compactionsBefore = instance.collab.collabWorkerCompactionCount
     try {
       // Send 10 rapid 66 KiB frames spaced ~25ms apart (~250ms total < 400ms cooldown).
       const chunk = "S".repeat(66 * 1024)
@@ -7080,16 +7104,24 @@ describe("havoc server hardening", () => {
       await vi.waitFor(() =>
         expect(room.doc.getText("markdown").toString()).toContain("9:")
       )
-      // Cooldown prevented synchronous snapshot flush on every 66 KiB frame.
-      expect(saveSnapSpy.mock.calls.length).toBeLessThanOrEqual(2)
+      // Cooldown prevented synchronous snapshot flush on every 66 KiB frame, and WAL compaction runs off-thread.
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(
+        instance.collab.collabWorkerCompactionCount - compactionsBefore
+      ).toBeLessThanOrEqual(2)
 
       // Waiting past cooldown persists the coalesced snapshot, and closing preserves exact state.
       await vi.waitFor(
-        () => expect(saveSnapSpy.mock.calls.length).toBeGreaterThanOrEqual(1),
+        () =>
+          expect(
+            instance.collab.collabWorkerCompactionCount - compactionsBefore
+          ).toBeGreaterThanOrEqual(1),
         { timeout: 1500, interval: 25 }
       )
-      const callsAfterCooldown = saveSnapSpy.mock.calls.length
+      const callsAfterCooldown =
+        instance.collab.collabWorkerCompactionCount - compactionsBefore
       expect(callsAfterCooldown).toBeLessThanOrEqual(2)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
 
       ws.close()
       await vi.waitFor(() =>
@@ -9777,15 +9809,23 @@ describe("havoc server hardening", () => {
       expect(stats.deltaBytes).toBeGreaterThanOrEqual(3 * 66 * 1024)
       expect(stats.totalBytes).toBe(stats.snapshotBytes + stats.deltaBytes)
 
-      // 4th 66 KiB update pushes cumulative deltas >= 256 KiB and triggers compaction atomically.
+      // 4th 66 KiB update pushes cumulative deltas >= 256 KiB and triggers off-thread worker compaction atomically.
+      const workerCompactsBefore = instance.collab.collabWorkerCompactionCount
       clientDoc.transact(() => {
         const yText = clientDoc.getText("markdown")
         yText.insert(yText.length, `CHUNK-3:${chunk}\n`)
       })
-      await vi.waitFor(() => expect(saveSnapSpy).toHaveBeenCalledTimes(1), {
-        timeout: 2000,
-        interval: 20,
-      })
+      await vi.waitFor(
+        () =>
+          expect(instance.collab.collabWorkerCompactionCount).toBe(
+            workerCompactsBefore + 1
+          ),
+        {
+          timeout: 2000,
+          interval: 20,
+        }
+      )
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
       expect(instance.collab.yjsFullSnapshotEncodeCount).toBe(
         encodeCountBefore + 1
       )
@@ -9937,6 +9977,7 @@ describe("havoc server hardening", () => {
     const saveSnapSpy = vi.spyOn(db, "saveYjsSnapshot")
     const appendSpy = vi.spyOn(db, "appendYjsSnapshotUpdates")
     const encodesBefore = hub.yjsFullSnapshotEncodeCount
+    const workerCompactsBefore = hub.collabWorkerCompactionCount
     try {
       for (let i = 0; i < 63; i++) {
         countRoom.doc.transact(() => {
@@ -9949,12 +9990,17 @@ describe("havoc server hardening", () => {
       expect(hub.yjsFullSnapshotEncodeCount).toBe(encodesBefore)
       expect(db.getYjsSnapshotStats(countPath).deltaCount).toBe(63)
 
-      // 64th update crosses DEFAULT_YJS_COMPACT_DELTA_COUNT -> compacts into yjs_snapshots with 0 deltas left.
+      // 64th update crosses DEFAULT_YJS_COMPACT_DELTA_COUNT -> compacts off-thread into yjs_snapshots with 0 deltas left.
       countRoom.doc.transact(() => {
         const t = countRoom.doc.getText("markdown")
         t.insert(t.length, "63")
       }, "test-client")
-      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      await vi.waitFor(
+        () =>
+          expect(hub.collabWorkerCompactionCount).toBe(workerCompactsBefore + 1),
+        { timeout: 2000, interval: 20 }
+      )
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
       expect(hub.yjsFullSnapshotEncodeCount).toBe(encodesBefore + 1)
       expect(db.getYjsSnapshotStats(countPath).deltaCount).toBe(0)
       expect(db.getYjsSnapshotStats(countPath).snapshotCount).toBe(1)
@@ -9969,7 +10015,8 @@ describe("havoc server hardening", () => {
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
 
       await hub["persistRoomAsync"](countRoom, { isTeardown: true })
-      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(hub.collabWorkerCompactionCount).toBe(workerCompactsBefore + 2)
       expect(db.getYjsSnapshotStats(countPath).deltaCount).toBe(0)
 
       // 3. Concurrent FIFO eviction of an open room's base snapshot causes next active flush to compact
@@ -9983,13 +10030,18 @@ describe("havoc server hardening", () => {
       db.saveYjsSnapshot("notes/other-huge.md", new Uint8Array(64 * 1024))
       expect(db.getYjsSnapshotWithUpdates(evictTarget)).toBeNull()
 
-      // Next edit in openRoom detects baseEvicted and restores a self-contained base snapshot.
+      // Next edit in openRoom detects baseEvicted and restores a self-contained base snapshot off-thread.
       saveSnapSpy.mockClear()
       openRoom.doc.transact(() => {
         const t = openRoom.doc.getText("markdown")
         t.insert(t.length, "after-eviction\n")
       }, "test-client")
-      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      await vi.waitFor(
+        () =>
+          expect(hub.collabWorkerCompactionCount).toBe(workerCompactsBefore + 3),
+        { timeout: 2000, interval: 20 }
+      )
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
       const restored = db.getYjsSnapshotWithUpdates(evictTarget)
       expect(restored).not.toBeNull()
       expect(restored!.baseSnapshot).not.toBeNull()

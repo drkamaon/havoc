@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto"
+import path from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
+import { fileURLToPath } from "node:url"
 import { isMainThread, parentPort, workerData } from "node:worker_threads"
+import * as decoding from "lib0/decoding"
+import * as encoding from "lib0/encoding"
+import * as syncProtocol from "y-protocols/sync"
 import * as Y from "yjs"
+
+const MESSAGE_SYNC = 0
 
 export const COLLAB_CONTROL_SHUTDOWN_IDX = 0
 export const COLLAB_CONTROL_DB_OPEN_IDX = 1
@@ -150,6 +157,7 @@ export interface CollabWorkerInitData {
   controlBuffer: SharedArrayBuffer
   maxCachedRooms?: number
   maxCachedBytes?: number
+  sqliteSynchronous?: "NORMAL" | "FULL"
 }
 
 export interface CollabWorkerDbFallback {
@@ -213,6 +221,38 @@ export interface CollabWorkerSyncRoomRequest {
   incrementalUpdates: Uint8Array[]
 }
 
+export interface CollabWorkerCompactAndSaveRequest {
+  type: "compact-and-save-room"
+  id: number
+  docPath: string
+  epoch: number
+  targetSeq: number
+  baseSeq: number | null
+  incrementalUpdates?: Uint8Array[]
+  dbFallback?: CollabWorkerDbFallback
+  fullState?: Uint8Array
+  maxDocBytes: number
+  maxTotalBytes: number
+  updatedAt: number
+  maxDeltaId: number
+  persistToSqlite: boolean
+  cancelBuffer: SharedArrayBuffer
+}
+
+export interface CollabWorkerEncodeSyncStep1Request {
+  type: "encode-sync-step1"
+  id: number
+  docPath: string
+  epoch: number
+  targetSeq: number
+  baseSeq: number | null
+  incrementalUpdates?: Uint8Array[]
+  dbFallback?: CollabWorkerDbFallback
+  fullState?: Uint8Array
+  payload: Uint8Array
+  cancelBuffer: SharedArrayBuffer
+}
+
 export interface CollabWorkerEvictRoomRequest {
   type: "evict-room"
   docPath: string
@@ -227,6 +267,8 @@ export type CollabWorkerRequest =
   | CollabWorkerHydrateRequest
   | CollabWorkerProbeSyncRequest
   | CollabWorkerProbeExternalRequest
+  | CollabWorkerCompactAndSaveRequest
+  | CollabWorkerEncodeSyncStep1Request
   | CollabWorkerSyncRoomRequest
   | CollabWorkerEvictRoomRequest
   | CollabWorkerCloseRequest
@@ -246,6 +288,7 @@ export type CollabWorkerHydrateResult =
       persistedBaseBytes: number
       uncompactedDeltaBytes: number
       uncompactedDeltaCount: number
+      maxDeltaId: number
       reconciledFromDisk: boolean
       compacted: boolean
       needsCompaction: boolean
@@ -336,6 +379,73 @@ export type CollabWorkerProbeExternalResult =
       status: "aborted"
     }
 
+export type CollabWorkerCompactAndSaveResult =
+  | {
+      type: "compact-and-save-room-result"
+      id: number
+      docPath: string
+      epoch: number
+      status: "ok"
+      stateVector: Uint8Array
+      state?: Uint8Array
+      bytes: number
+      updatedAt: number
+      syncedSeq: number
+      remainingDeltaCount: number
+      remainingDeltaBytes: number
+      quotaExceeded: boolean
+      quotaMessage?: string
+      busy: boolean
+    }
+  | {
+      type: "compact-and-save-room-result"
+      id: number
+      docPath: string
+      epoch: number
+      status: "need-state"
+    }
+  | {
+      type: "compact-and-save-room-result"
+      id: number
+      docPath: string
+      epoch: number
+      status: "aborted"
+    }
+
+export type CollabWorkerEncodeSyncStep1Result =
+  | {
+      type: "encode-sync-step1-result"
+      id: number
+      docPath: string
+      epoch: number
+      status: "ok"
+      reply: Uint8Array
+      syncedSeq: number
+    }
+  | {
+      type: "encode-sync-step1-result"
+      id: number
+      docPath: string
+      epoch: number
+      status: "malformed"
+      message: string
+      syncedSeq: number
+    }
+  | {
+      type: "encode-sync-step1-result"
+      id: number
+      docPath: string
+      epoch: number
+      status: "need-state"
+    }
+  | {
+      type: "encode-sync-step1-result"
+      id: number
+      docPath: string
+      epoch: number
+      status: "aborted"
+    }
+
 export interface CollabWorkerErrorResponse {
   type: "error"
   id: number
@@ -346,6 +456,8 @@ export type CollabWorkerResponse =
   | CollabWorkerHydrateResult
   | CollabWorkerProbeSyncResult
   | CollabWorkerProbeExternalResult
+  | CollabWorkerCompactAndSaveResult
+  | CollabWorkerEncodeSyncStep1Result
   | CollabWorkerErrorResponse
 
 interface PersistedSnapshotBundle {
@@ -354,6 +466,7 @@ interface PersistedSnapshotBundle {
   updates: Uint8Array[]
   deltaBytes: number
   latestUpdatedAt: number | null
+  maxDeltaId: number
 }
 
 interface WorkerRoomEntry {
@@ -400,71 +513,97 @@ if (!isMainThread && parentPort) {
     1024 * 1024,
     Math.floor(initData.maxCachedBytes ?? DEFAULT_COLLAB_WORKER_MAX_CACHED_BYTES)
   )
+  const sqliteSynchronous =
+    initData.sqliteSynchronous === "FULL" ? "FULL" : "NORMAL"
 
-  let db: DatabaseSync | null = null
-  const stmtCache = new Map<string, StatementSync>()
-  const roomCache = new Map<string, WorkerRoomEntry>()
-  let totalCachedBytes = 0
+  const isShutdownRequested = (): boolean =>
+    Atomics.load(controlView, COLLAB_CONTROL_SHUTDOWN_IDX) !== 0
 
-  const getStmt = (sql: string): StatementSync => {
-    if (!db) {
-      throw new Error("Collab worker database handle is not open")
-    }
-    let cached = stmtCache.get(sql)
-    if (!cached) {
-      cached = db.prepare(sql)
-      stmtCache.set(sql, cached)
-    }
-    return cached
-  }
-
-  const readPersistedSnapshot = (
-    docPath: string
-  ): PersistedSnapshotBundle | null => {
-    if (!db) return null
-    const baseRow = getStmt(
-      `SELECT state, updated_at FROM yjs_snapshots WHERE doc_path = ?`
-    ).get(docPath) as
-      | { state: Uint8Array; updated_at: number }
-      | undefined
-    const updateRows = getStmt(
-      `SELECT update_blob, bytes, created_at
-       FROM yjs_snapshot_updates
-       WHERE doc_path = ?
-       ORDER BY id ASC`
-    ).all(docPath) as Array<{
-      update_blob: Uint8Array
-      bytes: number
-      created_at: number
-    }>
-
-    if (!baseRow && updateRows.length === 0) {
-      return null
+  void (async () => {
+    if (isShutdownRequested()) {
+      Atomics.store(controlView, COLLAB_CONTROL_DB_OPEN_IDX, 0)
+      Atomics.notify(controlView, COLLAB_CONTROL_DB_OPEN_IDX)
+      port.close()
+      return
     }
 
-    const baseSnapshot = baseRow ? toUint8Array(baseRow.state) : null
-    const baseUpdatedAt = baseRow ? Number(baseRow.updated_at) : null
-    const updates: Uint8Array[] = []
-    let deltaBytes = 0
-    let latestUpdatedAt: number | null = baseUpdatedAt
-    for (const row of updateRows) {
-      const blob = toUint8Array(row.update_blob)
-      updates.push(blob)
-      deltaBytes += blob.byteLength
-      const createdAt = Number(row.created_at)
-      if (latestUpdatedAt === null || createdAt > latestUpdatedAt) {
-        latestUpdatedAt = createdAt
+    const selfExt = path.extname(fileURLToPath(import.meta.url))
+    const isTsRuntime = selfExt === ".ts" || selfExt === ".mts"
+    const snapshotStore = (await import(
+      isTsRuntime ? "./yjsSnapshotStore.ts" : "./yjsSnapshotStore.js"
+    )) as typeof import("./yjsSnapshotStore.js")
+
+    let db: DatabaseSync | null = null
+    const stmtCache = new Map<string, StatementSync>()
+    const roomCache = new Map<string, WorkerRoomEntry>()
+    let totalCachedBytes = 0
+
+    const getStmt = (sql: string): StatementSync => {
+      if (!db) {
+        throw new Error("Collab worker database handle is not open")
+      }
+      let cached = stmtCache.get(sql)
+      if (!cached) {
+        cached = db.prepare(sql)
+        stmtCache.set(sql, cached)
+      }
+      return cached
+    }
+
+    const readPersistedSnapshot = (
+      docPath: string
+    ): PersistedSnapshotBundle | null => {
+      if (!db) return null
+      const baseRow = getStmt(
+        `SELECT state, updated_at FROM yjs_snapshots WHERE doc_path = ?`
+      ).get(docPath) as
+        | { state: Uint8Array; updated_at: number }
+        | undefined
+      const updateRows = getStmt(
+        `SELECT id, update_blob, bytes, created_at
+         FROM yjs_snapshot_updates
+         WHERE doc_path = ?
+         ORDER BY id ASC`
+      ).all(docPath) as Array<{
+        id: number
+        update_blob: Uint8Array
+        bytes: number
+        created_at: number
+      }>
+
+      if (!baseRow && updateRows.length === 0) {
+        return null
+      }
+
+      const baseSnapshot = baseRow ? toUint8Array(baseRow.state) : null
+      const baseUpdatedAt = baseRow ? Number(baseRow.updated_at) : null
+      const updates: Uint8Array[] = []
+      let deltaBytes = 0
+      let latestUpdatedAt: number | null = baseUpdatedAt
+      let maxDeltaId = 0
+      for (const row of updateRows) {
+        const blob = toUint8Array(row.update_blob)
+        updates.push(blob)
+        deltaBytes += blob.byteLength
+        const rowId = Number(row.id)
+        if (rowId > maxDeltaId) {
+          maxDeltaId = rowId
+        }
+        const createdAt = Number(row.created_at)
+        if (latestUpdatedAt === null || createdAt > latestUpdatedAt) {
+          latestUpdatedAt = createdAt
+        }
+      }
+
+      return {
+        baseSnapshot,
+        baseUpdatedAt,
+        updates,
+        deltaBytes,
+        latestUpdatedAt,
+        maxDeltaId,
       }
     }
-
-    return {
-      baseSnapshot,
-      baseUpdatedAt,
-      updates,
-      deltaBytes,
-      latestUpdatedAt,
-    }
-  }
 
   const evictRoomEntry = (docPath: string, epoch?: number): void => {
     const existing = roomCache.get(docPath)
@@ -544,9 +683,6 @@ if (!isMainThread && parentPort) {
     Atomics.notify(controlView, COLLAB_CONTROL_DB_OPEN_IDX)
   }
 
-  const isShutdownRequested = (): boolean =>
-    Atomics.load(controlView, COLLAB_CONTROL_SHUTDOWN_IDX) !== 0
-
   const resolveRoomEntry = (
     req: {
       docPath: string
@@ -561,31 +697,40 @@ if (!isMainThread && parentPort) {
   ): { status: "ok"; entry: WorkerRoomEntry } | { status: "need-state" } | { status: "aborted" } => {
     if (isCancelled()) return { status: "aborted" }
 
-    // 1. Hot LRU cache hit matching room epoch & sequence.
+    // 1. Hot LRU cache hit matching room epoch & sequence (including contiguous catch-up).
     const existing = roomCache.get(req.docPath)
-    if (
-      existing &&
-      existing.epoch === req.epoch &&
-      req.baseSeq !== null &&
-      existing.seq === req.baseSeq
-    ) {
-      touchRoomEntry(existing)
-      if (req.incrementalUpdates && req.incrementalUpdates.length > 0) {
-        for (const rawUpdate of req.incrementalUpdates) {
-          if (isCancelled()) return { status: "aborted" }
-          const u = toUint8Array(rawUpdate)
-          if (u.byteLength > 0) {
-            Y.applyUpdate(existing.doc, u, "bootstrap")
-            existing.approxBytes += u.byteLength
-            totalCachedBytes += u.byteLength
-          }
-        }
-        existing.cachedEncodedState = null
-        existing.cachedTextBytes = null
+    if (existing && existing.epoch === req.epoch && req.baseSeq !== null) {
+      if (existing.seq === req.targetSeq && req.baseSeq <= existing.seq) {
+        touchRoomEntry(existing)
+        return { status: "ok", entry: existing }
       }
-      existing.seq = req.targetSeq
-      pruneRoomCache()
-      return { status: "ok", entry: existing }
+      const canApplyFromExisting =
+        existing.seq === req.baseSeq ||
+        (existing.seq > req.baseSeq &&
+          existing.seq < req.targetSeq &&
+          req.incrementalUpdates !== undefined &&
+          req.incrementalUpdates.length === req.targetSeq - req.baseSeq)
+      if (canApplyFromExisting) {
+        touchRoomEntry(existing)
+        const skipCount = existing.seq - req.baseSeq
+        const updates = req.incrementalUpdates
+        if (updates && updates.length > skipCount) {
+          for (let i = skipCount; i < updates.length; i++) {
+            if (isCancelled()) return { status: "aborted" }
+            const u = toUint8Array(updates[i]!)
+            if (u.byteLength > 0) {
+              Y.applyUpdate(existing.doc, u, "bootstrap")
+              existing.approxBytes += u.byteLength
+              totalCachedBytes += u.byteLength
+            }
+          }
+          existing.cachedEncodedState = null
+          existing.cachedTextBytes = null
+        }
+        existing.seq = req.targetSeq
+        pruneRoomCache()
+        return { status: "ok", entry: existing }
+      }
     }
 
     // 2. Reconstruct from read-only SQLite base + deltas + unpersisted updates.
@@ -727,6 +872,7 @@ if (!isMainThread && parentPort) {
     let persistedBaseBytes = 0
     let uncompactedDeltaBytes = 0
     let uncompactedDeltaCount = 0
+    let maxDeltaId = 0
     let needsCompaction = false
     let rawUnmodifiedBase: Uint8Array | null = null
     let encodedFromReplay: Uint8Array | null = null
@@ -766,6 +912,7 @@ if (!isMainThread && parentPort) {
             }
             uncompactedDeltaBytes = persisted.deltaBytes
             uncompactedDeltaCount = persisted.updates.length
+            maxDeltaId = persisted.maxDeltaId
             loadedLatestUpdatedAt = persisted.latestUpdatedAt
             snapshotPersisted = true
             if (persisted.updates.length === 0 && persisted.baseSnapshot) {
@@ -786,6 +933,7 @@ if (!isMainThread && parentPort) {
                 persistedBaseBytes = 0
                 uncompactedDeltaBytes = 0
                 uncompactedDeltaCount = 0
+                maxDeltaId = 0
                 encodedFromReplay = null
               } else {
                 initialEncodedBytes = encodedFromReplay.byteLength
@@ -805,6 +953,7 @@ if (!isMainThread && parentPort) {
       persistedBaseBytes = 0
       uncompactedDeltaBytes = 0
       uncompactedDeltaCount = 0
+      maxDeltaId = 0
       rawUnmodifiedBase = null
       encodedFromReplay = null
     }
@@ -979,6 +1128,7 @@ if (!isMainThread && parentPort) {
       persistedBaseBytes,
       uncompactedDeltaBytes,
       uncompactedDeltaCount,
+      maxDeltaId,
       reconciledFromDisk,
       compacted,
       needsCompaction,
@@ -1236,6 +1386,301 @@ if (!isMainThread && parentPort) {
     pruneRoomCache()
   }
 
+  const handleCompactAndSaveRoom = (
+    req: CollabWorkerCompactAndSaveRequest
+  ): void => {
+    const cancelView = new Int32Array(req.cancelBuffer)
+    const isCancelled = (): boolean =>
+      isShutdownRequested() || Atomics.load(cancelView, 0) !== 0
+
+    const resolved = resolveRoomEntry(req, isCancelled)
+    if (resolved.status === "aborted") {
+      port.postMessage({
+        type: "compact-and-save-room-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "aborted",
+      } satisfies CollabWorkerCompactAndSaveResult)
+      return
+    }
+    if (resolved.status === "need-state") {
+      port.postMessage({
+        type: "compact-and-save-room-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "need-state",
+      } satisfies CollabWorkerCompactAndSaveResult)
+      return
+    }
+
+    const { entry } = resolved
+    const state = Y.encodeStateAsUpdate(entry.doc)
+    const stateVectorRaw = Y.encodeStateVector(entry.doc)
+    const stateBytes = state.byteLength
+
+    if (isCancelled()) {
+      port.postMessage({
+        type: "compact-and-save-room-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "aborted",
+      } satisfies CollabWorkerCompactAndSaveResult)
+      return
+    }
+
+    const { bytes: stateVector, transferList } =
+      toTransferableUint8Array(stateVectorRaw)
+
+    if (stateBytes > req.maxDocBytes) {
+      entry.cachedEncodedState = state
+      port.postMessage(
+        {
+          type: "compact-and-save-room-result",
+          id: req.id,
+          docPath: req.docPath,
+          epoch: req.epoch,
+          status: "ok",
+          stateVector,
+          bytes: stateBytes,
+          updatedAt: req.updatedAt,
+          syncedSeq: req.targetSeq,
+          remainingDeltaCount: 0,
+          remainingDeltaBytes: 0,
+          quotaExceeded: true,
+          quotaMessage: `Yjs snapshot size (${stateBytes} bytes) exceeds document size limit (${req.maxDocBytes} bytes)`,
+          busy: false,
+        } satisfies CollabWorkerCompactAndSaveResult,
+        transferList
+      )
+      return
+    }
+
+    if (stateBytes > req.maxTotalBytes) {
+      entry.cachedEncodedState = state
+      port.postMessage(
+        {
+          type: "compact-and-save-room-result",
+          id: req.id,
+          docPath: req.docPath,
+          epoch: req.epoch,
+          status: "ok",
+          stateVector,
+          bytes: stateBytes,
+          updatedAt: req.updatedAt,
+          syncedSeq: req.targetSeq,
+          remainingDeltaCount: 0,
+          remainingDeltaBytes: 0,
+          quotaExceeded: true,
+          quotaMessage: `Yjs snapshot size (${stateBytes} bytes) exceeds snapshot storage quota (${req.maxTotalBytes} bytes)`,
+          busy: false,
+        } satisfies CollabWorkerCompactAndSaveResult,
+        transferList
+      )
+      return
+    }
+
+    if (req.persistToSqlite && db) {
+      if (isCancelled()) {
+        port.postMessage({
+          type: "compact-and-save-room-result",
+          id: req.id,
+          docPath: req.docPath,
+          epoch: req.epoch,
+          status: "aborted",
+        } satisfies CollabWorkerCompactAndSaveResult)
+        return
+      }
+      entry.cachedEncodedState = state
+      try {
+        const txResult = snapshotStore.saveYjsSnapshotInTx(db, getStmt, {
+          docPath: req.docPath,
+          state,
+          quota: req.maxTotalBytes,
+          updatedAt: req.updatedAt,
+          maxDeltaId: req.maxDeltaId,
+        })
+        port.postMessage(
+          {
+            type: "compact-and-save-room-result",
+            id: req.id,
+            docPath: req.docPath,
+            epoch: req.epoch,
+            status: "ok",
+            stateVector,
+            bytes: txResult.bytes,
+            updatedAt: txResult.updatedAt,
+            syncedSeq: req.targetSeq,
+            remainingDeltaCount: txResult.remainingDeltaCount,
+            remainingDeltaBytes: txResult.remainingDeltaBytes,
+            quotaExceeded: false,
+            busy: false,
+          } satisfies CollabWorkerCompactAndSaveResult,
+          transferList
+        )
+        return
+      } catch (err) {
+        if (err instanceof snapshotStore.YjsSnapshotQuotaError) {
+          port.postMessage(
+            {
+              type: "compact-and-save-room-result",
+              id: req.id,
+              docPath: req.docPath,
+              epoch: req.epoch,
+              status: "ok",
+              stateVector,
+              bytes: stateBytes,
+              updatedAt: req.updatedAt,
+              syncedSeq: req.targetSeq,
+              remainingDeltaCount: 0,
+              remainingDeltaBytes: 0,
+              quotaExceeded: true,
+              quotaMessage: err.message,
+              busy: false,
+            } satisfies CollabWorkerCompactAndSaveResult,
+            transferList
+          )
+          return
+        }
+        if (snapshotStore.isSqliteBusyError(err)) {
+          port.postMessage(
+            {
+              type: "compact-and-save-room-result",
+              id: req.id,
+              docPath: req.docPath,
+              epoch: req.epoch,
+              status: "ok",
+              stateVector,
+              bytes: stateBytes,
+              updatedAt: req.updatedAt,
+              syncedSeq: req.targetSeq,
+              remainingDeltaCount: 0,
+              remainingDeltaBytes: 0,
+              quotaExceeded: false,
+              busy: true,
+            } satisfies CollabWorkerCompactAndSaveResult,
+            transferList
+          )
+          return
+        }
+        throw err
+      }
+    }
+
+    // Worker has no SQLite handle (e.g. :memory: DB): transfer compacted state back
+    // so main thread can persist it without re-encoding on the main thread.
+    entry.cachedEncodedState = null
+    const { bytes: transferableState, transferList: stateTransferList } =
+      toTransferableUint8Array(state)
+    port.postMessage(
+      {
+        type: "compact-and-save-room-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "ok",
+        stateVector,
+        state: transferableState,
+        bytes: stateBytes,
+        updatedAt: req.updatedAt,
+        syncedSeq: req.targetSeq,
+        remainingDeltaCount: 0,
+        remainingDeltaBytes: 0,
+        quotaExceeded: false,
+        busy: false,
+      } satisfies CollabWorkerCompactAndSaveResult,
+      [...transferList, ...stateTransferList]
+    )
+  }
+
+  const handleEncodeSyncStep1 = (
+    req: CollabWorkerEncodeSyncStep1Request
+  ): void => {
+    const cancelView = new Int32Array(req.cancelBuffer)
+    const isCancelled = (): boolean =>
+      isShutdownRequested() || Atomics.load(cancelView, 0) !== 0
+
+    const resolved = resolveRoomEntry(req, isCancelled)
+    if (resolved.status === "aborted") {
+      port.postMessage({
+        type: "encode-sync-step1-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "aborted",
+      } satisfies CollabWorkerEncodeSyncStep1Result)
+      return
+    }
+    if (resolved.status === "need-state") {
+      port.postMessage({
+        type: "encode-sync-step1-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "need-state",
+      } satisfies CollabWorkerEncodeSyncStep1Result)
+      return
+    }
+
+    const { entry } = resolved
+    if (isCancelled()) {
+      port.postMessage({
+        type: "encode-sync-step1-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "aborted",
+      } satisfies CollabWorkerEncodeSyncStep1Result)
+      return
+    }
+
+    const decoder = decoding.createDecoder(toUint8Array(req.payload))
+    const encoder = encoding.createEncoder()
+    encoding.writeVarUint(encoder, MESSAGE_SYNC)
+    try {
+      syncProtocol.readSyncStep1(decoder, encoder, entry.doc)
+    } catch (err) {
+      port.postMessage({
+        type: "encode-sync-step1-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "malformed",
+        message: err instanceof Error ? err.message : String(err),
+        syncedSeq: req.targetSeq,
+      } satisfies CollabWorkerEncodeSyncStep1Result)
+      return
+    }
+
+    if (isCancelled()) {
+      port.postMessage({
+        type: "encode-sync-step1-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "aborted",
+      } satisfies CollabWorkerEncodeSyncStep1Result)
+      return
+    }
+
+    const rawReply = encoding.toUint8Array(encoder)
+    const { bytes: reply, transferList } = toTransferableUint8Array(rawReply)
+    port.postMessage(
+      {
+        type: "encode-sync-step1-result",
+        id: req.id,
+        docPath: req.docPath,
+        epoch: req.epoch,
+        status: "ok",
+        reply,
+        syncedSeq: req.targetSeq,
+      } satisfies CollabWorkerEncodeSyncStep1Result,
+      transferList
+    )
+  }
+
   // Dekker handshake: mark DB_OPEN before checking SHUTDOWN so close() never races.
   const hasDbPath =
     typeof initData.dbPath === "string" &&
@@ -1254,11 +1699,10 @@ if (!isMainThread && parentPort) {
     if (hasDbPath && initData.dbPath) {
       try {
         db = new DatabaseSync(initData.dbPath, {
-          readOnly: true,
           timeout: 5000,
         })
-        db.exec("PRAGMA query_only = ON;")
         db.exec("PRAGMA busy_timeout = 5000;")
+        db.exec(`PRAGMA synchronous = ${sqliteSynchronous};`)
       } catch (err) {
         closeDbAndNotify()
         throw err
@@ -1301,6 +1745,10 @@ if (!isMainThread && parentPort) {
             handleProbeSyncUpdate(msg)
           } else if (msg.type === "probe-external-content") {
             handleProbeExternalContent(msg)
+          } else if (msg.type === "compact-and-save-room") {
+            handleCompactAndSaveRoom(msg)
+          } else if (msg.type === "encode-sync-step1") {
+            handleEncodeSyncStep1(msg)
           }
         } catch (err) {
           if (isShutdownRequested()) {
@@ -1318,4 +1766,9 @@ if (!isMainThread && parentPort) {
       })
     }
   }
+  })().catch((err) => {
+    Atomics.store(controlView, COLLAB_CONTROL_DB_OPEN_IDX, 0)
+    Atomics.notify(controlView, COLLAB_CONTROL_DB_OPEN_IDX)
+    throw err
+  })
 }
