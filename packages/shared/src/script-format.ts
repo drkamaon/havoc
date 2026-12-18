@@ -2493,20 +2493,42 @@ function hasSanitizedContent(text: string, mode: "src" | "tl"): boolean {
   }
   let result = normalizeNewlines(text)
   if (hasComment) result = result.replace(/%%[\s\S]*?%%/g, "")
-  if (hasEmbed) result = result.replace(/!\[\[.*?\]\]/g, "")
-  if (hasWikilink) {
+  if (result.includes("![[")) result = result.replace(/!\[\[.*?\]\]/g, "")
+  if (mode === "tl" && result.includes("[[")) {
     result = result.replace(/\[\[[^\]|]+\|([^\]]+)\]\]/g, "$1")
     result = result.replace(/\[\[([^\]]+)\]\]/g, "$1")
   }
   return result.trim() !== ""
 }
 
+interface CachedDatasetBlock {
+  id: string
+  src: string
+  tl: string
+  skip: boolean
+  valid: boolean
+  pair?: DatasetPair
+}
+
+interface CachedDatasetPageSummary {
+  length: number
+  pairCount: number
+  skippedCount: number
+}
+
+const datasetBlockCache = new WeakMap<ScriptBlock, CachedDatasetBlock>()
+const datasetPageSummaryCache = new WeakMap<
+  ScriptBlock[],
+  CachedDatasetPageSummary
+>()
+
 export function extractDatasetPairs(
   input: string | ComicScriptDocument,
   filePath?: string,
   options?: DatasetExtractionOptions
 ): DatasetExtractionResult {
-  const doc = typeof input === "string" ? parseComicScript(input) : input
+  const useCache = typeof input !== "string"
+  const doc = useCache ? input : parseComicScript(input)
   const issues =
     options?.issues !== undefined
       ? options.issues
@@ -2532,39 +2554,143 @@ export function extractDatasetPairs(
   let pairCount = 0
   let skippedCount = 0
 
-  const visitBlock = (block: ScriptBlock) => {
-    if (block.skip) {
-      skippedCount++
-      return
-    }
-    if (pairs.length < previewLimit) {
-      const src = sanitizeText(block.src, "src")
-      const tl = sanitizeText(block.tl, "tl")
-      if (src === "" || tl === "") {
-        skippedCount++
+  const visitBlockList = (blocks: ScriptBlock[]) => {
+    if (blocks.length === 0) return
+
+    if (useCache) {
+      const cachedPage = datasetPageSummaryCache.get(blocks)
+      if (
+        cachedPage &&
+        cachedPage.length === blocks.length &&
+        (pairs.length >= previewLimit || cachedPage.pairCount === 0)
+      ) {
+        pairCount += cachedPage.pairCount
+        skippedCount += cachedPage.skippedCount
         return
       }
-      pairCount++
-      pairs.push({ id: block.id, src, tl })
-      return
     }
-    if (
-      !hasSanitizedContent(block.src, "src") ||
-      !hasSanitizedContent(block.tl, "tl")
-    ) {
-      skippedCount++
-      return
+
+    let listPairCount = 0
+    let listSkippedCount = 0
+
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i]
+      if (useCache) {
+        const cached = datasetBlockCache.get(block)
+        if (
+          cached &&
+          cached.id === block.id &&
+          cached.src === block.src &&
+          cached.tl === block.tl &&
+          cached.skip === block.skip
+        ) {
+          if (!cached.valid) {
+            skippedCount++
+            listSkippedCount++
+            continue
+          }
+          pairCount++
+          listPairCount++
+          if (pairs.length < previewLimit) {
+            let pair = cached.pair
+            if (!pair) {
+              pair = {
+                id: block.id,
+                src: sanitizeText(block.src, "src"),
+                tl: sanitizeText(block.tl, "tl"),
+              }
+              cached.pair = pair
+            }
+            pairs.push({ id: pair.id, src: pair.src, tl: pair.tl })
+          }
+          continue
+        }
+      }
+
+      if (block.skip) {
+        skippedCount++
+        listSkippedCount++
+        if (useCache) {
+          datasetBlockCache.set(block, {
+            id: block.id,
+            src: block.src,
+            tl: block.tl,
+            skip: block.skip,
+            valid: false,
+          })
+        }
+        continue
+      }
+
+      if (pairs.length < previewLimit) {
+        const src = sanitizeText(block.src, "src")
+        const tl = sanitizeText(block.tl, "tl")
+        if (src === "" || tl === "") {
+          skippedCount++
+          listSkippedCount++
+          if (useCache) {
+            datasetBlockCache.set(block, {
+              id: block.id,
+              src: block.src,
+              tl: block.tl,
+              skip: block.skip,
+              valid: false,
+            })
+          }
+          continue
+        }
+        pairCount++
+        listPairCount++
+        const pair: DatasetPair = { id: block.id, src, tl }
+        if (useCache) {
+          datasetBlockCache.set(block, {
+            id: block.id,
+            src: block.src,
+            tl: block.tl,
+            skip: block.skip,
+            valid: true,
+            pair,
+          })
+          pairs.push({ id: pair.id, src: pair.src, tl: pair.tl })
+        } else {
+          pairs.push(pair)
+        }
+        continue
+      }
+
+      const valid =
+        hasSanitizedContent(block.src, "src") &&
+        hasSanitizedContent(block.tl, "tl")
+      if (!valid) {
+        skippedCount++
+        listSkippedCount++
+      } else {
+        pairCount++
+        listPairCount++
+      }
+      if (useCache) {
+        datasetBlockCache.set(block, {
+          id: block.id,
+          src: block.src,
+          tl: block.tl,
+          skip: block.skip,
+          valid,
+        })
+      }
     }
-    pairCount++
+
+    if (useCache) {
+      datasetPageSummaryCache.set(blocks, {
+        length: blocks.length,
+        pairCount: listPairCount,
+        skippedCount: listSkippedCount,
+      })
+    }
   }
 
-  for (const block of doc.orphanBlocks) {
-    visitBlock(block)
-  }
-  for (const page of doc.pages) {
-    for (const block of page.blocks) {
-      visitBlock(block)
-    }
+  visitBlockList(doc.orphanBlocks)
+  for (let i = 0; i < doc.pages.length; i++) {
+    visitBlockList(doc.pages[i].blocks)
   }
 
   return {
