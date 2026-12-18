@@ -1,5 +1,8 @@
+import path from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
+import { fileURLToPath } from "node:url"
 import { isMainThread, parentPort, workerData } from "node:worker_threads"
+import type { SearchLineMatch, SearchMatchRow } from "./searchMatches.js"
 
 export const CONTROL_SHUTDOWN_IDX = 0
 export const CONTROL_DB_OPEN_IDX = 1
@@ -42,6 +45,8 @@ export interface SearchWorkerInitData {
   controlBuffer: SharedArrayBuffer
 }
 
+export type SearchWorkerResponseMode = "content" | "matches"
+
 export interface SearchWorkerScanRequest {
   type: "scan"
   id: number
@@ -53,6 +58,8 @@ export interface SearchWorkerScanRequest {
   pageSize: number
   streamBatchRows?: number
   streamBatchBytes?: number
+  responseMode?: SearchWorkerResponseMode
+  maxResults?: number
   cancelBuffer: SharedArrayBuffer
 }
 
@@ -69,6 +76,8 @@ export interface SearchWorkerFtsRequest {
   batchSize: number
   streamBatchRows?: number
   streamBatchBytes?: number
+  responseMode?: SearchWorkerResponseMode
+  maxResults?: number
   cancelBuffer: SharedArrayBuffer
 }
 
@@ -98,10 +107,13 @@ export interface SearchWorkerRow {
   content: string
 }
 
+export type SearchWorkerMatchRow = SearchMatchRow
+
 export interface SearchWorkerBatchResult {
   type: "batch"
   id: number
   rows: SearchWorkerRow[]
+  matches?: SearchWorkerMatchRow[]
   scannedBytes: number
   scannedRows: number
   pageQueries: number
@@ -112,6 +124,7 @@ export interface SearchWorkerDoneResult {
   type: "done"
   id: number
   rows: SearchWorkerRow[]
+  matches?: SearchWorkerMatchRow[]
   scannedBytes: number
   budgetExhausted: boolean
   aborted: boolean
@@ -357,6 +370,17 @@ class WorkerFtsQueryError extends Error {
   }
 }
 
+interface WorkerMatchHelpers {
+  extractMatchesFromContent: (
+    content: string,
+    needle: string,
+    caseSensitive: boolean,
+    limit: number
+  ) => SearchLineMatch[]
+  estimateSearchMatchRowBytes: (row: SearchMatchRow) => number
+  defaultMaxResults: number
+}
+
 interface WorkerStreamState {
   readonly id: number
   nextBatch: () => SearchWorkerBatchResult | SearchWorkerDoneResult
@@ -367,7 +391,8 @@ function createWorkerFtsSearchStream(
   db: DatabaseSync,
   stmtCache: Map<string, StatementSync>,
   controlView: Int32Array,
-  req: SearchWorkerFtsRequest
+  req: SearchWorkerFtsRequest,
+  matchHelpers: WorkerMatchHelpers
 ): WorkerStreamState {
   const cancelView = new Int32Array(req.cancelBuffer)
   const isCancelled = (): boolean =>
@@ -394,6 +419,13 @@ function createWorkerFtsSearchStream(
     1,
     Math.floor(req.streamBatchBytes ?? DEFAULT_STREAM_BATCH_BYTES)
   )
+  const isMatchMode = req.responseMode === "matches"
+  let remainingMatches = isMatchMode
+    ? Math.max(0, Math.floor(req.maxResults ?? matchHelpers.defaultMaxResults))
+    : Infinity
+  const hasCapacity = (): boolean =>
+    totalEmitted < safeLimit && (!isMatchMode || remainingMatches > 0)
+
   const dirtyPaths = req.dirtyPaths
   const dirtyPathSet = dirtyPaths.length > 0 ? new Set(dirtyPaths) : null
   const pendingJson = dirtyPaths.length > 0 ? JSON.stringify(dirtyPaths) : null
@@ -502,9 +534,12 @@ function createWorkerFtsSearchStream(
       cleanBodyFetchCount === 0
         ? Math.min(batchSize, streamBatchRows)
         : batchSize
+    const remainingCapacity = isMatchMode
+      ? Math.min(safeLimit - totalEmitted, remainingMatches)
+      : safeLimit - totalEmitted
     const remainingNeeded = req.caseSensitive
       ? effectiveBatchSize
-      : Math.max(1, Math.min(effectiveBatchSize, safeLimit - totalEmitted))
+      : Math.max(1, Math.min(effectiveBatchSize, remainingCapacity))
     const batchEnd = Math.min(ftsPage.length, ftsPageIdx + remainingNeeded)
     const rowids: number[] = []
     for (let i = ftsPageIdx; i < batchEnd; i++) {
@@ -567,29 +602,60 @@ function createWorkerFtsSearchStream(
     }
   }
 
-  const makeBatch = (rows: SearchWorkerRow[]): SearchWorkerBatchResult => ({
-    type: "batch",
-    id: req.id,
-    rows,
-    scannedBytes,
-    scannedRows,
-    pageQueries,
-    ftsCandidateCount,
-  })
+  const makeBatch = (
+    rows: SearchWorkerRow[],
+    matches: SearchWorkerMatchRow[]
+  ): SearchWorkerBatchResult =>
+    isMatchMode
+      ? {
+          type: "batch",
+          id: req.id,
+          rows: [],
+          matches,
+          scannedBytes,
+          scannedRows,
+          pageQueries,
+          ftsCandidateCount,
+        }
+      : {
+          type: "batch",
+          id: req.id,
+          rows,
+          scannedBytes,
+          scannedRows,
+          pageQueries,
+          ftsCandidateCount,
+        }
 
-  const makeDone = (rows: SearchWorkerRow[]): SearchWorkerDoneResult => {
+  const makeDone = (
+    rows: SearchWorkerRow[],
+    matches: SearchWorkerMatchRow[]
+  ): SearchWorkerDoneResult => {
     finished = true
-    return {
-      type: "done",
-      id: req.id,
-      rows: aborted ? [] : rows,
-      scannedBytes,
-      budgetExhausted,
-      aborted,
-      scannedRows,
-      pageQueries,
-      ftsCandidateCount,
-    }
+    return isMatchMode
+      ? {
+          type: "done",
+          id: req.id,
+          rows: [],
+          matches: aborted ? [] : matches,
+          scannedBytes,
+          budgetExhausted,
+          aborted,
+          scannedRows,
+          pageQueries,
+          ftsCandidateCount,
+        }
+      : {
+          type: "done",
+          id: req.id,
+          rows: aborted ? [] : rows,
+          scannedBytes,
+          budgetExhausted,
+          aborted,
+          scannedRows,
+          pageQueries,
+          ftsCandidateCount,
+        }
   }
 
   const cleanup = (): void => {
@@ -602,13 +668,14 @@ function createWorkerFtsSearchStream(
 
   const nextBatch = (): SearchWorkerBatchResult | SearchWorkerDoneResult => {
     const batchRows: SearchWorkerRow[] = []
+    const batchMatches: SearchWorkerMatchRow[] = []
     let batchBytes = 0
 
-    if (finished || budgetExhausted || aborted || totalEmitted >= safeLimit) {
-      return makeDone(batchRows)
+    if (finished || budgetExhausted || aborted || !hasCapacity()) {
+      return makeDone(batchRows, batchMatches)
     }
 
-    while (!budgetExhausted && !aborted && totalEmitted < safeLimit) {
+    while (!budgetExhausted && !aborted && hasCapacity()) {
       if (isCancelled()) {
         aborted = true
         break
@@ -640,22 +707,65 @@ function createWorkerFtsSearchStream(
             budgetExhausted = true
             break
           }
-          if (
-            body.matched_content !== null &&
-            batchRows.length > 0 &&
-            batchBytes + rowBytes > streamBatchBytes
-          ) {
-            return makeBatch(batchRows)
-          }
-          ftsPageIdx++
-          scannedRows++
-          scannedBytes += rowBytes
-          cleanBodyMap.delete(docRowid)
-          if (body.matched_content !== null) {
-            seenPaths.add(headFts.path)
-            totalEmitted++
-            batchRows.push({ path: headFts.path, content: body.matched_content })
-            batchBytes += rowBytes
+          if (isMatchMode) {
+            const extracted =
+              body.matched_content !== null
+                ? matchHelpers.extractMatchesFromContent(
+                    body.matched_content,
+                    req.trimmed,
+                    req.caseSensitive,
+                    remainingMatches
+                  )
+                : []
+            if (extracted.length > 0) {
+              const matchRow: SearchWorkerMatchRow = {
+                path: headFts.path,
+                matches: extracted,
+              }
+              const matchRowBytes =
+                matchHelpers.estimateSearchMatchRowBytes(matchRow)
+              if (
+                batchMatches.length > 0 &&
+                batchBytes + matchRowBytes > streamBatchBytes
+              ) {
+                return makeBatch(batchRows, batchMatches)
+              }
+              ftsPageIdx++
+              scannedRows++
+              scannedBytes += rowBytes
+              cleanBodyMap.delete(docRowid)
+              seenPaths.add(headFts.path)
+              totalEmitted++
+              remainingMatches -= extracted.length
+              batchMatches.push(matchRow)
+              batchBytes += matchRowBytes
+            } else {
+              ftsPageIdx++
+              scannedRows++
+              scannedBytes += rowBytes
+              cleanBodyMap.delete(docRowid)
+            }
+          } else {
+            if (
+              body.matched_content !== null &&
+              batchRows.length > 0 &&
+              batchBytes + rowBytes > streamBatchBytes
+            ) {
+              return makeBatch(batchRows, batchMatches)
+            }
+            ftsPageIdx++
+            scannedRows++
+            scannedBytes += rowBytes
+            cleanBodyMap.delete(docRowid)
+            if (body.matched_content !== null) {
+              seenPaths.add(headFts.path)
+              totalEmitted++
+              batchRows.push({
+                path: headFts.path,
+                content: body.matched_content,
+              })
+              batchBytes += rowBytes
+            }
           }
         } else {
           ftsPageIdx++
@@ -672,29 +782,69 @@ function createWorkerFtsSearchStream(
             budgetExhausted = true
             break
           }
-          const isMatch =
-            body.matched_content !== null &&
-            (req.sqlFilterMode !== "js-unicode-lower" ||
-              matchesContent(body.matched_content))
-          if (
-            isMatch &&
-            batchRows.length > 0 &&
-            batchBytes + rowBytes > streamBatchBytes
-          ) {
-            return makeBatch(batchRows)
-          }
-          dirtyIdx++
-          scannedRows++
-          scannedBytes += rowBytes
-          dirtyBodyMap.delete(headDirtyPath)
-          if (isMatch && body.matched_content !== null) {
-            seenPaths.add(headDirtyPath)
-            totalEmitted++
-            batchRows.push({
-              path: headDirtyPath,
-              content: body.matched_content,
-            })
-            batchBytes += rowBytes
+          if (isMatchMode) {
+            const extracted =
+              body.matched_content !== null
+                ? matchHelpers.extractMatchesFromContent(
+                    body.matched_content,
+                    req.trimmed,
+                    req.caseSensitive,
+                    remainingMatches
+                  )
+                : []
+            if (extracted.length > 0) {
+              const matchRow: SearchWorkerMatchRow = {
+                path: headDirtyPath,
+                matches: extracted,
+              }
+              const matchRowBytes =
+                matchHelpers.estimateSearchMatchRowBytes(matchRow)
+              if (
+                batchMatches.length > 0 &&
+                batchBytes + matchRowBytes > streamBatchBytes
+              ) {
+                return makeBatch(batchRows, batchMatches)
+              }
+              dirtyIdx++
+              scannedRows++
+              scannedBytes += rowBytes
+              dirtyBodyMap.delete(headDirtyPath)
+              seenPaths.add(headDirtyPath)
+              totalEmitted++
+              remainingMatches -= extracted.length
+              batchMatches.push(matchRow)
+              batchBytes += matchRowBytes
+            } else {
+              dirtyIdx++
+              scannedRows++
+              scannedBytes += rowBytes
+              dirtyBodyMap.delete(headDirtyPath)
+            }
+          } else {
+            const isMatch =
+              body.matched_content !== null &&
+              (req.sqlFilterMode !== "js-unicode-lower" ||
+                matchesContent(body.matched_content))
+            if (
+              isMatch &&
+              batchRows.length > 0 &&
+              batchBytes + rowBytes > streamBatchBytes
+            ) {
+              return makeBatch(batchRows, batchMatches)
+            }
+            dirtyIdx++
+            scannedRows++
+            scannedBytes += rowBytes
+            dirtyBodyMap.delete(headDirtyPath)
+            if (isMatch && body.matched_content !== null) {
+              seenPaths.add(headDirtyPath)
+              totalEmitted++
+              batchRows.push({
+                path: headDirtyPath,
+                content: body.matched_content,
+              })
+              batchBytes += rowBytes
+            }
           }
         } else {
           dirtyIdx++
@@ -702,11 +852,14 @@ function createWorkerFtsSearchStream(
         }
       }
 
+      const batchItemCount = isMatchMode
+        ? batchMatches.length
+        : batchRows.length
       if (
         !budgetExhausted &&
         !aborted &&
-        totalEmitted < safeLimit &&
-        (batchRows.length >= streamBatchRows || batchBytes >= streamBatchBytes)
+        hasCapacity() &&
+        (batchItemCount >= streamBatchRows || batchBytes >= streamBatchBytes)
       ) {
         if (
           ftsExhausted &&
@@ -715,11 +868,11 @@ function createWorkerFtsSearchStream(
         ) {
           break
         }
-        return makeBatch(batchRows)
+        return makeBatch(batchRows, batchMatches)
       }
     }
 
-    return makeDone(batchRows)
+    return makeDone(batchRows, batchMatches)
   }
 
   return {
@@ -733,7 +886,8 @@ function createWorkerScanStream(
   db: DatabaseSync,
   stmtCache: Map<string, StatementSync>,
   controlView: Int32Array,
-  req: SearchWorkerScanRequest
+  req: SearchWorkerScanRequest,
+  matchHelpers: WorkerMatchHelpers
 ): WorkerStreamState {
   const cancelView = new Int32Array(req.cancelBuffer)
   const isCancelled = (): boolean =>
@@ -760,6 +914,13 @@ function createWorkerScanStream(
     1,
     Math.floor(req.streamBatchBytes ?? DEFAULT_STREAM_BATCH_BYTES)
   )
+  const isMatchMode = req.responseMode === "matches"
+  let remainingMatches = isMatchMode
+    ? Math.max(0, Math.floor(req.maxResults ?? matchHelpers.defaultMaxResults))
+    : Infinity
+  const hasCapacity = (): boolean =>
+    totalEmitted < safeLimit && (!isMatchMode || remainingMatches > 0)
+
   const needleCmp = req.caseSensitive ? req.trimmed : req.trimmed.toLowerCase()
 
   let scannedBytes = 0
@@ -772,27 +933,56 @@ function createWorkerScanStream(
   let finished = false
   let lastPath: string | null = null
 
-  const makeBatch = (rows: SearchWorkerRow[]): SearchWorkerBatchResult => ({
-    type: "batch",
-    id: req.id,
-    rows,
-    scannedBytes,
-    scannedRows,
-    pageQueries,
-  })
+  const makeBatch = (
+    rows: SearchWorkerRow[],
+    matches: SearchWorkerMatchRow[]
+  ): SearchWorkerBatchResult =>
+    isMatchMode
+      ? {
+          type: "batch",
+          id: req.id,
+          rows: [],
+          matches,
+          scannedBytes,
+          scannedRows,
+          pageQueries,
+        }
+      : {
+          type: "batch",
+          id: req.id,
+          rows,
+          scannedBytes,
+          scannedRows,
+          pageQueries,
+        }
 
-  const makeDone = (rows: SearchWorkerRow[]): SearchWorkerDoneResult => {
+  const makeDone = (
+    rows: SearchWorkerRow[],
+    matches: SearchWorkerMatchRow[]
+  ): SearchWorkerDoneResult => {
     finished = true
-    return {
-      type: "done",
-      id: req.id,
-      rows: aborted ? [] : rows,
-      scannedBytes,
-      budgetExhausted,
-      aborted,
-      scannedRows,
-      pageQueries,
-    }
+    return isMatchMode
+      ? {
+          type: "done",
+          id: req.id,
+          rows: [],
+          matches: aborted ? [] : matches,
+          scannedBytes,
+          budgetExhausted,
+          aborted,
+          scannedRows,
+          pageQueries,
+        }
+      : {
+          type: "done",
+          id: req.id,
+          rows: aborted ? [] : rows,
+          scannedBytes,
+          budgetExhausted,
+          aborted,
+          scannedRows,
+          pageQueries,
+        }
   }
 
   const cleanup = (): void => {
@@ -802,19 +992,14 @@ function createWorkerScanStream(
 
   const nextBatch = (): SearchWorkerBatchResult | SearchWorkerDoneResult => {
     const batchRows: SearchWorkerRow[] = []
+    const batchMatches: SearchWorkerMatchRow[] = []
     let batchBytes = 0
 
-    if (
-      finished ||
-      exhausted ||
-      budgetExhausted ||
-      aborted ||
-      totalEmitted >= safeLimit
-    ) {
-      return makeDone(batchRows)
+    if (finished || exhausted || budgetExhausted || aborted || !hasCapacity()) {
+      return makeDone(batchRows, batchMatches)
     }
 
-    while (!exhausted && !budgetExhausted && !aborted && totalEmitted < safeLimit) {
+    while (!exhausted && !budgetExhausted && !aborted && hasCapacity()) {
       if (isCancelled()) {
         aborted = true
         break
@@ -850,35 +1035,85 @@ function createWorkerScanStream(
             budgetExhausted = true
             break
           }
-          const isMatch =
-            row.matched_content !== null &&
-            (req.sqlFilterMode !== "js-unicode-lower" ||
-              row.matched_content.toLowerCase().includes(needleCmp))
-          if (
-            isMatch &&
-            batchRows.length > 0 &&
-            batchBytes + rowBytes > streamBatchBytes
-          ) {
-            deferredRow = true
-            break
-          }
-          fetchedInPage++
-          scannedRows++
-          lastPath = row.path
-          scannedBytes += rowBytes
-          if (isMatch && row.matched_content !== null) {
-            totalEmitted++
-            batchRows.push({ path: row.path, content: row.matched_content })
-            batchBytes += rowBytes
-            if (totalEmitted >= safeLimit) {
+          if (isMatchMode) {
+            const extracted =
+              row.matched_content !== null
+                ? matchHelpers.extractMatchesFromContent(
+                    row.matched_content,
+                    req.trimmed,
+                    req.caseSensitive,
+                    remainingMatches
+                  )
+                : []
+            if (extracted.length > 0) {
+              const matchRow: SearchWorkerMatchRow = {
+                path: row.path,
+                matches: extracted,
+              }
+              const matchRowBytes =
+                matchHelpers.estimateSearchMatchRowBytes(matchRow)
+              if (
+                batchMatches.length > 0 &&
+                batchBytes + matchRowBytes > streamBatchBytes
+              ) {
+                deferredRow = true
+                break
+              }
+              fetchedInPage++
+              scannedRows++
+              lastPath = row.path
+              scannedBytes += rowBytes
+              totalEmitted++
+              remainingMatches -= extracted.length
+              batchMatches.push(matchRow)
+              batchBytes += matchRowBytes
+              if (!hasCapacity()) {
+                break
+              }
+              if (
+                batchMatches.length >= streamBatchRows ||
+                batchBytes >= streamBatchBytes
+              ) {
+                hitBatchCap = true
+                break
+              }
+            } else {
+              fetchedInPage++
+              scannedRows++
+              lastPath = row.path
+              scannedBytes += rowBytes
+            }
+          } else {
+            const isMatch =
+              row.matched_content !== null &&
+              (req.sqlFilterMode !== "js-unicode-lower" ||
+                row.matched_content.toLowerCase().includes(needleCmp))
+            if (
+              isMatch &&
+              batchRows.length > 0 &&
+              batchBytes + rowBytes > streamBatchBytes
+            ) {
+              deferredRow = true
               break
             }
-            if (
-              batchRows.length >= streamBatchRows ||
-              batchBytes >= streamBatchBytes
-            ) {
-              hitBatchCap = true
-              break
+            fetchedInPage++
+            scannedRows++
+            lastPath = row.path
+            scannedBytes += rowBytes
+            if (isMatch && row.matched_content !== null) {
+              totalEmitted++
+              batchRows.push({ path: row.path, content: row.matched_content })
+              batchBytes += rowBytes
+              if (totalEmitted >= safeLimit) {
+                break
+              }
+              if (
+                batchRows.length >= streamBatchRows ||
+                batchBytes >= streamBatchBytes
+              ) {
+                hitBatchCap = true
+                break
+              }
             }
           }
         }
@@ -886,12 +1121,12 @@ function createWorkerScanStream(
         iter.return?.()
       }
 
-      if (aborted || budgetExhausted || totalEmitted >= safeLimit) {
+      if (aborted || budgetExhausted || !hasCapacity()) {
         break
       }
 
       if (deferredRow || hitBatchCap) {
-        return makeBatch(batchRows)
+        return makeBatch(batchRows, batchMatches)
       }
 
       if (fetchedInPage < effectivePageSize) {
@@ -900,7 +1135,7 @@ function createWorkerScanStream(
       }
     }
 
-    return makeDone(batchRows)
+    return makeDone(batchRows, batchMatches)
   }
 
   return {
@@ -915,82 +1150,103 @@ if (!isMainThread && parentPort) {
   const { dbPath, controlBuffer } = workerData as SearchWorkerInitData
   const controlView = new Int32Array(controlBuffer)
 
-  let db: DatabaseSync | null = null
-  const stmtCache = new Map<string, StatementSync>()
-  const activeStreams = new Map<number, WorkerStreamState>()
-
-  const cleanupAllStreams = (): void => {
-    for (const stream of activeStreams.values()) {
-      try {
-        stream.cleanup()
-      } catch {
-        // Best-effort cleanup on shutdown.
-      }
+  void (async () => {
+    if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
+      Atomics.store(controlView, CONTROL_DB_OPEN_IDX, 0)
+      Atomics.notify(controlView, CONTROL_DB_OPEN_IDX)
+      port.close()
+      return
     }
-    activeStreams.clear()
-  }
 
-  const closeDbAndNotify = (): void => {
-    cleanupAllStreams()
-    stmtCache.clear()
-    if (db) {
-      try {
-        db.close()
-      } catch {
-        // Best-effort close on shutdown.
-      }
-      db = null
+    const selfExt = path.extname(fileURLToPath(import.meta.url))
+    const isTsRuntime = selfExt === ".ts" || selfExt === ".mts"
+    const matchModule = (await import(
+      isTsRuntime ? "./searchMatches.ts" : "./searchMatches.js"
+    )) as typeof import("./searchMatches.js")
+    const matchHelpers: WorkerMatchHelpers = {
+      extractMatchesFromContent: matchModule.extractMatchesFromContent,
+      estimateSearchMatchRowBytes: matchModule.estimateSearchMatchRowBytes,
+      defaultMaxResults: matchModule.DEFAULT_SEARCH_MAX_MATCHES,
     }
-    Atomics.store(controlView, CONTROL_DB_OPEN_IDX, 0)
-    Atomics.notify(controlView, CONTROL_DB_OPEN_IDX)
-  }
 
-  const runStreamStep = (stream: WorkerStreamState): void => {
-    try {
-      const result = stream.nextBatch()
-      if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
-        closeDbAndNotify()
-        port.close()
-        return
+    let db: DatabaseSync | null = null
+    const stmtCache = new Map<string, StatementSync>()
+    const activeStreams = new Map<number, WorkerStreamState>()
+
+    const cleanupAllStreams = (): void => {
+      for (const stream of activeStreams.values()) {
+        try {
+          stream.cleanup()
+        } catch {
+          // Best-effort cleanup on shutdown.
+        }
       }
-      if (result.type === "done") {
+      activeStreams.clear()
+    }
+
+    const closeDbAndNotify = (): void => {
+      cleanupAllStreams()
+      stmtCache.clear()
+      if (db) {
+        try {
+          db.close()
+        } catch {
+          // Best-effort close on shutdown.
+        }
+        db = null
+      }
+      Atomics.store(controlView, CONTROL_DB_OPEN_IDX, 0)
+      Atomics.notify(controlView, CONTROL_DB_OPEN_IDX)
+    }
+
+    const runStreamStep = (stream: WorkerStreamState): void => {
+      try {
+        const result = stream.nextBatch()
+        if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
+          closeDbAndNotify()
+          port.close()
+          return
+        }
+        if (result.type === "done") {
+          activeStreams.delete(stream.id)
+          try {
+            stream.cleanup()
+          } catch {
+            // Best-effort cleanup after completion.
+          }
+        }
+        port.postMessage(result)
+      } catch (err) {
         activeStreams.delete(stream.id)
         try {
           stream.cleanup()
         } catch {
-          // Best-effort cleanup after completion.
+          // Best-effort cleanup on error.
         }
+        if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
+          closeDbAndNotify()
+          port.close()
+          return
+        }
+        const errMsg: SearchWorkerScanError = {
+          type: "error",
+          id: stream.id,
+          message: err instanceof Error ? err.message : String(err),
+          code:
+            err instanceof WorkerFtsQueryError ? "FTS_ERROR" : "WORKER_ERROR",
+        }
+        port.postMessage(errMsg)
       }
-      port.postMessage(result)
-    } catch (err) {
-      activeStreams.delete(stream.id)
-      try {
-        stream.cleanup()
-      } catch {
-        // Best-effort cleanup on error.
-      }
-      if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
-        closeDbAndNotify()
-        port.close()
-        return
-      }
-      const errMsg: SearchWorkerScanError = {
-        type: "error",
-        id: stream.id,
-        message: err instanceof Error ? err.message : String(err),
-        code:
-          err instanceof WorkerFtsQueryError ? "FTS_ERROR" : "WORKER_ERROR",
-      }
-      port.postMessage(errMsg)
     }
-  }
 
-  // Dekker handshake: mark DB_OPEN before checking SHUTDOWN so close() never races.
-  Atomics.store(controlView, CONTROL_DB_OPEN_IDX, 1)
-  if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
-    closeDbAndNotify()
-    port.close()
-  } else {
+    // Dekker handshake: mark DB_OPEN before checking SHUTDOWN so close() never races.
+    Atomics.store(controlView, CONTROL_DB_OPEN_IDX, 1)
+    if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
+      closeDbAndNotify()
+      port.close()
+      return
+    }
+
     try {
       db = new DatabaseSync(dbPath, {
         readOnly: true,
@@ -1006,55 +1262,72 @@ if (!isMainThread && parentPort) {
     if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0) {
       closeDbAndNotify()
       port.close()
-    } else {
-      port.on("message", (msg: SearchWorkerRequest) => {
-        if (msg.type === "close") {
-          closeDbAndNotify()
-          port.close()
-          return
-        }
-        if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0 || !db) {
-          closeDbAndNotify()
-          port.close()
-          return
-        }
-        if (msg.type === "cancel") {
-          const stream = activeStreams.get(msg.id)
-          if (stream) {
-            activeStreams.delete(msg.id)
-            try {
-              stream.cleanup()
-            } catch {
-              // Best-effort cleanup on cancel.
-            }
-          }
-          return
-        }
-        if (msg.type === "next") {
-          const stream = activeStreams.get(msg.id)
-          if (!stream) {
-            return
-          }
-          runStreamStep(stream)
-          return
-        }
+      return
+    }
 
-        const existing = activeStreams.get(msg.id)
-        if (existing) {
+    port.on("message", (msg: SearchWorkerRequest) => {
+      if (msg.type === "close") {
+        closeDbAndNotify()
+        port.close()
+        return
+      }
+      if (Atomics.load(controlView, CONTROL_SHUTDOWN_IDX) !== 0 || !db) {
+        closeDbAndNotify()
+        port.close()
+        return
+      }
+      if (msg.type === "cancel") {
+        const stream = activeStreams.get(msg.id)
+        if (stream) {
           activeStreams.delete(msg.id)
           try {
-            existing.cleanup()
+            stream.cleanup()
           } catch {
-            // Best-effort cleanup on duplicate stream id.
+            // Best-effort cleanup on cancel.
           }
         }
-        const stream =
-          msg.type === "fts-search"
-            ? createWorkerFtsSearchStream(db, stmtCache, controlView, msg)
-            : createWorkerScanStream(db, stmtCache, controlView, msg)
-        activeStreams.set(msg.id, stream)
+        return
+      }
+      if (msg.type === "next") {
+        const stream = activeStreams.get(msg.id)
+        if (!stream) {
+          return
+        }
         runStreamStep(stream)
-      })
-    }
-  }
+        return
+      }
+
+      const existing = activeStreams.get(msg.id)
+      if (existing) {
+        activeStreams.delete(msg.id)
+        try {
+          existing.cleanup()
+        } catch {
+          // Best-effort cleanup on duplicate stream id.
+        }
+      }
+      const stream =
+        msg.type === "fts-search"
+          ? createWorkerFtsSearchStream(
+              db,
+              stmtCache,
+              controlView,
+              msg,
+              matchHelpers
+            )
+          : createWorkerScanStream(
+              db,
+              stmtCache,
+              controlView,
+              msg,
+              matchHelpers
+            )
+      activeStreams.set(msg.id, stream)
+      runStreamStep(stream)
+    })
+  })().catch((err) => {
+    Atomics.store(controlView, CONTROL_DB_OPEN_IDX, 0)
+    Atomics.notify(controlView, CONTROL_DB_OPEN_IDX)
+    throw err
+  })
 }
