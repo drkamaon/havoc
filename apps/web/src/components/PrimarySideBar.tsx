@@ -42,7 +42,12 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
-import { useVirtualWindow } from "../lib/useVirtualWindow"
+import {
+  getVirtualItemAriaProps,
+  useVirtualItemTabIndex,
+  useVirtualWindow,
+  type VirtualRovingStore,
+} from "../lib/useVirtualWindow"
 import {
   useActiveBlockId,
   useIsBlockActive,
@@ -345,6 +350,8 @@ export interface ExplorerTreeNodeProps {
   activeDocPath: string | null
   onToggleFolder?: (path: string) => void
   onSelectDoc: (path: string, line?: number) => void
+  virtualIndex?: number
+  rovingStore?: VirtualRovingStore
 }
 
 function areExplorerTreeNodePropsEqual(
@@ -357,7 +364,9 @@ function areExplorerTreeNodePropsEqual(
     prev.isExpanded !== next.isExpanded ||
     prev.smallVault !== next.smallVault ||
     prev.onToggleFolder !== next.onToggleFolder ||
-    prev.onSelectDoc !== next.onSelectDoc
+    prev.onSelectDoc !== next.onSelectDoc ||
+    prev.virtualIndex !== next.virtualIndex ||
+    prev.rovingStore !== next.rovingStore
   ) {
     return false
   }
@@ -381,7 +390,14 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
   activeDocPath,
   onToggleFolder,
   onSelectDoc,
+  virtualIndex,
+  rovingStore,
 }: ExplorerTreeNodeProps) {
+  const tabIndex = useVirtualItemTabIndex(
+    rovingStore,
+    virtualIndex ?? -1,
+    0
+  )
   const indentStyle =
     depth > 0
       ? { paddingInlineStart: `calc(${depth} * 0.875rem + 0.5rem)` }
@@ -391,6 +407,8 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
     return (
       <Button
         type="button"
+        tabIndex={tabIndex}
+        data-virtual-index={virtualIndex}
         aria-expanded={isExpanded}
         data-open={isExpanded ? "" : undefined}
         onClick={() => onToggleFolder?.(node.path)}
@@ -414,6 +432,8 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
 
   return (
     <Button
+      tabIndex={tabIndex}
+      data-virtual-index={virtualIndex}
       aria-label={`Open ${node.path}`}
       data-active={isActive ? "" : undefined}
       aria-current={isActive ? "page" : undefined}
@@ -522,16 +542,21 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
     [tree, expandedPaths]
   )
 
-  const { scrollRef, startIndex, endIndex, totalHeight, offsetY } =
-    useVirtualWindow({
-      count: flatRows.length,
-      rowHeightRem: EXPLORER_ROW_HEIGHT_REM,
-      fallbackRowHeight: EXPLORER_FALLBACK_ROW_HEIGHT,
-      gap: EXPLORER_ROW_GAP,
-      overscan: EXPLORER_OVERSCAN,
-    })
-
-  const visibleRows = flatRows.slice(startIndex, endIndex)
+  const {
+    scrollRef,
+    mountedIndices,
+    totalHeight,
+    getItemOffset,
+    rovingStore,
+    containerProps,
+  } = useVirtualWindow({
+    count: flatRows.length,
+    rowHeightRem: EXPLORER_ROW_HEIGHT_REM,
+    fallbackRowHeight: EXPLORER_FALLBACK_ROW_HEIGHT,
+    gap: EXPLORER_ROW_GAP,
+    overscan: EXPLORER_OVERSCAN,
+    enableFocusNavigation: true,
+  })
 
   return (
     <Collapsible defaultOpen className="flex min-h-0 flex-1 flex-col">
@@ -548,25 +573,37 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
           aria-label="Vault Explorer"
           role="group"
           className="havoc-tree min-h-0 flex-1 overflow-y-auto px-1 py-1"
+          {...containerProps}
         >
           <div style={{ height: totalHeight, position: "relative" }}>
-            <div
-              className="flex flex-col gap-0.5"
-              style={{ transform: `translateY(${offsetY}px)` }}
-            >
-              {visibleRows.map((row) => (
-                <ExplorerTreeNode
+            {mountedIndices.map((idx) => {
+              const row = flatRows[idx]
+              if (!row) return null
+              return (
+                <div
                   key={row.path}
-                  node={row.node}
-                  depth={row.depth}
-                  isExpanded={row.isExpanded}
-                  smallVault={smallVault}
-                  activeDocPath={activeDocPath}
-                  onToggleFolder={handleToggleFolder}
-                  onSelectDoc={onSelectDoc}
-                />
-              ))}
-            </div>
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    transform: `translateY(${getItemOffset(idx)}px)`,
+                  }}
+                >
+                  <ExplorerTreeNode
+                    node={row.node}
+                    depth={row.depth}
+                    isExpanded={row.isExpanded}
+                    smallVault={smallVault}
+                    activeDocPath={activeDocPath}
+                    onToggleFolder={handleToggleFolder}
+                    onSelectDoc={onSelectDoc}
+                    virtualIndex={idx}
+                    rovingStore={rovingStore}
+                  />
+                </div>
+              )
+            })}
           </div>
         </div>
       </CollapsiblePanel>
@@ -760,6 +797,37 @@ const SEARCH_FILE_ROW_ESTIMATE = 30
 const SEARCH_MATCH_ROW_ESTIMATE = 32
 const SEARCH_OVERSCAN = 6
 
+const SearchMatchButton = React.memo(function SearchMatchButton({
+  rowIndex,
+  rovingStore,
+  path,
+  line,
+  text,
+  onSelectDoc,
+}: {
+  rowIndex: number
+  rovingStore: VirtualRovingStore
+  path: string
+  line: number
+  text: string
+  onSelectDoc: (path: string, line?: number) => void
+}) {
+  const tabIndex = useVirtualItemTabIndex(rovingStore, rowIndex)
+  return (
+    <Button
+      tabIndex={tabIndex}
+      data-virtual-index={rowIndex}
+      onClick={() => onSelectDoc(path, line)}
+      className="h-auto w-full min-w-0 items-start justify-start whitespace-normal break-words border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+    >
+      <span className="me-2 shrink-0 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
+        {line}
+      </span>
+      <span className="min-w-0 flex-1 break-words">{text}</span>
+    </Button>
+  )
+})
+
 export const SearchPanel = React.memo(function SearchPanel({
   api,
   onSelectDoc,
@@ -930,15 +998,27 @@ export const SearchPanel = React.memo(function SearchPanel({
     [flatRows]
   )
 
-  const { scrollRef, startIndex, endIndex, totalHeight, offsetY, getMeasureRef } =
-    useVirtualWindow({
-      count: flatRows.length,
-      estimateRowHeight,
-      overscan: SEARCH_OVERSCAN,
-      resetKey: searchResultVersion,
-    })
+  const isSearchRowFocusable = React.useCallback(
+    (index: number) => flatRows[index]?.kind === "match",
+    [flatRows]
+  )
 
-  const visibleRows = flatRows.slice(startIndex, endIndex)
+  const {
+    scrollRef,
+    mountedIndices,
+    totalHeight,
+    getMeasureRef,
+    getItemOffset,
+    rovingStore,
+    containerProps,
+  } = useVirtualWindow({
+    count: flatRows.length,
+    estimateRowHeight,
+    overscan: SEARCH_OVERSCAN,
+    resetKey: searchResultVersion,
+    isItemFocusable: isSearchRowFocusable,
+    enableFocusNavigation: true,
+  })
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col gap-3 p-3">
@@ -1001,50 +1081,53 @@ export const SearchPanel = React.memo(function SearchPanel({
           <div
             ref={scrollRef}
             className="min-h-0 flex-1 overflow-y-auto"
+            {...containerProps}
           >
             <div style={{ height: totalHeight, position: "relative" }}>
-              <div
-                className="flex flex-col"
-                style={{ transform: `translateY(${offsetY}px)` }}
-              >
-                {visibleRows.map((row, offset) => {
-                  const rowIndex = startIndex + offset
-                  if (row.kind === "file") {
-                    return (
-                      <div
-                        key={row.key}
-                        ref={getMeasureRef(rowIndex)}
-                        className={row.isFirstFile ? "" : "pt-2"}
-                      >
-                        <div className="break-words rounded-t border border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
-                          {row.path}
-                        </div>
-                      </div>
-                    )
-                  }
+              {mountedIndices.map((rowIndex) => {
+                const row = flatRows[rowIndex]
+                if (!row) return null
+                const rowStyle: React.CSSProperties = {
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  transform: `translateY(${getItemOffset(rowIndex)}px)`,
+                }
+                if (row.kind === "file") {
                   return (
                     <div
                       key={row.key}
                       ref={getMeasureRef(rowIndex)}
-                      className={`border-x border-b border-[var(--ui-border)] bg-[var(--ui-card)] ${
-                        row.isLastInFile ? "rounded-b" : ""
-                      }`}
+                      style={rowStyle}
+                      className={row.isFirstFile ? "" : "pt-2"}
                     >
-                      <Button
-                        onClick={() => onSelectDoc(row.path, row.line)}
-                        className="h-auto w-full min-w-0 items-start justify-start whitespace-normal break-words border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
-                      >
-                        <span className="me-2 shrink-0 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
-                          {row.line}
-                        </span>
-                        <span className="min-w-0 flex-1 break-words">
-                          {row.text}
-                        </span>
-                      </Button>
+                      <div className="break-words rounded-t border border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
+                        {row.path}
+                      </div>
                     </div>
                   )
-                })}
-              </div>
+                }
+                return (
+                  <div
+                    key={row.key}
+                    ref={getMeasureRef(rowIndex)}
+                    style={rowStyle}
+                    className={`border-x border-b border-[var(--ui-border)] bg-[var(--ui-card)] ${
+                      row.isLastInFile ? "rounded-b" : ""
+                    }`}
+                  >
+                    <SearchMatchButton
+                      rowIndex={rowIndex}
+                      rovingStore={rovingStore}
+                      path={row.path}
+                      line={row.line}
+                      text={row.text}
+                      onSelectDoc={onSelectDoc}
+                    />
+                  </div>
+                )
+              })}
             </div>
           </div>
         ) : null
@@ -1511,6 +1594,50 @@ const VALIDATOR_FALLBACK_ROW_HEIGHT = 36
 const VALIDATOR_ROW_GAP = 4
 const VALIDATOR_OVERSCAN = 6
 
+const ValidatorIssueButton = React.memo(function ValidatorIssueButton({
+  issue,
+  rowIndex,
+  rovingStore,
+  onJumpToIssue,
+  onSelectDoc,
+}: {
+  issue: ValidationIssue
+  rowIndex: number
+  rovingStore: VirtualRovingStore
+  onJumpToIssue?: (issue: ValidationIssue) => void
+  onSelectDoc: (path: string, line?: number) => void
+}) {
+  const tabIndex = useVirtualItemTabIndex(rovingStore, rowIndex)
+  return (
+    <Button
+      tabIndex={tabIndex}
+      data-virtual-index={rowIndex}
+      className="h-auto w-full min-w-0 items-start justify-start gap-2 whitespace-normal break-words border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+      onClick={() => {
+        if (onJumpToIssue) {
+          onJumpToIssue(issue)
+        } else {
+          onSelectDoc(issue.filePath ?? "", issue.line)
+        }
+      }}
+    >
+      <AlertTriangleIcon
+        className="size-3.5 shrink-0 text-[var(--havoc-amber)]"
+        aria-hidden="true"
+      />
+      <span className="shrink-0 font-mono text-[var(--havoc-vermilion-ink)]">
+        Ln {issue.line}
+      </span>
+      {issue.blockId ? (
+        <span className="shrink-0 rounded bg-[var(--ui-secondary)] px-1 font-mono text-[0.6875rem]">
+          {issue.blockId}
+        </span>
+      ) : null}
+      <span className="min-w-0 flex-1 break-words">{issue.message}</span>
+    </Button>
+  )
+})
+
 export const ValidatorPanel = React.memo(function ValidatorPanel({
   issues,
   inspectorContext,
@@ -1530,17 +1657,23 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
     issuesVersionRef.current += 1
   }
 
-  const { scrollRef, startIndex, endIndex, totalHeight, offsetY, getMeasureRef } =
-    useVirtualWindow({
-      count: issues.length,
-      estimateRowHeightRem: VALIDATOR_ROW_ESTIMATE_REM,
-      fallbackRowHeight: VALIDATOR_FALLBACK_ROW_HEIGHT,
-      gap: VALIDATOR_ROW_GAP,
-      overscan: VALIDATOR_OVERSCAN,
-      resetKey: issuesVersionRef.current,
-    })
-
-  const visibleIssues = issues.slice(startIndex, endIndex)
+  const {
+    scrollRef,
+    mountedIndices,
+    totalHeight,
+    getMeasureRef,
+    getItemOffset,
+    rovingStore,
+    containerProps,
+  } = useVirtualWindow({
+    count: issues.length,
+    estimateRowHeightRem: VALIDATOR_ROW_ESTIMATE_REM,
+    fallbackRowHeight: VALIDATOR_FALLBACK_ROW_HEIGHT,
+    gap: VALIDATOR_ROW_GAP,
+    overscan: VALIDATOR_OVERSCAN,
+    resetKey: issuesVersionRef.current,
+    enableFocusNavigation: true,
+  })
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
@@ -1562,50 +1695,39 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
             <span>No problems detected in the active script.</span>
           </div>
         ) : (
-          <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
-            <div style={{ height: totalHeight, position: "relative" }}>
-              <ul
-                className="flex flex-col gap-1"
-                style={{ transform: `translateY(${offsetY}px)` }}
-              >
-                {visibleIssues.map((issue, offset) => {
-                  const idx = startIndex + offset
-                  return (
-                    <li
-                      key={`${issue.line}-${idx}`}
-                      ref={getMeasureRef(idx)}
-                    >
-                      <Button
-                        className="h-auto w-full min-w-0 items-start justify-start gap-2 whitespace-normal break-words border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
-                        onClick={() => {
-                          if (onJumpToIssue) {
-                            onJumpToIssue(issue)
-                          } else {
-                            onSelectDoc(issue.filePath ?? "", issue.line)
-                          }
-                        }}
-                      >
-                        <AlertTriangleIcon
-                          className="size-3.5 shrink-0 text-[var(--havoc-amber)]"
-                          aria-hidden="true"
-                        />
-                        <span className="shrink-0 font-mono text-[var(--havoc-vermilion-ink)]">
-                          Ln {issue.line}
-                        </span>
-                        {issue.blockId ? (
-                          <span className="shrink-0 rounded bg-[var(--ui-secondary)] px-1 font-mono text-[0.6875rem]">
-                            {issue.blockId}
-                          </span>
-                        ) : null}
-                        <span className="min-w-0 flex-1 break-words">
-                          {issue.message}
-                        </span>
-                      </Button>
-                    </li>
-                  )
-                })}
-              </ul>
-            </div>
+          <div
+            ref={scrollRef}
+            className="min-h-0 flex-1 overflow-y-auto"
+            {...containerProps}
+          >
+            <ul style={{ height: totalHeight, position: "relative" }}>
+              {mountedIndices.map((idx) => {
+                const issue = issues[idx]
+                if (!issue) return null
+                return (
+                  <li
+                    key={`${issue.line}-${idx}`}
+                    ref={getMeasureRef(idx)}
+                    {...getVirtualItemAriaProps(idx, issues.length)}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      transform: `translateY(${getItemOffset(idx)}px)`,
+                    }}
+                  >
+                    <ValidatorIssueButton
+                      issue={issue}
+                      rowIndex={idx}
+                      rovingStore={rovingStore}
+                      onJumpToIssue={onJumpToIssue}
+                      onSelectDoc={onSelectDoc}
+                    />
+                  </li>
+                )
+              })}
+            </ul>
           </div>
         )}
       </div>
@@ -1768,15 +1890,20 @@ const OUTLINE_FALLBACK_HEIGHT = 480
 
 const OutlineRow = React.memo(function OutlineRow({
   sym,
+  virtualIndex,
+  rovingStore,
   activeBlockStore,
   fallbackActiveBlockId,
   onJumpToOutline,
 }: {
   sym: OutlineSymbol
+  virtualIndex: number
+  rovingStore: VirtualRovingStore
   activeBlockStore?: ActiveBlockStore
   fallbackActiveBlockId?: string | null
   onJumpToOutline: (symbol: OutlineSymbol) => void
 }) {
+  const tabIndex = useVirtualItemTabIndex(rovingStore, virtualIndex)
   const isActive = useIsBlockActive(
     activeBlockStore,
     sym.blockId ?? null,
@@ -1785,6 +1912,8 @@ const OutlineRow = React.memo(function OutlineRow({
 
   return (
     <Button
+      tabIndex={tabIndex}
+      data-virtual-index={virtualIndex}
       aria-label={formatLabelInName(
         `${sym.label} :${sym.line}`,
         "Jump to outline"
@@ -1818,14 +1947,21 @@ export const OutlinePanel = React.memo(function OutlinePanel({
   activeBlockId,
   activeBlockStore,
 }: OutlinePanelProps) {
-  const { scrollRef, startIndex, endIndex, totalHeight, offsetY } =
-    useVirtualWindow({
-      count: outline.length,
-      rowHeightRem: OUTLINE_ROW_HEIGHT_REM,
-      fallbackRowHeight: OUTLINE_FALLBACK_ROW_HEIGHT,
-      overscan: OUTLINE_OVERSCAN,
-      fallbackViewportHeight: OUTLINE_FALLBACK_HEIGHT,
-    })
+  const {
+    scrollRef,
+    mountedIndices,
+    totalHeight,
+    getItemOffset,
+    rovingStore,
+    containerProps,
+  } = useVirtualWindow({
+    count: outline.length,
+    rowHeightRem: OUTLINE_ROW_HEIGHT_REM,
+    fallbackRowHeight: OUTLINE_FALLBACK_ROW_HEIGHT,
+    overscan: OUTLINE_OVERSCAN,
+    fallbackViewportHeight: OUTLINE_FALLBACK_HEIGHT,
+    enableFocusNavigation: true,
+  })
 
   if (outline.length === 0) {
     return (
@@ -1835,12 +1971,11 @@ export const OutlinePanel = React.memo(function OutlinePanel({
     )
   }
 
-  const visibleRows = outline.slice(startIndex, endIndex)
-
   return (
     <div
       ref={scrollRef}
       className="havoc-tree h-full min-h-0 overflow-y-auto p-1"
+      {...containerProps}
     >
       <div
         style={{
@@ -1848,22 +1983,31 @@ export const OutlinePanel = React.memo(function OutlinePanel({
           position: "relative",
         }}
       >
-        <div
-          className="flex flex-col"
-          style={{
-            transform: `translateY(${offsetY}px)`,
-          }}
-        >
-          {visibleRows.map((sym) => (
-            <OutlineRow
+        {mountedIndices.map((idx) => {
+          const sym = outline[idx]
+          if (!sym) return null
+          return (
+            <div
               key={sym.id}
-              sym={sym}
-              activeBlockStore={activeBlockStore}
-              fallbackActiveBlockId={activeBlockId}
-              onJumpToOutline={onJumpToOutline}
-            />
-          ))}
-        </div>
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                transform: `translateY(${getItemOffset(idx)}px)`,
+              }}
+            >
+              <OutlineRow
+                sym={sym}
+                virtualIndex={idx}
+                rovingStore={rovingStore}
+                activeBlockStore={activeBlockStore}
+                fallbackActiveBlockId={activeBlockId}
+                onJumpToOutline={onJumpToOutline}
+              />
+            </div>
+          )
+        })}
       </div>
     </div>
   )

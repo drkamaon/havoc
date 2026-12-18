@@ -11,6 +11,86 @@ import {
 export const DEFAULT_VIRTUAL_OVERSCAN = 6
 export const DEFAULT_VIRTUAL_VIEWPORT_HEIGHT = 420
 
+export interface VirtualItemAriaProps {
+  "aria-setsize": number
+  "aria-posinset": number
+}
+
+export function getVirtualItemAriaProps(
+  index: number,
+  count: number
+): VirtualItemAriaProps {
+  return {
+    "aria-setsize": count,
+    "aria-posinset": index + 1,
+  }
+}
+
+export interface VirtualRovingStore {
+  getActiveIndex: () => number | null
+  subscribe: (listener: () => void) => () => void
+  setActiveIndex: (next: number | null) => void
+}
+
+interface InternalVirtualRovingStore extends VirtualRovingStore {
+  setActiveIndexSilent: (next: number | null) => void
+  hasListeners: () => boolean
+}
+
+function createVirtualRovingStore(
+  initial: number | null = null
+): InternalVirtualRovingStore {
+  let current: number | null = initial
+  const listeners = new Set<() => void>()
+
+  return {
+    getActiveIndex: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    setActiveIndex: (next) => {
+      if (Object.is(current, next)) return
+      current = next
+      for (const listener of listeners) {
+        listener()
+      }
+    },
+    setActiveIndexSilent: (next) => {
+      current = next
+    },
+    hasListeners: () => listeners.size > 0,
+  }
+}
+
+const NOOP_ROVING_SUBSCRIBE = () => () => {}
+
+/**
+ * Leaf subscription for roving `tabIndex` inside a virtualized list.
+ * Only the previously active row and the newly active row re-render when
+ * focus moves between already-mounted items; the list container does not.
+ */
+export function useVirtualItemTabIndex(
+  store: VirtualRovingStore | null | undefined,
+  index: number,
+  fallback: 0 | -1 = 0
+): 0 | -1 {
+  const subscribe = store ? store.subscribe : NOOP_ROVING_SUBSCRIBE
+  const getSnapshot = (): 0 | -1 => {
+    if (!store) return fallback
+    return store.getActiveIndex() === index ? 0 : -1
+  }
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+export interface VirtualFocusContainerProps {
+  onFocusCapture: React.FocusEventHandler<HTMLElement>
+  onBlurCapture: React.FocusEventHandler<HTMLElement>
+  onKeyDown: React.KeyboardEventHandler<HTMLElement>
+}
+
 export interface UseVirtualWindowOptions {
   count: number
   rowHeight?: number
@@ -22,6 +102,8 @@ export interface UseVirtualWindowOptions {
   overscan?: number
   fallbackViewportHeight?: number
   resetKey?: string | number | null
+  isItemFocusable?: (index: number) => boolean
+  enableFocusNavigation?: boolean
 }
 
 export interface VirtualWindowRange {
@@ -34,9 +116,14 @@ export interface VirtualWindowResult {
   scrollElementRef: React.RefObject<HTMLElement | null>
   startIndex: number
   endIndex: number
+  mountedIndices: number[]
+  pinnedIndex: number | null
   totalHeight: number
   offsetY: number
   rowHeight: number
+  rovingStore: VirtualRovingStore
+  containerProps: VirtualFocusContainerProps
+  focusIndex: (index: number) => void
   measureElement: (index: number, el: HTMLElement | null) => void
   getMeasureRef: (index: number) => React.RefCallback<HTMLElement>
   scrollToIndex: (
@@ -45,6 +132,99 @@ export interface VirtualWindowResult {
   ) => void
   getItemOffset: (index: number) => number
   getItemSize: (index: number) => number
+}
+
+const DEFAULT_IS_ITEM_FOCUSABLE = () => true
+
+function isValidFocusableIndex(
+  index: number,
+  count: number,
+  isItemFocusable: (index: number) => boolean
+): boolean {
+  return index >= 0 && index < count && isItemFocusable(index)
+}
+
+function findFirstFocusableIndex(
+  count: number,
+  isItemFocusable: (index: number) => boolean,
+  startFrom = 0
+): number | null {
+  for (let i = Math.max(0, startFrom); i < count; i++) {
+    if (isItemFocusable(i)) return i
+  }
+  return null
+}
+
+function findLastFocusableIndex(
+  count: number,
+  isItemFocusable: (index: number) => boolean,
+  startFrom = count - 1
+): number | null {
+  for (let i = Math.min(count - 1, startFrom); i >= 0; i--) {
+    if (isItemFocusable(i)) return i
+  }
+  return null
+}
+
+function findNearestFocusableIndex(
+  preferred: number,
+  count: number,
+  isItemFocusable: (index: number) => boolean
+): number | null {
+  if (count <= 0) return null
+  const clamped = Math.max(0, Math.min(preferred, count - 1))
+  if (isItemFocusable(clamped)) return clamped
+  for (let delta = 1; delta < count; delta++) {
+    if (clamped + delta < count && isItemFocusable(clamped + delta)) {
+      return clamped + delta
+    }
+    if (clamped - delta >= 0 && isItemFocusable(clamped - delta)) {
+      return clamped - delta
+    }
+  }
+  return null
+}
+
+const FOCUSABLE_SELECTOR =
+  'button, [href], input, select, textarea, [tabindex]'
+
+function resolveFocusableTarget(
+  container: HTMLElement,
+  index: number
+): HTMLElement | null {
+  const match = container.querySelector<HTMLElement>(
+    `[data-virtual-index="${index}"]`
+  )
+  if (!match) return null
+  if (match.matches(FOCUSABLE_SELECTOR)) {
+    return match
+  }
+  return match.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ?? match
+}
+
+function readVirtualIndexFromTarget(
+  target: EventTarget | null,
+  container: HTMLElement,
+  count: number
+): number | null {
+  if (!(target instanceof HTMLElement)) return null
+  const itemEl = target.closest<HTMLElement>("[data-virtual-index]")
+  if (!itemEl || !container.contains(itemEl)) return null
+  const raw = itemEl.getAttribute("data-virtual-index")
+  if (raw === null) return null
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed >= count) return null
+  return parsed
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return (
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT" ||
+    target.isContentEditable
+  )
 }
 
 function isRangeEqual(a: VirtualWindowRange, b: VirtualWindowRange): boolean {
@@ -81,6 +261,8 @@ export function useVirtualWindow({
   overscan = DEFAULT_VIRTUAL_OVERSCAN,
   fallbackViewportHeight = DEFAULT_VIRTUAL_VIEWPORT_HEIGHT,
   resetKey = null,
+  isItemFocusable,
+  enableFocusNavigation = false,
 }: UseVirtualWindowOptions): VirtualWindowResult {
   const isVariable =
     estimateRowHeight !== undefined || estimateRowHeightRem !== undefined
@@ -105,6 +287,30 @@ export function useVirtualWindow({
   const estimateFnRef = React.useRef(estimateRowHeight)
   estimateFnRef.current = estimateRowHeight
 
+  const enableFocusNavigationRef = React.useRef(enableFocusNavigation)
+  enableFocusNavigationRef.current = enableFocusNavigation
+
+  const isItemFocusableRef = React.useRef(isItemFocusable)
+  isItemFocusableRef.current = isItemFocusable
+
+  const rovingStoreRef = React.useRef<InternalVirtualRovingStore | null>(null)
+  if (!rovingStoreRef.current) {
+    const initialActive =
+      enableFocusNavigation && count > 0
+        ? findFirstFocusableIndex(
+            count,
+            isItemFocusable ?? DEFAULT_IS_ITEM_FOCUSABLE,
+            0
+          )
+        : null
+    rovingStoreRef.current = createVirtualRovingStore(initialActive)
+  }
+
+  const focusedIndexRef = React.useRef<number | null>(null)
+  const pendingFocusIndexRef = React.useRef<number | null>(null)
+  const renderedPinnedIndicesRef = React.useRef<number[]>([])
+  const [pinRevision, setPinRevision] = React.useState(0)
+
   const measuredHeightsRef = React.useRef<Map<number, number>>(new Map())
   const observedElementsRef = React.useRef<Map<number, HTMLElement>>(new Map())
   const elementToIndexRef = React.useRef<WeakMap<HTMLElement, number>>(
@@ -122,6 +328,29 @@ export function useVirtualWindow({
   if (prevResetKeyRef.current !== resetKey) {
     prevResetKeyRef.current = resetKey
     measuredHeightsRef.current.clear()
+    if (enableFocusNavigation) {
+      focusedIndexRef.current = null
+      pendingFocusIndexRef.current = null
+    }
+  }
+
+  // If no leaf rows are currently subscribed (e.g. transitioning from empty to populated),
+  // prime the initial active index synchronously so the first render mounts tabIndex={0} directly.
+  if (enableFocusNavigation && !rovingStoreRef.current.hasListeners()) {
+    const isFocusable = isItemFocusable ?? DEFAULT_IS_ITEM_FOCUSABLE
+    if (count <= 0) {
+      rovingStoreRef.current.setActiveIndexSilent(null)
+    } else {
+      const currentActive = rovingStoreRef.current.getActiveIndex()
+      if (
+        currentActive === null ||
+        !isValidFocusableIndex(currentActive, count, isFocusable)
+      ) {
+        rovingStoreRef.current.setActiveIndexSilent(
+          findFirstFocusableIndex(count, isFocusable, 0)
+        )
+      }
+    }
   }
 
   const getEstimatedItemSize = React.useCallback(
@@ -170,6 +399,7 @@ export function useVirtualWindow({
     count,
     overscan,
     fixedStride,
+    resolvedRowHeight,
     fallbackViewportHeight,
     variableLayout,
   })
@@ -177,6 +407,7 @@ export function useVirtualWindow({
     count,
     overscan,
     fixedStride,
+    resolvedRowHeight,
     fallbackViewportHeight,
     variableLayout,
   }
@@ -497,14 +728,421 @@ export function useVirtualWindow({
     count <= 0 ? 0 : Math.min(count, Math.max(clampedStart, scrollWindow.window.endIndex))
   const offsetY = clampedStart > 0 ? getItemOffset(clampedStart) : 0
 
+  const lastNormalizedResetKeyRef = React.useRef(resetKey)
+  const isResetting = lastNormalizedResetKeyRef.current !== resetKey
+
+  const pinnedBefore: number[] = []
+  const pinnedAfter: number[] = []
+  let pinnedIndex: number | null = null
+
+  if (enableFocusNavigation && count > 0) {
+    const addPinned = (idx: number | null) => {
+      if (idx === null || idx < 0 || idx >= count) return
+      if (idx >= clampedStart && idx < clampedEnd) return
+      if (pinnedIndex === null) {
+        pinnedIndex = idx
+      }
+      if (idx < clampedStart) {
+        if (!pinnedBefore.includes(idx)) pinnedBefore.push(idx)
+      } else if (!pinnedAfter.includes(idx)) {
+        pinnedAfter.push(idx)
+      }
+    }
+    const containerEl = scrollElementRef.current
+    const domActiveIndex =
+      !isResetting && containerEl && typeof document !== "undefined"
+        ? readVirtualIndexFromTarget(document.activeElement, containerEl, count)
+        : null
+    addPinned(focusedIndexRef.current)
+    addPinned(pendingFocusIndexRef.current)
+    addPinned(domActiveIndex)
+    if (pinnedBefore.length > 1) pinnedBefore.sort((a, b) => a - b)
+    if (pinnedAfter.length > 1) pinnedAfter.sort((a, b) => a - b)
+  }
+
+  const pinnedKey =
+    pinnedBefore.length === 0 && pinnedAfter.length === 0
+      ? ""
+      : `${pinnedBefore.join(",")}|${pinnedAfter.join(",")}`
+
+  const mountedIndices = React.useMemo(() => {
+    const result: number[] = []
+    for (let i = 0; i < pinnedBefore.length; i++) {
+      result.push(pinnedBefore[i])
+    }
+    for (let i = clampedStart; i < clampedEnd; i++) {
+      result.push(i)
+    }
+    for (let i = 0; i < pinnedAfter.length; i++) {
+      result.push(pinnedAfter[i])
+    }
+    return result
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clampedStart, clampedEnd, pinnedKey])
+
+  React.useLayoutEffect(() => {
+    renderedPinnedIndicesRef.current =
+      pinnedBefore.length === 0 && pinnedAfter.length === 0
+        ? []
+        : [...pinnedBefore, ...pinnedAfter]
+  })
+
+  const hasPinned = pinnedIndex !== null
+  React.useEffect(() => {
+    if (!enableFocusNavigation || !hasPinned) return
+    if (typeof document === "undefined") return
+    const reconcileExternalFocus = () => {
+      if (pendingFocusIndexRef.current !== null) return
+      const container = scrollElementRef.current
+      if (!container) return
+      const { count: itemCount } = layoutRef.current
+      const currentDomActive = readVirtualIndexFromTarget(
+        document.activeElement,
+        container,
+        itemCount
+      )
+      if (currentDomActive !== null) return
+      focusedIndexRef.current = null
+      if (renderedPinnedIndicesRef.current.length > 0) {
+        setPinRevision((v) => v + 1)
+      }
+    }
+    document.addEventListener("focusin", reconcileExternalFocus, true)
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", reconcileExternalFocus)
+    }
+    return () => {
+      document.removeEventListener("focusin", reconcileExternalFocus, true)
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", reconcileExternalFocus)
+      }
+    }
+  }, [enableFocusNavigation, hasPinned])
+
+  React.useLayoutEffect(() => {
+    if (!enableFocusNavigation) return
+    const isFocusable = isItemFocusableRef.current ?? DEFAULT_IS_ITEM_FOCUSABLE
+    const store = rovingStoreRef.current!
+    const didReset = lastNormalizedResetKeyRef.current !== resetKey
+    lastNormalizedResetKeyRef.current = resetKey
+
+    if (count <= 0) {
+      focusedIndexRef.current = null
+      pendingFocusIndexRef.current = null
+      store.setActiveIndex(null)
+      return
+    }
+
+    if (didReset) {
+      focusedIndexRef.current = null
+      pendingFocusIndexRef.current = null
+      store.setActiveIndex(findFirstFocusableIndex(count, isFocusable, 0))
+      return
+    }
+
+    if (
+      focusedIndexRef.current !== null &&
+      !isValidFocusableIndex(focusedIndexRef.current, count, isFocusable)
+    ) {
+      focusedIndexRef.current = null
+    }
+
+    if (
+      pendingFocusIndexRef.current !== null &&
+      !isValidFocusableIndex(pendingFocusIndexRef.current, count, isFocusable)
+    ) {
+      pendingFocusIndexRef.current = findNearestFocusableIndex(
+        pendingFocusIndexRef.current,
+        count,
+        isFocusable
+      )
+    }
+
+    const containerEl = scrollElementRef.current
+    const domActiveIndex =
+      containerEl && typeof document !== "undefined"
+        ? readVirtualIndexFromTarget(document.activeElement, containerEl, count)
+        : null
+
+    let resolvedActive = store.getActiveIndex()
+    if (
+      resolvedActive === null ||
+      !isValidFocusableIndex(resolvedActive, count, isFocusable)
+    ) {
+      resolvedActive =
+        resolvedActive === null
+          ? findFirstFocusableIndex(clampedEnd, isFocusable, clampedStart) ??
+            findFirstFocusableIndex(count, isFocusable, 0)
+          : findNearestFocusableIndex(resolvedActive, count, isFocusable)
+    }
+
+    // Keep the single roving Tab stop on a mounted focusable row whenever the
+    // list is unfocused and scrolled past (or shrunk away from) the activeIndex.
+    // If document.activeElement is still on a pinned virtualized row (e.g.
+    // unfocused-window scroll or programmatic focus without focusin), preserve
+    // or align the Tab stop on that DOM-active row instead of moving it away.
+    if (
+      resolvedActive !== null &&
+      focusedIndexRef.current === null &&
+      pendingFocusIndexRef.current === null &&
+      (resolvedActive < clampedStart || resolvedActive >= clampedEnd)
+    ) {
+      if (
+        domActiveIndex !== null &&
+        isValidFocusableIndex(domActiveIndex, count, isFocusable)
+      ) {
+        resolvedActive = domActiveIndex
+      } else if (domActiveIndex === null) {
+        resolvedActive =
+          findFirstFocusableIndex(clampedEnd, isFocusable, clampedStart) ??
+          findNearestFocusableIndex(clampedStart, count, isFocusable)
+      }
+    }
+
+    store.setActiveIndex(resolvedActive)
+  }, [
+    enableFocusNavigation,
+    count,
+    resetKey,
+    clampedStart,
+    clampedEnd,
+    pinRevision,
+    isItemFocusable,
+  ])
+
+  React.useLayoutEffect(() => {
+    if (!enableFocusNavigation) return
+    const pending = pendingFocusIndexRef.current
+    if (pending === null) return
+    if (pending < 0 || pending >= count) {
+      pendingFocusIndexRef.current = null
+      return
+    }
+    const container = scrollElementRef.current
+    const targetEl = container
+      ? resolveFocusableTarget(container, pending)
+      : null
+    if (!targetEl) return
+    pendingFocusIndexRef.current = null
+    focusedIndexRef.current = pending
+    if (document.activeElement !== targetEl) {
+      targetEl.focus({ preventScroll: true })
+    }
+    const hasStalePinned = renderedPinnedIndicesRef.current.some(
+      (idx) => idx !== pending
+    )
+    if (hasStalePinned) {
+      setPinRevision((v) => v + 1)
+    }
+  }, [enableFocusNavigation, mountedIndices, pinRevision, count])
+
+  const focusIndex = React.useCallback(
+    (index: number) => {
+      const { count: itemCount } = layoutRef.current
+      if (itemCount <= 0) return
+      const isFocusable = isItemFocusableRef.current ?? DEFAULT_IS_ITEM_FOCUSABLE
+      const targetIndex = findNearestFocusableIndex(
+        index,
+        itemCount,
+        isFocusable
+      )
+      if (targetIndex === null) return
+
+      rovingStoreRef.current!.setActiveIndex(targetIndex)
+      scrollToIndex(targetIndex, "nearest")
+
+      const container = scrollElementRef.current
+      const targetEl = container
+        ? resolveFocusableTarget(container, targetIndex)
+        : null
+      if (targetEl) {
+        pendingFocusIndexRef.current = null
+        focusedIndexRef.current = targetIndex
+        if (document.activeElement !== targetEl) {
+          targetEl.focus({ preventScroll: true })
+        }
+        const hasStalePinned = renderedPinnedIndicesRef.current.some(
+          (idx) => idx !== targetIndex
+        )
+        if (hasStalePinned) {
+          setPinRevision((v) => v + 1)
+        }
+        return
+      }
+
+      pendingFocusIndexRef.current = targetIndex
+      setPinRevision((v) => v + 1)
+    },
+    [scrollToIndex]
+  )
+
+  const handleFocusCapture = React.useCallback<
+    React.FocusEventHandler<HTMLElement>
+  >((event) => {
+    if (!enableFocusNavigationRef.current) return
+    const { count: itemCount } = layoutRef.current
+    const idx = readVirtualIndexFromTarget(
+      event.target,
+      event.currentTarget,
+      itemCount
+    )
+    if (idx === null) {
+      focusedIndexRef.current = null
+      if (
+        renderedPinnedIndicesRef.current.length > 0 &&
+        pendingFocusIndexRef.current === null
+      ) {
+        setPinRevision((v) => v + 1)
+      }
+      return
+    }
+    focusedIndexRef.current = idx
+    rovingStoreRef.current!.setActiveIndex(idx)
+    const hasStalePinned = renderedPinnedIndicesRef.current.some(
+      (pinnedIdx) =>
+        pinnedIdx !== idx && pinnedIdx !== pendingFocusIndexRef.current
+    )
+    if (hasStalePinned) {
+      setPinRevision((v) => v + 1)
+    }
+  }, [])
+
+  const handleBlurCapture = React.useCallback<
+    React.FocusEventHandler<HTMLElement>
+  >((event) => {
+    if (!enableFocusNavigationRef.current) return
+    const nextFocus = event.relatedTarget as Node | null
+    if (nextFocus && event.currentTarget.contains(nextFocus)) return
+    focusedIndexRef.current = null
+    if (
+      renderedPinnedIndicesRef.current.length > 0 &&
+      pendingFocusIndexRef.current === null
+    ) {
+      setPinRevision((v) => v + 1)
+    }
+  }, [])
+
+  const handleKeyDown = React.useCallback<
+    React.KeyboardEventHandler<HTMLElement>
+  >(
+    (event) => {
+      if (!enableFocusNavigationRef.current) return
+      if (event.defaultPrevented) return
+      if (event.altKey || event.ctrlKey || event.metaKey) return
+      if (isEditableTarget(event.target)) return
+
+      const key = event.key
+      if (
+        key !== "ArrowDown" &&
+        key !== "ArrowUp" &&
+        key !== "Home" &&
+        key !== "End" &&
+        key !== "PageDown" &&
+        key !== "PageUp"
+      ) {
+        return
+      }
+
+      const {
+        count: itemCount,
+        resolvedRowHeight: itemRowHeight,
+        fallbackViewportHeight: fallbackHeight,
+      } = layoutRef.current
+      if (itemCount <= 0) return
+
+      const isFocusable = isItemFocusableRef.current ?? DEFAULT_IS_ITEM_FOCUSABLE
+      const currentIndex =
+        readVirtualIndexFromTarget(
+          event.target,
+          event.currentTarget,
+          itemCount
+        ) ??
+        focusedIndexRef.current ??
+        rovingStoreRef.current!.getActiveIndex()
+
+      let targetIndex: number | null = null
+      if (key === "ArrowDown") {
+        targetIndex = findFirstFocusableIndex(
+          itemCount,
+          isFocusable,
+          currentIndex !== null ? currentIndex + 1 : 0
+        )
+      } else if (key === "ArrowUp") {
+        targetIndex = findLastFocusableIndex(
+          itemCount,
+          isFocusable,
+          currentIndex !== null ? currentIndex - 1 : itemCount - 1
+        )
+      } else if (key === "Home") {
+        targetIndex = findFirstFocusableIndex(itemCount, isFocusable, 0)
+      } else if (key === "End") {
+        targetIndex = findLastFocusableIndex(
+          itemCount,
+          isFocusable,
+          itemCount - 1
+        )
+      } else {
+        const el = scrollElementRef.current
+        const measuredClientHeight = el?.clientHeight ?? 0
+        const viewportHeight =
+          measuredClientHeight > 0
+            ? measuredClientHeight
+            : viewportHeightRef.current > 0
+              ? viewportHeightRef.current
+              : fallbackHeight
+        const pageStep = Math.max(
+          1,
+          Math.floor(viewportHeight / Math.max(1, itemRowHeight))
+        )
+        if (key === "PageDown") {
+          const rawTarget = Math.min(
+            itemCount - 1,
+            (currentIndex ?? 0) + pageStep
+          )
+          targetIndex =
+            findFirstFocusableIndex(itemCount, isFocusable, rawTarget) ??
+            findLastFocusableIndex(itemCount, isFocusable, rawTarget)
+        } else {
+          const rawTarget = Math.max(
+            0,
+            (currentIndex ?? itemCount - 1) - pageStep
+          )
+          targetIndex =
+            findLastFocusableIndex(itemCount, isFocusable, rawTarget) ??
+            findFirstFocusableIndex(itemCount, isFocusable, rawTarget)
+        }
+      }
+
+      event.preventDefault()
+      if (targetIndex !== null) {
+        focusIndex(targetIndex)
+      }
+    },
+    [focusIndex]
+  )
+
+  const containerProps = React.useMemo<VirtualFocusContainerProps>(
+    () => ({
+      onFocusCapture: handleFocusCapture,
+      onBlurCapture: handleBlurCapture,
+      onKeyDown: handleKeyDown,
+    }),
+    [handleFocusCapture, handleBlurCapture, handleKeyDown]
+  )
+
   return {
     scrollRef,
     scrollElementRef,
     startIndex: clampedStart,
     endIndex: clampedEnd,
+    mountedIndices,
+    pinnedIndex,
     totalHeight,
     offsetY,
     rowHeight: resolvedRowHeight,
+    rovingStore: rovingStoreRef.current,
+    containerProps,
+    focusIndex,
     measureElement,
     getMeasureRef,
     scrollToIndex,
