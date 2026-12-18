@@ -28,6 +28,7 @@ import {
   RevisionQuotaError,
   TyperProfileQuotaError,
   ValidationError,
+  type DocumentRow,
   type HavocDatabase,
 } from "./db.js"
 import {
@@ -35,9 +36,11 @@ import {
   buildVaultTreeWithMetaAsync,
   deleteVaultDocumentLockedAsync,
   findAssetPathAsync,
+  readResolvedVaultDocumentAsync,
   readVaultDocumentAsync,
   requireMarkdownPath,
   searchVaultDocumentsAsync,
+  statVaultDocumentAsync,
   VaultError,
   writeVaultAssetWithQuotaAsync,
   writeVaultDocumentWithQuotaAsync,
@@ -143,6 +146,33 @@ function respondWithSafeError(c: Context, err: unknown): Response {
 
 function weakEtag(fileStat: Stats): string {
   return `W/"${fileStat.size.toString(16)}-${Math.trunc(fileStat.mtimeMs).toString(16)}"`
+}
+
+function computeDocumentMetadataEtag(
+  relPath: string,
+  fileStat: Stats,
+  row: DocumentRow | undefined,
+  revisionCount: number
+): string {
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify([
+        relPath,
+        fileStat.size,
+        fileStat.mtimeMs,
+        fileStat.ctimeMs,
+        fileStat.ino,
+        row?.updated_at ?? 0,
+        row?.last_author ?? "",
+        row?.title ?? "",
+        row?.kind ?? "",
+        row?.frontmatter_json ?? "",
+        revisionCount,
+      ])
+    )
+    .digest("hex")
+    .slice(0, 24)
+  return `W/"${digest}"`
 }
 
 type StaticFileResolution =
@@ -451,35 +481,27 @@ export function createApp(deps: {
     if (!rawPath) return c.json({ error: "Missing path query parameter" }, 400)
     try {
       const clean = requireMarkdownPath(rawPath)
-      const doc = await readVaultDocumentAsync(config.vaultDir, clean)
-      const row = db.getDocument(doc.path)
-      const revisionCount = db.countRevisions(doc.path)
-      const storedUpdatedAt = row?.updated_at ?? 0
-      const lastAuthor = row?.last_author ?? null
-      const digest = createHash("sha256")
-        .update(doc.path)
-        .update("\0")
-        .update(doc.kind)
-        .update("\0")
-        .update(String(storedUpdatedAt))
-        .update("\0")
-        .update(lastAuthor ?? "")
-        .update("\0")
-        .update(String(revisionCount))
-        .update("\0")
-        .update(doc.content)
-        .digest("hex")
-        .slice(0, 24)
-      const etag = `W/"${digest}"`
-      c.header("ETag", etag)
-      c.header("Cache-Control", "no-cache")
+      const resolved = await statVaultDocumentAsync(config.vaultDir, clean)
+      const row = db.getDocument(resolved.relPath)
+      const revisionCount = db.countRevisions(resolved.relPath)
+      const etag = computeDocumentMetadataEtag(
+        resolved.relPath,
+        resolved.stat,
+        row,
+        revisionCount
+      )
       if (matchesIfNoneMatch(c.req.header("if-none-match"), etag)) {
+        c.header("ETag", etag)
+        c.header("Cache-Control", "no-cache")
         return c.body(null, 304)
       }
+      const doc = await readResolvedVaultDocumentAsync(resolved)
+      c.header("ETag", etag)
+      c.header("Cache-Control", "no-cache")
       return c.json({
         ...doc,
         updatedAt: row?.updated_at ?? Date.now(),
-        lastAuthor,
+        lastAuthor: row?.last_author ?? null,
         revisionCount,
       })
     } catch (err) {
