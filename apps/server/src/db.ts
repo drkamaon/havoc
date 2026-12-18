@@ -13,12 +13,21 @@ import {
   CONTROL_BUFFER_BYTES,
   CONTROL_DB_OPEN_IDX,
   CONTROL_SHUTDOWN_IDX,
+  DEFAULT_FTS_BATCH_SIZE,
   classifySqlFilterMode,
+  fetchCleanBodiesBatch,
+  fetchDirtyBodiesBatch,
+  fetchFtsCandidatesPage,
   getSearchScanPageSql,
+  type FtsCandidateRow,
+  type FtsCleanBodyRow,
+  type FtsDirtyBodyRow,
   type SearchScanPageRow,
+  type SearchWorkerFtsRequest,
   type SearchWorkerInitData,
   type SearchWorkerRequest,
   type SearchWorkerResponse,
+  type SearchWorkerScanRequest,
   type SearchWorkerScanResult,
   type SqlFilterMode,
 } from "./searchWorker.js"
@@ -347,7 +356,15 @@ class SearchWorkerFallbackError extends Error {
   }
 }
 
+class SearchWorkerFtsQueryError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "SearchWorkerFtsQueryError"
+  }
+}
+
 interface PendingWorkerScan {
+  kind: "scan" | "fts-search"
   cancelView: Int32Array
   resolve: (result: SearchWorkerScanResult) => void
   reject: (err: Error) => void
@@ -401,6 +418,7 @@ export class HavocDatabase {
   private ftsRebuildCount = 0
   private ftsChunkWriteCountValue = 0
   private ftsChunkDeleteCountValue = 0
+  private walModeEnabled = false
   private searchWorker: Worker | null = null
   private searchWorkerControl: Int32Array | null = null
   private searchWorkerUnavailable = false
@@ -408,7 +426,10 @@ export class HavocDatabase {
   private searchWorkerNextId = 1
   private searchWorkerInFlightCount = 0
   private searchWorkerScanCountValue = 0
+  private searchWorkerFtsSearchCountValue = 0
   private searchWorkerAbortedScanCountValue = 0
+  private lastSearchWorkerQueryCountValue = 0
+  private lastSearchWorkerFtsCandidateCountValue = 0
   private readonly pendingWorkerScans = new Map<number, PendingWorkerScan>()
   private workerTerminatePromise: Promise<number> | null = null
   private closed = false
@@ -449,7 +470,12 @@ export class HavocDatabase {
       this.dbPath = path.join(metaDir, "havoc.db")
       this.db = new DatabaseSync(this.dbPath)
     }
-    this.db.exec("PRAGMA journal_mode = WAL;")
+    const journalRow = this.db
+      .prepare("PRAGMA journal_mode = WAL;")
+      .get() as { journal_mode?: string } | undefined
+    this.walModeEnabled =
+      typeof journalRow?.journal_mode === "string" &&
+      journalRow.journal_mode.toLowerCase() === "wal"
     this.db.exec(`PRAGMA synchronous = ${this.sqliteSynchronous};`)
     this.migrate()
   }
@@ -697,14 +723,27 @@ export class HavocDatabase {
     return this.searchWorkerScanCountValue
   }
 
+  get searchWorkerFtsSearchCount(): number {
+    return this.searchWorkerFtsSearchCountValue
+  }
+
   get searchWorkerAbortedScanCount(): number {
     return this.searchWorkerAbortedScanCountValue
+  }
+
+  get lastSearchWorkerQueryCount(): number {
+    return this.lastSearchWorkerQueryCountValue
+  }
+
+  get lastSearchWorkerFtsCandidateCount(): number {
+    return this.lastSearchWorkerFtsCandidateCountValue
   }
 
   private canUseSearchWorker(): boolean {
     return (
       !this.closed &&
       !this.searchWorkerUnavailable &&
+      this.walModeEnabled &&
       this.dbPath.length > 0 &&
       this.dbPath !== ":memory:" &&
       !this.dbPath.startsWith("file::memory:")
@@ -766,11 +805,18 @@ export class HavocDatabase {
       if (msg.type === "result") {
         this.searchWorkerEverSucceeded = true
         this.searchWorkerScanCountValue++
+        this.lastSearchWorkerQueryCountValue = msg.pageQueries
+        if (msg.ftsCandidateCount !== undefined) {
+          this.lastSearchWorkerFtsCandidateCountValue = msg.ftsCandidateCount
+        }
         if (msg.aborted) {
           this.searchWorkerAbortedScanCountValue++
         }
         const pending = this.pendingWorkerScans.get(msg.id)
         if (pending) {
+          if (pending.kind === "fts-search") {
+            this.searchWorkerFtsSearchCountValue++
+          }
           this.pendingWorkerScans.delete(msg.id)
           pending.cleanupAbort?.()
           pending.resolve(msg)
@@ -782,7 +828,11 @@ export class HavocDatabase {
       if (pending) {
         this.pendingWorkerScans.delete(msg.id)
         pending.cleanupAbort?.()
-        pending.reject(new SearchWorkerFallbackError(msg.message))
+        pending.reject(
+          msg.code === "FTS_ERROR"
+            ? new SearchWorkerFtsQueryError(msg.message)
+            : new SearchWorkerFallbackError(msg.message)
+        )
       }
     })
 
@@ -875,13 +925,11 @@ export class HavocDatabase {
     this.workerTerminatePromise = worker.terminate().catch(() => 0)
   }
 
-  private runWorkerFallbackScan(
-    trimmed: string,
-    caseSensitive: boolean,
-    sqlFilterMode: SqlFilterMode,
-    limit: number,
-    maxScanBytes: number,
-    pageSize: number,
+  private dispatchSearchWorkerRequest(
+    buildReq: (
+      id: number,
+      cancelBuffer: SharedArrayBuffer
+    ) => SearchWorkerScanRequest | SearchWorkerFtsRequest,
     signal?: AbortSignal
   ): Promise<SearchWorkerScanResult> | null {
     const worker = this.ensureSearchWorker()
@@ -890,6 +938,7 @@ export class HavocDatabase {
     const id = this.searchWorkerNextId++
     const cancelBuffer = new SharedArrayBuffer(4)
     const cancelView = new Int32Array(cancelBuffer)
+    const req = buildReq(id, cancelBuffer)
 
     return new Promise<SearchWorkerScanResult>((resolve, reject) => {
       if (this.closed || signal?.aborted) {
@@ -907,6 +956,7 @@ export class HavocDatabase {
       }
 
       const pending: PendingWorkerScan = {
+        kind: req.type,
         cancelView,
         resolve,
         reject,
@@ -941,17 +991,6 @@ export class HavocDatabase {
       }
       this.searchWorkerInFlightCount++
 
-      const req: SearchWorkerRequest = {
-        type: "scan",
-        id,
-        trimmed,
-        caseSensitive,
-        sqlFilterMode,
-        limit,
-        maxScanBytes,
-        pageSize,
-        cancelBuffer,
-      }
       try {
         worker.postMessage(req)
       } catch (err) {
@@ -970,6 +1009,60 @@ export class HavocDatabase {
         )
       }
     })
+  }
+
+  private runWorkerFallbackScan(
+    trimmed: string,
+    caseSensitive: boolean,
+    sqlFilterMode: SqlFilterMode,
+    limit: number,
+    maxScanBytes: number,
+    pageSize: number,
+    signal?: AbortSignal
+  ): Promise<SearchWorkerScanResult> | null {
+    return this.dispatchSearchWorkerRequest(
+      (id, cancelBuffer): SearchWorkerScanRequest => ({
+        type: "scan",
+        id,
+        trimmed,
+        caseSensitive,
+        sqlFilterMode,
+        limit,
+        maxScanBytes,
+        pageSize,
+        cancelBuffer,
+      }),
+      signal
+    )
+  }
+
+  private runWorkerFtsSearch(
+    ftsQuery: string,
+    trimmed: string,
+    dirtyPaths: string[],
+    caseSensitive: boolean,
+    sqlFilterMode: SqlFilterMode,
+    limit: number,
+    maxScanBytes: number,
+    batchSize: number,
+    signal?: AbortSignal
+  ): Promise<SearchWorkerScanResult> | null {
+    return this.dispatchSearchWorkerRequest(
+      (id, cancelBuffer): SearchWorkerFtsRequest => ({
+        type: "fts-search",
+        id,
+        ftsQuery,
+        trimmed,
+        dirtyPaths,
+        caseSensitive,
+        sqlFilterMode,
+        limit,
+        maxScanBytes,
+        batchSize,
+        cancelBuffer,
+      }),
+      signal
+    )
   }
 
   countFtsChunks(docPath?: string): number {
@@ -1918,121 +2011,571 @@ export class HavocDatabase {
     }
   }
 
-  private fetchFtsBodyByRowid(
-    docRowid: number,
-    trimmed: string,
-    caseSensitive: boolean
-  ): { byte_len: number; matched_content: string | null } | undefined {
-    if (caseSensitive) {
-      return this.stmt(
-        `SELECT
-           content_bytes AS byte_len,
-           CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
-         FROM document_search_content
-         WHERE rowid = ?`
-      ).get(trimmed, docRowid) as
-        | { byte_len: number; matched_content: string | null }
-        | undefined
-    }
-    return this.stmt(
-      `SELECT
-         content_bytes AS byte_len,
-         content AS matched_content
-       FROM document_search_content
-       WHERE rowid = ?`
-    ).get(docRowid) as
-      | { byte_len: number; matched_content: string | null }
-      | undefined
-  }
-
-  private fetchDirtySearchRow(
-    sqlFilterMode: "exact" | "ascii-lower" | "js-unicode-lower",
-    trimmed: string,
-    docPath: string
-  ): { byte_len: number; matched_content: string | null } | undefined {
-    if (sqlFilterMode === "exact") {
-      return this.stmt(
-        `SELECT
-           content_bytes AS byte_len,
-           CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
-         FROM document_search_content
-         WHERE path = ?`
-      ).get(trimmed, docPath) as
-        | { byte_len: number; matched_content: string | null }
-        | undefined
-    }
-    if (sqlFilterMode === "ascii-lower") {
-      return this.stmt(
-        `SELECT
-           content_bytes AS byte_len,
-           CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
-         FROM document_search_content
-         WHERE path = ?`
-      ).get(trimmed, docPath) as
-        | { byte_len: number; matched_content: string | null }
-        | undefined
-    }
-    return this.stmt(
-      `SELECT
-         content_bytes AS byte_len,
-         content AS matched_content
-       FROM document_search_content
-       WHERE path = ?`
-    ).get(docPath) as
-      | { byte_len: number; matched_content: string | null }
-      | undefined
-  }
-
-  private fetchFtsCandidates(
+  private runInProcessFtsSearchSync(
     ftsQuery: string,
-    pendingJson: string | null,
+    trimmed: string,
+    dirtyPaths: string[],
     caseSensitive: boolean,
-    safeLimit: number
-  ): Array<{ doc_rowid: number; path: string }> {
-    if (pendingJson === null) {
-      return (caseSensitive
-        ? this.stmt(`
-            SELECT c.rowid AS doc_rowid, c.path
-            FROM (
-              SELECT DISTINCT fc.doc_rowid AS doc_rowid
-              FROM document_search_fts
-              JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
-              WHERE document_search_fts MATCH ?
-            ) matched
-            JOIN document_search_content c ON c.rowid = matched.doc_rowid
-            ORDER BY c.path ASC
-          `).all(ftsQuery)
-        : this.stmt(`
-            SELECT c.rowid AS doc_rowid, c.path
-            FROM (
-              SELECT DISTINCT fc.doc_rowid AS doc_rowid
-              FROM document_search_fts
-              JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
-              WHERE document_search_fts MATCH ?
-            ) matched
-            JOIN document_search_content c ON c.rowid = matched.doc_rowid
-            ORDER BY c.path ASC
-            LIMIT ?
-          `).all(ftsQuery, safeLimit)) as Array<{
-        doc_rowid: number
-        path: string
-      }>
+    sqlFilterMode: SqlFilterMode,
+    safeLimit: number,
+    maxScanBytes: number,
+    batchSize: number,
+    visitor: (row: SearchCandidateRow) => boolean | void
+  ): { scannedBytes: number; budgetExhausted: boolean; ftsFailed: boolean } {
+    const getStmt = (sql: string): StatementSync => this.stmt(sql)
+    const dirtyPathSet = dirtyPaths.length > 0 ? new Set(dirtyPaths) : null
+    const pendingJson =
+      dirtyPaths.length > 0 ? JSON.stringify(dirtyPaths) : null
+    const needleCmp = caseSensitive ? trimmed : trimmed.toLowerCase()
+    const matchesContent = (content: string): boolean =>
+      caseSensitive
+        ? content.includes(needleCmp)
+        : content.toLowerCase().includes(needleCmp)
+
+    let scannedBytes = 0
+    let emitted = 0
+    let budgetExhausted = false
+    let stopped = false
+    const seenPaths = new Set<string>()
+
+    let ftsPage: FtsCandidateRow[] = []
+    let ftsPageIdx = 0
+    let ftsAfterPath: string | null = null
+    let ftsExhausted = false
+    const cleanBodyMap = new Map<number, FtsCleanBodyRow>()
+    let cleanFetchedEnd = 0
+
+    let dirtyIdx = 0
+    const dirtyBodyMap = new Map<string, FtsDirtyBodyRow>()
+    let dirtyFetchedEnd = 0
+
+    const loadNextFtsPage = (): boolean => {
+      const pageLimit = caseSensitive ? batchSize : safeLimit
+      let page: FtsCandidateRow[]
+      try {
+        page = fetchFtsCandidatesPage(
+          getStmt,
+          ftsQuery,
+          pendingJson,
+          caseSensitive ? ftsAfterPath : null,
+          pageLimit
+        )
+      } catch {
+        if (emitted === 0) {
+          return false
+        }
+        throw new Error("FTS5 candidate page fetch failed after partial emit")
+      }
+      ftsPage = page
+      ftsPageIdx = 0
+      cleanFetchedEnd = 0
+      cleanBodyMap.clear()
+      if (!caseSensitive) {
+        ftsExhausted = true
+      } else {
+        if (page.length > 0) {
+          ftsAfterPath = page[page.length - 1]!.path
+        }
+        if (page.length < pageLimit) {
+          ftsExhausted = true
+        }
+      }
+      return true
     }
-    return this.stmt(`
-      SELECT c.rowid AS doc_rowid, c.path
-      FROM (
-        SELECT DISTINCT fc.doc_rowid AS doc_rowid
-        FROM document_search_fts
-        JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
-        WHERE document_search_fts MATCH ?
-      ) matched
-      JOIN document_search_content c ON c.rowid = matched.doc_rowid
-      WHERE c.path NOT IN (SELECT value FROM json_each(?))
-      ORDER BY c.path ASC
-    `).all(ftsQuery, pendingJson) as Array<{
-      doc_rowid: number
-      path: string
-    }>
+
+    const nextCleanCandidate = (): {
+      candidate: FtsCandidateRow | null
+      ftsFailed: boolean
+    } => {
+      for (;;) {
+        while (ftsPageIdx < ftsPage.length) {
+          const candidate = ftsPage[ftsPageIdx]!
+          if (
+            dirtyPathSet?.has(candidate.path) ||
+            seenPaths.has(candidate.path)
+          ) {
+            ftsPageIdx++
+            continue
+          }
+          return { candidate, ftsFailed: false }
+        }
+        if (ftsExhausted) return { candidate: null, ftsFailed: false }
+        if (!loadNextFtsPage()) {
+          return { candidate: null, ftsFailed: true }
+        }
+      }
+    }
+
+    const ensureCleanBodyBatch = (): void => {
+      if (ftsPageIdx < cleanFetchedEnd) return
+      const remainingNeeded = caseSensitive
+        ? batchSize
+        : Math.max(1, Math.min(batchSize, safeLimit - emitted))
+      const batchEnd = Math.min(ftsPage.length, ftsPageIdx + remainingNeeded)
+      const rowids: number[] = []
+      for (let i = ftsPageIdx; i < batchEnd; i++) {
+        const candidate = ftsPage[i]!
+        if (
+          !dirtyPathSet?.has(candidate.path) &&
+          !seenPaths.has(candidate.path)
+        ) {
+          rowids.push(Number(candidate.doc_rowid))
+        }
+      }
+      cleanBodyMap.clear()
+      cleanFetchedEnd = batchEnd
+      if (rowids.length === 0) return
+      const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+      const fetched = fetchCleanBodiesBatch(
+        getStmt,
+        caseSensitive,
+        trimmed,
+        remainingBudget,
+        rowids
+      )
+      for (const body of fetched) {
+        cleanBodyMap.set(Number(body.doc_rowid), body)
+      }
+    }
+
+    const ensureDirtyBodyBatch = (): void => {
+      if (dirtyIdx < dirtyFetchedEnd) return
+      const batchEnd = Math.min(dirtyPaths.length, dirtyIdx + batchSize)
+      const slice: string[] = []
+      for (let i = dirtyIdx; i < batchEnd; i++) {
+        const p = dirtyPaths[i]!
+        if (!seenPaths.has(p)) {
+          slice.push(p)
+        }
+      }
+      dirtyBodyMap.clear()
+      dirtyFetchedEnd = batchEnd
+      if (slice.length === 0) return
+      const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+      const fetched = fetchDirtyBodiesBatch(
+        getStmt,
+        sqlFilterMode,
+        trimmed,
+        remainingBudget,
+        slice
+      )
+      for (const body of fetched) {
+        dirtyBodyMap.set(body.path, body)
+      }
+    }
+
+    try {
+      while (!stopped && !budgetExhausted && emitted < safeLimit) {
+        if (this.closed) break
+
+        while (
+          dirtyIdx < dirtyPaths.length &&
+          seenPaths.has(dirtyPaths[dirtyIdx]!)
+        ) {
+          dirtyIdx++
+        }
+
+        const nextClean = nextCleanCandidate()
+        if (nextClean.ftsFailed) {
+          return { scannedBytes: 0, budgetExhausted: false, ftsFailed: true }
+        }
+        const headFts = nextClean.candidate
+        const headDirtyPath =
+          dirtyIdx < dirtyPaths.length ? dirtyPaths[dirtyIdx]! : null
+
+        if (!headFts && headDirtyPath === null) break
+
+        if (
+          headFts &&
+          (headDirtyPath === null || headFts.path <= headDirtyPath)
+        ) {
+          ensureCleanBodyBatch()
+          ftsPageIdx++
+          const body = cleanBodyMap.get(Number(headFts.doc_rowid))
+          if (body) {
+            const rowBytes = Number(body.byte_len)
+            if (scannedBytes + rowBytes > maxScanBytes) {
+              budgetExhausted = true
+              break
+            }
+            scannedBytes += rowBytes
+            if (body.matched_content !== null) {
+              seenPaths.add(headFts.path)
+              emitted++
+              if (
+                visitor({
+                  path: headFts.path,
+                  content: body.matched_content,
+                }) === false
+              ) {
+                stopped = true
+                break
+              }
+            }
+          }
+        } else if (headDirtyPath !== null) {
+          ensureDirtyBodyBatch()
+          dirtyIdx++
+          const body = dirtyBodyMap.get(headDirtyPath)
+          if (body) {
+            const rowBytes = Number(body.byte_len)
+            if (scannedBytes + rowBytes > maxScanBytes) {
+              budgetExhausted = true
+              break
+            }
+            scannedBytes += rowBytes
+            if (
+              body.matched_content !== null &&
+              (sqlFilterMode !== "js-unicode-lower" ||
+                matchesContent(body.matched_content))
+            ) {
+              seenPaths.add(headDirtyPath)
+              emitted++
+              if (
+                visitor({
+                  path: headDirtyPath,
+                  content: body.matched_content,
+                }) === false
+              ) {
+                stopped = true
+                break
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      if (emitted === 0) {
+        return { scannedBytes: 0, budgetExhausted: false, ftsFailed: true }
+      }
+      throw new Error("FTS5 search failed during execution")
+    }
+
+    return { scannedBytes, budgetExhausted, ftsFailed: false }
+  }
+
+  private async runInProcessFtsSearchAsync(
+    ftsQuery: string,
+    trimmed: string,
+    dirtyPaths: string[],
+    caseSensitive: boolean,
+    sqlFilterMode: SqlFilterMode,
+    safeLimit: number,
+    maxScanBytes: number,
+    batchSize: number,
+    yieldChunkSize: number,
+    signal: AbortSignal | undefined,
+    visitor: (row: SearchCandidateRow) => boolean | void
+  ): Promise<{
+    scannedBytes: number
+    budgetExhausted: boolean
+    aborted: boolean
+    ftsFailed: boolean
+  }> {
+    const getStmt = (sql: string): StatementSync => this.stmt(sql)
+    const dirtyPathSet = dirtyPaths.length > 0 ? new Set(dirtyPaths) : null
+    const pendingJson =
+      dirtyPaths.length > 0 ? JSON.stringify(dirtyPaths) : null
+    const needleCmp = caseSensitive ? trimmed : trimmed.toLowerCase()
+    const matchesContent = (content: string): boolean =>
+      caseSensitive
+        ? content.includes(needleCmp)
+        : content.toLowerCase().includes(needleCmp)
+
+    let scannedBytes = 0
+    let emitted = 0
+    let budgetExhausted = false
+    let stopped = false
+    const seenPaths = new Set<string>()
+
+    let ftsPage: FtsCandidateRow[] = []
+    let ftsPageIdx = 0
+    let ftsAfterPath: string | null = null
+    let ftsExhausted = false
+    const cleanBodyMap = new Map<number, FtsCleanBodyRow>()
+    let cleanFetchedEnd = 0
+
+    let dirtyIdx = 0
+    const dirtyBodyMap = new Map<string, FtsDirtyBodyRow>()
+    let dirtyFetchedEnd = 0
+
+    let sliceStart = performance.now()
+    let sliceDocsScanned = 0
+
+    const loadNextFtsPage = (): boolean => {
+      const pageLimit = caseSensitive ? batchSize : safeLimit
+      let page: FtsCandidateRow[]
+      try {
+        page = fetchFtsCandidatesPage(
+          getStmt,
+          ftsQuery,
+          pendingJson,
+          caseSensitive ? ftsAfterPath : null,
+          pageLimit
+        )
+      } catch {
+        if (this.closed || signal?.aborted) {
+          return true
+        }
+        if (emitted === 0) {
+          return false
+        }
+        throw new Error("FTS5 candidate page fetch failed after partial emit")
+      }
+      ftsPage = page
+      ftsPageIdx = 0
+      cleanFetchedEnd = 0
+      cleanBodyMap.clear()
+      if (!caseSensitive) {
+        ftsExhausted = true
+      } else {
+        if (page.length > 0) {
+          ftsAfterPath = page[page.length - 1]!.path
+        }
+        if (page.length < pageLimit) {
+          ftsExhausted = true
+        }
+      }
+      return true
+    }
+
+    const nextCleanCandidate = (): {
+      candidate: FtsCandidateRow | null
+      ftsFailed: boolean
+    } => {
+      for (;;) {
+        if (this.closed || signal?.aborted) {
+          return { candidate: null, ftsFailed: false }
+        }
+        while (ftsPageIdx < ftsPage.length) {
+          const candidate = ftsPage[ftsPageIdx]!
+          if (
+            dirtyPathSet?.has(candidate.path) ||
+            seenPaths.has(candidate.path)
+          ) {
+            ftsPageIdx++
+            continue
+          }
+          return { candidate, ftsFailed: false }
+        }
+        if (ftsExhausted) return { candidate: null, ftsFailed: false }
+        if (!loadNextFtsPage()) {
+          return { candidate: null, ftsFailed: true }
+        }
+      }
+    }
+
+    const ensureCleanBodyBatch = (): void => {
+      if (ftsPageIdx < cleanFetchedEnd) return
+      if (this.closed || signal?.aborted) return
+      const remainingNeeded = caseSensitive
+        ? batchSize
+        : Math.max(1, Math.min(batchSize, safeLimit - emitted))
+      const batchEnd = Math.min(ftsPage.length, ftsPageIdx + remainingNeeded)
+      const rowids: number[] = []
+      for (let i = ftsPageIdx; i < batchEnd; i++) {
+        const candidate = ftsPage[i]!
+        if (
+          !dirtyPathSet?.has(candidate.path) &&
+          !seenPaths.has(candidate.path)
+        ) {
+          rowids.push(Number(candidate.doc_rowid))
+        }
+      }
+      cleanBodyMap.clear()
+      cleanFetchedEnd = batchEnd
+      if (rowids.length === 0) return
+      const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+      const fetched = fetchCleanBodiesBatch(
+        getStmt,
+        caseSensitive,
+        trimmed,
+        remainingBudget,
+        rowids
+      )
+      for (const body of fetched) {
+        cleanBodyMap.set(Number(body.doc_rowid), body)
+      }
+    }
+
+    const ensureDirtyBodyBatch = (): void => {
+      if (dirtyIdx < dirtyFetchedEnd) return
+      if (this.closed || signal?.aborted) return
+      const batchEnd = Math.min(dirtyPaths.length, dirtyIdx + batchSize)
+      const slice: string[] = []
+      for (let i = dirtyIdx; i < batchEnd; i++) {
+        const p = dirtyPaths[i]!
+        if (!seenPaths.has(p)) {
+          slice.push(p)
+        }
+      }
+      dirtyBodyMap.clear()
+      dirtyFetchedEnd = batchEnd
+      if (slice.length === 0) return
+      const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+      const fetched = fetchDirtyBodiesBatch(
+        getStmt,
+        sqlFilterMode,
+        trimmed,
+        remainingBudget,
+        slice
+      )
+      for (const body of fetched) {
+        dirtyBodyMap.set(body.path, body)
+      }
+    }
+
+    while (!stopped && !budgetExhausted && emitted < safeLimit) {
+      if (this.closed || signal?.aborted) {
+        return {
+          scannedBytes,
+          budgetExhausted,
+          aborted: Boolean(signal?.aborted),
+          ftsFailed: false,
+        }
+      }
+
+      while (
+        dirtyIdx < dirtyPaths.length &&
+        seenPaths.has(dirtyPaths[dirtyIdx]!)
+      ) {
+        dirtyIdx++
+      }
+
+      const nextClean = nextCleanCandidate()
+      if (this.closed || signal?.aborted) {
+        return {
+          scannedBytes,
+          budgetExhausted,
+          aborted: Boolean(signal?.aborted),
+          ftsFailed: false,
+        }
+      }
+      if (nextClean.ftsFailed) {
+        return {
+          scannedBytes: 0,
+          budgetExhausted: false,
+          aborted: false,
+          ftsFailed: true,
+        }
+      }
+      const headFts = nextClean.candidate
+      const headDirtyPath =
+        dirtyIdx < dirtyPaths.length ? dirtyPaths[dirtyIdx]! : null
+
+      if (!headFts && headDirtyPath === null) break
+
+      if (
+        headFts &&
+        (headDirtyPath === null || headFts.path <= headDirtyPath)
+      ) {
+        ensureCleanBodyBatch()
+        if (this.closed || signal?.aborted) {
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: Boolean(signal?.aborted),
+            ftsFailed: false,
+          }
+        }
+        ftsPageIdx++
+        const body = cleanBodyMap.get(Number(headFts.doc_rowid))
+        sliceDocsScanned++
+        if (body) {
+          const rowBytes = Number(body.byte_len)
+          if (scannedBytes + rowBytes > maxScanBytes) {
+            budgetExhausted = true
+            break
+          }
+          scannedBytes += rowBytes
+          if (body.matched_content !== null) {
+            seenPaths.add(headFts.path)
+            emitted++
+            if (
+              visitor({
+                path: headFts.path,
+                content: body.matched_content,
+              }) === false
+            ) {
+              stopped = true
+              break
+            }
+          }
+        }
+      } else if (headDirtyPath !== null) {
+        ensureDirtyBodyBatch()
+        if (this.closed || signal?.aborted) {
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: Boolean(signal?.aborted),
+            ftsFailed: false,
+          }
+        }
+        dirtyIdx++
+        const body = dirtyBodyMap.get(headDirtyPath)
+        sliceDocsScanned++
+        if (body) {
+          const rowBytes = Number(body.byte_len)
+          if (scannedBytes + rowBytes > maxScanBytes) {
+            budgetExhausted = true
+            break
+          }
+          scannedBytes += rowBytes
+          if (
+            body.matched_content !== null &&
+            (sqlFilterMode !== "js-unicode-lower" ||
+              matchesContent(body.matched_content))
+          ) {
+            seenPaths.add(headDirtyPath)
+            emitted++
+            if (
+              visitor({
+                path: headDirtyPath,
+                content: body.matched_content,
+              }) === false
+            ) {
+              stopped = true
+              break
+            }
+          }
+        }
+      }
+
+      if (
+        stopped ||
+        budgetExhausted ||
+        emitted >= safeLimit ||
+        this.closed ||
+        signal?.aborted
+      ) {
+        break
+      }
+
+      if (
+        (yieldChunkSize > 0 && sliceDocsScanned >= yieldChunkSize) ||
+        performance.now() - sliceStart >= SEARCH_SCAN_SLICE_BUDGET_MS
+      ) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        if (this.closed || signal?.aborted) {
+          return {
+            scannedBytes,
+            budgetExhausted,
+            aborted: Boolean(signal?.aborted),
+            ftsFailed: false,
+          }
+        }
+        sliceStart = performance.now()
+        sliceDocsScanned = 0
+      }
+    }
+
+    return {
+      scannedBytes,
+      budgetExhausted,
+      aborted: Boolean(signal?.aborted),
+      ftsFailed: false,
+    }
   }
 
   forEachSearchCandidate(
@@ -2072,199 +2615,31 @@ export class HavocDatabase {
 
     if (canUseFts5) {
       const ftsQuery = `"${trimmed.replace(/"/g, '""')}"`
-      const pendingCount = this.pendingFtsPaths.size
-      let ftsIter: IterableIterator<{
-        doc_rowid: number
-        path: string
-      }> | null = null
-      try {
-        if (pendingCount === 0) {
-          ftsIter = (caseSensitive
-            ? this.stmt(`
-                SELECT c.rowid AS doc_rowid, c.path
-                FROM (
-                  SELECT DISTINCT fc.doc_rowid AS doc_rowid
-                  FROM document_search_fts
-                  JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
-                  WHERE document_search_fts MATCH ?
-                ) matched
-                JOIN document_search_content c ON c.rowid = matched.doc_rowid
-                ORDER BY c.path ASC
-              `).iterate(ftsQuery)
-            : this.stmt(`
-                SELECT c.rowid AS doc_rowid, c.path
-                FROM (
-                  SELECT DISTINCT fc.doc_rowid AS doc_rowid
-                  FROM document_search_fts
-                  JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
-                  WHERE document_search_fts MATCH ?
-                ) matched
-                JOIN document_search_content c ON c.rowid = matched.doc_rowid
-                ORDER BY c.path ASC
-                LIMIT ?
-              `).iterate(ftsQuery, safeLimit)) as IterableIterator<{
-            doc_rowid: number
-            path: string
-          }>
+      const dirtyPaths =
+        this.pendingFtsPaths.size > 0
+          ? Array.from(this.pendingFtsPaths.keys()).sort()
+          : []
+      const ftsBatchSize =
+        options?.scanChunkSize !== undefined && options.scanChunkSize > 0
+          ? Math.min(Math.floor(options.scanChunkSize), MAX_SEARCH_LIMIT)
+          : DEFAULT_FTS_BATCH_SIZE
 
-          for (const candidate of ftsIter) {
-            const body = this.fetchFtsBodyByRowid(
-              Number(candidate.doc_rowid),
-              trimmed,
-              caseSensitive
-            )
-            if (!body) continue
-            const rowBytes = Number(body.byte_len)
-            if (scannedBytes + rowBytes > maxScanBytes) {
-              budgetExhausted = true
-              break
-            }
-            scannedBytes += rowBytes
-            if (body.matched_content === null) continue
-            emitted++
-            if (
-              visitor({
-                path: candidate.path,
-                content: body.matched_content,
-              }) === false
-            ) {
-              break
-            }
-            if (emitted >= safeLimit) break
-          }
-
-          return { scannedBytes, budgetExhausted }
+      const ftsRes = this.runInProcessFtsSearchSync(
+        ftsQuery,
+        trimmed,
+        dirtyPaths,
+        caseSensitive,
+        sqlFilterMode,
+        safeLimit,
+        maxScanBytes,
+        ftsBatchSize,
+        visitor
+      )
+      if (!ftsRes.ftsFailed) {
+        return {
+          scannedBytes: ftsRes.scannedBytes,
+          budgetExhausted: ftsRes.budgetExhausted,
         }
-
-        const dirtyPaths = Array.from(this.pendingFtsPaths.keys()).sort()
-        const pendingJson = JSON.stringify(dirtyPaths)
-
-        ftsIter = (caseSensitive
-          ? this.stmt(`
-              SELECT c.rowid AS doc_rowid, c.path
-              FROM (
-                SELECT DISTINCT fc.doc_rowid AS doc_rowid
-                FROM document_search_fts
-                JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
-                WHERE document_search_fts MATCH ?
-              ) matched
-              JOIN document_search_content c ON c.rowid = matched.doc_rowid
-              WHERE c.path NOT IN (SELECT value FROM json_each(?))
-              ORDER BY c.path ASC
-            `).iterate(ftsQuery, pendingJson)
-          : this.stmt(`
-              SELECT c.rowid AS doc_rowid, c.path
-              FROM (
-                SELECT DISTINCT fc.doc_rowid AS doc_rowid
-                FROM document_search_fts
-                JOIN document_search_fts_chunks fc ON fc.fts_rowid = document_search_fts.rowid
-                WHERE document_search_fts MATCH ?
-              ) matched
-              JOIN document_search_content c ON c.rowid = matched.doc_rowid
-              WHERE c.path NOT IN (SELECT value FROM json_each(?))
-              ORDER BY c.path ASC
-              LIMIT ?
-            `).iterate(ftsQuery, pendingJson, safeLimit)) as IterableIterator<{
-          doc_rowid: number
-          path: string
-        }>
-
-        type FtsCandidateRef = {
-          docRowid: number
-          path: string
-        }
-
-        const pullNextFts = (): FtsCandidateRef | null => {
-          for (;;) {
-            const step = ftsIter!.next()
-            if (step.done) return null
-            const row = step.value
-            if (this.pendingFtsPaths.has(row.path)) continue
-            return {
-              docRowid: Number(row.doc_rowid),
-              path: row.path,
-            }
-          }
-        }
-
-        const seenPaths = new Set<string>()
-        let nextFts = pullNextFts()
-        let dirtyIdx = 0
-
-        while ((nextFts || dirtyIdx < dirtyPaths.length) && emitted < safeLimit) {
-          const nextDirtyPath =
-            dirtyIdx < dirtyPaths.length ? dirtyPaths[dirtyIdx] : null
-          if (
-            nextFts &&
-            (nextDirtyPath === null || nextFts.path <= nextDirtyPath)
-          ) {
-            const chosen = nextFts
-            nextFts = pullNextFts()
-            if (seenPaths.has(chosen.path)) continue
-            const body = this.fetchFtsBodyByRowid(
-              chosen.docRowid,
-              trimmed,
-              caseSensitive
-            )
-            if (!body) continue
-            const rowBytes = Number(body.byte_len)
-            if (scannedBytes + rowBytes > maxScanBytes) {
-              budgetExhausted = true
-              break
-            }
-            scannedBytes += rowBytes
-            if (body.matched_content === null) continue
-            seenPaths.add(chosen.path)
-            emitted++
-            if (
-              visitor({ path: chosen.path, content: body.matched_content }) ===
-              false
-            ) {
-              break
-            }
-          } else if (nextDirtyPath !== null) {
-            dirtyIdx++
-            if (seenPaths.has(nextDirtyPath)) continue
-            const body = this.fetchDirtySearchRow(
-              sqlFilterMode,
-              trimmed,
-              nextDirtyPath
-            )
-            if (!body) continue
-            const rowBytes = Number(body.byte_len)
-            if (scannedBytes + rowBytes > maxScanBytes) {
-              budgetExhausted = true
-              break
-            }
-            scannedBytes += rowBytes
-            if (
-              body.matched_content === null ||
-              (sqlFilterMode === "js-unicode-lower" &&
-                !matchesContent(body.matched_content))
-            ) {
-              continue
-            }
-            seenPaths.add(nextDirtyPath)
-            emitted++
-            if (
-              visitor({
-                path: nextDirtyPath,
-                content: body.matched_content,
-              }) === false
-            ) {
-              break
-            }
-          }
-        }
-
-        return { scannedBytes, budgetExhausted }
-      } catch {
-        // Fall through to bounded document_search_content scan if FTS5 rejects syntax.
-        scannedBytes = 0
-        emitted = 0
-        budgetExhausted = false
-      } finally {
-        ftsIter?.return?.()
       }
     }
 
@@ -2357,11 +2732,6 @@ export class HavocDatabase {
     const codePointCount = Array.from(trimmed).length
     const sqlFilterMode = classifySqlFilterMode(trimmed, caseSensitive)
 
-    const matchesContent = (content: string): boolean =>
-      caseSensitive
-        ? content.includes(needleCmp)
-        : content.toLowerCase().includes(needleCmp)
-
     const canUseFts5 =
       this.fts5TrigramEnabled &&
       codePointCount >= 3 &&
@@ -2374,184 +2744,97 @@ export class HavocDatabase {
         options?.scanChunkSize !== undefined && options.scanChunkSize > 0
           ? Math.floor(options.scanChunkSize)
           : 0
+      const ftsBatchSize =
+        yieldChunkSize > 0
+          ? Math.min(yieldChunkSize, MAX_SEARCH_LIMIT)
+          : DEFAULT_FTS_BATCH_SIZE
       const dirtyPaths =
         this.pendingFtsPaths.size > 0
           ? Array.from(this.pendingFtsPaths.keys()).sort()
           : []
-      const dirtyPathSet = dirtyPaths.length > 0 ? new Set(dirtyPaths) : null
-      const pendingJson =
-        dirtyPaths.length > 0 ? JSON.stringify(dirtyPaths) : null
 
-      let scannedBytes = 0
-      let emitted = 0
-      let budgetExhausted = false
-      let stopped = false
       let ftsFailed = false
-      let ftsCandidates: Array<{ doc_rowid: number; path: string }> = []
-      let ftsIdx = 0
-      let dirtyIdx = 0
-      const seenPaths = new Set<string>()
-
-      try {
-        ftsCandidates = this.fetchFtsCandidates(
-          ftsQuery,
-          pendingJson,
-          caseSensitive,
-          safeLimit
-        )
-      } catch {
-        if (this.closed || signal?.aborted) {
+      const workerFtsPromise = this.runWorkerFtsSearch(
+        ftsQuery,
+        trimmed,
+        dirtyPaths,
+        caseSensitive,
+        sqlFilterMode,
+        safeLimit,
+        maxScanBytes,
+        ftsBatchSize,
+        signal
+      )
+      if (workerFtsPromise) {
+        try {
+          const workerRes = await workerFtsPromise
+          if (workerRes.aborted || this.closed || signal?.aborted) {
+            return {
+              scannedBytes: workerRes.scannedBytes,
+              budgetExhausted: workerRes.budgetExhausted,
+              aborted: true,
+            }
+          }
+          for (const row of workerRes.rows) {
+            if (this.closed || signal?.aborted) {
+              return {
+                scannedBytes: workerRes.scannedBytes,
+                budgetExhausted: workerRes.budgetExhausted,
+                aborted: Boolean(signal?.aborted) || this.closed,
+              }
+            }
+            if (visitor(row) === false) {
+              break
+            }
+            if (this.closed || signal?.aborted) {
+              return {
+                scannedBytes: workerRes.scannedBytes,
+                budgetExhausted: workerRes.budgetExhausted,
+                aborted: Boolean(signal?.aborted) || this.closed,
+              }
+            }
+          }
           return {
-            scannedBytes: 0,
-            budgetExhausted: false,
+            scannedBytes: workerRes.scannedBytes,
+            budgetExhausted: workerRes.budgetExhausted,
             aborted: Boolean(signal?.aborted),
           }
+        } catch (err) {
+          if (this.closed || signal?.aborted) {
+            return {
+              scannedBytes: 0,
+              budgetExhausted: false,
+              aborted: true,
+            }
+          }
+          if (err instanceof SearchWorkerFtsQueryError) {
+            ftsFailed = true
+          } else if (!(err instanceof SearchWorkerFallbackError)) {
+            throw err
+          }
         }
-        ftsFailed = true
       }
 
       if (!ftsFailed) {
-        let sliceStart = performance.now()
-        let sliceDocsScanned = 0
-
-        const nextFtsCandidate = (): {
-          doc_rowid: number
-          path: string
-        } | null => {
-          while (ftsIdx < ftsCandidates.length) {
-            const candidate = ftsCandidates[ftsIdx]!
-            if (
-              dirtyPathSet?.has(candidate.path) ||
-              seenPaths.has(candidate.path)
-            ) {
-              ftsIdx++
-              continue
-            }
-            return candidate
+        const inProcRes = await this.runInProcessFtsSearchAsync(
+          ftsQuery,
+          trimmed,
+          dirtyPaths,
+          caseSensitive,
+          sqlFilterMode,
+          safeLimit,
+          maxScanBytes,
+          ftsBatchSize,
+          yieldChunkSize,
+          signal,
+          visitor
+        )
+        if (!inProcRes.ftsFailed) {
+          return {
+            scannedBytes: inProcRes.scannedBytes,
+            budgetExhausted: inProcRes.budgetExhausted,
+            aborted: inProcRes.aborted,
           }
-          return null
-        }
-
-        while (!stopped && !budgetExhausted && emitted < safeLimit) {
-          if (this.closed || signal?.aborted) {
-            return {
-              scannedBytes,
-              budgetExhausted,
-              aborted: Boolean(signal?.aborted),
-            }
-          }
-
-          while (
-            dirtyIdx < dirtyPaths.length &&
-            seenPaths.has(dirtyPaths[dirtyIdx]!)
-          ) {
-            dirtyIdx++
-          }
-
-          const headFts = nextFtsCandidate()
-          const headDirtyPath =
-            dirtyIdx < dirtyPaths.length ? dirtyPaths[dirtyIdx]! : null
-
-          if (!headFts && headDirtyPath === null) break
-
-          if (
-            headFts &&
-            (headDirtyPath === null || headFts.path <= headDirtyPath)
-          ) {
-            ftsIdx++
-            const body = this.fetchFtsBodyByRowid(
-              Number(headFts.doc_rowid),
-              trimmed,
-              caseSensitive
-            )
-            sliceDocsScanned++
-            if (body) {
-              const rowBytes = Number(body.byte_len)
-              if (scannedBytes + rowBytes > maxScanBytes) {
-                budgetExhausted = true
-                break
-              }
-              scannedBytes += rowBytes
-              if (body.matched_content !== null) {
-                seenPaths.add(headFts.path)
-                emitted++
-                if (
-                  visitor({
-                    path: headFts.path,
-                    content: body.matched_content,
-                  }) === false
-                ) {
-                  stopped = true
-                  break
-                }
-              }
-            }
-          } else if (headDirtyPath !== null) {
-            dirtyIdx++
-            const body = this.fetchDirtySearchRow(
-              sqlFilterMode,
-              trimmed,
-              headDirtyPath
-            )
-            sliceDocsScanned++
-            if (body) {
-              const rowBytes = Number(body.byte_len)
-              if (scannedBytes + rowBytes > maxScanBytes) {
-                budgetExhausted = true
-                break
-              }
-              scannedBytes += rowBytes
-              if (
-                body.matched_content !== null &&
-                (sqlFilterMode !== "js-unicode-lower" ||
-                  matchesContent(body.matched_content))
-              ) {
-                seenPaths.add(headDirtyPath)
-                emitted++
-                if (
-                  visitor({
-                    path: headDirtyPath,
-                    content: body.matched_content,
-                  }) === false
-                ) {
-                  stopped = true
-                  break
-                }
-              }
-            }
-          }
-
-          if (
-            stopped ||
-            budgetExhausted ||
-            emitted >= safeLimit ||
-            this.closed ||
-            signal?.aborted
-          ) {
-            break
-          }
-
-          if (
-            (yieldChunkSize > 0 && sliceDocsScanned >= yieldChunkSize) ||
-            performance.now() - sliceStart >= SEARCH_SCAN_SLICE_BUDGET_MS
-          ) {
-            await new Promise<void>((resolve) => setImmediate(resolve))
-            if (this.closed || signal?.aborted) {
-              return {
-                scannedBytes,
-                budgetExhausted,
-                aborted: Boolean(signal?.aborted),
-              }
-            }
-            sliceStart = performance.now()
-            sliceDocsScanned = 0
-          }
-        }
-
-        return {
-          scannedBytes,
-          budgetExhausted,
-          aborted: Boolean(signal?.aborted),
         }
       }
     }
