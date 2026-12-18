@@ -728,12 +728,24 @@ body,
   text-decoration: underline;
 }
 
+[data-slot="select-trigger"] > svg {
+  transition: transform 150ms ease;
+}
+
+[data-slot="select-trigger"][data-open] > svg {
+  transform: rotate(180deg);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .havoc-sheet,
   .havoc-panel-float,
   .havoc-workbench [data-slot="resizable-handle"]::after {
     transition: none;
     animation: none;
+  }
+
+  [data-slot="select-trigger"] > svg {
+    transition: none;
   }
 }
 
@@ -1207,5 +1219,100 @@ body,
   [data-open-editor-focus][aria-current="page"]:focus-visible {
     outline: 2px solid CanvasText;
     outline-offset: 2px;
+  }
+
+  /* 7. Menu, select, and command separators, highlighted items, and disabled triggers */
+  :is([data-slot="menu-separator"], [data-slot="command-separator"]) {
+    background: transparent;
+    border-top: 1px solid CanvasText;
+  }
+
+  :is(
+    [data-slot="menu-item"],
+    [data-slot="menu-radio-item"],
+    [data-slot="menu-checkbox-item"],
+    [data-slot="menu-sub-trigger"],
+    [data-slot="select-item"],
+    [data-slot="command-item"]
+  )[data-highlighted],
+  [data-slot="menu-content"]
+    [data-slot="menu-trigger"]:is([data-highlighted], [data-open]) {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  :is(
+    [data-slot="menu-item"],
+    [data-slot="menu-radio-item"],
+    [data-slot="menu-checkbox-item"],
+    [data-slot="menu-sub-trigger"],
+    [data-slot="select-item"],
+    [data-slot="command-item"]
+  )[data-highlighted]
+    :is(svg, span, [data-slot="menu-shortcut"], [data-slot="command-shortcut"]),
+  [data-slot="menu-content"]
+    [data-slot="menu-trigger"]:is([data-highlighted], [data-open])
+    :is(svg, span) {
+    color: HighlightText;
+  }
+
+  :is(
+    [data-slot="menu-item"],
+    [data-slot="menu-radio-item"],
+    [data-slot="menu-checkbox-item"],
+    [data-slot="menu-sub-trigger"],
+    [data-slot="select-item"],
+    [data-slot="command-item"]
+  )[data-highlighted]:focus-visible,
+  [data-modality="keyboard"]
+    :is(
+      [data-slot="menu-item"],
+      [data-slot="menu-radio-item"],
+      [data-slot="menu-checkbox-item"],
+      [data-slot="menu-sub-trigger"],
+      [data-slot="select-item"],
+      [data-slot="command-item"]
+    )[data-highlighted],
+  [data-slot="menu-content"]
+    [data-slot="menu-trigger"]:is([data-highlighted], [data-open]):focus-visible,
+  [data-modality="keyboard"]
+    [data-slot="menu-content"]
+    [data-slot="menu-trigger"][data-highlighted]:not([data-open]) {
+    outline: 2px solid CanvasText;
+    outline-offset: -2px;
+  }
+
+  :is(
+    [data-slot="menu-item"],
+    [data-slot="menu-radio-item"],
+    [data-slot="menu-checkbox-item"],
+    [data-slot="menu-sub-trigger"],
+    [data-slot="select-item"],
+    [data-slot="command-item"]
+  )[data-disabled] {
+    color: GrayText;
+    opacity: 1;
+  }
+
+  :is(
+    [data-slot="menu-item"],
+    [data-slot="menu-radio-item"],
+    [data-slot="menu-checkbox-item"],
+    [data-slot="menu-sub-trigger"],
+    [data-slot="select-item"],
+    [data-slot="command-item"]
+  )[data-disabled][data-highlighted] {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    color: GrayText;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  [data-slot="select-trigger"]:is(:disabled, [data-disabled]) {
+    color: GrayText;
+    border-color: GrayText;
+    opacity: 1;
   }
 }

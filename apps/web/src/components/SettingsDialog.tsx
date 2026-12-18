@@ -11,12 +11,12 @@ import { Input } from "@ui-sdk/react/input"
 import {
   Select,
   SelectContent,
-  SelectItem,
 } from "@ui-sdk/react/select"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import * as React from "react"
 import { InlineFormError } from "./InlineFormError"
 import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
+import { WorkbenchSelectItem } from "./WorkbenchSelectItem"
 import type { WorkbenchTheme } from "./types"
 
 const THEME_ITEMS: Array<{ value: WorkbenchTheme; label: string }> = [
@@ -108,9 +108,9 @@ export const SettingsDialog = React.memo(function SettingsDialog({
               />
               <SelectContent>
                 {THEME_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
+                  <WorkbenchSelectItem key={item.value} value={item.value}>
                     {item.label}
-                  </SelectItem>
+                  </WorkbenchSelectItem>
                 ))}
               </SelectContent>
             </Select>

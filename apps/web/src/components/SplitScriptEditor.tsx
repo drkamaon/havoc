@@ -14,6 +14,7 @@ import type { EditorFocusRequest, MarkdownChangeMeta } from "./types"
 import { InlineFormError } from "./InlineFormError"
 import { LabeledSelectTrigger } from "./LabeledSelectTrigger"
 import { TypeRPrefixBadge } from "./TypeRPrefixBadge"
+import { WorkbenchSelectItem } from "./WorkbenchSelectItem"
 import { Button } from "@ui-sdk/react/button"
 import {
   formatLabelInName,
@@ -38,13 +39,13 @@ import {
 import {
   Select,
   SelectContent,
-  SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@ui-sdk/react/select"
 import { Switch, SwitchThumb } from "@ui-sdk/react/switch"
 import { Textarea } from "@ui-sdk/react/textarea"
 import {
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ImageIcon,
@@ -73,9 +74,9 @@ const REGION_TYPE_LABEL_BY_VALUE = new Map<string, string>(
 )
 
 const REGION_TYPE_SELECT_ITEMS = REGION_TYPE_ITEMS.map((item) => (
-  <SelectItem key={item.value} value={item.value}>
+  <WorkbenchSelectItem key={item.value} value={item.value}>
     {item.label}
-  </SelectItem>
+  </WorkbenchSelectItem>
 ))
 
 const BLOCK_CARD_ESTIMATED_HEIGHT_REM = 10
@@ -619,6 +620,10 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
             className="w-24"
           >
             <SelectValue />
+            <ChevronDownIcon
+              className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+              aria-hidden="true"
+            />
           </SelectTrigger>
           <SelectContent>{REGION_TYPE_SELECT_ITEMS}</SelectContent>
         </Select>
@@ -663,6 +668,10 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
                 className="w-36"
               >
                 <SelectValue placeholder="TypeR style…" />
+                <ChevronDownIcon
+                  className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+                  aria-hidden="true"
+                />
               </SelectTrigger>
               <SelectContent>{prefixSelectItems}</SelectContent>
             </Select>
@@ -2060,9 +2069,9 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   const prefixSelectItems = React.useMemo(
     () =>
       prefixItems.map((item) => (
-        <SelectItem key={item.value} value={item.value}>
+        <WorkbenchSelectItem key={item.value} value={item.value}>
           {item.label}
-        </SelectItem>
+        </WorkbenchSelectItem>
       )),
     [prefixItems]
   )
@@ -2199,12 +2208,16 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
                 className="w-32"
               >
                 <SelectValue placeholder="No pages" />
+                <ChevronDownIcon
+                  className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+                  aria-hidden="true"
+                />
               </SelectTrigger>
               <SelectContent>
                 {pageItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
+                  <WorkbenchSelectItem key={item.value} value={item.value}>
                     {item.label}
-                  </SelectItem>
+                  </WorkbenchSelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -2358,9 +2371,9 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
                     />
                     <SelectContent>
                       {STATUS_ITEMS.map((item) => (
-                        <SelectItem key={item.value} value={item.value}>
+                        <WorkbenchSelectItem key={item.value} value={item.value}>
                           {item.label}
-                        </SelectItem>
+                        </WorkbenchSelectItem>
                       ))}
                     </SelectContent>
                   </Select>
@@ -2461,9 +2474,9 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
               />
               <SelectContent>
                 {STATUS_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
+                  <WorkbenchSelectItem key={item.value} value={item.value}>
                     {item.label}
-                  </SelectItem>
+                  </WorkbenchSelectItem>
                 ))}
               </SelectContent>
             </Select>

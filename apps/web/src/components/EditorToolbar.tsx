@@ -5,7 +5,6 @@ import {
   MenuItem,
   MenuItemIndicator,
   MenuRadioGroup,
-  MenuRadioItem,
   MenuSeparator,
   MenuSub,
   MenuSubContent,
@@ -15,7 +14,6 @@ import {
 import {
   Select,
   SelectContent,
-  SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@ui-sdk/react/select"
@@ -30,6 +28,7 @@ import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle"
 import {
   BoldIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ClipboardPasteIcon,
@@ -58,6 +57,8 @@ import type { BlockFormatByIdLookup } from "../lib/blockIndex"
 import { useMediaQuery } from "../lib/mediaQuery"
 import * as React from "react"
 import type { EditorMode } from "./types"
+import { WorkbenchMenuRadioItem } from "./WorkbenchMenuRadioItem"
+import { WorkbenchSelectItem } from "./WorkbenchSelectItem"
 
 type ActiveBlockFormatKey =
   | "none"
@@ -160,12 +161,16 @@ export const SplitBlockFormatControls = React.memo(
               disabled={!resolvedHasActiveBlock}
             >
               <SelectValue placeholder="TypeR prefix" />
+              <ChevronDownIcon
+                className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+                aria-hidden="true"
+              />
             </ToolbarButton>
             <SelectContent>
               {prefixItems.map((item) => (
-                <SelectItem key={item.value} value={item.value}>
+                <WorkbenchSelectItem key={item.value} value={item.value}>
                   {item.label}
-                </SelectItem>
+                </WorkbenchSelectItem>
               ))}
             </SelectContent>
           </Select>
@@ -454,12 +459,16 @@ export const EditorToolbar = React.memo(function EditorToolbar({
               )}
             >
               <SelectValue />
+              <ChevronDownIcon
+                className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+                aria-hidden="true"
+              />
             </ToolbarButton>
             <SelectContent>
               {RICH_BLOCK_ITEMS.map((item) => (
-                <SelectItem key={item.value} value={item.value}>
+                <WorkbenchSelectItem key={item.value} value={item.value}>
                   {item.label}
-                </SelectItem>
+                </WorkbenchSelectItem>
               ))}
             </SelectContent>
           </Select>
@@ -584,12 +593,16 @@ export const EditorToolbar = React.memo(function EditorToolbar({
               disabled={pageTotal === 0}
             >
               <SelectValue placeholder="No pages" />
+              <ChevronDownIcon
+                className="size-3.5 shrink-0 text-[var(--ui-muted-foreground)]"
+                aria-hidden="true"
+              />
             </ToolbarButton>
             <SelectContent>
               {splitPages.map((item) => (
-                <SelectItem key={item.value} value={item.value}>
+                <WorkbenchSelectItem key={item.value} value={item.value}>
                   {item.label}
-                </SelectItem>
+                </WorkbenchSelectItem>
               ))}
             </SelectContent>
           </Select>
@@ -675,9 +688,9 @@ export const EditorToolbar = React.memo(function EditorToolbar({
                       }}
                     >
                       {RICH_BLOCK_ITEMS.map((item) => (
-                        <MenuRadioItem key={item.value} value={item.value}>
+                        <WorkbenchMenuRadioItem key={item.value} value={item.value}>
                           {item.label}
-                        </MenuRadioItem>
+                        </WorkbenchMenuRadioItem>
                       ))}
                     </MenuRadioGroup>
                     <MenuSeparator />

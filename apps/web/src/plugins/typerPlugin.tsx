@@ -12,13 +12,13 @@ import { FileInput, FileInputTrigger } from "@ui-sdk/react/file-input"
 import {
   Select,
   SelectContent,
-  SelectItem,
 } from "@ui-sdk/react/select"
 import { ChevronDownIcon, DownloadIcon, SparklesIcon, UploadIcon } from "lucide-react"
 import * as React from "react"
 import { InlineFormError } from "../components/InlineFormError"
 import { LabeledSelectTrigger } from "../components/LabeledSelectTrigger"
 import { TypeRPrefixBadge } from "../components/TypeRPrefixBadge"
+import { WorkbenchSelectItem } from "../components/WorkbenchSelectItem"
 import { normalizeBcp47Lang } from "../lib/a11y"
 import {
   useActiveBlockId,
@@ -164,9 +164,9 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
             />
             <SelectContent>
               {profileItems.map((item) => (
-                <SelectItem key={item.value} value={item.value}>
+                <WorkbenchSelectItem key={item.value} value={item.value}>
                   {item.label}
-                </SelectItem>
+                </WorkbenchSelectItem>
               ))}
             </SelectContent>
           </Select>
