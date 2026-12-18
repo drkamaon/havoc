@@ -4278,7 +4278,7 @@ export class HavocDatabase {
     jsonData: string
     summaryJson?: string
     active?: boolean
-  }): void {
+  }): { active: boolean; updatedAt: number } {
     if (
       typeof input.id !== "string" ||
       input.id.length === 0 ||
@@ -4314,6 +4314,8 @@ export class HavocDatabase {
       )
     }
 
+    const updatedAt = Date.now()
+    let active = Boolean(input.active)
     this.db.exec("BEGIN IMMEDIATE")
     try {
       const otherBytes = this.getTotalTyperProfileBytes(input.id)
@@ -4340,9 +4342,16 @@ export class HavocDatabase {
         input.jsonData,
         summaryJson,
         input.active ? 1 : 0,
-        Date.now()
+        updatedAt
       )
+      if (!active) {
+        const stored = this.stmt(
+          `SELECT active FROM typer_profiles WHERE id = ?`
+        ).get(input.id) as { active: number } | undefined
+        active = stored?.active === 1
+      }
       this.db.exec("COMMIT")
+      return { active, updatedAt }
     } catch (err) {
       this.db.exec("ROLLBACK")
       throw err

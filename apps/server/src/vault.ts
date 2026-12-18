@@ -41,6 +41,7 @@ import {
   TyperProfileQuotaError,
   type DocumentKind,
   type HavocDatabase,
+  type RevisionSummaryRow,
   type SearchContentEntry,
   type UpsertDocumentInput,
 } from "./db.js"
@@ -1892,7 +1893,12 @@ export async function writeVaultDocumentWithQuotaAsync(
   content: string,
   limits: VaultQuotaLimits,
   options?: WriteVaultDocumentOptions
-): Promise<{ path: string; content: string; kind: "script" | "note" }> {
+): Promise<{
+  path: string
+  content: string
+  kind: "script" | "note"
+  revision?: RevisionSummaryRow | null
+}> {
   assertValidAuthor(options?.author)
   assertValidRevisionMessage(options?.snapshotMessage)
   const { rootAbs, relPath: cleanRel, absPath } =
@@ -1965,6 +1971,7 @@ export async function writeVaultDocumentWithQuotaAsync(
       maybeCleanupQuotaLedger(rootAbs, ledger)
     }
 
+    let revision: RevisionSummaryRow | null = null
     try {
       await mkdir(path.dirname(absPath), { recursive: true })
       recordDirectoriesUsage(rootAbs, missingDirs)
@@ -1979,7 +1986,7 @@ export async function writeVaultDocumentWithQuotaAsync(
       try {
         const prevKind = db.getDocument(cleanRel)?.kind
         affectsTree = !existsOnDisk || prevKind !== meta.kind
-        db.persistDocumentSave({
+        const persisted = db.persistDocumentSave({
           document: {
             path: cleanRel,
             title: meta.title,
@@ -1998,6 +2005,7 @@ export async function writeVaultDocumentWithQuotaAsync(
               }
             : undefined,
         })
+        revision = persisted.revision
       } finally {
         recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
       }
@@ -2010,6 +2018,7 @@ export async function writeVaultDocumentWithQuotaAsync(
       path: cleanRel,
       content: normalized,
       kind: meta.kind,
+      ...(revision ? { revision } : {}),
     }
   })
 }

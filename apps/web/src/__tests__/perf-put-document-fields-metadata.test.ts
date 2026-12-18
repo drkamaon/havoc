@@ -93,8 +93,14 @@ describe("Issue #45 (83c6b2d9): saveDocument fields=metadata client contract", (
       path: "notes/draft.md",
       kind: "script",
       revisionCount: 2,
+      revision: expect.objectContaining({
+        doc_path: "notes/draft.md",
+        message: "Converted to script",
+        author: "Tester",
+      }),
     })
     expect("content" in snapshotted).toBe(false)
+    expect("content" in (snapshotted.revision ?? {})).toBe(false)
 
     const fetched = await api.getDocument("notes/draft.md")
     expect(fetched.content).toBe(scriptContent)

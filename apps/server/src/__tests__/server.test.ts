@@ -9075,7 +9075,7 @@ describe("havoc server hardening", () => {
     )
     expect(metaRes.status).toBe(200)
     expect(metaRes.headers["content-encoding"]).toBeUndefined()
-    expect(metaRes.body.byteLength).toBeLessThan(256)
+    expect(metaRes.body.byteLength).toBeLessThan(384)
 
     const metaBody = JSON.parse(metaRes.body.toString("utf8")) as Record<string, unknown>
     expect("content" in metaBody).toBe(false)
@@ -9083,7 +9083,13 @@ describe("havoc server hardening", () => {
       path: docPath,
       kind: "script",
       revisionCount: 2,
+      revision: expect.objectContaining({
+        doc_path: docPath,
+        message: "Metadata autosave checkpoint",
+        author: "Tester",
+      }),
     })
+    expect("content" in (metaBody.revision as Record<string, unknown>)).toBe(false)
 
     // Normalized content was persisted to disk and pushed to the active collab room.
     const diskContent = readFileSync(path.join(tmpVault, docPath), "utf8")
@@ -9113,6 +9119,11 @@ describe("havoc server hardening", () => {
       content: fullContent,
       kind: "script",
       revisionCount: 3,
+      revision: expect.objectContaining({
+        doc_path: docPath,
+        message: "Default full response",
+        author: "Tester",
+      }),
     })
 
     // 3. Invalid or empty fields values return HTTP 400 without overwriting disk or creating a revision.

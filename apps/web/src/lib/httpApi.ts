@@ -15,12 +15,14 @@ export interface DocumentPayload {
   updatedAt?: number
   lastAuthor?: string | null
   revisionCount?: number
+  revision?: RevisionSummary | null
 }
 
 export type SaveDocumentResponse = {
   path: string
   kind: DocumentPayload["kind"]
   revisionCount?: number
+  revision?: RevisionSummary | null
 }
 
 export interface RevisionSummary {
@@ -97,7 +99,7 @@ export interface ApiClient {
     name?: string
     json: unknown
     activate?: boolean
-  }): Promise<void>
+  }): Promise<StoredTyperProfile>
   activateTyperProfile(id: string): Promise<void>
   listPluginConfigs(): Promise<PluginConfigState[]>
   savePluginConfig(
@@ -118,6 +120,34 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 export function createHttpApiClient(baseUrl = ""): ApiClient {
   let cachedTreeEtag: string | null = null
   let cachedTree: VaultTreeNode[] | null = null
+  const MAX_CACHED_DOCUMENTS = 64
+  const cachedDocuments = new Map<
+    string,
+    { etag: string; payload: DocumentPayload }
+  >()
+
+  const getCachedDocument = (docPath: string) => {
+    const entry = cachedDocuments.get(docPath)
+    if (!entry) return undefined
+    cachedDocuments.delete(docPath)
+    cachedDocuments.set(docPath, entry)
+    return entry
+  }
+
+  const setCachedDocument = (
+    docPath: string,
+    etag: string,
+    payload: DocumentPayload
+  ) => {
+    cachedDocuments.delete(docPath)
+    cachedDocuments.set(docPath, { etag, payload })
+    if (cachedDocuments.size > MAX_CACHED_DOCUMENTS) {
+      const oldestKey = cachedDocuments.keys().next().value
+      if (oldestKey !== undefined) {
+        cachedDocuments.delete(oldestKey)
+      }
+    }
+  }
 
   return {
     async getVaultTree() {
@@ -155,19 +185,47 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
       return data.results
     },
     async getDocument(docPath) {
-      return fetchJson<DocumentPayload>(
-        `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`
+      const cached = getCachedDocument(docPath)
+      const init: RequestInit | undefined = cached
+        ? { headers: { "If-None-Match": cached.etag } }
+        : undefined
+      const res = await fetch(
+        `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+        init
       )
+      if (res.status === 304 && cached) {
+        const nextEtag = res.headers?.get?.("etag") ?? null
+        if (nextEtag) cached.etag = nextEtag
+        return { ...cached.payload }
+      }
+      if (!res.ok) {
+        if (res.status === 404) {
+          cachedDocuments.delete(docPath)
+        }
+        const body = await res.json().catch(() => ({ error: res.statusText }))
+        throw new Error(body.error || `HTTP ${res.status}`)
+      }
+      const payload = (await res.json()) as DocumentPayload
+      const etag = res.headers?.get?.("etag") ?? null
+      if (etag) {
+        setCachedDocument(docPath, etag, payload)
+      } else {
+        cachedDocuments.delete(docPath)
+      }
+      return { ...payload }
     },
     async createDocument(input) {
-      return fetchJson<DocumentPayload>(`${baseUrl}/api/documents`, {
+      const created = await fetchJson<DocumentPayload>(`${baseUrl}/api/documents`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
       })
+      cachedDocuments.delete(input.path)
+      cachedDocuments.delete(created.path)
+      return created
     },
     async saveDocument(docPath, input) {
-      return fetchJson<SaveDocumentResponse>(
+      const saved = await fetchJson<SaveDocumentResponse>(
         `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}&fields=metadata`,
         {
           method: "PUT",
@@ -175,12 +233,18 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
           body: JSON.stringify(input),
         }
       )
+      cachedDocuments.delete(docPath)
+      if (saved.path !== docPath) {
+        cachedDocuments.delete(saved.path)
+      }
+      return saved
     },
     async deleteDocument(docPath) {
       await fetchJson(
         `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
         { method: "DELETE" }
       )
+      cachedDocuments.delete(docPath)
     },
     async listRevisions(docPath) {
       const data = await fetchJson<{ revisions: RevisionSummary[] }>(
@@ -203,10 +267,11 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
           body: JSON.stringify(input),
         }
       )
+      cachedDocuments.delete(docPath)
       return data.revision
     },
     async restoreRevision(id, docPath, author) {
-      return fetchJson<DocumentPayload>(
+      const restored = await fetchJson<DocumentPayload>(
         `${baseUrl}/api/documents/revisions/${id}/restore?path=${encodeURIComponent(docPath)}`,
         {
           method: "POST",
@@ -214,6 +279,11 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
           body: JSON.stringify({ author }),
         }
       )
+      cachedDocuments.delete(docPath)
+      if (restored.path !== docPath) {
+        cachedDocuments.delete(restored.path)
+      }
+      return restored
     },
     async uploadAsset(file) {
       const form = new FormData()
@@ -237,11 +307,22 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
       return data.profiles
     },
     async importTyperProfile(input) {
-      await fetchJson(`${baseUrl}/api/typer/profiles`, {
+      const data = await fetchJson<{
+        ok: boolean
+        id: string
+        profile: Partial<StoredTyperProfile> & TyperProfile
+      }>(`${baseUrl}/api/typer/profiles`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
       })
+      return {
+        ...data.profile,
+        id: data.profile.id || data.id,
+        name: data.profile.name || input.name || data.id,
+        active: data.profile.active ?? Boolean(input.activate ?? true),
+        updatedAt: data.profile.updatedAt ?? Date.now(),
+      }
     },
     async activateTyperProfile(id) {
       await fetchJson(
