@@ -119,6 +119,10 @@ const BLOCK_HEADING_RE =
   /^###\s+([A-Za-z0-9_-]+)(?:\s+`(bubble|free)`)?(?:\s+(#skip))?\s*$/
 const ANY_H3_RE = /^###\s*(.*)$/
 const EMBED_LINE_RE = /^!\[\[([^\]]+)\]\]\s*$/
+const HEADING_H1_RE = /^#\s+(.+)$/
+const HEADING_H2_RE = /^##\s+(.+)$/
+const HEADING_H3_RE = /^###\s+([A-Za-z0-9_-]+)(.*)$/
+const FIRST_DEFINED_AT_LINE_RE = /\(first defined at line (\d+)\)/
 
 export function normalizeNewlines(text: string): string {
   return text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n")
@@ -613,6 +617,7 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
   flushBlock()
   flushPage()
 
+  const structuralRevision = allocateStructuralRevision()
   const doc: ComicScriptDocument = {
     hasFrontmatter: fm.hasFrontmatter,
     frontmatter: fm.frontmatter,
@@ -623,12 +628,13 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
     bodyLines: lines,
     bodyStartLine: fm.bodyStartLine,
     frontmatterError: fm.error,
-    structuralRevision: allocateStructuralRevision(),
+    structuralRevision,
   }
   if (frontmatterSpan !== undefined) {
     doc.frontmatterSpan = frontmatterSpan
   }
   chunkedLineStoreMap.set(doc, createChunkedLineStore(lines, lines))
+  initBodyEditDeltaRoot(doc, structuralRevision)
   return doc
 }
 
@@ -740,6 +746,212 @@ interface PageShiftDelta {
 
 const chunkedLineStoreMap = new WeakMap<ComicScriptDocument, ChunkedLineStore>()
 const pageShiftDeltaMap = new WeakMap<ScriptPage, PageShiftDelta>()
+const outlineCacheMap = new WeakMap<ComicScriptDocument, ScriptOutlineSymbol[]>()
+
+const MAX_BODY_EDIT_DELTA_STEPS = 64
+
+export interface BodyEditLineDelta {
+  readonly editLine: number
+  readonly lineDelta: number
+}
+
+interface InternalBodyEditLineDelta extends BodyEditLineDelta {
+  readonly layoutEpoch: number
+}
+
+interface BodyEditDeltaState {
+  readonly structuralRevision: number
+  readonly layoutEpoch: number
+  readonly baseEpoch: number
+  readonly deltas: readonly InternalBodyEditLineDelta[]
+}
+
+const EMPTY_BODY_EDIT_DELTAS: readonly InternalBodyEditLineDelta[] = []
+let nextBodyEditLayoutEpoch = 1
+const bodyEditDeltaMap = new WeakMap<ComicScriptDocument, BodyEditDeltaState>()
+
+function initBodyEditDeltaRoot(
+  doc: ComicScriptDocument,
+  structuralRevision: number
+): void {
+  const rootEpoch = nextBodyEditLayoutEpoch++
+  bodyEditDeltaMap.set(doc, {
+    structuralRevision,
+    layoutEpoch: rootEpoch,
+    baseEpoch: rootEpoch,
+    deltas: EMPTY_BODY_EDIT_DELTAS,
+  })
+}
+
+function recordBodyEditDelta(
+  prevDoc: ComicScriptDocument,
+  nextDoc: ComicScriptDocument,
+  editLine: number,
+  lineDelta: number,
+  structuralRevision: number
+): void {
+  let prevState = bodyEditDeltaMap.get(prevDoc)
+  if (!prevState || prevState.structuralRevision !== structuralRevision) {
+    const rootEpoch = nextBodyEditLayoutEpoch++
+    prevState = {
+      structuralRevision,
+      layoutEpoch: rootEpoch,
+      baseEpoch: rootEpoch,
+      deltas: EMPTY_BODY_EDIT_DELTAS,
+    }
+    bodyEditDeltaMap.set(prevDoc, prevState)
+  }
+  if (lineDelta === 0) {
+    bodyEditDeltaMap.set(nextDoc, prevState)
+    return
+  }
+  const nextEpoch = nextBodyEditLayoutEpoch++
+  const step: InternalBodyEditLineDelta = {
+    layoutEpoch: nextEpoch,
+    editLine,
+    lineDelta,
+  }
+  let nextBaseEpoch = prevState.baseEpoch
+  let nextDeltas: InternalBodyEditLineDelta[]
+  if (prevState.deltas.length < MAX_BODY_EDIT_DELTA_STEPS) {
+    nextDeltas = [...prevState.deltas, step]
+  } else {
+    nextBaseEpoch = prevState.deltas[0].layoutEpoch
+    nextDeltas = [...prevState.deltas.slice(1), step]
+  }
+  bodyEditDeltaMap.set(nextDoc, {
+    structuralRevision,
+    layoutEpoch: nextEpoch,
+    baseEpoch: nextBaseEpoch,
+    deltas: nextDeltas,
+  })
+}
+
+function propagateOutlineCache(
+  prevDoc: ComicScriptDocument,
+  nextDoc: ComicScriptDocument,
+  targetBlockLine: number,
+  lineDelta: number
+): void {
+  const prevOutline = outlineCacheMap.get(prevDoc)
+  if (prevOutline === undefined) return
+  if (
+    lineDelta === 0 ||
+    prevOutline.length === 0 ||
+    prevOutline[prevOutline.length - 1].line <= targetBlockLine
+  ) {
+    outlineCacheMap.set(nextDoc, prevOutline)
+    return
+  }
+  const nextOutline = new Array<ScriptOutlineSymbol>(prevOutline.length)
+  for (let i = 0; i < prevOutline.length; i++) {
+    const sym = prevOutline[i]
+    if (sym.line > targetBlockLine) {
+      const nextLine = sym.line + lineDelta
+      nextOutline[i] = {
+        ...sym,
+        id: `h${sym.level}-${nextLine}`,
+        line: nextLine,
+      }
+    } else {
+      nextOutline[i] = sym
+    }
+  }
+  outlineCacheMap.set(nextDoc, nextOutline)
+}
+
+/**
+ * Returns the chronological sequence of non-zero body-edit line deltas
+ * connecting `prevDoc` to `nextDoc` when both share an unchanged
+ * `structuralRevision` within the bounded edit journal, or `null` when a full
+ * recomputation is required. Never flattens lazy `bodyLines`.
+ */
+export function collectBodyEditLineDeltas(
+  prevDoc: ComicScriptDocument,
+  nextDoc: ComicScriptDocument
+): readonly BodyEditLineDelta[] | null {
+  if (prevDoc === nextDoc) return EMPTY_BODY_EDIT_DELTAS
+  if (
+    prevDoc.structuralRevision === undefined ||
+    nextDoc.structuralRevision === undefined ||
+    prevDoc.structuralRevision !== nextDoc.structuralRevision
+  ) {
+    return null
+  }
+  const prevState = bodyEditDeltaMap.get(prevDoc)
+  const nextState = bodyEditDeltaMap.get(nextDoc)
+  if (
+    !prevState ||
+    !nextState ||
+    prevState.structuralRevision !== prevDoc.structuralRevision ||
+    nextState.structuralRevision !== nextDoc.structuralRevision
+  ) {
+    return null
+  }
+  if (prevState.layoutEpoch === nextState.layoutEpoch) {
+    return EMPTY_BODY_EDIT_DELTAS
+  }
+  if (prevState.layoutEpoch === nextState.baseEpoch) {
+    return nextState.deltas
+  }
+  const deltas = nextState.deltas
+  for (let i = 0; i < deltas.length; i++) {
+    if (deltas[i].layoutEpoch === prevState.layoutEpoch) {
+      return deltas.slice(i + 1)
+    }
+  }
+  return null
+}
+
+/**
+ * Shifts cached `ValidationIssue[]` line numbers from `prevDoc` to `nextDoc`
+ * using the bounded body-edit line-delta journal in O(issues * steps) without
+ * scanning blocks or flattening lazy `bodyLines`. Returns `null` whenever
+ * `structuralRevision` differs or the delta journal cannot connect the two
+ * documents so callers can fall back cleanly to `validateComicScript`.
+ */
+export function shiftValidationIssuesIncremental(
+  prevDoc: ComicScriptDocument,
+  nextDoc: ComicScriptDocument,
+  prevIssues: readonly ValidationIssue[]
+): ValidationIssue[] | null {
+  const deltas = collectBodyEditLineDeltas(prevDoc, nextDoc)
+  if (deltas === null) return null
+  if (prevIssues.length === 0 || deltas.length === 0) {
+    return prevIssues as ValidationIssue[]
+  }
+
+  const shiftLine = (line: number): number => {
+    let current = line
+    for (let i = 0; i < deltas.length; i++) {
+      const d = deltas[i]
+      if (current > d.editLine) {
+        current += d.lineDelta
+      }
+    }
+    return current
+  }
+
+  let changed = false
+  const shifted = prevIssues.map((issue) => {
+    const nextLine = shiftLine(issue.line)
+    const nextMessage = issue.message.replace(
+      FIRST_DEFINED_AT_LINE_RE,
+      (_match, rawLine: string) =>
+        `(first defined at line ${shiftLine(Number(rawLine))})`
+    )
+    if (nextLine === issue.line && nextMessage === issue.message) {
+      return issue
+    }
+    changed = true
+    return {
+      ...issue,
+      line: nextLine,
+      message: nextMessage,
+    }
+  })
+  return changed ? shifted : (prevIssues as ValidationIssue[])
+}
 
 function createChunkedLineStore(
   lines: string[],
@@ -1686,15 +1898,30 @@ export function patchComicScriptBlock(
   const nextMarkdown =
     markdown.slice(0, start) + serializedNextBlock + markdown.slice(end)
   const headingChanged = oldLines[0] !== newLines[0]
+  let oldBodyHasStructural = false
+  for (let k = 1; k < oldLines.length; k++) {
+    if (isStructuralLine(oldLines[k])) {
+      oldBodyHasStructural = true
+      break
+    }
+  }
+  const isStructuralEdit = headingChanged || oldBodyHasStructural
+  const nextRevision = isStructuralEdit
+    ? bumpStructuralRevision(doc.structuralRevision)
+    : (doc.structuralRevision ?? allocateStructuralRevision())
   const nextDoc = createIncrementalDoc(
     doc,
     nextPages,
     nextOrphanBlocks,
-    headingChanged
-      ? bumpStructuralRevision(doc.structuralRevision)
-      : (doc.structuralRevision ?? allocateStructuralRevision()),
+    nextRevision,
     nextLineStore
   )
+  if (isStructuralEdit) {
+    initBodyEditDeltaRoot(nextDoc, nextRevision)
+  } else {
+    propagateOutlineCache(doc, nextDoc, targetBlockLine, lineDelta)
+    recordBodyEditDelta(doc, nextDoc, targetBlockLine, lineDelta, nextRevision)
+  }
 
   return {
     markdown: nextMarkdown,
@@ -1724,9 +1951,9 @@ export function reparseComicScriptIncremental(
       prevDoc.structuralRevision !== undefined &&
       (parsed.structuralRevision ?? 0) <= prevDoc.structuralRevision
     ) {
-      parsed.structuralRevision = bumpStructuralRevision(
-        prevDoc.structuralRevision
-      )
+      const nextRevision = bumpStructuralRevision(prevDoc.structuralRevision)
+      parsed.structuralRevision = nextRevision
+      initBodyEditDeltaRoot(parsed, nextRevision)
     }
     return parsed
   }
@@ -2011,13 +2238,22 @@ export function reparseComicScriptIncremental(
       })
       if (pageChanged) nextPages = shifted
     }
-    return createIncrementalDoc(
+    const nextDoc = createIncrementalDoc(
       prevDoc,
       nextPages,
       nextOrphanBlocks,
       preservedRevision,
       nextLineStore
     )
+    propagateOutlineCache(prevDoc, nextDoc, targetBlockLine, lineDelta)
+    recordBodyEditDelta(
+      prevDoc,
+      nextDoc,
+      targetBlockLine,
+      lineDelta,
+      preservedRevision
+    )
+    return nextDoc
   }
 
   const page = prevDoc.pages[pageIndex]
@@ -2059,13 +2295,22 @@ export function reparseComicScriptIncremental(
     if (orphanChanged) nextOrphanBlocks = shifted
   }
 
-  return createIncrementalDoc(
+  const nextDoc = createIncrementalDoc(
     prevDoc,
     nextPages,
     nextOrphanBlocks,
     preservedRevision,
     nextLineStore
   )
+  propagateOutlineCache(prevDoc, nextDoc, targetBlockLine, lineDelta)
+  recordBodyEditDelta(
+    prevDoc,
+    nextDoc,
+    targetBlockLine,
+    lineDelta,
+    preservedRevision
+  )
+  return nextDoc
 }
 
 export function validateComicScript(
@@ -2191,18 +2436,23 @@ export interface ScriptOutlineSymbol {
 export function extractComicScriptOutline(
   input: string | ComicScriptDocument
 ): ScriptOutlineSymbol[] {
-  const doc = typeof input === "string" ? parseComicScript(input) : input
+  const isDocInput = typeof input !== "string"
+  if (isDocInput) {
+    const cached = outlineCacheMap.get(input)
+    if (cached !== undefined) return cached
+  }
+  const doc = isDocInput ? input : parseComicScript(input)
   const symbols: ScriptOutlineSymbol[] = []
   let bodyStartLine = doc.bodyStartLine ?? 1
   const visitLine = (line: string, i: number) => {
     const lineNum = bodyStartLine + i
-    const h1 = /^#\s+(.+)$/.exec(line)
+    const h1 = HEADING_H1_RE.exec(line)
     if (h1) symbols.push({ id: `h1-${lineNum}`, label: h1[1].trim(), level: 1, line: lineNum })
     else {
-      const h2 = /^##\s+(.+)$/.exec(line)
+      const h2 = HEADING_H2_RE.exec(line)
       if (h2) symbols.push({ id: `h2-${lineNum}`, label: h2[1].trim(), level: 2, line: lineNum })
       else {
-        const h3 = /^###\s+([A-Za-z0-9_-]+)(.*)$/.exec(line)
+        const h3 = HEADING_H3_RE.exec(line)
         if (h3) symbols.push({ id: `h3-${lineNum}`, label: `${h3[1]} ${h3[2].trim()}`.trim(), level: 3, line: lineNum, blockId: h3[1] })
       }
     }
@@ -2214,6 +2464,9 @@ export function extractComicScriptOutline(
     for (let i = 0; i < lines.length; i++) {
       visitLine(lines[i], i)
     }
+  }
+  if (isDocInput) {
+    outlineCacheMap.set(input, symbols)
   }
   return symbols
 }

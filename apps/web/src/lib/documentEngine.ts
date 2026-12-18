@@ -4,6 +4,9 @@ export const documentEngine = {
   applyStylePrefix: (
     ...args: Parameters<typeof shared.applyStylePrefix>
   ) => shared.applyStylePrefix(...args),
+  collectBodyEditLineDeltas: (
+    ...args: Parameters<typeof shared.collectBodyEditLineDeltas>
+  ) => shared.collectBodyEditLineDeltas(...args),
   exportToTyperScript: (
     ...args: Parameters<typeof shared.exportToTyperScript>
   ) => shared.exportToTyperScript(...args),
@@ -32,6 +35,9 @@ export const documentEngine = {
   serializeComicScript: (
     ...args: Parameters<typeof shared.serializeComicScript>
   ) => shared.serializeComicScript(...args),
+  shiftValidationIssuesIncremental: (
+    ...args: Parameters<typeof shared.shiftValidationIssuesIncremental>
+  ) => shared.shiftValidationIssuesIncremental(...args),
   validateComicScript: (
     ...args: Parameters<typeof shared.validateComicScript>
   ) => shared.validateComicScript(...args),

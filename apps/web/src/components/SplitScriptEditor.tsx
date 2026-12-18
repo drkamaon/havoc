@@ -26,7 +26,11 @@ import {
   useIsBlockActive,
   type ActiveBlockStore,
 } from "../lib/activeBlockStore"
-import { buildBlockByIdMap, type BlockByIdLookup } from "../lib/blockIndex"
+import {
+  getBlockByIdMap,
+  type BlockByIdLookup,
+  type BlockByIdMap,
+} from "../lib/blockIndex"
 import { useScaledRowHeight } from "../lib/scaledRowHeight"
 import {
   createFrameScheduler,
@@ -331,7 +335,7 @@ function applyPendingDrafts(
   })
   const orphanBlocks = doc.orphanBlocks.map(patchBlock)
   if (!changed) return doc
-  return { ...doc, pages, orphanBlocks }
+  return { ...doc, pages, orphanBlocks, structuralRevision: undefined }
 }
 
 function findBlockLocation(
@@ -374,7 +378,7 @@ function transformBlock(
   })
   const orphanBlocks = mapBlocks(doc.orphanBlocks)
   if (!changed) return doc
-  return { ...doc, pages, orphanBlocks }
+  return { ...doc, pages, orphanBlocks, structuralRevision: undefined }
 }
 
 function addBlockToPage(
@@ -406,7 +410,10 @@ function addBlockToPage(
         }
       : p
   )
-  return { doc: { ...doc, pages }, blockId: newId }
+  return {
+    doc: { ...doc, pages, structuralRevision: undefined },
+    blockId: newId,
+  }
 }
 
 function addPageToDoc(doc: ComicScriptDocument): ComicScriptDocument {
@@ -415,6 +422,7 @@ function addPageToDoc(doc: ComicScriptDocument): ComicScriptDocument {
   const pLabel = String(nextNum).padStart(2, "0")
   return {
     ...doc,
+    structuralRevision: undefined,
     hasFrontmatter: true,
     frontmatter: {
       chapter: doc.frontmatter.chapter || "ch01",
@@ -1804,10 +1812,16 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     return parseComicScript(markdown)
   }, [markdown, parsedDoc])
   const doc = parsedDoc ?? fallbackDoc!
-  const fallbackBlockById = React.useMemo(
-    () => (blockById ? null : buildBlockByIdMap(doc)),
-    [blockById, doc]
-  )
+  const fallbackBlockByIdEntryRef = React.useRef<{
+    doc: ComicScriptDocument
+    map: BlockByIdMap
+  } | null>(null)
+  const fallbackBlockById = React.useMemo<BlockByIdMap | null>(() => {
+    if (blockById) return null
+    const map = getBlockByIdMap(doc, fallbackBlockByIdEntryRef.current)
+    fallbackBlockByIdEntryRef.current = { doc, map }
+    return map
+  }, [blockById, doc])
   const resolvedBlockById = blockById ?? fallbackBlockById!
   const blockByIdEntryRef = React.useRef<{
     doc: ComicScriptDocument

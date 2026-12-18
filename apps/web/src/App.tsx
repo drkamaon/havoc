@@ -51,7 +51,7 @@ import {
   type ActiveBlockStore,
 } from "./lib/activeBlockStore"
 import {
-  buildBlockByIdMap,
+  getBlockByIdMap,
   reconcileBlockFormatMap,
   type BlockByIdMap,
   type BlockFormatByIdLookup,
@@ -294,10 +294,9 @@ const EMPTY_PARSED_DOC: ComicScriptDocument = {
 
 interface CachedValidationEntry {
   docPath: string
+  doc: ComicScriptDocument
   structuralRevision: number
   issues: ValidationIssue[]
-  totalLines: number
-  blockLines: number[]
 }
 
 export function collectBlockLines(
@@ -319,69 +318,6 @@ export function collectBlockLines(
     }
   }
   return lines
-}
-
-function shiftValidationIssuesForBodyEdit(
-  cached: CachedValidationEntry,
-  nextDoc: ComicScriptDocument,
-  nextTotalLines: number,
-  nextBlockLines: number[]
-): ValidationIssue[] {
-  const prevLines = cached.blockLines
-  const prevTotalLines = cached.totalLines
-  const bodyStartLine = nextDoc.bodyStartLine ?? 1
-  const totalDelta = nextTotalLines - prevTotalLines
-
-  let anyLineMoved = totalDelta !== 0
-  if (!anyLineMoved) {
-    for (let i = 0; i < prevLines.length; i++) {
-      if (prevLines[i] !== nextBlockLines[i]) {
-        anyLineMoved = true
-        break
-      }
-    }
-  }
-  if (!anyLineMoved) {
-    return cached.issues
-  }
-
-  const shiftLine = (oldLine: number): number => {
-    if (oldLine < bodyStartLine) return oldLine
-    let lo = 0
-    let hi = prevLines.length
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1
-      if (prevLines[mid] < oldLine) {
-        lo = mid + 1
-      } else {
-        hi = mid
-      }
-    }
-    if (lo < prevLines.length) {
-      return oldLine + (nextBlockLines[lo] - prevLines[lo])
-    }
-    return oldLine + totalDelta
-  }
-
-  let changed = false
-  const shifted = cached.issues.map((issue) => {
-    const nextLine = shiftLine(issue.line)
-    const nextMessage = issue.message.replace(
-      /\(first defined at line (\d+)\)/,
-      (_match, rawLine: string) =>
-        `(first defined at line ${shiftLine(Number(rawLine))})`
-    )
-    if (nextLine === issue.line && nextMessage === issue.message) {
-      return issue
-    }
-    changed = true
-    return {
-      ...issue,
-      line: nextLine,
-      message: nextMessage,
-    }
-  })
-  return changed ? shifted : cached.issues
 }
 
 const NOOP_COLLAB_HANDLE: CollabBridgeHandle = {
@@ -599,11 +535,14 @@ export function resolveJumpTarget(
                 target.line ??
                 (engine
                   ? engine.getBlockLine(doc, entry.pageIndex, entry.blockIndex)
-                  : entry.block.line),
+                  : (doc.pages[entry.pageIndex]?.blocks[entry.blockIndex]
+                      ?.line ?? entry.block.line)),
             }
           : {
               blockId: entry.block.id,
-              line: target.line ?? entry.block.line,
+              line:
+                target.line ??
+                (doc.orphanBlocks[entry.blockIndex]?.line ?? entry.block.line),
             }
       }
       return {
@@ -802,14 +741,14 @@ function HavocWorkbench({
   latestMarkdownRef.current = markdown
   const parsedDocRef = React.useRef(parsedDoc)
   parsedDocRef.current = parsedDoc
-  const blockById = React.useMemo<BlockByIdMap>(
-    () => buildBlockByIdMap(parsedDoc),
-    [parsedDoc]
-  )
   const blockByIdEntryRef = React.useRef<{
     doc: ComicScriptDocument
     map: BlockByIdMap
-  }>({ doc: parsedDoc, map: blockById })
+  }>({ doc: EMPTY_PARSED_DOC, map: getBlockByIdMap(EMPTY_PARSED_DOC) })
+  const blockById = React.useMemo<BlockByIdMap>(
+    () => getBlockByIdMap(parsedDoc, blockByIdEntryRef.current),
+    [parsedDoc]
+  )
   blockByIdEntryRef.current = { doc: parsedDoc, map: blockById }
   const prevToolbarBlockByIdRef = React.useRef<BlockFormatByIdLookup>(blockById)
   const toolbarBlockById = React.useMemo<BlockFormatByIdLookup>(() => {
@@ -1716,23 +1655,27 @@ function HavocWorkbench({
       cached.structuralRevision === revision
     ) {
       if (cached.issues.length === 0) {
+        if (cached.doc !== deferredParsedDoc) {
+          validationCacheRef.current = {
+            docPath: activeDocPath,
+            doc: deferredParsedDoc,
+            structuralRevision: revision,
+            issues: cached.issues,
+          }
+        }
         return cached.issues
       }
-      const nextTotalLines = engine.getBodyLineCount(deferredParsedDoc)
-      const nextBlockLines = collectBlockLines(deferredParsedDoc, engine)
-      if (nextBlockLines.length === cached.blockLines.length) {
-        const nextIssues = shiftValidationIssuesForBodyEdit(
-          cached,
-          deferredParsedDoc,
-          nextTotalLines,
-          nextBlockLines
-        )
+      const nextIssues = engine.shiftValidationIssuesIncremental(
+        cached.doc,
+        deferredParsedDoc,
+        cached.issues
+      )
+      if (nextIssues !== null) {
         validationCacheRef.current = {
           docPath: activeDocPath,
+          doc: deferredParsedDoc,
           structuralRevision: revision,
           issues: nextIssues,
-          totalLines: nextTotalLines,
-          blockLines: nextBlockLines,
         }
         return nextIssues
       }
@@ -1745,13 +1688,9 @@ function HavocWorkbench({
     if (revision !== undefined) {
       validationCacheRef.current = {
         docPath: activeDocPath,
+        doc: deferredParsedDoc,
         structuralRevision: revision,
         issues: nextIssues,
-        totalLines: engine.getBodyLineCount(deferredParsedDoc),
-        blockLines:
-          nextIssues.length > 0
-            ? collectBlockLines(deferredParsedDoc, engine)
-            : [],
       }
     } else {
       validationCacheRef.current = null
