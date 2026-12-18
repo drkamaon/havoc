@@ -1,6 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { describe, expect, test, vi } from "vitest"
-import { CommandPalette } from "../components/CommandPalette"
+import {
+  CommandPalette,
+  MAX_VISIBLE_VAULT_FILES,
+} from "../components/CommandPalette"
 import type { VaultTreeNode } from "../lib/api"
 
 const tree: VaultTreeNode[] = [
@@ -228,5 +231,153 @@ describe("Issue #67 (2e7eb82f): CommandStatus sr-only polite live region", () =>
     expect(reopenedInput.value).toBe("")
     expect(reopenedStatus?.textContent).toBe("")
     expect(itemCount(container)).toBe(19)
+  })
+})
+
+function buildLargeVaultTree(
+  bulkCount: number,
+  extraDocs: Array<{ name: string; path: string }> = []
+): VaultTreeNode[] {
+  const bulkChildren: VaultTreeNode[] = Array.from(
+    { length: bulkCount },
+    (_, idx) => {
+      const num = String(idx + 1).padStart(3, "0")
+      const name = `theme-lexical-qz-${num}.md`
+      return {
+        name,
+        path: `vault/${name}`,
+        kind: "doc" as const,
+        docKind: "script" as const,
+      }
+    }
+  )
+  const extraChildren: VaultTreeNode[] = extraDocs.map((doc) => ({
+    name: doc.name,
+    path: doc.path,
+    kind: "doc" as const,
+    docKind: "note" as const,
+  }))
+  return [
+    {
+      name: "vault",
+      path: "vault",
+      kind: "folder",
+      children: [...bulkChildren, ...extraChildren],
+    },
+  ]
+}
+
+describe("Issue #87 (41c03632): CommandPalette truncation accessibility", () => {
+  const largeTree = buildLargeVaultTree(60, [
+    { name: "unique-narrow-01.md", path: "vault/unique-narrow-01.md" },
+    { name: "unique-narrow-02.md", path: "vault/unique-narrow-02.md" },
+  ])
+
+  function renderLargePalette(customTree: VaultTreeNode[] = largeTree) {
+    return render(
+      <CommandPalette
+        open
+        onOpenChange={() => {}}
+        tree={customTree}
+        onSelectDoc={() => {}}
+        onRunCommand={() => {}}
+      />
+    )
+  }
+
+  test("links CommandInput to the mounted truncation banner via aria-describedby on initial open without duplicate live regions", () => {
+    const { container } = renderLargePalette()
+    const input = screen.getByRole("combobox", { name: "Command Palette Input" })
+    const status = container.querySelector('[data-slot="command-status"]')!
+    const empty = container.querySelector('[data-slot="command-empty"]')!
+    const banner = screen.getByText(/Showing 50 of 62 files — type to narrow/)
+
+    expect(banner.id).toBeTruthy()
+    expect(input.getAttribute("aria-describedby")).toBe(banner.id)
+    expect(status.textContent).toBe("")
+    expect(banner.getAttribute("role")).toBeNull()
+    expect(banner.getAttribute("aria-live")).toBeNull()
+
+    const statusRegions = Array.from(container.querySelectorAll('[role="status"]'))
+    expect(statusRegions).toEqual([status, empty])
+    expect(empty.textContent).toBe("")
+    const activeStatusRegions = statusRegions.filter(
+      (el) => !el.hasAttribute("hidden") && (el.textContent?.trim() ?? "") !== ""
+    )
+    expect(activeStatusRegions).toEqual([])
+  })
+
+  test("announces truncated filtered matches with multiple commands, 1 command, and 0 commands", () => {
+    const { container } = renderLargePalette()
+    const input = screen.getByRole("combobox", { name: "Command Palette Input" })
+    const status = container.querySelector('[data-slot="command-status"]')!
+    const empty = container.querySelector('[data-slot="command-empty"]')!
+
+    fireEvent.input(input, { target: { value: "theme" } })
+    expect(status.textContent).toBe(
+      `Showing ${MAX_VISIBLE_VAULT_FILES} of ${(60).toLocaleString()} matching files, plus 3 commands. Type to narrow.`
+    )
+    const bannerMulti = screen.getByText(/Showing 50 of 60 files — type to narrow/)
+    expect(input.getAttribute("aria-describedby")).toBe(bannerMulti.id)
+    expect(bannerMulti.getAttribute("role")).toBeNull()
+    expect(bannerMulti.getAttribute("aria-live")).toBeNull()
+
+    fireEvent.input(input, { target: { value: "lexical" } })
+    expect(status.textContent).toBe(
+      `Showing ${MAX_VISIBLE_VAULT_FILES} of ${(60).toLocaleString()} matching files, plus 1 command. Type to narrow.`
+    )
+    expect(input.getAttribute("aria-describedby")).toBe(bannerMulti.id)
+
+    fireEvent.input(input, { target: { value: "qz" } })
+    expect(status.textContent).toBe(
+      `Showing ${MAX_VISIBLE_VAULT_FILES} of ${(60).toLocaleString()} matching files. Type to narrow.`
+    )
+    expect(input.getAttribute("aria-describedby")).toBe(bannerMulti.id)
+
+    const statusRegions = Array.from(container.querySelectorAll('[role="status"]'))
+    expect(statusRegions).toEqual([status, empty])
+    const activeStatusRegions = statusRegions.filter(
+      (el) => !el.hasAttribute("hidden") && (el.textContent?.trim() ?? "") !== ""
+    )
+    expect(activeStatusRegions).toEqual([status])
+  })
+
+  test("removes aria-describedby and restores standard result announcements when narrowed below 50 files, then restores on clear", () => {
+    const { container } = renderLargePalette()
+    const input = screen.getByRole("combobox", { name: "Command Palette Input" })
+    const status = container.querySelector('[data-slot="command-status"]')!
+
+    const initialBanner = screen.getByText(
+      /Showing 50 of 62 files — type to narrow/
+    )
+    expect(input.getAttribute("aria-describedby")).toBe(initialBanner.id)
+
+    fireEvent.input(input, { target: { value: "unique-narrow" } })
+    expect(screen.queryByText(/type to narrow/i)).toBeNull()
+    expect(input.hasAttribute("aria-describedby")).toBe(false)
+    expect(status.textContent).toBe("2 results")
+
+    fireEvent.input(input, { target: { value: "unique-narrow-01" } })
+    expect(screen.queryByText(/type to narrow/i)).toBeNull()
+    expect(input.hasAttribute("aria-describedby")).toBe(false)
+    expect(status.textContent).toBe("1 result")
+
+    fireEvent.input(input, { target: { value: "" } })
+    expect(status.textContent).toBe("")
+    const restoredBanner = screen.getByText(
+      /Showing 50 of 62 files — type to narrow/
+    )
+    expect(restoredBanner.id).toBeTruthy()
+    expect(input.getAttribute("aria-describedby")).toBe(restoredBanner.id)
+    expect(restoredBanner.getAttribute("role")).toBeNull()
+    expect(restoredBanner.getAttribute("aria-live")).toBeNull()
+  })
+
+  test("omits aria-describedby when total vault files do not exceed the truncation limit", () => {
+    renderLargePalette(buildLargeVaultTree(MAX_VISIBLE_VAULT_FILES))
+    const input = screen.getByRole("combobox", { name: "Command Palette Input" })
+
+    expect(screen.queryByText(/type to narrow/i)).toBeNull()
+    expect(input.hasAttribute("aria-describedby")).toBe(false)
   })
 })
