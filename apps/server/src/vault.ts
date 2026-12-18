@@ -59,6 +59,11 @@ export interface VaultTreeWithMeta {
   version: number
 }
 
+export interface BuildVaultTreeOptions {
+  statTtlMs?: number
+  forceStat?: boolean
+}
+
 const ASSET_EXTENSIONS = new Set([
   ".png",
   ".jpg",
@@ -72,6 +77,7 @@ const DEFAULT_FS_CONCURRENCY = 8
 const DEFAULT_SEARCH_SYNC_TTL_MS = 30_000
 const DEFAULT_SEARCH_FULL_STAT_INTERVAL_MS = 5 * 60_000
 const DEFAULT_SEARCH_MAX_MATCHES = 200
+export const DEFAULT_VAULT_TREE_STAT_TTL_MS = 5_000
 export const ASSET_INDEX_WALK_COOLDOWN_MS = 15_000
 export const MAX_VAULT_PATH_DEPTH = 12
 const DEFAULT_MAX_VAULT_DIRECTORIES = 500
@@ -143,6 +149,8 @@ interface CachedVaultDirEntry {
 interface VaultTreeCache {
   dirs: Map<string, CachedVaultDirEntry>
   lastWriteGen: number
+  lastStatAt: number | null
+  startedSeq: number
   treeVersion: number
   treeHash: string
   tree: VaultTreeNode[]
@@ -150,6 +158,9 @@ interface VaultTreeCache {
   inFlight: {
     promise: Promise<VaultTreeWithMeta>
     startedWriteGen: number
+    forceStat: boolean
+    statTtlMs: number
+    runSeq: number
   } | null
 }
 
@@ -2224,6 +2235,8 @@ function getOrCreateVaultTreeCache(
     cache = {
       dirs: new Map(),
       lastWriteGen: -1,
+      lastStatAt: null,
+      startedSeq: 0,
       treeVersion: 0,
       treeHash: "",
       tree: [],
@@ -2308,39 +2321,52 @@ async function refreshVaultTreeCacheAsync(
   rootAbs: string,
   db: HavocDatabase,
   cache: VaultTreeCache,
-  startedWriteGen: number
+  startedWriteGen: number,
+  statTtlMs: number,
+  forceStat: boolean
 ): Promise<VaultTreeWithMeta> {
   const dirtyDirs = new Set<string>()
   const removedDirs = new Set<string>()
+  const isColdBuild = cache.dirs.size === 0
+  let ranFullStatSweep = isColdBuild
 
-  if (cache.dirs.size === 0) {
+  if (isColdBuild) {
     await ensureVaultDirAsync(vaultDir)
     dirtyDirs.add("")
   } else {
     markDirtyFromWriteLog(rootAbs, cache, startedWriteGen, dirtyDirs)
-    const trackedDirs = Array.from(cache.dirs.values())
-    await runWithConcurrency(
-      trackedDirs,
-      DEFAULT_FS_CONCURRENCY,
-      async (dirEntry) => {
-        let dirStat: Stats | null = null
-        try {
-          dirStat = await stat(dirEntry.absPath)
-        } catch {
-          dirStat = null
-        }
-        if (!dirStat || !dirStat.isDirectory()) {
-          removedDirs.add(dirEntry.relPath)
-          if (dirEntry.relPath !== "") {
-            dirtyDirs.add(parentDirRelPath(dirEntry.relPath))
+    const shouldStatDirs =
+      forceStat ||
+      statTtlMs <= 0 ||
+      cache.lastStatAt === null ||
+      Date.now() - cache.lastStatAt >= statTtlMs
+
+    if (shouldStatDirs) {
+      ranFullStatSweep = true
+      const trackedDirs = Array.from(cache.dirs.values())
+      await runWithConcurrency(
+        trackedDirs,
+        DEFAULT_FS_CONCURRENCY,
+        async (dirEntry) => {
+          let dirStat: Stats | null = null
+          try {
+            dirStat = await stat(dirEntry.absPath)
+          } catch {
+            dirStat = null
           }
-          return
+          if (!dirStat || !dirStat.isDirectory()) {
+            removedDirs.add(dirEntry.relPath)
+            if (dirEntry.relPath !== "") {
+              dirtyDirs.add(parentDirRelPath(dirEntry.relPath))
+            }
+            return
+          }
+          if (dirStat.mtimeMs !== dirEntry.mtimeMs) {
+            dirtyDirs.add(dirEntry.relPath)
+          }
         }
-        if (dirStat.mtimeMs !== dirEntry.mtimeMs) {
-          dirtyDirs.add(dirEntry.relPath)
-        }
-      }
-    )
+      )
+    }
 
     if (
       removedDirs.has("") ||
@@ -2356,6 +2382,9 @@ async function refreshVaultTreeCacheAsync(
     }
 
     if (dirtyDirs.size === 0 && removedDirs.size === 0) {
+      if (ranFullStatSweep) {
+        cache.lastStatAt = Date.now()
+      }
       if (getVaultWriteGen(rootAbs) === startedWriteGen) {
         cache.lastWriteGen = startedWriteGen
       }
@@ -2615,6 +2644,10 @@ async function refreshVaultTreeCacheAsync(
   cache.tree = tree
   cache.etag = `W/"${cache.treeVersion.toString(16)}-${treeHash}"`
 
+  if (ranFullStatSweep) {
+    cache.lastStatAt = Date.now()
+  }
+
   if (usageWalkComplete && getVaultWriteGen(rootAbs) === startedWriteGen) {
     cache.lastWriteGen = startedWriteGen
     if (!hasActiveQuotaReservations(rootAbs)) {
@@ -2631,8 +2664,18 @@ async function refreshVaultTreeCacheAsync(
 
 export async function buildVaultTreeWithMetaAsync(
   vaultDir: string,
-  db: HavocDatabase
+  db: HavocDatabase,
+  options?: BuildVaultTreeOptions
 ): Promise<VaultTreeWithMeta> {
+  const rawStatTtlMs = options?.statTtlMs
+  const statTtlMs =
+    rawStatTtlMs !== undefined &&
+    Number.isFinite(rawStatTtlMs) &&
+    rawStatTtlMs >= 0
+      ? Math.floor(rawStatTtlMs)
+      : DEFAULT_VAULT_TREE_STAT_TTL_MS
+  const forceStat = options?.forceStat === true
+
   let rootAbs = await canonicalVaultRootAsync(vaultDir)
   let cache = vaultTreeCacheByDb.get(db)?.get(rootAbs)
   if (!cache) {
@@ -2641,23 +2684,37 @@ export async function buildVaultTreeWithMetaAsync(
     cache = getOrCreateVaultTreeCache(db, rootAbs)
   }
 
+  const arrivalSeq = cache.startedSeq
+
   for (;;) {
     if (cache.inFlight) {
       const inFlight = cache.inFlight
       const result = await inFlight.promise
-      if (getVaultWriteGen(rootAbs) === inFlight.startedWriteGen) {
+      if (getVaultWriteGen(rootAbs) !== inFlight.startedWriteGen) {
+        continue
+      }
+      if (forceStat) {
+        if (inFlight.forceStat && inFlight.runSeq > arrivalSeq) {
+          return result
+        }
+        continue
+      }
+      if (inFlight.forceStat || inFlight.statTtlMs <= statTtlMs) {
         return result
       }
       continue
     }
 
+    const runSeq = ++cache.startedSeq
     const startedWriteGen = getVaultWriteGen(rootAbs)
     const runPromise = refreshVaultTreeCacheAsync(
       vaultDir,
       rootAbs,
       db,
       cache,
-      startedWriteGen
+      startedWriteGen,
+      statTtlMs,
+      forceStat
     ).finally(() => {
       if (cache.inFlight?.promise === runPromise) {
         cache.inFlight = null
@@ -2666,6 +2723,9 @@ export async function buildVaultTreeWithMetaAsync(
     cache.inFlight = {
       promise: runPromise,
       startedWriteGen,
+      forceStat,
+      statTtlMs,
+      runSeq,
     }
     const result = await runPromise
     if (getVaultWriteGen(rootAbs) === startedWriteGen) {
@@ -2676,9 +2736,10 @@ export async function buildVaultTreeWithMetaAsync(
 
 export async function buildVaultTreeAsync(
   vaultDir: string,
-  db: HavocDatabase
+  db: HavocDatabase,
+  options?: BuildVaultTreeOptions
 ): Promise<VaultTreeNode[]> {
-  const { tree } = await buildVaultTreeWithMetaAsync(vaultDir, db)
+  const { tree } = await buildVaultTreeWithMetaAsync(vaultDir, db, options)
   return tree
 }
 

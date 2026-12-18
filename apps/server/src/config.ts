@@ -1,5 +1,6 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { DEFAULT_VAULT_TREE_STAT_TTL_MS } from "./vault.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, "../../..")
@@ -93,6 +94,15 @@ function envPositiveInt(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
 }
 
+function envNonNegativeInt(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (raw === undefined) return fallback
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return fallback
+  const parsed = Number.parseInt(trimmed, 10)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback
+}
+
 export interface ServerConfig {
   port: number
   host: string
@@ -183,6 +193,8 @@ export interface ServerConfig {
   maxConcurrentSearches: number
   /** Maximum concurrent in-flight `POST /api/assets` upload requests. */
   maxConcurrentAssetUploads: number
+  /** Minimum interval (ms) between directory `stat()` sweeps for `GET /api/vault/tree` (`0` stats every request). */
+  vaultTreeStatTtlMs: number
   /** SQLite WAL synchronous mode (`NORMAL` by default, or `FULL` for stricter power-loss durability). */
   sqliteSynchronous: "NORMAL" | "FULL"
 }
@@ -353,6 +365,15 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       overrides.maxConcurrentAssetUploads ??
         envPositiveInt("HAVOC_MAX_CONCURRENT_ASSET_UPLOADS", 4)
     ),
+    vaultTreeStatTtlMs:
+      overrides.vaultTreeStatTtlMs !== undefined &&
+      Number.isFinite(overrides.vaultTreeStatTtlMs) &&
+      overrides.vaultTreeStatTtlMs >= 0
+        ? Math.floor(overrides.vaultTreeStatTtlMs)
+        : envNonNegativeInt(
+            "HAVOC_VAULT_TREE_STAT_TTL_MS",
+            DEFAULT_VAULT_TREE_STAT_TTL_MS
+          ),
     sqliteSynchronous:
       overrides.sqliteSynchronous !== undefined
         ? parseSqliteSynchronous(overrides.sqliteSynchronous)
