@@ -19,13 +19,24 @@ export const CommentBadge = React.memo(function CommentBadge({
 }: {
   comment: string
 }) {
+  const trimmed = comment.trim()
+
   return (
     <span
+      role="note"
       className="mx-0.5 inline-flex items-center gap-1 rounded border border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-1.5 py-0.5 font-mono text-xs text-[var(--havoc-amber)]"
       title="Obsidian comment (excluded from exports)"
     >
       <span aria-hidden="true">%%</span>
-      <span>{comment.trim()}</span>
+      {trimmed.length > 0 ? (
+        <>
+          <span className="sr-only">Comment (excluded from exports): </span>
+          <span>{trimmed}</span>
+          <span className="sr-only"> (end comment)</span>
+        </>
+      ) : (
+        <span className="sr-only">Empty comment (excluded from exports)</span>
+      )}
       <span aria-hidden="true">%%</span>
     </span>
   )
