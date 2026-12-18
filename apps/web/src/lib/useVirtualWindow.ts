@@ -30,8 +30,8 @@ export interface VirtualWindowRange {
 }
 
 export interface VirtualWindowResult {
-  scrollRef: React.RefCallback<HTMLDivElement>
-  scrollElementRef: React.RefObject<HTMLDivElement | null>
+  scrollRef: React.RefCallback<HTMLElement>
+  scrollElementRef: React.RefObject<HTMLElement | null>
   startIndex: number
   endIndex: number
   totalHeight: number
@@ -159,7 +159,7 @@ export function useVirtualWindow({
       ? 0
       : count * resolvedRowHeight + Math.max(0, count - 1) * gap
 
-  const scrollElementRef = React.useRef<HTMLDivElement | null>(null)
+  const scrollElementRef = React.useRef<HTMLElement | null>(null)
   const viewportHeightRef = React.useRef<number>(fallbackViewportHeight)
   const controllerRef = React.useRef<ScrollContainerController | null>(null)
   if (!controllerRef.current) {
@@ -239,7 +239,7 @@ export function useVirtualWindow({
   const scrollWindowRef = React.useRef(scrollWindow)
   scrollWindowRef.current = scrollWindow
 
-  const scrollRef = React.useCallback((el: HTMLDivElement | null) => {
+  const scrollRef = React.useCallback((el: HTMLElement | null) => {
     scrollElementRef.current = el
     if (el && el.clientHeight > 0) {
       viewportHeightRef.current = el.clientHeight

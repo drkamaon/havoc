@@ -1626,6 +1626,11 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
   )
 })
 
+const TYPER_LINE_HEIGHT_REM = 1.125
+const TYPER_FALLBACK_LINE_HEIGHT = 18
+const TYPER_PREVIEW_OVERSCAN = 8
+const TYPER_PREVIEW_FALLBACK_VIEWPORT_HEIGHT = 256
+
 export const TyperPanel = React.memo(function TyperPanel({
   parsedDoc,
   activeDocPath,
@@ -1639,6 +1644,42 @@ export const TyperPanel = React.memo(function TyperPanel({
     () => (activeDocPath ? exportToTyperScript(parsedDoc) : ""),
     [activeDocPath, parsedDoc]
   )
+  const typerLines = React.useMemo(() => {
+    if (!typerOutput) return []
+    const trimmedTrailingNewline = typerOutput.endsWith("\n")
+      ? typerOutput.slice(0, -1)
+      : typerOutput
+    return trimmedTrailingNewline.split("\n")
+  }, [typerOutput])
+
+  const {
+    scrollRef,
+    scrollElementRef,
+    startIndex,
+    endIndex,
+    totalHeight,
+    offsetY,
+    scrollToIndex,
+  } = useVirtualWindow({
+    count: typerLines.length,
+    rowHeightRem: TYPER_LINE_HEIGHT_REM,
+    fallbackRowHeight: TYPER_FALLBACK_LINE_HEIGHT,
+    overscan: TYPER_PREVIEW_OVERSCAN,
+    fallbackViewportHeight: TYPER_PREVIEW_FALLBACK_VIEWPORT_HEIGHT,
+    resetKey: activeDocPath ?? "",
+  })
+
+  const prevDocPathRef = React.useRef(activeDocPath)
+  React.useLayoutEffect(() => {
+    if (prevDocPathRef.current === activeDocPath) return
+    prevDocPathRef.current = activeDocPath
+    if (scrollElementRef.current) {
+      scrollElementRef.current.scrollTop = 0
+    }
+    scrollToIndex(0, "start")
+  }, [activeDocPath, scrollElementRef, scrollToIndex])
+
+  const visibleLines = typerLines.slice(startIndex, endIndex)
   const typerLang = React.useMemo(
     () =>
       normalizeBcp47Lang(
@@ -1674,13 +1715,38 @@ export const TyperPanel = React.memo(function TyperPanel({
           </Button>
         </div>
         <pre
+          ref={scrollRef}
           tabIndex={0}
           role="region"
           aria-label="TypeR export preview"
           lang={typerOutput ? typerLang : undefined}
-          className="max-h-64 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[0.6875rem] whitespace-pre-wrap"
+          className="max-h-64 overflow-auto rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2 font-mono text-[0.6875rem] leading-[1.125rem] whitespace-pre"
         >
-          {typerOutput || "No TypeR output for this document."}
+          {typerOutput ? (
+            <div style={{ height: totalHeight, position: "relative" }}>
+              <div
+                style={{
+                  transform: `translateY(${offsetY}px)`,
+                  willChange: "transform",
+                }}
+              >
+                {visibleLines.map((line, offset) => {
+                  const lineIndex = startIndex + offset
+                  return (
+                    <div
+                      key={lineIndex}
+                      data-typer-line={lineIndex}
+                      className="h-[1.125rem] leading-[1.125rem]"
+                    >
+                      {line}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          ) : (
+            "No TypeR output for this document."
+          )}
         </pre>
       </div>
 
