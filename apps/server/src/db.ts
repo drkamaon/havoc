@@ -2,11 +2,26 @@ import { createHash } from "node:crypto"
 import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
+import { fileURLToPath } from "node:url"
+import { Worker } from "node:worker_threads"
 import {
   MAX_TYPER_PROFILE_ID_BYTES,
   MAX_TYPER_PROFILE_NAME_BYTES,
   parseTyperExport,
 } from "@havoc/shared"
+import {
+  CONTROL_BUFFER_BYTES,
+  CONTROL_DB_OPEN_IDX,
+  CONTROL_SHUTDOWN_IDX,
+  classifySqlFilterMode,
+  getSearchScanPageSql,
+  type SearchScanPageRow,
+  type SearchWorkerInitData,
+  type SearchWorkerRequest,
+  type SearchWorkerResponse,
+  type SearchWorkerScanResult,
+  type SqlFilterMode,
+} from "./searchWorker.js"
 
 const DEFAULT_MAX_REVISIONS_PER_DOC = 100
 const DEFAULT_MAX_TOTAL_REVISIONS = 2000
@@ -325,33 +340,18 @@ export function splitContentIntoFtsChunks(content: string): FtsContentChunk[] {
   return chunks
 }
 
-const CJK_KANA_HANGUL_CHAR_RE =
-  /^[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff66-\uff9f]$/
-
-type SqlFilterMode = "exact" | "ascii-lower" | "js-unicode-lower"
-
-function classifySqlFilterMode(
-  trimmed: string,
-  caseSensitive: boolean
-): SqlFilterMode {
-  if (caseSensitive) return "exact"
-  let hasAsciiLetter = false
-  for (const ch of trimmed) {
-    const code = ch.codePointAt(0)!
-    if (code <= 0x7f) {
-      if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
-        hasAsciiLetter = true
-      }
-      continue
-    }
-    // Non-ASCII characters are safe for SQLite's exact/ASCII-LOWER filtering
-    // only when they are caseless CJK/Kana/Hangul characters (no Unicode case
-    // folding can produce or alter them).
-    if (!CJK_KANA_HANGUL_CHAR_RE.test(ch)) {
-      return "js-unicode-lower"
-    }
+class SearchWorkerFallbackError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "SearchWorkerFallbackError"
   }
-  return hasAsciiLetter ? "ascii-lower" : "exact"
+}
+
+interface PendingWorkerScan {
+  cancelView: Int32Array
+  resolve: (result: SearchWorkerScanResult) => void
+  reject: (err: Error) => void
+  cleanupAbort?: () => void
 }
 
 function computeRevisionMetrics(input: {
@@ -384,6 +384,7 @@ function buildTyperSummaryJson(
 
 export class HavocDatabase {
   readonly db: DatabaseSync
+  readonly dbPath: string
   readonly sqliteSynchronous: SqliteSynchronousMode
   readonly maxRevisionsPerDoc: number
   readonly maxTotalRevisions: number
@@ -400,6 +401,16 @@ export class HavocDatabase {
   private ftsRebuildCount = 0
   private ftsChunkWriteCountValue = 0
   private ftsChunkDeleteCountValue = 0
+  private searchWorker: Worker | null = null
+  private searchWorkerControl: Int32Array | null = null
+  private searchWorkerUnavailable = false
+  private searchWorkerEverSucceeded = false
+  private searchWorkerNextId = 1
+  private searchWorkerInFlightCount = 0
+  private searchWorkerScanCountValue = 0
+  private searchWorkerAbortedScanCountValue = 0
+  private readonly pendingWorkerScans = new Map<number, PendingWorkerScan>()
+  private workerTerminatePromise: Promise<number> | null = null
   private closed = false
 
   constructor(vaultDir: string, options: HavocDatabaseOptions = {}) {
@@ -429,9 +440,15 @@ export class HavocDatabase {
         ? Math.floor(typerQuota)
         : DEFAULT_MAX_TYPER_PROFILE_TOTAL_BYTES
 
-    const metaDir = path.join(vaultDir, ".havoc")
-    mkdirSync(metaDir, { recursive: true })
-    this.db = new DatabaseSync(path.join(metaDir, "havoc.db"))
+    if (vaultDir === ":memory:") {
+      this.dbPath = ":memory:"
+      this.db = new DatabaseSync(":memory:")
+    } else {
+      const metaDir = path.join(vaultDir, ".havoc")
+      mkdirSync(metaDir, { recursive: true })
+      this.dbPath = path.join(metaDir, "havoc.db")
+      this.db = new DatabaseSync(this.dbPath)
+    }
     this.db.exec("PRAGMA journal_mode = WAL;")
     this.db.exec(`PRAGMA synchronous = ${this.sqliteSynchronous};`)
     this.migrate()
@@ -451,7 +468,8 @@ export class HavocDatabase {
       CREATE TABLE IF NOT EXISTS document_search_content (
         path TEXT PRIMARY KEY,
         mtime_ms INTEGER NOT NULL,
-        content TEXT NOT NULL
+        content TEXT NOT NULL,
+        content_bytes INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS document_search_fts_chunks (
@@ -551,6 +569,33 @@ export class HavocDatabase {
       }
     }
 
+    const searchContentColumns = new Set(
+      (
+        this.db
+          .prepare(`PRAGMA table_info(document_search_content)`)
+          .all() as Array<{ name: string }>
+      ).map((col) => col.name)
+    )
+    if (!searchContentColumns.has("content_bytes")) {
+      this.db.exec("BEGIN")
+      try {
+        this.db.exec(
+          `ALTER TABLE document_search_content ADD COLUMN content_bytes INTEGER NOT NULL DEFAULT 0;`
+        )
+        this.db.exec(
+          `UPDATE document_search_content SET content_bytes = OCTET_LENGTH(content) WHERE content_bytes = 0 AND content != '';`
+        )
+        this.db.exec("COMMIT")
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK")
+        } catch {
+          // Transaction may already be rolled back by SQLite.
+        }
+        throw err
+      }
+    }
+
     const revisionColumns = new Set(
       (
         this.db.prepare(`PRAGMA table_info(revisions)`).all() as Array<{
@@ -642,6 +687,289 @@ export class HavocDatabase {
 
   get ftsChunkDeleteCount(): number {
     return this.ftsChunkDeleteCountValue
+  }
+
+  get hasActiveSearchWorker(): boolean {
+    return this.searchWorker !== null
+  }
+
+  get searchWorkerScanCount(): number {
+    return this.searchWorkerScanCountValue
+  }
+
+  get searchWorkerAbortedScanCount(): number {
+    return this.searchWorkerAbortedScanCountValue
+  }
+
+  private canUseSearchWorker(): boolean {
+    return (
+      !this.closed &&
+      !this.searchWorkerUnavailable &&
+      this.dbPath.length > 0 &&
+      this.dbPath !== ":memory:" &&
+      !this.dbPath.startsWith("file::memory:")
+    )
+  }
+
+  private ensureSearchWorker(): Worker | null {
+    if (!this.canUseSearchWorker()) return null
+    if (this.searchWorker) return this.searchWorker
+
+    const currentPath = fileURLToPath(import.meta.url)
+    const currentExt = path.extname(currentPath)
+    const isTsRuntime = currentExt === ".ts" || currentExt === ".mts"
+    const workerUrl = new URL(
+      isTsRuntime ? "./searchWorker.ts" : "./searchWorker.js",
+      import.meta.url
+    )
+    const hasNativeTs = Boolean(
+      (process.features as { typescript?: string | boolean }).typescript
+    )
+    const execArgv = isTsRuntime
+      ? hasNativeTs
+        ? []
+        : ["--experimental-strip-types"]
+      : []
+
+    const controlBuffer = new SharedArrayBuffer(CONTROL_BUFFER_BYTES)
+    const controlView = new Int32Array(controlBuffer)
+    const workerData: SearchWorkerInitData = {
+      dbPath: this.dbPath,
+      controlBuffer,
+    }
+
+    let worker: Worker
+    try {
+      worker = new Worker(workerUrl, {
+        workerData,
+        execArgv,
+      })
+    } catch {
+      this.searchWorkerUnavailable = true
+      return null
+    }
+
+    worker.unref()
+    this.searchWorker = worker
+    this.searchWorkerControl = controlView
+    this.searchWorkerInFlightCount = 0
+
+    worker.on("message", (msg: SearchWorkerResponse) => {
+      if (this.searchWorker !== worker) return
+      if (this.searchWorkerInFlightCount > 0) {
+        this.searchWorkerInFlightCount--
+      }
+      if (this.searchWorkerInFlightCount === 0) {
+        worker.unref()
+      }
+
+      if (msg.type === "result") {
+        this.searchWorkerEverSucceeded = true
+        this.searchWorkerScanCountValue++
+        if (msg.aborted) {
+          this.searchWorkerAbortedScanCountValue++
+        }
+        const pending = this.pendingWorkerScans.get(msg.id)
+        if (pending) {
+          this.pendingWorkerScans.delete(msg.id)
+          pending.cleanupAbort?.()
+          pending.resolve(msg)
+        }
+        return
+      }
+
+      const pending = this.pendingWorkerScans.get(msg.id)
+      if (pending) {
+        this.pendingWorkerScans.delete(msg.id)
+        pending.cleanupAbort?.()
+        pending.reject(new SearchWorkerFallbackError(msg.message))
+      }
+    })
+
+    const handleWorkerFailure = (reason: string): void => {
+      if (this.searchWorker !== worker) return
+      this.searchWorker = null
+      this.searchWorkerControl = null
+      this.searchWorkerInFlightCount = 0
+      if (!this.closed && !this.searchWorkerEverSucceeded) {
+        this.searchWorkerUnavailable = true
+      }
+      for (const [id, pending] of this.pendingWorkerScans) {
+        this.pendingWorkerScans.delete(id)
+        pending.cleanupAbort?.()
+        if (this.closed) {
+          pending.resolve({
+            type: "result",
+            id,
+            rows: [],
+            scannedBytes: 0,
+            budgetExhausted: false,
+            aborted: true,
+            scannedRows: 0,
+            pageQueries: 0,
+          })
+        } else {
+          pending.reject(new SearchWorkerFallbackError(reason))
+        }
+      }
+    }
+
+    worker.on("error", (err) => {
+      handleWorkerFailure(err instanceof Error ? err.message : String(err))
+    })
+
+    worker.on("exit", (code) => {
+      if (this.searchWorker === worker) {
+        handleWorkerFailure(`Search worker exited with code ${code}`)
+      }
+    })
+
+    return worker
+  }
+
+  private shutdownSearchWorker(): void {
+    const worker = this.searchWorker
+    const control = this.searchWorkerControl
+    this.searchWorker = null
+    this.searchWorkerControl = null
+    this.searchWorkerInFlightCount = 0
+
+    for (const [id, pending] of this.pendingWorkerScans) {
+      this.pendingWorkerScans.delete(id)
+      Atomics.store(pending.cancelView, 0, 1)
+      pending.cleanupAbort?.()
+      pending.resolve({
+        type: "result",
+        id,
+        rows: [],
+        scannedBytes: 0,
+        budgetExhausted: false,
+        aborted: true,
+        scannedRows: 0,
+        pageQueries: 0,
+      })
+    }
+
+    if (control) {
+      Atomics.store(control, CONTROL_SHUTDOWN_IDX, 1)
+    }
+
+    if (!worker) return
+
+    try {
+      const closeMsg: SearchWorkerRequest = { type: "close" }
+      worker.postMessage(closeMsg)
+    } catch {
+      // Worker may already be exiting.
+    }
+
+    if (control && Atomics.load(control, CONTROL_DB_OPEN_IDX) !== 0) {
+      try {
+        Atomics.wait(control, CONTROL_DB_OPEN_IDX, 1, 500)
+      } catch {
+        // Non-fatal: proceed to terminate worker.
+      }
+    }
+
+    worker.unref()
+    this.workerTerminatePromise = worker.terminate().catch(() => 0)
+  }
+
+  private runWorkerFallbackScan(
+    trimmed: string,
+    caseSensitive: boolean,
+    sqlFilterMode: SqlFilterMode,
+    limit: number,
+    maxScanBytes: number,
+    pageSize: number,
+    signal?: AbortSignal
+  ): Promise<SearchWorkerScanResult> | null {
+    const worker = this.ensureSearchWorker()
+    if (!worker) return null
+
+    const id = this.searchWorkerNextId++
+    const cancelBuffer = new SharedArrayBuffer(4)
+    const cancelView = new Int32Array(cancelBuffer)
+
+    return new Promise<SearchWorkerScanResult>((resolve, reject) => {
+      if (this.closed || signal?.aborted) {
+        resolve({
+          type: "result",
+          id,
+          rows: [],
+          scannedBytes: 0,
+          budgetExhausted: false,
+          aborted: true,
+          scannedRows: 0,
+          pageQueries: 0,
+        })
+        return
+      }
+
+      const pending: PendingWorkerScan = {
+        cancelView,
+        resolve,
+        reject,
+      }
+
+      if (signal) {
+        const onAbort = (): void => {
+          Atomics.store(cancelView, 0, 1)
+          if (this.pendingWorkerScans.delete(id)) {
+            pending.cleanupAbort?.()
+            resolve({
+              type: "result",
+              id,
+              rows: [],
+              scannedBytes: 0,
+              budgetExhausted: false,
+              aborted: true,
+              scannedRows: 0,
+              pageQueries: 0,
+            })
+          }
+        }
+        signal.addEventListener("abort", onAbort, { once: true })
+        pending.cleanupAbort = () => {
+          signal.removeEventListener("abort", onAbort)
+        }
+      }
+
+      this.pendingWorkerScans.set(id, pending)
+      if (this.searchWorkerInFlightCount === 0) {
+        worker.ref()
+      }
+      this.searchWorkerInFlightCount++
+
+      const req: SearchWorkerRequest = {
+        type: "scan",
+        id,
+        trimmed,
+        caseSensitive,
+        sqlFilterMode,
+        limit,
+        maxScanBytes,
+        pageSize,
+        cancelBuffer,
+      }
+      try {
+        worker.postMessage(req)
+      } catch (err) {
+        this.pendingWorkerScans.delete(id)
+        pending.cleanupAbort?.()
+        if (this.searchWorkerInFlightCount > 0) {
+          this.searchWorkerInFlightCount--
+        }
+        if (this.searchWorkerInFlightCount === 0) {
+          worker.unref()
+        }
+        reject(
+          new SearchWorkerFallbackError(
+            err instanceof Error ? err.message : String(err)
+          )
+        )
+      }
+    })
   }
 
   countFtsChunks(docPath?: string): number {
@@ -1117,6 +1445,7 @@ export class HavocDatabase {
       // Best-effort flush on shutdown.
     }
     this.closed = true
+    this.shutdownSearchWorker()
     this.pendingFtsPaths.clear()
     this.pendingFtsVersions.clear()
     this.ftsChunkProgress.clear()
@@ -1127,6 +1456,14 @@ export class HavocDatabase {
       // Best-effort WAL truncate checkpoint on shutdown.
     }
     this.db.close()
+  }
+
+  async closeAsync(): Promise<void> {
+    this.close()
+    if (this.workerTerminatePromise) {
+      await this.workerTerminatePromise
+      this.workerTerminatePromise = null
+    }
   }
 
   private upsertDocumentRow(input: UpsertDocumentInput, updatedAt: number): void {
@@ -1250,13 +1587,15 @@ export class HavocDatabase {
 
   private upsertSearchContentSql(entry: SearchContentEntry): void {
     const mtimeMs = Math.trunc(entry.mtimeMs)
+    const contentBytes = Buffer.byteLength(entry.content, "utf8")
     this.stmt(`
-      INSERT INTO document_search_content (path, mtime_ms, content)
-      VALUES (?, ?, ?)
+      INSERT INTO document_search_content (path, mtime_ms, content, content_bytes)
+      VALUES (?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
         mtime_ms = excluded.mtime_ms,
-        content = excluded.content
-    `).run(entry.path, mtimeMs, entry.content)
+        content = excluded.content,
+        content_bytes = excluded.content_bytes
+    `).run(entry.path, mtimeMs, entry.content, contentBytes)
   }
 
   private markSearchContentDirty(docPath: string, readyAt: number): void {
@@ -1457,77 +1796,126 @@ export class HavocDatabase {
     return Number(row?.total ?? 0)
   }
 
-  private fetchSearchScanMetaPage(
-    afterPath: string | null,
-    limit: number
-  ): Array<{
-    rowid: number
-    path: string
-    byte_len: number
-  }> {
-    return (afterPath === null
-      ? this.stmt(`
-          SELECT
-            rowid,
-            path,
-            OCTET_LENGTH(content) AS byte_len
-          FROM document_search_content
-          ORDER BY path ASC
-          LIMIT ?
-        `).all(limit)
-      : this.stmt(`
-          SELECT
-            rowid,
-            path,
-            OCTET_LENGTH(content) AS byte_len
-          FROM document_search_content
-          WHERE path > ?
-          ORDER BY path ASC
-          LIMIT ?
-        `).all(afterPath, limit)) as Array<{
-      rowid: number
-      path: string
-      byte_len: number
-    }>
-  }
-
-  private fetchSearchScanRowByRowid(
+  private iterateSearchScanPage(
     sqlFilterMode: SqlFilterMode,
     trimmed: string,
-    docRowid: number,
-    docPath: string
-  ): { byte_len: number; matched_content: string | null } | undefined {
-    if (sqlFilterMode === "exact") {
-      return this.stmt(
-        `SELECT
-           OCTET_LENGTH(content) AS byte_len,
-           CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
-         FROM document_search_content
-         WHERE rowid = ? AND path = ?`
-      ).get(trimmed, docRowid, docPath) as
-        | { byte_len: number; matched_content: string | null }
-        | undefined
+    afterPath: string | null,
+    remainingBudget: number,
+    pageSize: number
+  ): IterableIterator<SearchScanPageRow> {
+    const stmt = this.stmt(
+      getSearchScanPageSql(sqlFilterMode, afterPath !== null)
+    )
+    return (
+      sqlFilterMode === "js-unicode-lower"
+        ? afterPath === null
+          ? stmt.iterate(remainingBudget, pageSize)
+          : stmt.iterate(remainingBudget, afterPath, pageSize)
+        : afterPath === null
+          ? stmt.iterate(remainingBudget, trimmed, pageSize)
+          : stmt.iterate(remainingBudget, trimmed, afterPath, pageSize)
+    ) as unknown as IterableIterator<SearchScanPageRow>
+  }
+
+  private async runInProcessFallbackScanAsync(
+    sqlFilterMode: SqlFilterMode,
+    trimmed: string,
+    needleCmp: string,
+    caseSensitive: boolean,
+    safeLimit: number,
+    maxScanBytes: number,
+    pageSize: number,
+    signal: AbortSignal | undefined,
+    visitor: (row: SearchCandidateRow) => boolean | void
+  ): Promise<{ scannedBytes: number; budgetExhausted: boolean; aborted: boolean }> {
+    const matchesContent = (content: string): boolean =>
+      caseSensitive
+        ? content.includes(needleCmp)
+        : content.toLowerCase().includes(needleCmp)
+
+    let scannedBytes = 0
+    let emitted = 0
+    let budgetExhausted = false
+    let lastPath: string | null = null
+    let stopped = false
+
+    while (!stopped && !budgetExhausted && emitted < safeLimit) {
+      if (this.closed || signal?.aborted) {
+        return {
+          scannedBytes,
+          budgetExhausted,
+          aborted: Boolean(signal?.aborted),
+        }
+      }
+
+      const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+      const iter = this.iterateSearchScanPage(
+        sqlFilterMode,
+        trimmed,
+        lastPath,
+        remainingBudget,
+        pageSize
+      )
+
+      let fetchedInPage = 0
+      try {
+        for (const row of iter) {
+          if (this.closed || signal?.aborted) {
+            return {
+              scannedBytes,
+              budgetExhausted,
+              aborted: Boolean(signal?.aborted),
+            }
+          }
+          fetchedInPage++
+          lastPath = row.path
+          const rowBytes = Number(row.content_bytes)
+          if (scannedBytes + rowBytes > maxScanBytes) {
+            budgetExhausted = true
+            break
+          }
+          scannedBytes += rowBytes
+          if (
+            row.matched_content !== null &&
+            (sqlFilterMode !== "js-unicode-lower" ||
+              matchesContent(row.matched_content))
+          ) {
+            emitted++
+            if (
+              visitor({ path: row.path, content: row.matched_content }) ===
+              false
+            ) {
+              stopped = true
+              break
+            }
+            if (emitted >= safeLimit) {
+              break
+            }
+          }
+        }
+      } finally {
+        iter.return?.()
+      }
+
+      if (
+        stopped ||
+        budgetExhausted ||
+        emitted >= safeLimit ||
+        fetchedInPage < pageSize ||
+        this.closed ||
+        signal?.aborted
+      ) {
+        break
+      }
+
+      await new Promise<void>((resolve) => setImmediate(resolve))
     }
-    if (sqlFilterMode === "ascii-lower") {
-      return this.stmt(
-        `SELECT
-           OCTET_LENGTH(content) AS byte_len,
-           CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
-         FROM document_search_content
-         WHERE rowid = ? AND path = ?`
-      ).get(trimmed, docRowid, docPath) as
-        | { byte_len: number; matched_content: string | null }
-        | undefined
+
+    return {
+      scannedBytes,
+      budgetExhausted,
+      aborted: Boolean(signal?.aborted),
     }
-    return this.stmt(
-      `SELECT
-         OCTET_LENGTH(content) AS byte_len,
-         content AS matched_content
-       FROM document_search_content
-       WHERE rowid = ? AND path = ?`
-    ).get(docRowid, docPath) as
-      | { byte_len: number; matched_content: string | null }
-      | undefined
   }
 
   private fetchFtsBodyByRowid(
@@ -1538,7 +1926,7 @@ export class HavocDatabase {
     if (caseSensitive) {
       return this.stmt(
         `SELECT
-           OCTET_LENGTH(content) AS byte_len,
+           content_bytes AS byte_len,
            CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
          FROM document_search_content
          WHERE rowid = ?`
@@ -1548,7 +1936,7 @@ export class HavocDatabase {
     }
     return this.stmt(
       `SELECT
-         OCTET_LENGTH(content) AS byte_len,
+         content_bytes AS byte_len,
          content AS matched_content
        FROM document_search_content
        WHERE rowid = ?`
@@ -1565,7 +1953,7 @@ export class HavocDatabase {
     if (sqlFilterMode === "exact") {
       return this.stmt(
         `SELECT
-           OCTET_LENGTH(content) AS byte_len,
+           content_bytes AS byte_len,
            CASE WHEN INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
          FROM document_search_content
          WHERE path = ?`
@@ -1576,7 +1964,7 @@ export class HavocDatabase {
     if (sqlFilterMode === "ascii-lower") {
       return this.stmt(
         `SELECT
-           OCTET_LENGTH(content) AS byte_len,
+           content_bytes AS byte_len,
            CASE WHEN INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
          FROM document_search_content
          WHERE path = ?`
@@ -1586,7 +1974,7 @@ export class HavocDatabase {
     }
     return this.stmt(
       `SELECT
-         OCTET_LENGTH(content) AS byte_len,
+         content_bytes AS byte_len,
          content AS matched_content
        FROM document_search_content
        WHERE path = ?`
@@ -1891,49 +2279,49 @@ export class HavocDatabase {
     let stopped = false
     while (!stopped && !budgetExhausted && emitted < safeLimit) {
       if (this.closed) break
-      const metaPage = this.fetchSearchScanMetaPage(lastPath, pageSize)
-      if (metaPage.length === 0) break
-      for (const metaRow of metaPage) {
-        if (this.closed || emitted >= safeLimit) {
-          stopped = true
-          break
-        }
-        lastPath = metaRow.path
-        const estimatedBytes = Number(metaRow.byte_len)
-        if (scannedBytes + estimatedBytes > maxScanBytes) {
-          budgetExhausted = true
-          break
-        }
-        const body = this.fetchSearchScanRowByRowid(
-          sqlFilterMode,
-          trimmed,
-          Number(metaRow.rowid),
-          metaRow.path
-        )
-        if (!body) continue
-        const actualBytes = Number(body.byte_len)
-        if (scannedBytes + actualBytes > maxScanBytes) {
-          budgetExhausted = true
-          break
-        }
-        scannedBytes += actualBytes
-        if (
-          body.matched_content !== null &&
-          (sqlFilterMode !== "js-unicode-lower" ||
-            matchesContent(body.matched_content))
-        ) {
-          emitted++
-          if (
-            visitor({ path: metaRow.path, content: body.matched_content }) ===
-            false
-          ) {
+      const remainingBudget = Math.max(0, maxScanBytes - scannedBytes)
+      const iter = this.iterateSearchScanPage(
+        sqlFilterMode,
+        trimmed,
+        lastPath,
+        remainingBudget,
+        pageSize
+      )
+      let fetchedInPage = 0
+      try {
+        for (const row of iter) {
+          if (this.closed || emitted >= safeLimit) {
             stopped = true
             break
           }
-          if (emitted >= safeLimit) break
+          fetchedInPage++
+          lastPath = row.path
+          const actualBytes = Number(row.content_bytes)
+          if (scannedBytes + actualBytes > maxScanBytes) {
+            budgetExhausted = true
+            break
+          }
+          scannedBytes += actualBytes
+          if (
+            row.matched_content !== null &&
+            (sqlFilterMode !== "js-unicode-lower" ||
+              matchesContent(row.matched_content))
+          ) {
+            emitted++
+            if (
+              visitor({ path: row.path, content: row.matched_content }) ===
+              false
+            ) {
+              stopped = true
+              break
+            }
+            if (emitted >= safeLimit) break
+          }
         }
+      } finally {
+        iter.return?.()
       }
-      if (metaPage.length < pageSize) break
+      if (fetchedInPage < pageSize) break
     }
 
     return { scannedBytes, budgetExhausted }
@@ -2175,132 +2563,74 @@ export class HavocDatabase {
           ? SEARCH_SCAN_UNICODE_PAGE_SIZE
           : SEARCH_SCAN_PAGE_SIZE
 
-    let scannedBytes = 0
-    let emitted = 0
-    let budgetExhausted = false
-    let lastPath: string | null = null
-    let stopped = false
-    let sliceStart = performance.now()
-
-    while (!stopped && !budgetExhausted && emitted < safeLimit) {
-      if (this.closed || signal?.aborted) {
-        return {
-          scannedBytes,
-          budgetExhausted,
-          aborted: Boolean(signal?.aborted),
-        }
-      }
-      const metaPage = this.fetchSearchScanMetaPage(lastPath, pageSize)
-      if (metaPage.length === 0) break
-
-      for (let i = 0; i < metaPage.length; i++) {
-        if (this.closed || signal?.aborted) {
+    const workerPromise = this.runWorkerFallbackScan(
+      trimmed,
+      caseSensitive,
+      sqlFilterMode,
+      safeLimit,
+      maxScanBytes,
+      pageSize,
+      signal
+    )
+    if (workerPromise) {
+      try {
+        const workerRes = await workerPromise
+        if (workerRes.aborted || this.closed || signal?.aborted) {
           return {
-            scannedBytes,
-            budgetExhausted,
-            aborted: Boolean(signal?.aborted),
+            scannedBytes: workerRes.scannedBytes,
+            budgetExhausted: workerRes.budgetExhausted,
+            aborted: true,
           }
         }
-        if (emitted >= safeLimit) {
-          break
-        }
-        const metaRow = metaPage[i]!
-        lastPath = metaRow.path
-        const estimatedBytes = Number(metaRow.byte_len)
-        if (scannedBytes + estimatedBytes > maxScanBytes) {
-          budgetExhausted = true
-          break
-        }
-        const body = this.fetchSearchScanRowByRowid(
-          sqlFilterMode,
-          trimmed,
-          Number(metaRow.rowid),
-          metaRow.path
-        )
-        if (this.closed || signal?.aborted) {
-          return {
-            scannedBytes,
-            budgetExhausted,
-            aborted: Boolean(signal?.aborted),
-          }
-        }
-        if (body) {
-          const actualBytes = Number(body.byte_len)
-          if (scannedBytes + actualBytes > maxScanBytes) {
-            budgetExhausted = true
-            break
-          }
-          scannedBytes += actualBytes
-          if (
-            body.matched_content !== null &&
-            (sqlFilterMode !== "js-unicode-lower" ||
-              matchesContent(body.matched_content))
-          ) {
-            emitted++
-            if (
-              visitor({ path: metaRow.path, content: body.matched_content }) ===
-              false
-            ) {
-              stopped = true
-              break
-            }
-          }
-        }
-
-        if (
-          stopped ||
-          budgetExhausted ||
-          emitted >= safeLimit ||
-          this.closed ||
-          signal?.aborted
-        ) {
-          break
-        }
-
-        if (
-          i + 1 < metaPage.length &&
-          performance.now() - sliceStart >= SEARCH_SCAN_SLICE_BUDGET_MS
-        ) {
-          await new Promise<void>((resolve) => setImmediate(resolve))
+        for (const row of workerRes.rows) {
           if (this.closed || signal?.aborted) {
             return {
-              scannedBytes,
-              budgetExhausted,
-              aborted: Boolean(signal?.aborted),
+              scannedBytes: workerRes.scannedBytes,
+              budgetExhausted: workerRes.budgetExhausted,
+              aborted: Boolean(signal?.aborted) || this.closed,
             }
           }
-          sliceStart = performance.now()
+          if (visitor(row) === false) {
+            break
+          }
+          if (this.closed || signal?.aborted) {
+            return {
+              scannedBytes: workerRes.scannedBytes,
+              budgetExhausted: workerRes.budgetExhausted,
+              aborted: Boolean(signal?.aborted) || this.closed,
+            }
+          }
         }
-      }
-
-      if (
-        stopped ||
-        budgetExhausted ||
-        emitted >= safeLimit ||
-        metaPage.length < pageSize ||
-        this.closed ||
-        signal?.aborted
-      ) {
-        break
-      }
-
-      // Yield to the event loop between metadata pages so concurrent work/aborts interleave.
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      if (this.closed || signal?.aborted) {
         return {
-          scannedBytes,
-          budgetExhausted,
+          scannedBytes: workerRes.scannedBytes,
+          budgetExhausted: workerRes.budgetExhausted,
           aborted: Boolean(signal?.aborted),
         }
+      } catch (err) {
+        if (this.closed || signal?.aborted) {
+          return {
+            scannedBytes: 0,
+            budgetExhausted: false,
+            aborted: true,
+          }
+        }
+        if (!(err instanceof SearchWorkerFallbackError)) {
+          throw err
+        }
       }
-      sliceStart = performance.now()
     }
 
-    return {
-      scannedBytes,
-      budgetExhausted,
-      aborted: Boolean(signal?.aborted),
-    }
+    return this.runInProcessFallbackScanAsync(
+      sqlFilterMode,
+      trimmed,
+      needleCmp,
+      caseSensitive,
+      safeLimit,
+      maxScanBytes,
+      pageSize,
+      signal,
+      visitor
+    )
   }
 
   querySearchIndex(

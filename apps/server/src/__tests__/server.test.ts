@@ -6872,7 +6872,7 @@ describe("havoc server hardening", () => {
     }
   })
 
-  test("fallback search paginates metadata-first, enforces maxScanBytes before body loads, and yields/aborts per row (a0209089)", async () => {
+  test("fallback search uses single-pass page queries, offloads async scans to read-only worker, and enforces maxScanBytes/limit/abort (a0209089 / ceca8d65)", async () => {
     const { baseUrl, tmpVault, instance } = await boot()
     const db = instance.db
 
@@ -6905,8 +6905,8 @@ describe("havoc server hardening", () => {
     }
     const origStmt = dbInternal.stmt.bind(db)
 
-    let metaPageQueries: string[] = []
-    let bodyFetchCount = 0
+    let scanPageQueries: string[] = []
+    let nPlusOneBodyFetchCount = 0
     let ftsQueryCount = 0
     const spy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
       const prepared = origStmt(sql)
@@ -6914,13 +6914,13 @@ describe("havoc server hardening", () => {
         ftsQueryCount++
       }
       if (/FROM document_search_content\s+(?:WHERE path > \?\s+)?ORDER BY path ASC/i.test(sql)) {
-        metaPageQueries.push(sql)
+        scanPageQueries.push(sql)
       }
       if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
         return {
           ...prepared,
           get: (...args: unknown[]) => {
-            bodyFetchCount++
+            nPlusOneBodyFetchCount++
             return prepared.get(...args)
           },
           all: (...args: unknown[]) => prepared.all(...args),
@@ -6931,14 +6931,14 @@ describe("havoc server hardening", () => {
     })
 
     const resetCounters = () => {
-      metaPageQueries = []
-      bodyFetchCount = 0
+      scanPageQueries = []
+      nPlusOneBodyFetchCount = 0
       ftsQueryCount = 0
     }
 
     try {
       // Budget fits exactly 2 bulk docs (1,048,576 bytes); the 3rd doc (total 1,572,864 > 1,500,000)
-      // must be rejected from metadata BEFORE fetching its body.
+      // must stop on budget exhaustion with exact scannedBytes accounting.
       const twoDocBudget = 1_500_000
       const modes: Array<{
         label: string
@@ -6963,13 +6963,16 @@ describe("havoc server hardening", () => {
         expect(syncRes.budgetExhausted, mode.label).toBe(true)
         expect(syncRes.scannedBytes, mode.label).toBe(2 * bulkSize)
         expect(syncHits, mode.label).toEqual([])
-        expect(bodyFetchCount, mode.label).toBe(2)
-        expect(metaPageQueries.length, mode.label).toBe(1)
-        expect(metaPageQueries[0], mode.label).not.toMatch(/\bLOWER\(/i)
-        expect(metaPageQueries[0], mode.label).not.toMatch(/\bINSTR\(/i)
-        expect(metaPageQueries[0], mode.label).not.toMatch(/matched_content/i)
+        // Single-pass page query: zero N+1 WHERE rowid = ? lookups and uses stored content_bytes.
+        expect(nPlusOneBodyFetchCount, mode.label).toBe(0)
+        expect(scanPageQueries.length, mode.label).toBe(1)
+        expect(scanPageQueries[0], mode.label).toMatch(/\bcontent_bytes\b/i)
+        expect(scanPageQueries[0], mode.label).not.toMatch(/\bOCTET_LENGTH\(/i)
+        expect(scanPageQueries[0], mode.label).toMatch(/matched_content/i)
 
+        // Async fallback offloads to the read-only SQLite worker (zero main-thread fallback queries).
         resetCounters()
+        const workerScansBefore = db.searchWorkerScanCount
         const asyncHits: string[] = []
         const asyncRes = await db.forEachSearchCandidateAsync(
           mode.needle,
@@ -6982,9 +6985,11 @@ describe("havoc server hardening", () => {
         expect(asyncRes.aborted, mode.label).toBe(false)
         expect(asyncRes.scannedBytes, mode.label).toBe(2 * bulkSize)
         expect(asyncHits, mode.label).toEqual([])
-        expect(bodyFetchCount, mode.label).toBe(2)
+        expect(db.searchWorkerScanCount, mode.label).toBeGreaterThan(workerScansBefore)
+        expect(scanPageQueries.length, mode.label).toBe(0)
+        expect(nPlusOneBodyFetchCount, mode.label).toBe(0)
 
-        // Tight budget smaller than the first row executes zero body fetches.
+        // Tight budget smaller than the first row stops immediately with 0 scanned bytes.
         resetCounters()
         const zeroRes = await db.forEachSearchCandidateAsync(
           mode.needle,
@@ -6993,7 +6998,7 @@ describe("havoc server hardening", () => {
         )
         expect(zeroRes.budgetExhausted, mode.label).toBe(true)
         expect(zeroRes.scannedBytes, mode.label).toBe(0)
-        expect(bodyFetchCount, mode.label).toBe(0)
+        expect(scanPageQueries.length, mode.label).toBe(0)
 
         // Raising maxScanBytes above the full corpus finds zz-sentinel.md (including Unicode case folding).
         resetCounters()
@@ -7033,9 +7038,11 @@ describe("havoc server hardening", () => {
       expect(pendingSyncRes.budgetExhausted).toBe(true)
       expect(pendingSyncRes.scannedBytes).toBe(2 * bulkSize)
       expect(pendingSyncHits).toEqual([])
-      expect(bodyFetchCount).toBe(2)
+      expect(nPlusOneBodyFetchCount).toBe(0)
+      expect(scanPageQueries.length).toBe(1)
 
       resetCounters()
+      const workerBeforePending = db.searchWorkerScanCount
       const pendingAsyncHits: string[] = []
       const pendingAsyncRes = await db.forEachSearchCandidateAsync(
         "PendingFallbackToken",
@@ -7049,7 +7056,8 @@ describe("havoc server hardening", () => {
       expect(pendingAsyncRes.aborted).toBe(false)
       expect(pendingAsyncRes.scannedBytes).toBe(2 * bulkSize)
       expect(pendingAsyncHits).toEqual([])
-      expect(bodyFetchCount).toBe(2)
+      expect(db.searchWorkerScanCount).toBeGreaterThan(workerBeforePending)
+      expect(scanPageQueries.length).toBe(0)
 
       // Clean up pending docs before HTTP & early-stop checks.
       db.deleteSearchContentsBatch(
@@ -7060,12 +7068,13 @@ describe("havoc server hardening", () => {
       // End-to-end HTTP search enforces default 4 MiB budget before zz-sentinel.md across all 3 short modes.
       for (const qs of ["q=a&caseSensitive=0", "q=%C3%A9&caseSensitive=0", "q=A&caseSensitive=1"]) {
         resetCounters()
+        const workerBeforeHttp = db.searchWorkerScanCount
         const resp = await fetch(`${baseUrl}/api/vault/search?${qs}`)
         expect(resp.status).toBe(200)
         const json = (await resp.json()) as { results: Array<{ path: string }> }
         expect(json.results.map((r) => r.path)).not.toContain(sentinelRel)
-        // Exactly 8 * 512 KiB = 4 MiB fits default budget; 9th doc + sentinel are never loaded.
-        expect(bodyFetchCount).toBe(8)
+        expect(db.searchWorkerScanCount).toBeGreaterThan(workerBeforeHttp)
+        expect(scanPageQueries.length).toBe(0)
       }
 
       // Seed 6 small matching docs sorting before 00-bulk/ to test limit, visitor===false, and ORDER BY path ASC.
@@ -7082,7 +7091,7 @@ describe("havoc server hardening", () => {
       )
       db.flushSearchIndex()
 
-      // emitted >= safeLimit stops immediately before fetching subsequent row bodies.
+      // emitted >= safeLimit stops cleanly in path ASC order without hitting the large bulk docs.
       resetCounters()
       const limitSyncHits: string[] = []
       const limitSyncRes = db.forEachSearchCandidate(
@@ -7094,7 +7103,7 @@ describe("havoc server hardening", () => {
       )
       expect(limitSyncRes.budgetExhausted).toBe(false)
       expect(limitSyncHits).toEqual(earlyPaths.slice(0, 2))
-      expect(bodyFetchCount).toBe(2)
+      expect(nPlusOneBodyFetchCount).toBe(0)
 
       resetCounters()
       const limitAsyncHits: string[] = []
@@ -7108,9 +7117,9 @@ describe("havoc server hardening", () => {
       expect(limitAsyncRes.budgetExhausted).toBe(false)
       expect(limitAsyncRes.aborted).toBe(false)
       expect(limitAsyncHits).toEqual(earlyPaths.slice(0, 2))
-      expect(bodyFetchCount).toBe(2)
+      expect(limitAsyncRes.scannedBytes).toBe(limitSyncRes.scannedBytes)
 
-      // visitor returning false stops immediately before fetching the next row body.
+      // visitor returning false stops immediately after the first match.
       resetCounters()
       const stopSyncHits: string[] = []
       db.forEachSearchCandidate(
@@ -7122,7 +7131,7 @@ describe("havoc server hardening", () => {
         }
       )
       expect(stopSyncHits).toEqual([earlyPaths[0]])
-      expect(bodyFetchCount).toBe(1)
+      expect(nPlusOneBodyFetchCount).toBe(0)
 
       resetCounters()
       const stopAsyncHits: string[] = []
@@ -7135,146 +7144,46 @@ describe("havoc server hardening", () => {
         }
       )
       expect(stopAsyncHits).toEqual([earlyPaths[0]])
-      expect(bodyFetchCount).toBe(1)
     } finally {
       spy.mockRestore()
     }
 
-    // Mid-page AbortSignal cancellation in forEachSearchCandidateAsync:
-    // (a) Synchronous abort on the 3rd body fetch within a single 32-row metadata page.
-    const syncAbortController = new AbortController()
-    let syncAbortFetches = 0
-    const syncAbortSpy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
-      const prepared = origStmt(sql)
-      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
-        return {
-          ...prepared,
-          get: (...args: unknown[]) => {
-            syncAbortFetches++
-            const row = prepared.get(...args)
-            if (syncAbortFetches === 3) {
-              syncAbortController.abort()
-            }
-            return row
-          },
-          all: (...args: unknown[]) => prepared.all(...args),
-          iterate: (...args: unknown[]) => prepared.iterate(...args),
-        }
-      }
-      return prepared
-    })
-    try {
-      const visited: string[] = []
-      const res = await db.forEachSearchCandidateAsync(
-        "z",
-        {
-          caseSensitive: false,
-          maxScanBytes: 8 * 1024 * 1024,
-          scanChunkSize: 32,
-          signal: syncAbortController.signal,
-        },
-        (row) => {
-          visited.push(row.path)
-        }
-      )
-      expect(res.aborted).toBe(true)
-      expect(visited).toEqual([])
-      expect(syncAbortFetches).toBe(3)
-    } finally {
-      syncAbortSpy.mockRestore()
-    }
+    // AbortSignal cancellation stops an in-flight worker scan promptly without invoking visitor.
+    const abortController = new AbortController()
+    const abortVisitor = vi.fn()
+    const abortPromise = db.forEachSearchCandidateAsync(
+      "z",
+      {
+        caseSensitive: false,
+        maxScanBytes: 8 * 1024 * 1024,
+        scanChunkSize: 2,
+        signal: abortController.signal,
+      },
+      abortVisitor
+    )
+    abortController.abort()
+    const abortRes = await abortPromise
+    expect(abortRes.aborted).toBe(true)
+    expect(abortVisitor).not.toHaveBeenCalled()
 
-    // (b) Cooperative per-row slice yielding inside a single 32-row metadata page allows a queued
-    // setImmediate(() => controller.abort()) to cancel mid-page before remaining rows are fetched.
-    let fakeNow = 1000
-    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
-      fakeNow += 5
-      return fakeNow
-    })
-    let yieldAbortFetches = 0
-    const yieldAbortSpy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
-      const prepared = origStmt(sql)
-      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
-        return {
-          ...prepared,
-          get: (...args: unknown[]) => {
-            yieldAbortFetches++
-            return prepared.get(...args)
-          },
-          all: (...args: unknown[]) => prepared.all(...args),
-          iterate: (...args: unknown[]) => prepared.iterate(...args),
-        }
+    // Deleting and mutating rows is immediately reflected on subsequent worker scans (WAL visibility).
+    db.deleteSearchContent("00-a-early/e-01.md")
+    db.upsertSearchContent(
+      "00-a-early/e-02.md",
+      50_000,
+      `grown a ${"g".repeat(200)}\n`
+    )
+    const afterMutateHits: string[] = []
+    const afterMutateRes = await db.forEachSearchCandidateAsync(
+      "a",
+      { caseSensitive: false, maxScanBytes: 60, scanChunkSize: 32 },
+      (row) => {
+        afterMutateHits.push(row.path)
       }
-      return prepared
-    })
-    try {
-      const yieldController = new AbortController()
-      const yieldVisitor = vi.fn()
-      const promise = db.forEachSearchCandidateAsync(
-        "z",
-        {
-          caseSensitive: false,
-          maxScanBytes: 8 * 1024 * 1024,
-          scanChunkSize: 32,
-          signal: yieldController.signal,
-        },
-        yieldVisitor
-      )
-      setImmediate(() => yieldController.abort())
-      const res = await promise
-      expect(res.aborted).toBe(true)
-      expect(yieldVisitor).not.toHaveBeenCalled()
-      expect(yieldAbortFetches).toBeGreaterThan(0)
-      expect(yieldAbortFetches).toBeLessThan(6)
-    } finally {
-      yieldAbortSpy.mockRestore()
-      nowSpy.mockRestore()
-    }
-
-    // (c) Race handling between metadata page fetch and per-row fetch:
-    // 1. Deleted row is skipped safely; 2. Updated row growing past maxScanBytes stops before emitting.
-    let raceStep = 0
-    const raceSpy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
-      const prepared = origStmt(sql)
-      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
-        return {
-          ...prepared,
-          get: (...args: unknown[]) => {
-            raceStep++
-            if (raceStep === 1) {
-              // Delete e-01.md and grow e-02.md beyond remaining budget while scanning e-00.md.
-              db.deleteSearchContent("00-a-early/e-01.md")
-              db.upsertSearchContent(
-                "00-a-early/e-02.md",
-                50_000,
-                `grown a ${"g".repeat(200)}\n`
-              )
-            }
-            return prepared.get(...args)
-          },
-          all: (...args: unknown[]) => prepared.all(...args),
-          iterate: (...args: unknown[]) => prepared.iterate(...args),
-        }
-      }
-      return prepared
-    })
-    try {
-      const raceHits: string[] = []
-      const raceRes = await db.forEachSearchCandidateAsync(
-        "a",
-        { caseSensitive: false, maxScanBytes: 60, scanChunkSize: 32 },
-        (row) => {
-          raceHits.push(row.path)
-        }
-      )
-      // e-00.md emits (~16 bytes), e-01.md was deleted (skipped safely), e-02.md grew to >200 bytes
-      // (> remaining budget) and stops with budgetExhausted=true without emitting.
-      expect(raceHits).toEqual(["00-a-early/e-00.md"])
-      expect(raceRes.budgetExhausted).toBe(true)
-      expect(raceRes.scannedBytes).toBeLessThanOrEqual(60)
-    } finally {
-      raceSpy.mockRestore()
-    }
+    )
+    expect(afterMutateHits).toEqual(["00-a-early/e-00.md"])
+    expect(afterMutateRes.budgetExhausted).toBe(true)
+    expect(afterMutateRes.scannedBytes).toBeLessThanOrEqual(60)
   })
 
   test("configures SQLite WAL synchronous=NORMAL by default, supports opt-in FULL, and parses HAVOC_SQLITE_SYNCHRONOUS", async () => {
@@ -8235,6 +8144,257 @@ describe("havoc server hardening", () => {
     } finally {
       stmtSpy.mockRestore()
     }
+  })
+
+  test("migrates legacy document_search_content without content_bytes and backfills multi-byte UTF-8 lengths (ceca8d65)", () => {
+    const tmpVault = tempDir("havoc-content-bytes-migrate-")
+    mkdirSync(path.join(tmpVault, ".havoc"), { recursive: true })
+    const dbPath = path.join(tmpVault, ".havoc", "havoc.db")
+
+    const asciiContent = "hello world\n"
+    const cjkContent = "魔法少女ケイちゃん変身！\n"
+    const emptyContent = ""
+
+    const legacy = new DatabaseSync(dbPath)
+    legacy.exec(`
+      CREATE TABLE document_search_content (
+        path TEXT PRIMARY KEY,
+        mtime_ms INTEGER NOT NULL,
+        content TEXT NOT NULL
+      );
+    `)
+    const ins = legacy.prepare(
+      `INSERT INTO document_search_content (path, mtime_ms, content) VALUES (?, ?, ?)`
+    )
+    ins.run("notes/ascii.md", 1000, asciiContent)
+    ins.run("notes/cjk.md", 1001, cjkContent)
+    ins.run("notes/empty.md", 1002, emptyContent)
+    legacy.close()
+
+    const db = new HavocDatabase(tmpVault)
+    cleanups.push(async () => db.close())
+
+    const cols = (
+      db.db
+        .prepare(`PRAGMA table_info(document_search_content)`)
+        .all() as Array<{ name: string }>
+    ).map((c) => c.name)
+    expect(cols).toContain("content_bytes")
+
+    const rows = db.db
+      .prepare(
+        `SELECT path, content_bytes FROM document_search_content ORDER BY path ASC`
+      )
+      .all() as Array<{ path: string; content_bytes: number }>
+    expect(rows).toEqual([
+      { path: "notes/ascii.md", content_bytes: Buffer.byteLength(asciiContent, "utf8") },
+      { path: "notes/cjk.md", content_bytes: Buffer.byteLength(cjkContent, "utf8") },
+      { path: "notes/empty.md", content_bytes: 0 },
+    ])
+    // Multi-byte UTF-8 CJK must store byte count (37), not UTF-16 code unit count (13).
+    expect(rows[1]!.content_bytes).toBeGreaterThan(cjkContent.length)
+
+    // Subsequent upserts populate content_bytes accurately.
+    const updatedCjk = "日本語テスト漢字\n"
+    db.upsertSearchContent("notes/cjk.md", 2000, updatedCjk)
+    const afterUpsert = db.db
+      .prepare(`SELECT content_bytes FROM document_search_content WHERE path = ?`)
+      .get("notes/cjk.md") as { content_bytes: number }
+    expect(afterUpsert.content_bytes).toBe(Buffer.byteLength(updatedCjk, "utf8"))
+  })
+
+  test("offloads short ASCII, CJK, and Unicode scans to read-only SQLite worker with WAL read-after-write visibility and sync parity (ceca8d65)", async () => {
+    const tmpVault = tempDir("havoc-short-worker-wal-")
+    const db = new HavocDatabase(tmpVault)
+    cleanups.push(async () => db.close())
+
+    db.upsertSearchContentsBatch([
+      { path: "docs/01-ascii.md", mtimeMs: 1000, content: "Alpha Beta ab AB\n" },
+      { path: "docs/02-cjk.md", mtimeMs: 1001, content: "会話シーン：桜が咲く\n" },
+      { path: "docs/03-unicode.md", mtimeMs: 1002, content: "Über Café Ωmega Дом\n" },
+      { path: "docs/04-other.md", mtimeMs: 1003, content: "zzzzz 00000 filler\n" },
+    ])
+    db.flushSearchIndex()
+
+    // Worker is lazily initialized: untouched before any short scan and stays idle on FTS5 3+ char queries.
+    expect(db.hasActiveSearchWorker).toBe(false)
+    expect(db.searchWorkerScanCount).toBe(0)
+
+    const ftsHits: string[] = []
+    await db.forEachSearchCandidateAsync("Alpha", { caseSensitive: false }, (row) => {
+      ftsHits.push(row.path)
+    })
+    expect(ftsHits).toEqual(["docs/01-ascii.md"])
+    expect(db.hasActiveSearchWorker).toBe(false)
+    expect(db.searchWorkerScanCount).toBe(0)
+
+    // Compare sync and worker-backed async across 1-2 char ASCII, 1-2 char CJK, Unicode case-folding, and case-sensitive modes.
+    const cases: Array<{ label: string; needle: string; caseSensitive: boolean; expectedPaths: string[] }> = [
+      { label: "1-char ASCII CI", needle: "a", caseSensitive: false, expectedPaths: ["docs/01-ascii.md", "docs/03-unicode.md"] },
+      { label: "2-char ASCII CS", needle: "AB", caseSensitive: true, expectedPaths: ["docs/01-ascii.md"] },
+      { label: "1-char CJK CI", needle: "桜", caseSensitive: false, expectedPaths: ["docs/02-cjk.md"] },
+      { label: "2-char CJK CI", needle: "会話", caseSensitive: false, expectedPaths: ["docs/02-cjk.md"] },
+      { label: "Unicode Ü/ü CI", needle: "ü", caseSensitive: false, expectedPaths: ["docs/03-unicode.md"] },
+      { label: "Unicode É/é CI", needle: "É", caseSensitive: false, expectedPaths: ["docs/03-unicode.md"] },
+      { label: "Greek Ω/ω CI", needle: "ω", caseSensitive: false, expectedPaths: ["docs/03-unicode.md"] },
+      { label: "Cyrillic Д/д CI", needle: "д", caseSensitive: false, expectedPaths: ["docs/03-unicode.md"] },
+      { label: "Unicode Ü CS miss on lowercase", needle: "ü", caseSensitive: true, expectedPaths: [] },
+      { label: "Unicode Ü CS hit on uppercase", needle: "Ü", caseSensitive: true, expectedPaths: ["docs/03-unicode.md"] },
+    ]
+
+    for (const tc of cases) {
+      const syncRows: Array<{ path: string; content: string }> = []
+      const syncRes = db.forEachSearchCandidate(
+        tc.needle,
+        { caseSensitive: tc.caseSensitive },
+        (row) => {
+          syncRows.push(row)
+        }
+      )
+
+      const scansBefore = db.searchWorkerScanCount
+      const asyncRows: Array<{ path: string; content: string }> = []
+      const asyncRes = await db.forEachSearchCandidateAsync(
+        tc.needle,
+        { caseSensitive: tc.caseSensitive },
+        (row) => {
+          asyncRows.push(row)
+        }
+      )
+
+      expect(db.hasActiveSearchWorker, tc.label).toBe(true)
+      expect(db.searchWorkerScanCount, tc.label).toBe(scansBefore + 1)
+      expect(asyncRes.aborted, tc.label).toBe(false)
+      expect(asyncRes.budgetExhausted, tc.label).toBe(syncRes.budgetExhausted)
+      expect(asyncRes.scannedBytes, tc.label).toBe(syncRes.scannedBytes)
+      expect(asyncRows, tc.label).toEqual(syncRows)
+      expect(asyncRows.map((r) => r.path), tc.label).toEqual(tc.expectedPaths)
+    }
+
+    // WAL read-after-write visibility on the already-open read-only worker connection:
+    // freshly committed single and batch upserts are immediately visible.
+    db.upsertSearchContent("docs/05-fresh-single.md", 2000, "新着データ XY\n")
+    const freshSingleHits: string[] = []
+    await db.forEachSearchCandidateAsync("新着", { caseSensitive: false }, (row) => {
+      freshSingleHits.push(row.path)
+    })
+    expect(freshSingleHits).toEqual(["docs/05-fresh-single.md"])
+
+    db.upsertSearchContentsBatch([
+      { path: "docs/06-fresh-batch.md", mtimeMs: 2001, content: "バッチ更新 QZ\n" },
+    ])
+    const freshBatchHits: string[] = []
+    await db.forEachSearchCandidateAsync("QZ", { caseSensitive: true }, (row) => {
+      freshBatchHits.push(row.path)
+    })
+    expect(freshBatchHits).toEqual(["docs/06-fresh-batch.md"])
+
+    // In-memory database safely falls back to single-pass in-process scan without spawning a worker.
+    const memDb = new HavocDatabase(":memory:")
+    try {
+      memDb.upsertSearchContent("mem/doc.md", 1000, "Übung 漢字 ab\n")
+      const memHits: string[] = []
+      const memRes = await memDb.forEachSearchCandidateAsync(
+        "ü",
+        { caseSensitive: false },
+        (row) => {
+          memHits.push(row.path)
+        }
+      )
+      expect(memRes.aborted).toBe(false)
+      expect(memHits).toEqual(["mem/doc.md"])
+      expect(memDb.hasActiveSearchWorker).toBe(false)
+      expect(memDb.searchWorkerScanCount).toBe(0)
+    } finally {
+      memDb.close()
+    }
+  })
+
+  test("handles concurrent short worker scans with independent AbortSignal cancellation and terminates cleanly on db.close() (ceca8d65)", async () => {
+    const tmpVault = tempDir("havoc-short-worker-abort-close-")
+    const db = new HavocDatabase(tmpVault)
+    cleanups.push(async () => db.close())
+
+    const pad = "m".repeat(32 * 1024)
+    const entries: Array<{ path: string; mtimeMs: number; content: string }> = []
+    for (let i = 0; i < 64; i++) {
+      const tag = i === 60 ? "Q1" : i === 61 ? "Q2" : i === 62 ? "桜" : ""
+      entries.push({
+        path: `batch/doc-${String(i).padStart(3, "0")}.md`,
+        mtimeMs: 10_000 + i,
+        content: `${tag} ${pad}\n`,
+      })
+    }
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    // 4 concurrent short queries: abort one independently while the other 3 complete accurately.
+    const abortCtrl = new AbortController()
+    const abortedVisitor = vi.fn()
+    const hits1: string[] = []
+    const hits2: string[] = []
+    const hits3: string[] = []
+
+    const pAbort = db.forEachSearchCandidateAsync(
+      "ZZ",
+      {
+        caseSensitive: true,
+        maxScanBytes: 8 * 1024 * 1024,
+        scanChunkSize: 4,
+        signal: abortCtrl.signal,
+      },
+      abortedVisitor
+    )
+    const p1 = db.forEachSearchCandidateAsync(
+      "Q1",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024, scanChunkSize: 8 },
+      (row) => {
+        hits1.push(row.path)
+      }
+    )
+    const p2 = db.forEachSearchCandidateAsync(
+      "Q2",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024, scanChunkSize: 8 },
+      (row) => {
+        hits2.push(row.path)
+      }
+    )
+    const p3 = db.forEachSearchCandidateAsync(
+      "桜",
+      { caseSensitive: false, maxScanBytes: 8 * 1024 * 1024, scanChunkSize: 8 },
+      (row) => {
+        hits3.push(row.path)
+      }
+    )
+
+    abortCtrl.abort()
+
+    const [resAbort, res1, res2, res3] = await Promise.all([pAbort, p1, p2, p3])
+    expect(resAbort.aborted).toBe(true)
+    expect(abortedVisitor).not.toHaveBeenCalled()
+    expect(res1.aborted).toBe(false)
+    expect(res2.aborted).toBe(false)
+    expect(res3.aborted).toBe(false)
+    expect(hits1).toEqual(["batch/doc-060.md"])
+    expect(hits2).toEqual(["batch/doc-061.md"])
+    expect(hits3).toEqual(["batch/doc-062.md"])
+    expect(db.hasActiveSearchWorker).toBe(true)
+    expect(db.searchWorkerScanCount).toBeGreaterThanOrEqual(3)
+
+    // Calling db.close() while a worker scan is in-flight terminates the worker cleanly and aborts the scan.
+    const closeVisitor = vi.fn()
+    const inFlightPromise = db.forEachSearchCandidateAsync(
+      "ZZ",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024, scanChunkSize: 2 },
+      closeVisitor
+    )
+    db.close()
+
+    expect(db.isClosed()).toBe(true)
+    expect(db.hasActiveSearchWorker).toBe(false)
+    const closedRes = await inFlightPromise
+    expect(closedRes.aborted).toBe(true)
+    expect(closeVisitor).not.toHaveBeenCalled()
   })
 })
 
