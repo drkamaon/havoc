@@ -6,6 +6,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { readdir, readFile, writeFile } from "node:fs/promises"
@@ -4417,6 +4418,242 @@ describe("havoc server hardening", () => {
     expect(c2.etag).toBe(c3.etag)
     expect(c1.tree).toEqual(c2.tree)
     expect(c2.tree).toEqual(c3.tree)
+  })
+
+  test("preserves vault tree cache and ETag on content-only edits while invalidating on docKind, creation, deletion, and unchanged rescans", async () => {
+    const { baseUrl, instance, tmpVault } = await boot()
+    const listKindsSpy = vi.spyOn(instance.db, "listDocumentKinds")
+    const listSearchMetaSpy = vi.spyOn(instance.db, "listSearchIndexMeta")
+    const mockedReaddir = vi.mocked(readdir)
+
+    type TreeNode = {
+      name: string
+      path: string
+      kind: "folder" | "doc" | "asset"
+      docKind?: "script" | "note"
+      children?: TreeNode[]
+    }
+    const findNode = (nodes: TreeNode[], targetPath: string): TreeNode | undefined => {
+      for (const node of nodes) {
+        if (node.path === targetPath) return node
+        if (node.children) {
+          const found = findNode(node.children, targetPath)
+          if (found) return found
+        }
+      }
+      return undefined
+    }
+
+    const initialRes = await fetch(`${baseUrl}/api/vault/tree`)
+    expect(initialRes.status).toBe(200)
+    const initialEtag = initialRes.headers.get("etag")
+    expect(initialEtag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]{16}"$/)
+    const initialBody = (await initialRes.json()) as { tree: TreeNode[] }
+    expect(findNode(initialBody.tree, "notes/welcome.md")?.docKind).toBe("note")
+
+    // 1. Content-only PUT edit returns 304 with same ETag and zero DB table scans / readdir calls.
+    const editRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/welcome.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "# Havoc Workspace Guide\n\nUpdated body text only.\n",
+          author: "Tester",
+        }),
+      }
+    )
+    expect(editRes.status).toBe(200)
+
+    mockedReaddir.mockClear()
+    listKindsSpy.mockClear()
+    listSearchMetaSpy.mockClear()
+    const afterContentEdit = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": initialEtag! },
+    })
+    expect(afterContentEdit.status).toBe(304)
+    expect(afterContentEdit.headers.get("etag")).toBe(initialEtag)
+    expect(await afterContentEdit.text()).toBe("")
+    expect(mockedReaddir).not.toHaveBeenCalled()
+    expect(listKindsSpy).not.toHaveBeenCalled()
+    expect(listSearchMetaSpy).not.toHaveBeenCalled()
+
+    // A second content-only edit also hits the fast path after lastWriteGen advanced.
+    const editRes2 = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/welcome.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "# Havoc Workspace Guide\n\nSecond content-only body edit.\n",
+          author: "Tester",
+        }),
+      }
+    )
+    expect(editRes2.status).toBe(200)
+
+    const afterSecondContentEdit = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": initialEtag! },
+    })
+    expect(afterSecondContentEdit.status).toBe(304)
+    expect(afterSecondContentEdit.headers.get("etag")).toBe(initialEtag)
+    expect(mockedReaddir).not.toHaveBeenCalled()
+    expect(listKindsSpy).not.toHaveBeenCalled()
+    expect(listSearchMetaSpy).not.toHaveBeenCalled()
+
+    // 2. Frontmatter docKind flip (note -> script -> note) returns 200 with a new ETag and updated docKind.
+    const toScriptRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/welcome.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: [
+            "---",
+            "chapter: ch99",
+            "src: ja",
+            "tgt: vi",
+            "tags:",
+            "  - comic-tl",
+            "---",
+            "",
+            "## Page 01",
+            "",
+          ].join("\n"),
+          author: "Tester",
+        }),
+      }
+    )
+    expect(toScriptRes.status).toBe(200)
+
+    const afterScriptFlip = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": initialEtag! },
+    })
+    expect(afterScriptFlip.status).toBe(200)
+    const scriptEtag = afterScriptFlip.headers.get("etag")
+    expect(scriptEtag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]{16}"$/)
+    expect(scriptEtag).not.toBe(initialEtag)
+    const scriptBody = (await afterScriptFlip.json()) as { tree: TreeNode[] }
+    expect(findNode(scriptBody.tree, "notes/welcome.md")?.docKind).toBe("script")
+
+    const toNoteRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/welcome.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "# Havoc Workspace Guide\n\nConverted back to a plain note.\n",
+          author: "Tester",
+        }),
+      }
+    )
+    expect(toNoteRes.status).toBe(200)
+
+    const afterNoteFlip = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": scriptEtag! },
+    })
+    expect(afterNoteFlip.status).toBe(200)
+    const noteAgainEtag = afterNoteFlip.headers.get("etag")
+    expect(noteAgainEtag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]{16}"$/)
+    expect(noteAgainEtag).not.toBe(scriptEtag)
+    const noteAgainBody = (await afterNoteFlip.json()) as { tree: TreeNode[] }
+    expect(findNode(noteAgainBody.tree, "notes/welcome.md")?.docKind).toBe("note")
+
+    // 3. New file creation and deletion via API return 200 with a new ETag.
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "notes/etag-lifecycle.md",
+        content: "# Created\n",
+        author: "Tester",
+      }),
+    })
+    expect(createRes.status).toBe(201)
+
+    const afterCreate = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": noteAgainEtag! },
+    })
+    expect(afterCreate.status).toBe(200)
+    const createdEtag = afterCreate.headers.get("etag")
+    expect(createdEtag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]{16}"$/)
+    expect(createdEtag).not.toBe(noteAgainEtag)
+    const createdBody = (await afterCreate.json()) as { tree: TreeNode[] }
+    expect(findNode(createdBody.tree, "notes/etag-lifecycle.md")?.docKind).toBe("note")
+
+    const deleteRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/etag-lifecycle.md")}`,
+      { method: "DELETE" }
+    )
+    expect(deleteRes.status).toBe(200)
+
+    const afterDelete = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": createdEtag! },
+    })
+    expect(afterDelete.status).toBe(200)
+    const deletedEtag = afterDelete.headers.get("etag")
+    expect(deletedEtag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]{16}"$/)
+    expect(deletedEtag).not.toBe(createdEtag)
+    const deletedBody = (await afterDelete.json()) as { tree: TreeNode[] }
+    expect(findNode(deletedBody.tree, "notes/etag-lifecycle.md")).toBeUndefined()
+
+    // 4a. External directory mtimeMs touch that leaves the tree unchanged rescans yet preserves ETag (304).
+    const notesDir = path.join(tmpVault, "notes")
+    const dirStatBefore = statSync(notesDir)
+    const bumpedTime = new Date(dirStatBefore.mtimeMs + 5000)
+    utimesSync(notesDir, bumpedTime, bumpedTime)
+
+    mockedReaddir.mockClear()
+    const afterTouch = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": deletedEtag! },
+    })
+    expect(afterTouch.status).toBe(304)
+    expect(afterTouch.headers.get("etag")).toBe(deletedEtag)
+    expect(
+      mockedReaddir.mock.calls.some((call) => String(call[0]).endsWith(`${path.sep}notes`))
+    ).toBe(true)
+
+    // 4b. Write-log overflow (>128 content-only writes) falls back to rescan yet preserves ETag (304).
+    for (let i = 0; i < 130; i++) {
+      await writeVaultDocumentAsync(
+        tmpVault,
+        instance.db,
+        "notes/welcome.md",
+        `# Overflow Write ${i}\n`
+      )
+    }
+
+    mockedReaddir.mockClear()
+    const afterOverflow = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": deletedEtag! },
+    })
+    expect(afterOverflow.status).toBe(304)
+    expect(afterOverflow.headers.get("etag")).toBe(deletedEtag)
+    expect(mockedReaddir).toHaveBeenCalled()
+
+    // External file creation before a PUT edit (prevKind === undefined) still invalidates and appears in the tree.
+    writeFileSync(path.join(tmpVault, "notes", "ext-before-put.md"), "# External Seed\n")
+    const putExternalRes = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("notes/ext-before-put.md")}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "# External Seed Edited via PUT\n",
+          author: "Tester",
+        }),
+      }
+    )
+    expect(putExternalRes.status).toBe(200)
+
+    const afterExternalPut = await fetch(`${baseUrl}/api/vault/tree`, {
+      headers: { "If-None-Match": deletedEtag! },
+    })
+    expect(afterExternalPut.status).toBe(200)
+    const externalPutEtag = afterExternalPut.headers.get("etag")
+    expect(externalPutEtag).not.toBe(deletedEtag)
+    const externalPutBody = (await afterExternalPut.json()) as { tree: TreeNode[] }
+    expect(findNode(externalPutBody.tree, "notes/ext-before-put.md")?.docKind).toBe("note")
   })
 
   test("document endpoints include accurate revisionCount for lazy SCM badge loading", async () => {

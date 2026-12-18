@@ -127,6 +127,7 @@ interface SearchSyncState {
 interface VaultWriteEvent {
   gen: number
   parentDir: string | null
+  affectsTree: boolean
 }
 
 interface CachedVaultDirEntry {
@@ -144,6 +145,7 @@ interface VaultTreeCache {
   dirs: Map<string, CachedVaultDirEntry>
   lastWriteGen: number
   treeVersion: number
+  treeHash: string
   tree: VaultTreeNode[]
   etag: string
   inFlight: {
@@ -473,7 +475,11 @@ function getVaultWriteGen(rootAbs: string): number {
   return vaultWriteGenByRoot.get(rootAbs) ?? 0
 }
 
-function bumpVaultWriteGen(rootAbs: string, relPath?: string): void {
+function bumpVaultWriteGen(
+  rootAbs: string,
+  relPath?: string,
+  affectsTree = true
+): void {
   const nextGen = getVaultWriteGen(rootAbs) + 1
   vaultWriteGenByRoot.set(rootAbs, nextGen)
   let log = vaultWriteLogByRoot.get(rootAbs)
@@ -484,6 +490,7 @@ function bumpVaultWriteGen(rootAbs: string, relPath?: string): void {
   log.push({
     gen: nextGen,
     parentDir: relPath !== undefined ? parentDirRelPath(relPath) : null,
+    affectsTree,
   })
   if (log.length > MAX_VAULT_WRITE_LOG) {
     log.splice(0, log.length - MAX_VAULT_WRITE_LOG)
@@ -504,9 +511,10 @@ function recordDirectoriesUsage(
 function recordDocumentUsage(
   rootAbs: string,
   relPath: string,
-  nextBytes: number
+  nextBytes: number,
+  affectsTree = true
 ): void {
-  bumpVaultWriteGen(rootAbs, relPath)
+  bumpVaultWriteGen(rootAbs, relPath, affectsTree)
   const usage = vaultUsageByRoot.get(rootAbs)
   if (!usage) return
   for (const dir of ancestorDirRelPaths(relPath)) {
@@ -1288,7 +1296,8 @@ export function writeVaultDocument(
       "Vault path is not accessible"
     )
   }
-  if (!existing.missing) {
+  const existsOnDisk = !existing.missing
+  if (existsOnDisk) {
     if (existing.stat!.isSymbolicLink()) {
       throw new VaultError(
         403,
@@ -1311,19 +1320,23 @@ export function writeVaultDocument(
   }
 
   const meta = detectDocMeta(normalized, resolved.relPath)
-  db.upsertDocument({
-    path: resolved.relPath,
-    title: meta.title,
-    kind: meta.kind,
-    frontmatterJson: meta.frontmatterJson,
-    author: options?.author ?? null,
-  })
+  const rootAbs = canonicalVaultRoot(vaultDir)
+  const nextBytes = Buffer.byteLength(normalized, "utf8")
+  let affectsTree = true
+  try {
+    const prevKind = db.getDocument(resolved.relPath)?.kind
+    affectsTree = !existsOnDisk || prevKind !== meta.kind
+    db.upsertDocument({
+      path: resolved.relPath,
+      title: meta.title,
+      kind: meta.kind,
+      frontmatterJson: meta.frontmatterJson,
+      author: options?.author ?? null,
+    })
+  } finally {
+    recordDocumentUsage(rootAbs, resolved.relPath, nextBytes, affectsTree)
+  }
   db.upsertSearchContent(resolved.relPath, mtimeMs, normalized)
-  recordDocumentUsage(
-    canonicalVaultRoot(vaultDir),
-    resolved.relPath,
-    Buffer.byteLength(normalized, "utf8")
-  )
 
   if (options?.snapshotMessage) {
     try {
@@ -1389,12 +1402,26 @@ export async function writeVaultDocumentAsync(
   assertValidRevisionMessage(options?.snapshotMessage)
   const { rootAbs, relPath: cleanRel, absPath } =
     await resolveVaultPathWithRootAsync(vaultDir, relPath)
-  await inspectExistingTargetAsync(absPath)
+  const { existsOnDisk } = await inspectExistingTargetAsync(absPath)
   await mkdir(path.dirname(absPath), { recursive: true })
   const normalized = normalizeNewlines(content)
   const nextBytes = Buffer.byteLength(normalized, "utf8")
+  const meta = detectDocMeta(normalized, cleanRel)
   await writeFile(absPath, normalized, "utf8")
-  recordDocumentUsage(rootAbs, cleanRel, nextBytes)
+  let affectsTree = true
+  try {
+    const prevKind = db.getDocument(cleanRel)?.kind
+    affectsTree = !existsOnDisk || prevKind !== meta.kind
+    db.upsertDocument({
+      path: cleanRel,
+      title: meta.title,
+      kind: meta.kind,
+      frontmatterJson: meta.frontmatterJson,
+      author: options?.author ?? null,
+    })
+  } finally {
+    recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
+  }
   let mtimeMs = Date.now()
   try {
     mtimeMs = (await stat(absPath)).mtimeMs
@@ -1402,14 +1429,6 @@ export async function writeVaultDocumentAsync(
     // Fall back to wall clock if stat fails immediately after write.
   }
 
-  const meta = detectDocMeta(normalized, cleanRel)
-  db.upsertDocument({
-    path: cleanRel,
-    title: meta.title,
-    kind: meta.kind,
-    frontmatterJson: meta.frontmatterJson,
-    author: options?.author ?? null,
-  })
   db.upsertSearchContent(
     cleanRel,
     mtimeMs,
@@ -1941,7 +1960,20 @@ export async function writeVaultDocumentWithQuotaAsync(
       await mkdir(path.dirname(absPath), { recursive: true })
       recordDirectoriesUsage(rootAbs, missingDirs)
       await writeFile(absPath, normalized, "utf8")
-      recordDocumentUsage(rootAbs, cleanRel, nextBytes)
+      let affectsTree = true
+      try {
+        const prevKind = db.getDocument(cleanRel)?.kind
+        affectsTree = !existsOnDisk || prevKind !== meta.kind
+        db.upsertDocument({
+          path: cleanRel,
+          title: meta.title,
+          kind: meta.kind,
+          frontmatterJson: meta.frontmatterJson,
+          author: options?.author ?? null,
+        })
+      } finally {
+        recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
+      }
       releaseReservation()
     } finally {
       releaseReservation()
@@ -1954,13 +1986,6 @@ export async function writeVaultDocumentWithQuotaAsync(
       // Fall back to wall clock if stat fails immediately after write.
     }
 
-    db.upsertDocument({
-      path: cleanRel,
-      title: meta.title,
-      kind: meta.kind,
-      frontmatterJson: meta.frontmatterJson,
-      author: options?.author ?? null,
-    })
     db.upsertSearchContent(
       cleanRel,
       mtimeMs,
@@ -2225,6 +2250,7 @@ function getOrCreateVaultTreeCache(
       dirs: new Map(),
       lastWriteGen: -1,
       treeVersion: 0,
+      treeHash: "",
       tree: [],
       etag: "",
       inFlight: null,
@@ -2264,6 +2290,7 @@ function markDirtyFromWriteLog(
   }
   for (const ev of log) {
     if (ev.gen <= cache.lastWriteGen || ev.gen > startedWriteGen) continue
+    if (!ev.affectsTree) continue
     if (ev.parentDir === null) {
       for (const key of cache.dirs.keys()) {
         dirtyDirs.add(key)
@@ -2353,11 +2380,10 @@ async function refreshVaultTreeCacheAsync(
       dirtyDirs.add("")
     }
 
-    if (
-      dirtyDirs.size === 0 &&
-      removedDirs.size === 0 &&
-      startedWriteGen === cache.lastWriteGen
-    ) {
+    if (dirtyDirs.size === 0 && removedDirs.size === 0) {
+      if (getVaultWriteGen(rootAbs) === startedWriteGen) {
+        cache.lastWriteGen = startedWriteGen
+      }
       return {
         tree: cache.tree,
         etag: cache.etag,
@@ -2603,11 +2629,14 @@ async function refreshVaultTreeCacheAsync(
   getOrCreateSearchSyncState(db, rootAbs).lastSyncedAt = Date.now()
 
   const tree = buildSortedTreeFromCache(cache)
-  cache.treeVersion++
   const treeHash = createHash("sha1")
     .update(JSON.stringify(tree))
     .digest("hex")
     .slice(0, 16)
+  if (cache.treeVersion === 0 || treeHash !== cache.treeHash) {
+    cache.treeVersion++
+    cache.treeHash = treeHash
+  }
   cache.tree = tree
   cache.etag = `W/"${cache.treeVersion.toString(16)}-${treeHash}"`
 
