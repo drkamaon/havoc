@@ -2353,7 +2353,9 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
             card.querySelector<HTMLElement>(
               'textarea[data-script-field="tl"]'
             ) ??
-            card.querySelector<HTMLElement>("textarea") ??
+            card.querySelector<HTMLElement>(
+              'textarea[data-script-field], textarea:not([aria-hidden="true"])'
+            ) ??
             card
         }
       }
@@ -2371,12 +2373,10 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       if (!targetEl) {
         targetEl =
           root.querySelector<HTMLElement>('textarea[data-script-field="tl"]') ??
-          root.querySelector<HTMLElement>("textarea") ??
-          root.querySelector<HTMLElement>("[data-add-block]") ??
           root.querySelector<HTMLElement>(
-            '[data-frontmatter-field="chapter"]'
+            'textarea[data-script-field], [data-block-id] textarea:not([aria-hidden="true"])'
           ) ??
-          root.querySelector<HTMLElement>("input, button") ??
+          root.querySelector<HTMLElement>("[data-add-block]") ??
           document.getElementById("main-editor")
       }
 

@@ -631,6 +631,263 @@ export function resolveJumpTarget(
   return { line: targetLine }
 }
 
+const SPLIT_BLOCK_HEADING_RE =
+  /^###\s+([A-Za-z0-9_-]+)(?:\s+`(bubble|free)`)?(?:\s+(#skip))?\s*$/
+const SPLIT_ANY_H3_RE = /^###\s*(.*)$/
+const SPLIT_ANY_H2_RE = /^##(?!#)\s+/
+
+function getRawLineInfo(
+  text: string,
+  targetLine: number
+): { text: string; start: number; end: number } | null {
+  if (!Number.isFinite(targetLine) || targetLine < 1) return null
+  const hasBom = text.charCodeAt(0) === 0xfeff
+  const hasCr = text.includes("\r")
+  let pos = hasBom ? 1 : 0
+  let lineNum = 1
+  const len = text.length
+
+  if (!hasCr) {
+    while (lineNum < targetLine) {
+      const nl = text.indexOf("\n", pos)
+      if (nl === -1) return null
+      pos = nl + 1
+      lineNum++
+    }
+    const nl = text.indexOf("\n", pos)
+    const end = nl === -1 ? len : nl
+    return { text: text.slice(pos, end), start: pos, end }
+  }
+
+  let lineStart = pos
+  while (pos < len) {
+    const ch = text.charCodeAt(pos)
+    if (ch === 10 || ch === 13) {
+      if (lineNum === targetLine) {
+        return { text: text.slice(lineStart, pos), start: lineStart, end: pos }
+      }
+      pos +=
+        ch === 13 && pos + 1 < len && text.charCodeAt(pos + 1) === 10 ? 2 : 1
+      lineStart = pos
+      lineNum++
+    } else {
+      pos++
+    }
+  }
+  if (lineNum === targetLine) {
+    return { text: text.slice(lineStart, len), start: lineStart, end: len }
+  }
+  return null
+}
+
+function findMatchedBlockLocation(
+  doc: ComicScriptDocument,
+  resolved: Omit<EditorFocusRequest, "seq">,
+  blockById?: BlockByIdMap,
+  engine?: Pick<DocumentEngine, "getBlockLine"> | null
+): { block: ScriptBlock; pageIndex: number; blockIndex: number } | null {
+  const blockId = resolved.blockId
+  if (!blockId) return null
+  const targetLine = resolved.line ?? undefined
+
+  if (
+    resolved.pageIndex !== undefined &&
+    resolved.pageIndex !== null &&
+    resolved.pageIndex >= 0 &&
+    resolved.pageIndex < doc.pages.length
+  ) {
+    const page = doc.pages[resolved.pageIndex]
+    const indexed = blockById?.get(blockId)
+    if (
+      indexed &&
+      indexed.pageIndex === resolved.pageIndex &&
+      page.blocks[indexed.blockIndex]?.id === blockId
+    ) {
+      if (targetLine === undefined) {
+        return {
+          block: page.blocks[indexed.blockIndex],
+          pageIndex: resolved.pageIndex,
+          blockIndex: indexed.blockIndex,
+        }
+      }
+      const nextBlockLine =
+        indexed.blockIndex + 1 < page.blocks.length
+          ? engine
+            ? engine.getBlockLine(
+                doc,
+                resolved.pageIndex,
+                indexed.blockIndex + 1
+              )
+            : page.blocks[indexed.blockIndex + 1].line
+          : Number.POSITIVE_INFINITY
+      const indexedLine = engine
+        ? engine.getBlockLine(doc, resolved.pageIndex, indexed.blockIndex)
+        : page.blocks[indexed.blockIndex].line
+      if (indexedLine <= targetLine && targetLine < nextBlockLine) {
+        return {
+          block: page.blocks[indexed.blockIndex],
+          pageIndex: resolved.pageIndex,
+          blockIndex: indexed.blockIndex,
+        }
+      }
+    }
+
+    let matchedIdx = -1
+    let firstIdx = -1
+    for (let i = 0; i < page.blocks.length; i++) {
+      if (page.blocks[i].id !== blockId) continue
+      if (firstIdx === -1) firstIdx = i
+      const bLine = engine
+        ? engine.getBlockLine(doc, resolved.pageIndex, i)
+        : page.blocks[i].line
+      if (targetLine === undefined || bLine <= targetLine) {
+        matchedIdx = i
+      }
+    }
+    const chosen = matchedIdx >= 0 ? matchedIdx : firstIdx
+    if (chosen >= 0) {
+      return {
+        block: page.blocks[chosen],
+        pageIndex: resolved.pageIndex,
+        blockIndex: chosen,
+      }
+    }
+  }
+
+  const indexed = blockById?.get(blockId)
+  if (indexed) {
+    if (indexed.pageIndex >= 0) {
+      const candidate =
+        doc.pages[indexed.pageIndex]?.blocks[indexed.blockIndex]
+      if (candidate?.id === blockId) {
+        return {
+          block: candidate,
+          pageIndex: indexed.pageIndex,
+          blockIndex: indexed.blockIndex,
+        }
+      }
+    } else {
+      let chosenIdx = -1
+      if (targetLine !== undefined) {
+        for (let i = 0; i < doc.orphanBlocks.length; i++) {
+          if (
+            doc.orphanBlocks[i].id === blockId &&
+            doc.orphanBlocks[i].line <= targetLine
+          ) {
+            chosenIdx = i
+          }
+        }
+      }
+      const candidateIdx =
+        chosenIdx >= 0 ? chosenIdx : indexed.blockIndex
+      const candidate = doc.orphanBlocks[candidateIdx]
+      if (candidate?.id === blockId) {
+        return {
+          block: candidate,
+          pageIndex: -1,
+          blockIndex: candidateIdx,
+        }
+      }
+    }
+  }
+
+  for (let pageIdx = 0; pageIdx < doc.pages.length; pageIdx++) {
+    const blocks = doc.pages[pageIdx].blocks
+    for (let blockIdx = 0; blockIdx < blocks.length; blockIdx++) {
+      if (blocks[blockIdx].id === blockId) {
+        return {
+          block: blocks[blockIdx],
+          pageIndex: pageIdx,
+          blockIndex: blockIdx,
+        }
+      }
+    }
+  }
+
+  let matchedOrphanIdx = -1
+  let firstOrphanIdx = -1
+  for (let i = 0; i < doc.orphanBlocks.length; i++) {
+    if (doc.orphanBlocks[i].id !== blockId) continue
+    if (firstOrphanIdx === -1) firstOrphanIdx = i
+    if (targetLine === undefined || doc.orphanBlocks[i].line <= targetLine) {
+      matchedOrphanIdx = i
+    }
+  }
+  const chosenOrphan = matchedOrphanIdx >= 0 ? matchedOrphanIdx : firstOrphanIdx
+  if (chosenOrphan >= 0) {
+    return {
+      block: doc.orphanBlocks[chosenOrphan],
+      pageIndex: -1,
+      blockIndex: chosenOrphan,
+    }
+  }
+
+  return null
+}
+
+export function canRenderJumpTargetInSplit(
+  doc: ComicScriptDocument,
+  resolved: Omit<EditorFocusRequest, "seq">,
+  target: { blockId?: string; line?: number; message?: string },
+  rawMarkdown?: string,
+  blockById?: BlockByIdMap,
+  engine?: Pick<DocumentEngine, "getBlockLine" | "getBlockSpan"> | null
+): boolean {
+  if (resolved.frontmatterField) {
+    return !doc.frontmatterError
+  }
+
+  if (resolved.blockId) {
+    const loc = findMatchedBlockLocation(doc, resolved, blockById, engine)
+    if (!loc) return false
+
+    if (rawMarkdown !== undefined && target.line !== undefined) {
+      const lineInfo = getRawLineInfo(rawMarkdown, target.line)
+      if (!lineInfo) return false
+
+      // Any `###` line that fails valid block heading syntax is unrendered as a
+      // card in Split mode (even if swallowed into a preceding block's body).
+      if (
+        SPLIT_ANY_H3_RE.test(lineInfo.text) &&
+        !SPLIT_BLOCK_HEADING_RE.test(lineInfo.text)
+      ) {
+        return false
+      }
+
+      if (!target.blockId) {
+        const blockSpan =
+          loc.pageIndex >= 0
+            ? engine
+              ? engine.getBlockSpan(doc, loc.pageIndex, loc.blockIndex)
+              : loc.block.span
+            : loc.block.span
+        if (blockSpan) {
+          if (
+            lineInfo.start < blockSpan.start ||
+            lineInfo.end > blockSpan.end
+          ) {
+            return false
+          }
+        } else {
+          const blockLine =
+            loc.pageIndex >= 0
+              ? engine
+                ? engine.getBlockLine(doc, loc.pageIndex, loc.blockIndex)
+                : loc.block.line
+              : loc.block.line
+          if (target.line < blockLine || SPLIT_ANY_H2_RE.test(lineInfo.text)) {
+            return false
+          }
+        }
+      }
+    }
+
+    return true
+  }
+
+  return false
+}
+
 interface CachedOpenTab {
   markdown: string
   parsedDoc: ComicScriptDocument
@@ -700,6 +957,9 @@ function HavocWorkbench({
   const [focusRequest, setFocusRequest] =
     React.useState<EditorFocusRequest | null>(null)
   const focusSeqRef = React.useRef(0)
+  const [modeSwitchAnnouncement, setModeSwitchAnnouncement] = React.useState("")
+  const lastModeSwitchTextRef = React.useRef("")
+  const modeSwitchAnnounceRafRef = React.useRef<number | null>(null)
   const [userName, setUserName] = React.useState("Translator")
   const [splitPageIndex, setSplitPageIndex] = React.useState(0)
   const [splitZoom, setSplitZoom] = React.useState(100)
@@ -925,7 +1185,11 @@ function HavocWorkbench({
         recordHistory?: boolean
         modeOverride?: EditorMode
         parsedDoc?: ComicScriptDocument
-        onApplied?: (doc: ComicScriptDocument) => void
+        onApplied?: (
+          doc: ComicScriptDocument,
+          rawMarkdown: string,
+          effectiveMode: EditorMode
+        ) => void
       }
     ) => {
       const prevPath = activePathRef.current
@@ -937,6 +1201,9 @@ function HavocWorkbench({
       const nextDoc =
         opts?.parsedDoc ??
         (engine ? engine.parseComicScript(content) : EMPTY_PARSED_DOC)
+      const nextMode: EditorMode =
+        opts?.modeOverride ??
+        (engine?.isComicScript(nextDoc) ? "split" : "rich")
       if (collabEnabled) {
         setCollabMounted(true)
       }
@@ -948,11 +1215,9 @@ function HavocWorkbench({
       setActiveBlockId(null)
       cursorStore.set(1, 1)
       setSplitPageIndex(0)
-      setMode(
-        opts?.modeOverride ??
-          (engine?.isComicScript(nextDoc) ? "split" : "rich")
-      )
-      opts?.onApplied?.(nextDoc)
+      modeRef.current = nextMode
+      setMode(nextMode)
+      opts?.onApplied?.(nextDoc, content, nextMode)
     },
     [collabEnabled, cursorStore, setActiveBlockId, syncDocumentState]
   )
@@ -963,7 +1228,11 @@ function HavocWorkbench({
       opts?: {
         recordHistory?: boolean
         modeOverride?: EditorMode
-        onApplied?: (doc: ComicScriptDocument) => void
+        onApplied?: (
+          doc: ComicScriptDocument,
+          rawMarkdown: string,
+          effectiveMode: EditorMode
+        ) => void
       }
     ) => {
       const requestId = ++openRequestIdRef.current
@@ -1332,6 +1601,60 @@ function HavocWorkbench({
     [cursorStore, openDocument, setActiveBlockId, syncDocumentState]
   )
 
+  const announceModeSwitch = React.useCallback((message: string) => {
+    if (
+      modeSwitchAnnounceRafRef.current !== null &&
+      typeof cancelAnimationFrame === "function"
+    ) {
+      cancelAnimationFrame(modeSwitchAnnounceRafRef.current)
+      modeSwitchAnnounceRafRef.current = null
+    }
+    if (lastModeSwitchTextRef.current === message) {
+      lastModeSwitchTextRef.current = ""
+      setModeSwitchAnnouncement("")
+      if (typeof requestAnimationFrame === "function") {
+        modeSwitchAnnounceRafRef.current = requestAnimationFrame(() => {
+          modeSwitchAnnounceRafRef.current = null
+          lastModeSwitchTextRef.current = message
+          setModeSwitchAnnouncement(message)
+        })
+      } else {
+        lastModeSwitchTextRef.current = message
+        setModeSwitchAnnouncement(message)
+      }
+      return
+    }
+    lastModeSwitchTextRef.current = message
+    setModeSwitchAnnouncement(message)
+  }, [])
+
+  React.useEffect(() => {
+    if (mode !== "markdown" && lastModeSwitchTextRef.current !== "") {
+      if (
+        modeSwitchAnnounceRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(modeSwitchAnnounceRafRef.current)
+        modeSwitchAnnounceRafRef.current = null
+      }
+      lastModeSwitchTextRef.current = ""
+      setModeSwitchAnnouncement("")
+    }
+  }, [mode])
+
+  React.useEffect(
+    () => () => {
+      if (
+        modeSwitchAnnounceRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(modeSwitchAnnounceRafRef.current)
+        modeSwitchAnnounceRafRef.current = null
+      }
+    },
+    []
+  )
+
   const requestEditorFocus = React.useCallback(
     (partial: Omit<EditorFocusRequest, "seq">) => {
       setFocusRequest({ ...partial, seq: ++focusSeqRef.current })
@@ -1347,7 +1670,9 @@ function HavocWorkbench({
         line?: number
         message?: string
         modeOverride?: EditorMode
-      }
+      },
+      effectiveMode: EditorMode = modeRef.current,
+      rawMarkdown: string = latestMarkdownRef.current
     ) => {
       const lookup =
         blockByIdEntryRef.current.doc === doc
@@ -1359,6 +1684,26 @@ function HavocWorkbench({
         lookup,
         cachedDocumentEngine
       )
+      const switchedToCode =
+        !target.modeOverride &&
+        effectiveMode === "split" &&
+        !canRenderJumpTargetInSplit(
+          doc,
+          resolved,
+          target,
+          rawMarkdown,
+          lookup,
+          cachedDocumentEngine
+        )
+      if (switchedToCode) {
+        const targetLine = resolved.line ?? target.line ?? 1
+        cursorStore.set(targetLine, 1)
+        modeRef.current = "markdown"
+        setMode("markdown")
+        announceModeSwitch(`Switched to Code mode at line ${targetLine}`)
+        requestEditorFocus({ line: targetLine })
+        return
+      }
       if (resolved.line) {
         cursorStore.set(resolved.line, 1)
       }
@@ -1369,11 +1714,12 @@ function HavocWorkbench({
         setSplitPageIndex(resolved.pageIndex)
       }
       if (target.modeOverride) {
+        modeRef.current = target.modeOverride
         setMode(target.modeOverride)
       }
       requestEditorFocus(resolved)
     },
-    [cursorStore, requestEditorFocus, setActiveBlockId]
+    [announceModeSwitch, cursorStore, requestEditorFocus, setActiveBlockId]
   )
 
   const handleSelectDocWithLine = React.useCallback(
@@ -1387,8 +1733,8 @@ function HavocWorkbench({
         return
       }
       void openDocument(path, {
-        onApplied: (loadedDoc) => {
-          applyJumpToDoc(loadedDoc, { line })
+        onApplied: (loadedDoc, loadedMarkdown, loadedMode) => {
+          applyJumpToDoc(loadedDoc, { line }, loadedMode, loadedMarkdown)
         },
       })
     },
@@ -1404,8 +1750,8 @@ function HavocWorkbench({
       }
       if (issue.filePath && issue.filePath !== activePathRef.current) {
         void openDocument(issue.filePath, {
-          onApplied: (loadedDoc) => {
-            applyJumpToDoc(loadedDoc, jumpPayload)
+          onApplied: (loadedDoc, loadedMarkdown, loadedMode) => {
+            applyJumpToDoc(loadedDoc, jumpPayload, loadedMode, loadedMarkdown)
           },
         })
         return
@@ -2367,31 +2713,9 @@ function HavocWorkbench({
 
   const handleJumpToOutline = React.useCallback(
     (symbol: OutlineSymbol) => {
-      const doc = parsedDocRef.current
-      const currentMode = modeRef.current
-      if (currentMode === "markdown" || currentMode === "rich") {
-        applyJumpToDoc(doc, { blockId: symbol.blockId, line: symbol.line })
-        return
-      }
-      const resolved = resolveJumpTarget(
-        doc,
-        {
-          blockId: symbol.blockId,
-          line: symbol.line,
-        },
-        blockByIdEntryRef.current.doc === doc
-          ? blockByIdEntryRef.current.map
-          : undefined,
-        cachedDocumentEngine
-      )
-      const needsMarkdown =
-        !resolved.blockId &&
-        resolved.pageIndex === undefined &&
-        !resolved.frontmatterField
-      applyJumpToDoc(doc, {
+      applyJumpToDoc(parsedDocRef.current, {
         blockId: symbol.blockId,
         line: symbol.line,
-        modeOverride: needsMarkdown ? "markdown" : undefined,
       })
     },
     [applyJumpToDoc]
@@ -2762,6 +3086,15 @@ function HavocWorkbench({
         status={collabStatus}
         awarenessStore={awarenessStore}
       />
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="mode-switch-status"
+        className="sr-only"
+      >
+        {modeSwitchAnnouncement}
+      </div>
       <TitleBar
         theme={theme}
         activeDocPath={activeDocPath}

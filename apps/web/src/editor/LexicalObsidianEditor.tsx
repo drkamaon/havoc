@@ -520,10 +520,10 @@ function FocusRequestPlugin({
     ) {
       return
     }
-    lastHandledSeqRef.current = focusRequest.seq
     const run = () => {
       const root = editor.getRootElement()
       if (root) {
+        lastHandledSeqRef.current = focusRequest.seq
         focusRequest.consumed = true
         root.focus()
       }
