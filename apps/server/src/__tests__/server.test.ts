@@ -6356,12 +6356,15 @@ describe("havoc server hardening", () => {
     db.upsertSearchContentsBatch(entries)
     db.flushSearchIndex()
 
-    // Spy on internal stmt() to inspect exact SQL strings and count Phase 2 body fetches.
+    // Spy on internal stmt() to inspect exact SQL strings and verify batched Phase 2 body fetches.
     const seenSql: string[] = []
-    let bodyFetchCount = 0
+    let nPlusOneCount = 0
+    let cleanBatchFetchCount = 0
+    let dirtyBatchFetchCount = 0
     const dbInternal = db as unknown as {
       stmt: (sql: string) => {
         get: (...args: unknown[]) => unknown
+        all: (...args: unknown[]) => unknown[]
         iterate: (...args: unknown[]) => IterableIterator<unknown>
       }
       db: DatabaseSync
@@ -6370,12 +6373,48 @@ describe("havoc server hardening", () => {
     const stmtSpy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
       seenSql.push(sql)
       const prepared = origStmt(sql)
-      if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+      if (
+        /FROM document_search_content\s+WHERE (?:rowid|path) = \?/i.test(sql)
+      ) {
         return {
           ...prepared,
           get: (...args: unknown[]) => {
-            bodyFetchCount++
+            nPlusOneCount++
             return prepared.get(...args)
+          },
+          all: (...args: unknown[]) => {
+            nPlusOneCount++
+            return prepared.all(...args)
+          },
+          iterate: (...args: unknown[]) => prepared.iterate(...args),
+        }
+      }
+      if (
+        /FROM document_search_content\s+WHERE rowid IN \(SELECT value FROM json_each\(\?\)\)/i.test(
+          sql
+        )
+      ) {
+        return {
+          ...prepared,
+          get: (...args: unknown[]) => prepared.get(...args),
+          all: (...args: unknown[]) => {
+            cleanBatchFetchCount++
+            return prepared.all(...args)
+          },
+          iterate: (...args: unknown[]) => prepared.iterate(...args),
+        }
+      }
+      if (
+        /FROM document_search_content\s+WHERE path IN \(SELECT value FROM json_each\(\?\)\)/i.test(
+          sql
+        )
+      ) {
+        return {
+          ...prepared,
+          get: (...args: unknown[]) => prepared.get(...args),
+          all: (...args: unknown[]) => {
+            dirtyBatchFetchCount++
+            return prepared.all(...args)
           },
           iterate: (...args: unknown[]) => prepared.iterate(...args),
         }
@@ -6384,26 +6423,29 @@ describe("havoc server hardening", () => {
     })
 
     try {
-      // 1. Case-insensitive, pendingCount === 0: tight maxScanBytes stops early before fetching remaining bodies.
+      // 1. Case-insensitive, pendingCount === 0: tight maxScanBytes stops early before fetching later batches.
       seenSql.length = 0
-      bodyFetchCount = 0
+      nPlusOneCount = 0
+      cleanBatchFetchCount = 0
       const ciCollected: string[] = []
       const ciRes = db.forEachSearchCandidate(
         "TwoPhaseToken",
-        { maxScanBytes: 4200, limit: 12 },
+        { maxScanBytes: 4200, limit: 12, scanChunkSize: 2 },
         (row) => {
           ciCollected.push(row.path)
         }
       )
       expect(ciRes.budgetExhausted).toBe(true)
       expect(ciCollected).toEqual(["notes/doc-01.md", "notes/doc-02.md"])
-      // Fetched doc-01, doc-02, and checked doc-03 (exceeded budget) -> never fetched docs 04..12.
-      expect(bodyFetchCount).toBe(3)
+      expect(nPlusOneCount).toBe(0)
+      // Batch 1 fetched doc-01..02, Batch 2 checked doc-03 (exceeded budget) -> never fetched docs 05..12.
+      expect(cleanBatchFetchCount).toBe(2)
 
       const phase1CiSql = seenSql.find((s) => /FROM document_search_fts/i.test(s))
       expect(phase1CiSql).toBeTruthy()
       expect(phase1CiSql).not.toMatch(/c\.content/i)
       expect(phase1CiSql).not.toMatch(/OCTET_LENGTH/i)
+      expect(phase1CiSql).toMatch(/\bLIMIT\s+\?/i)
 
       const ciPlan = dbInternal.db
         .prepare(`EXPLAIN QUERY PLAN ${phase1CiSql}`)
@@ -6412,69 +6454,81 @@ describe("havoc server hardening", () => {
       expect(ciPlanText).toMatch(/document_search_fts/i)
       expect(ciPlanText).toMatch(/INTEGER PRIMARY KEY/i)
 
-      // 2. Visitor early-stop fetches only 1 document body.
-      bodyFetchCount = 0
+      // 2. Visitor early-stop fetches only 1 batch.
+      nPlusOneCount = 0
+      cleanBatchFetchCount = 0
       const stoppedCollected: string[] = []
-      db.forEachSearchCandidate("TwoPhaseToken", { limit: 12 }, (row) => {
-        stoppedCollected.push(row.path)
-        return false
-      })
+      db.forEachSearchCandidate(
+        "TwoPhaseToken",
+        { limit: 12, scanChunkSize: 2 },
+        (row) => {
+          stoppedCollected.push(row.path)
+          return false
+        }
+      )
       expect(stoppedCollected).toEqual(["notes/doc-01.md"])
-      expect(bodyFetchCount).toBe(1)
+      expect(nPlusOneCount).toBe(0)
+      expect(cleanBatchFetchCount).toBe(1)
 
-      // 3. Case-sensitive, pendingCount === 0: finds exact-case docs past safeLimit=2 without premature LIMIT.
+      // 3. Case-sensitive, pendingCount === 0: keyset-paginates in bounded batches past safeLimit=2.
       seenSql.length = 0
-      bodyFetchCount = 0
+      nPlusOneCount = 0
+      cleanBatchFetchCount = 0
       const csCollected: string[] = []
       const csRes = db.forEachSearchCandidate(
         "TwoPhaseToken",
-        { caseSensitive: true, limit: 2 },
+        { caseSensitive: true, limit: 2, scanChunkSize: 4 },
         (row) => {
           csCollected.push(row.path)
         }
       )
       expect(csRes.budgetExhausted).toBe(false)
       expect(csCollected).toEqual(["notes/doc-09.md", "notes/doc-10.md"])
-      // Stopped after emitting doc-10 -> never fetched doc-11 or doc-12.
-      expect(bodyFetchCount).toBe(10)
+      expect(nPlusOneCount).toBe(0)
+      // Keyset batches: [1..4], [5..8], [9..12] -> 3 batched body queries instead of 10 N+1 queries.
+      expect(cleanBatchFetchCount).toBe(3)
 
       const phase1CsSql = seenSql.find((s) => /FROM document_search_fts/i.test(s))
       expect(phase1CsSql).toBeTruthy()
       expect(phase1CsSql).not.toMatch(/c\.content/i)
       expect(phase1CsSql).not.toMatch(/INSTR\(/i)
-      expect(phase1CsSql).not.toMatch(/\bLIMIT\b/i)
+      expect(phase1CsSql).toMatch(/\bLIMIT\s+\?/i)
+      expect(seenSql.some((s) => /c\.path\s*>\s*\?/i.test(s))).toBe(true)
 
       // Case-sensitive misses count toward maxScanBytes (ef214b57) and stop immediately on budget exhaustion.
-      bodyFetchCount = 0
+      nPlusOneCount = 0
+      cleanBatchFetchCount = 0
       const csTightCollected: string[] = []
       const csTightRes = db.forEachSearchCandidate(
         "TwoPhaseToken",
-        { caseSensitive: true, maxScanBytes: 2200, limit: 10 },
+        { caseSensitive: true, maxScanBytes: 2200, limit: 10, scanChunkSize: 2 },
         (row) => {
           csTightCollected.push(row.path)
         }
       )
       expect(csTightRes.budgetExhausted).toBe(true)
       expect(csTightCollected).toEqual([])
-      // Doc-01 (miss, ~1825 B) consumed budget; doc-02 exceeded 2200 B -> never fetched docs 03..12.
-      expect(bodyFetchCount).toBe(2)
+      expect(nPlusOneCount).toBe(0)
+      // Doc-01 (miss, ~1825 B) + Doc-02 (exceeded 2200 B) both resolved in batch 1 -> never fetched docs 03..12.
+      expect(cleanBatchFetchCount).toBe(1)
 
-      // With budget covering docs 01..09 (~16.4 KiB) but not doc-10 (~18.3 KiB), emits doc-09 and stops before 11/12.
-      bodyFetchCount = 0
+      // With budget covering docs 01..09 (~16.4 KiB) but not doc-10 (~18.3 KiB), emits doc-09 and stops before later batches.
+      nPlusOneCount = 0
+      cleanBatchFetchCount = 0
       const csBudgetCollected: string[] = []
       const csBudgetRes = db.forEachSearchCandidate(
         "TwoPhaseToken",
-        { caseSensitive: true, maxScanBytes: 17000, limit: 10 },
+        { caseSensitive: true, maxScanBytes: 17000, limit: 10, scanChunkSize: 4 },
         (row) => {
           csBudgetCollected.push(row.path)
         }
       )
       expect(csBudgetRes.budgetExhausted).toBe(true)
       expect(csBudgetCollected).toEqual(["notes/doc-09.md"])
-      // Checked docs 01..08 (non-match), emitted doc-09, doc-10 exceeded budget -> never fetched doc-11/12.
-      expect(bodyFetchCount).toBe(10)
+      expect(nPlusOneCount).toBe(0)
+      expect(cleanBatchFetchCount).toBe(3)
 
-      // 4. pendingCount > 0 (both CI and CS): merges pending dirty paths in path ASC order and stops early.
+      // 4. pendingCount > 0 (both CI and CS): merges pending dirty paths in path ASC order using bounded/batched queries.
       db.upsertSearchContent(
         "notes/doc-00.md",
         2000,
@@ -6489,29 +6543,36 @@ describe("havoc server hardening", () => {
       )
 
       seenSql.length = 0
-      bodyFetchCount = 0
+      nPlusOneCount = 0
+      cleanBatchFetchCount = 0
+      dirtyBatchFetchCount = 0
       const pendingCiCollected: string[] = []
       const pendingCiRes = db.forEachSearchCandidate(
         "TwoPhaseToken",
-        { maxScanBytes: 4200, limit: 12 },
+        { maxScanBytes: 4200, limit: 12, scanChunkSize: 2 },
         (row) => {
           pendingCiCollected.push(row.path)
         }
       )
       expect(pendingCiRes.budgetExhausted).toBe(true)
       expect(pendingCiCollected).toEqual(["notes/doc-00.md", "notes/doc-01.md"])
-      // Dirty doc-00 consumed 1st slot, FTS doc-01 2nd slot, FTS doc-02 exceeded budget -> only 2 FTS body fetches!
-      expect(bodyFetchCount).toBe(2)
+      expect(nPlusOneCount).toBe(0)
+      expect(dirtyBatchFetchCount).toBe(1)
+      // Dirty doc-00 consumed 1st slot, FTS batch [doc-01, doc-02] emitted doc-01 and exhausted on doc-02 -> 1 clean batch!
+      expect(cleanBatchFetchCount).toBe(1)
       const phase1PendingCiSql = seenSql.find((s) => /FROM document_search_fts/i.test(s))
       expect(phase1PendingCiSql).toBeTruthy()
       expect(phase1PendingCiSql).not.toMatch(/c\.content/i)
+      expect(phase1PendingCiSql).toMatch(/\bLIMIT\s+\?/i)
 
       seenSql.length = 0
-      bodyFetchCount = 0
+      nPlusOneCount = 0
+      cleanBatchFetchCount = 0
+      dirtyBatchFetchCount = 0
       const pendingCsCollected: string[] = []
       const pendingCsRes = db.forEachSearchCandidate(
         "TwoPhaseToken",
-        { caseSensitive: true, limit: 3 },
+        { caseSensitive: true, limit: 3, scanChunkSize: 4 },
         (row) => {
           pendingCsCollected.push(row.path)
         }
@@ -6522,12 +6583,13 @@ describe("havoc server hardening", () => {
         "notes/doc-09.md",
         "notes/doc-09b.md",
       ])
-      // Never fetched doc-10, doc-11, doc-12 after limit=3 was satisfied!
-      expect(bodyFetchCount).toBe(9)
+      expect(nPlusOneCount).toBe(0)
+      expect(dirtyBatchFetchCount).toBe(1)
+      expect(cleanBatchFetchCount).toBe(3)
       const phase1PendingCsSql = seenSql.find((s) => /FROM document_search_fts/i.test(s))
       expect(phase1PendingCsSql).toBeTruthy()
       expect(phase1PendingCsSql).not.toMatch(/c\.content/i)
-      expect(phase1PendingCsSql).not.toMatch(/\bLIMIT\b/i)
+      expect(phase1PendingCsSql).toMatch(/\bLIMIT\s+\?/i)
     } finally {
       stmtSpy.mockRestore()
     }
@@ -7261,8 +7323,26 @@ describe("havoc server hardening", () => {
     db.flushSearchIndex()
 
     // 3. AbortSignal terminates forEachSearchCandidateAsync promptly during case-sensitive FTS5 misses
-    // without invoking visitor and without scanning the rest of the corpus.
+    // without invoking visitor and without scanning the rest of the corpus (both worker and in-process fallback).
+    const workerAbortCtrl = new AbortController()
+    const workerAbortVisitor = vi.fn()
+    const workerAbortPromise = db.forEachSearchCandidateAsync(
+      "AAA",
+      {
+        caseSensitive: true,
+        maxScanBytes: 8 * 1024 * 1024,
+        scanChunkSize: 2,
+        signal: workerAbortCtrl.signal,
+      },
+      workerAbortVisitor
+    )
+    workerAbortCtrl.abort()
+    const workerAbortRes = await workerAbortPromise
+    expect(workerAbortRes.aborted).toBe(true)
+    expect(workerAbortVisitor).not.toHaveBeenCalled()
+
     const dbInternal = db as unknown as {
+      searchWorkerUnavailable: boolean
       stmt: (sql: string) => {
         get: (...args: unknown[]) => unknown
         all: (...args: unknown[]) => unknown[]
@@ -7270,21 +7350,27 @@ describe("havoc server hardening", () => {
       }
     }
     const origStmt = dbInternal.stmt.bind(db)
+    const prevWorkerUnavailable = dbInternal.searchWorkerUnavailable
+    dbInternal.searchWorkerUnavailable = true
 
-    // 3a. Event-loop yield allows a queued setImmediate(() => controller.abort()) to stop mid-scan.
-    let bodyFetchesOnYieldAbort = 0
+    // 3a. In-process fallback: event-loop yield allows a queued setImmediate(() => controller.abort()) to stop mid-scan.
+    let batchFetchesOnYieldAbort = 0
     const yieldAbortSpy = vi
       .spyOn(dbInternal, "stmt")
       .mockImplementation((sql: string) => {
         const prepared = origStmt(sql)
-        if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+        if (
+          /FROM document_search_content\s+WHERE rowid IN \(SELECT value FROM json_each\(\?\)\)/i.test(
+            sql
+          )
+        ) {
           return {
             ...prepared,
-            get: (...args: unknown[]) => {
-              bodyFetchesOnYieldAbort++
-              return prepared.get(...args)
+            get: (...args: unknown[]) => prepared.get(...args),
+            all: (...args: unknown[]) => {
+              batchFetchesOnYieldAbort++
+              return prepared.all(...args)
             },
-            all: (...args: unknown[]) => prepared.all(...args),
             iterate: (...args: unknown[]) => prepared.iterate(...args),
           }
         }
@@ -7307,32 +7393,36 @@ describe("havoc server hardening", () => {
       const yieldAbortRes = await scanPromise
       expect(yieldAbortRes.aborted).toBe(true)
       expect(yieldVisitor).not.toHaveBeenCalled()
-      expect(bodyFetchesOnYieldAbort).toBeGreaterThan(0)
-      expect(bodyFetchesOnYieldAbort).toBeLessThan(12)
+      expect(batchFetchesOnYieldAbort).toBeGreaterThan(0)
+      expect(batchFetchesOnYieldAbort).toBeLessThan(6)
     } finally {
       yieldAbortSpy.mockRestore()
     }
 
-    // 3b. Synchronous abort triggered during a case-sensitive miss stops on the very next candidate
-    // (before fetching remaining bodies and without invoking visitor).
+    // 3b. Synchronous abort triggered during a batched case-sensitive miss stops on the very next batch
+    // (before fetching remaining batches and without invoking visitor).
     const midMissController = new AbortController()
-    let bodyFetchesOnMidMissAbort = 0
+    let batchFetchesOnMidMissAbort = 0
     const midMissSpy = vi
       .spyOn(dbInternal, "stmt")
       .mockImplementation((sql: string) => {
         const prepared = origStmt(sql)
-        if (/FROM document_search_content\s+WHERE rowid = \?/i.test(sql)) {
+        if (
+          /FROM document_search_content\s+WHERE rowid IN \(SELECT value FROM json_each\(\?\)\)/i.test(
+            sql
+          )
+        ) {
           return {
             ...prepared,
-            get: (...args: unknown[]) => {
-              bodyFetchesOnMidMissAbort++
-              const row = prepared.get(...args)
-              if (bodyFetchesOnMidMissAbort === 3) {
+            get: (...args: unknown[]) => prepared.get(...args),
+            all: (...args: unknown[]) => {
+              batchFetchesOnMidMissAbort++
+              const rows = prepared.all(...args)
+              if (batchFetchesOnMidMissAbort === 2) {
                 midMissController.abort()
               }
-              return row
+              return rows
             },
-            all: (...args: unknown[]) => prepared.all(...args),
             iterate: (...args: unknown[]) => prepared.iterate(...args),
           }
         }
@@ -7345,15 +7435,17 @@ describe("havoc server hardening", () => {
         {
           caseSensitive: true,
           maxScanBytes: 8 * 1024 * 1024,
+          scanChunkSize: 2,
           signal: midMissController.signal,
         },
         midMissVisitor
       )
       expect(midMissRes.aborted).toBe(true)
       expect(midMissVisitor).not.toHaveBeenCalled()
-      expect(bodyFetchesOnMidMissAbort).toBe(3)
+      expect(batchFetchesOnMidMissAbort).toBe(2)
     } finally {
       midMissSpy.mockRestore()
+      dbInternal.searchWorkerUnavailable = prevWorkerUnavailable
     }
   })
 
@@ -8387,7 +8479,7 @@ describe("havoc server hardening", () => {
     }
 
     try {
-      // 1. Case-insensitive across 150 docs (safeLimit > 64): exact sync/async equivalence & single FTS5 MATCH.
+      // 1. Case-insensitive across 150 docs (safeLimit > 64): exact sync/async equivalence, worker offload & bounded LIMIT.
       const syncCiAll: Array<{ path: string; content: string }> = []
       capturedFtsSql.length = 0
       const syncCiRes = db.forEachSearchCandidate(
@@ -8398,11 +8490,13 @@ describe("havoc server hardening", () => {
         }
       )
       expect(capturedFtsSql.length).toBe(1)
+      expect(capturedFtsSql[0]!.sql).toMatch(/\bLIMIT\s+\?/i)
       assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
 
       const asyncCiAll: Array<{ path: string; content: string }> = []
       ftsMatchExecutions = 0
       capturedFtsSql.length = 0
+      const workerFtsBefore1 = db.searchWorkerFtsSearchCount
       const asyncCiRes = await db.forEachSearchCandidateAsync(
         "JoinPrefetchEquiv",
         { caseSensitive: false, limit: 150 },
@@ -8410,17 +8504,18 @@ describe("havoc server hardening", () => {
           asyncCiAll.push(row)
         }
       )
-      expect(ftsMatchExecutions).toBe(1)
-      expect(capturedFtsSql[0]!.sql).toMatch(/\bLIMIT\s+\?/i)
-      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+      expect(ftsMatchExecutions).toBe(0)
+      expect(db.searchWorkerFtsSearchCount).toBe(workerFtsBefore1 + 1)
+      expect(db.lastSearchWorkerFtsCandidateCount).toBe(150)
       expect(asyncCiAll.length).toBe(150)
       expect(asyncCiAll).toEqual(syncCiAll)
       expect(asyncCiRes.scannedBytes).toBe(syncCiRes.scannedBytes)
       expect(asyncCiRes.budgetExhausted).toBe(syncCiRes.budgetExhausted)
       expect(asyncCiRes.aborted).toBe(false)
 
-      // 2. Case-insensitive with limit=90 (>64, <150): exact equivalence & single FTS5 MATCH with LIMIT.
+      // 2. Case-insensitive with limit=90 (>64, <150): exact equivalence & bounded LIMIT in worker.
       const syncCi90: string[] = []
+      capturedFtsSql.length = 0
       const syncCi90Res = db.forEachSearchCandidate(
         "JoinPrefetchEquiv",
         { caseSensitive: false, limit: 90 },
@@ -8428,9 +8523,12 @@ describe("havoc server hardening", () => {
           syncCi90.push(row.path)
         }
       )
+      expect(capturedFtsSql.length).toBe(1)
+      expect(capturedFtsSql[0]!.sql).toMatch(/\bLIMIT\s+\?/i)
       const asyncCi90: string[] = []
       ftsMatchExecutions = 0
       capturedFtsSql.length = 0
+      const workerFtsBefore2 = db.searchWorkerFtsSearchCount
       const asyncCi90Res = await db.forEachSearchCandidateAsync(
         "JoinPrefetchEquiv",
         { caseSensitive: false, limit: 90 },
@@ -8438,15 +8536,16 @@ describe("havoc server hardening", () => {
           asyncCi90.push(row.path)
         }
       )
-      expect(ftsMatchExecutions).toBe(1)
-      expect(capturedFtsSql[0]!.sql).toMatch(/\bLIMIT\s+\?/i)
+      expect(ftsMatchExecutions).toBe(0)
+      expect(db.searchWorkerFtsSearchCount).toBe(workerFtsBefore2 + 1)
+      expect(db.lastSearchWorkerFtsCandidateCount).toBe(90)
       expect(asyncCi90.length).toBe(90)
       expect(asyncCi90).toEqual(syncCi90)
       expect(asyncCi90Res.scannedBytes).toBe(syncCi90Res.scannedBytes)
       expect(asyncCi90Res.budgetExhausted).toBe(syncCi90Res.budgetExhausted)
 
       // 3. Case-sensitive across 150 trigram-matching docs (120 misses, 30 exact hits):
-      // exact sync/async equivalence, single FTS5 MATCH, no LIMIT in SQL.
+      // exact sync/async equivalence with bounded keyset pagination (LIMIT ?).
       const syncCs: Array<{ path: string; content: string }> = []
       capturedFtsSql.length = 0
       const syncCsRes = db.forEachSearchCandidate(
@@ -8456,13 +8555,16 @@ describe("havoc server hardening", () => {
           syncCs.push(row)
         }
       )
-      expect(capturedFtsSql.length).toBe(1)
-      expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
-      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+      expect(capturedFtsSql.length).toBe(3)
+      for (const captured of capturedFtsSql) {
+        expect(captured.sql).toMatch(/\bLIMIT\s+\?/i)
+        assertJoinedPlan(captured.sql, captured.args)
+      }
 
       const asyncCs: Array<{ path: string; content: string }> = []
       ftsMatchExecutions = 0
       capturedFtsSql.length = 0
+      const workerFtsBefore3 = db.searchWorkerFtsSearchCount
       const asyncCsRes = await db.forEachSearchCandidateAsync(
         "JoinPrefetchEquiv",
         { caseSensitive: true, limit: 150 },
@@ -8470,9 +8572,8 @@ describe("havoc server hardening", () => {
           asyncCs.push(row)
         }
       )
-      expect(ftsMatchExecutions).toBe(1)
-      expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
-      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+      expect(ftsMatchExecutions).toBe(0)
+      expect(db.searchWorkerFtsSearchCount).toBe(workerFtsBefore3 + 1)
       expect(asyncCs.length).toBe(30)
       expect(asyncCs).toEqual(syncCs)
       expect(asyncCsRes.scannedBytes).toBe(syncCsRes.scannedBytes)
@@ -8507,7 +8608,7 @@ describe("havoc server hardening", () => {
       )
       expect(db.pendingFtsCount).toBe(4)
 
-      // 4a. Pending + case-insensitive (limit=150 and limit=80): exact equivalence, single FTS5 MATCH, no SQL LIMIT in async loader.
+      // 4a. Pending + case-insensitive (limit=150 and limit=80): exact equivalence, bounded LIMIT even with pending paths!
       for (const limit of [150, 80]) {
         const syncPendingCi: Array<{ path: string; content: string }> = []
         capturedFtsSql.length = 0
@@ -8519,11 +8620,13 @@ describe("havoc server hardening", () => {
           }
         )
         expect(capturedFtsSql.length).toBe(1)
+        expect(capturedFtsSql[0]!.sql).toMatch(/\bLIMIT\s+\?/i)
         assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
 
         const asyncPendingCi: Array<{ path: string; content: string }> = []
         ftsMatchExecutions = 0
         capturedFtsSql.length = 0
+        const workerFtsBefore4a = db.searchWorkerFtsSearchCount
         const asyncPendingCiRes = await db.forEachSearchCandidateAsync(
           "JoinPrefetchEquiv",
           { caseSensitive: false, limit },
@@ -8531,9 +8634,9 @@ describe("havoc server hardening", () => {
             asyncPendingCi.push(row)
           }
         )
-        expect(ftsMatchExecutions).toBe(1)
-        expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
-        assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+        expect(ftsMatchExecutions).toBe(0)
+        expect(db.searchWorkerFtsSearchCount).toBe(workerFtsBefore4a + 1)
+        expect(db.lastSearchWorkerFtsCandidateCount).toBeLessThanOrEqual(limit)
         expect(asyncPendingCi).toEqual(syncPendingCi)
         expect(asyncPendingCiRes.scannedBytes).toBe(
           syncPendingCiRes.scannedBytes
@@ -8547,7 +8650,7 @@ describe("havoc server hardening", () => {
         expect(asyncPendingCi[0]?.path).toBe("notes/doc-000-dirty.md")
       }
 
-      // 4b. Pending + case-sensitive (limit=150): exact equivalence, single FTS5 MATCH, no SQL LIMIT.
+      // 4b. Pending + case-sensitive (limit=150): exact equivalence with bounded keyset pagination.
       const syncPendingCs: Array<{ path: string; content: string }> = []
       capturedFtsSql.length = 0
       const syncPendingCsRes = db.forEachSearchCandidate(
@@ -8557,13 +8660,16 @@ describe("havoc server hardening", () => {
           syncPendingCs.push(row)
         }
       )
-      expect(capturedFtsSql.length).toBe(1)
-      expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
-      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+      expect(capturedFtsSql.length).toBe(3)
+      for (const captured of capturedFtsSql) {
+        expect(captured.sql).toMatch(/\bLIMIT\s+\?/i)
+        assertJoinedPlan(captured.sql, captured.args)
+      }
 
       const asyncPendingCs: Array<{ path: string; content: string }> = []
       ftsMatchExecutions = 0
       capturedFtsSql.length = 0
+      const workerFtsBefore4b = db.searchWorkerFtsSearchCount
       const asyncPendingCsRes = await db.forEachSearchCandidateAsync(
         "JoinPrefetchEquiv",
         { caseSensitive: true, limit: 150 },
@@ -8571,9 +8677,8 @@ describe("havoc server hardening", () => {
           asyncPendingCs.push(row)
         }
       )
-      expect(ftsMatchExecutions).toBe(1)
-      expect(capturedFtsSql[0]!.sql).not.toMatch(/\bLIMIT\b/i)
-      assertJoinedPlan(capturedFtsSql[0]!.sql, capturedFtsSql[0]!.args)
+      expect(ftsMatchExecutions).toBe(0)
+      expect(db.searchWorkerFtsSearchCount).toBe(workerFtsBefore4b + 1)
       expect(asyncPendingCs).toEqual(syncPendingCs)
       expect(asyncPendingCsRes.scannedBytes).toBe(syncPendingCsRes.scannedBytes)
       expect(asyncPendingCsRes.budgetExhausted).toBe(
@@ -8592,8 +8697,13 @@ describe("havoc server hardening", () => {
         asyncPendingCs.some((r) => r.path === "notes/doc-999-dirty.md")
       ).toBe(false)
 
-      // 5. Initial FTS5 candidate error falls back cleanly to non-FTS5 scan.
+      // 5. Initial FTS5 candidate error falls back cleanly to non-FTS5 scan (in-process fallback path).
       stmtSpy.mockRestore()
+      const dbWithWorkerFlag = db as unknown as {
+        searchWorkerUnavailable: boolean
+      }
+      const prevWorkerFlag = dbWithWorkerFlag.searchWorkerUnavailable
+      dbWithWorkerFlag.searchWorkerUnavailable = true
       const errSpy = vi
         .spyOn(dbInternal, "stmt")
         .mockImplementation((sql: string) => {
@@ -8625,6 +8735,7 @@ describe("havoc server hardening", () => {
         expect(fallbackHits).toEqual(syncPendingCs.map((r) => r.path))
       } finally {
         errSpy.mockRestore()
+        dbWithWorkerFlag.searchWorkerUnavailable = prevWorkerFlag
       }
     } finally {
       stmtSpy.mockRestore()
@@ -8701,7 +8812,7 @@ describe("havoc server hardening", () => {
     ])
     db.flushSearchIndex()
 
-    // Worker is lazily initialized: untouched before any short scan and stays idle on FTS5 3+ char queries.
+    // Worker is lazily initialized: untouched before any async search, then handles both FTS5 and short scans.
     expect(db.hasActiveSearchWorker).toBe(false)
     expect(db.searchWorkerScanCount).toBe(0)
 
@@ -8710,8 +8821,9 @@ describe("havoc server hardening", () => {
       ftsHits.push(row.path)
     })
     expect(ftsHits).toEqual(["docs/01-ascii.md"])
-    expect(db.hasActiveSearchWorker).toBe(false)
-    expect(db.searchWorkerScanCount).toBe(0)
+    expect(db.hasActiveSearchWorker).toBe(true)
+    expect(db.searchWorkerScanCount).toBe(1)
+    expect(db.searchWorkerFtsSearchCount).toBe(1)
 
     // Compare sync and worker-backed async across 1-2 char ASCII, 1-2 char CJK, Unicode case-folding, and case-sensitive modes.
     const cases: Array<{ label: string; needle: string; caseSensitive: boolean; expectedPaths: string[] }> = [
@@ -9007,6 +9119,542 @@ describe("havoc server hardening", () => {
     const afterDoc = (await afterGetRes.json()) as { content: string; revisionCount?: number }
     expect(afterDoc.content).toBe(fullContent)
     expect(afterDoc.revisionCount).toBe(3)
+  })
+
+  test("offloads bounded and batched FTS5 search to searchWorker with full worker/fallback/sync parity (ec85ca42)", async () => {
+    const { baseUrl, tmpVault, instance } = await boot()
+    const db = instance.db
+
+    // Seed 24 clean docs (mixed case + Unicode + multi-chunk) and flush FTS5.
+    const entries: Array<{ path: string; mtimeMs: number; content: string }> = []
+    for (let i = 1; i <= 24; i++) {
+      const num = String(i).padStart(2, "0")
+      const rel = `fts-parity/doc-${num}.md`
+      const isExact = i % 4 === 0
+      const token = isExact ? "ParityToken" : "paritytoken"
+      const extraUnicode = i % 6 === 0 ? " ÜberCafé Ωmega Дом" : ""
+      const content =
+        i === 12
+          ? `Doc ${num} ${token}${extraUnicode} ${"p".repeat(FTS_CHUNK_CHARS + 256)} ${token}\n`
+          : `Doc ${num} ${token}${extraUnicode} body-${num}\n`
+      const abs = path.join(tmpVault, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+      entries.push({ path: rel, mtimeMs: 10_000 + i, content })
+    }
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+    expect(db.pendingFtsCount).toBe(0)
+
+    // Activate worker with a clean FTS5 query first so WAL visibility is tested on an already-open read-only connection.
+    const initialHits: string[] = []
+    await db.forEachSearchCandidateAsync("ParityToken", { limit: 5 }, (row) => {
+      initialHits.push(row.path)
+    })
+    expect(db.hasActiveSearchWorker).toBe(true)
+    expect(db.searchWorkerFtsSearchCount).toBe(1)
+    expect(initialHits).toEqual([
+      "fts-parity/doc-01.md",
+      "fts-parity/doc-02.md",
+      "fts-parity/doc-03.md",
+      "fts-parity/doc-04.md",
+      "fts-parity/doc-05.md",
+    ])
+
+    // Commit dirty writes (pending FTS with 60s debounce) exercising:
+    // 1. early dirty doc sorting before all clean docs
+    // 2. stale FTS doc mutated to REMOVE token (dirty must win over stale FTS)
+    // 3. stale FTS doc mutated to UPGRADE lowercase -> exact-case + Unicode (dirty must win over stale FTS)
+    // 4. mid dirty Unicode doc via persistDocumentSave (transactional commit WAL visibility)
+    // 5. trailing dirty doc sorting after all clean docs
+    db.upsertSearchContent(
+      "fts-parity/doc-00-dirty.md",
+      20_000,
+      "Early dirty ParityToken ÜberCafé\n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+    db.upsertSearchContent(
+      "fts-parity/doc-04.md",
+      20_001,
+      "Stale FTS token removed in dirty edit\n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+    db.upsertSearchContent(
+      "fts-parity/doc-05.md",
+      20_002,
+      "Dirty upgraded ParityToken and ÜBERCAFÉ\n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+    db.persistDocumentSave({
+      document: {
+        path: "fts-parity/doc-13b-dirty.md",
+        title: "Dirty Mid",
+        kind: "note",
+        frontmatterJson: null,
+        author: "Tester",
+      },
+      mtimeMs: 20_003,
+      content: "Persisted dirty ParityToken Ωmega Дом\n",
+      ftsQuietDebounceMs: 60_000,
+    })
+    db.upsertSearchContent(
+      "fts-parity/doc-99-dirty.md",
+      20_004,
+      "Trailing dirty paritytoken\n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+    expect(db.pendingFtsCount).toBe(5)
+
+    const dbInternal = db as unknown as { searchWorkerUnavailable: boolean }
+
+    const runParityCase = async (
+      label: string,
+      needle: string,
+      options: {
+        caseSensitive?: boolean
+        limit?: number
+        maxScanBytes?: number
+        scanChunkSize?: number
+      }
+    ) => {
+      const syncRows: Array<{ path: string; content: string }> = []
+      const syncRes = db.forEachSearchCandidate(needle, options, (row) => {
+        syncRows.push(row)
+      })
+
+      const workerFtsBefore = db.searchWorkerFtsSearchCount
+      const workerRows: Array<{ path: string; content: string }> = []
+      const workerRes = await db.forEachSearchCandidateAsync(
+        needle,
+        options,
+        (row) => {
+          workerRows.push(row)
+        }
+      )
+      expect(db.searchWorkerFtsSearchCount, `${label} worker count`).toBe(
+        workerFtsBefore + 1
+      )
+
+      const prevFlag = dbInternal.searchWorkerUnavailable
+      dbInternal.searchWorkerUnavailable = true
+      const fallbackRows: Array<{ path: string; content: string }> = []
+      let fallbackRes: {
+        scannedBytes: number
+        budgetExhausted: boolean
+        aborted: boolean
+      }
+      try {
+        fallbackRes = await db.forEachSearchCandidateAsync(
+          needle,
+          options,
+          (row) => {
+            fallbackRows.push(row)
+          }
+        )
+      } finally {
+        dbInternal.searchWorkerUnavailable = prevFlag
+      }
+
+      expect(workerRes.aborted, label).toBe(false)
+      expect(fallbackRes.aborted, label).toBe(false)
+      expect(workerRows, `${label} worker vs sync`).toEqual(syncRows)
+      expect(fallbackRows, `${label} fallback vs sync`).toEqual(syncRows)
+      expect(workerRes.scannedBytes, `${label} worker scannedBytes`).toBe(
+        syncRes.scannedBytes
+      )
+      expect(fallbackRes.scannedBytes, `${label} fallback scannedBytes`).toBe(
+        syncRes.scannedBytes
+      )
+      expect(workerRes.budgetExhausted, `${label} worker budgetExhausted`).toBe(
+        syncRes.budgetExhausted
+      )
+      expect(
+        fallbackRes.budgetExhausted,
+        `${label} fallback budgetExhausted`
+      ).toBe(syncRes.budgetExhausted)
+      return { rows: workerRows, res: workerRes }
+    }
+
+    // Case-insensitive mixed clean+dirty merge & dirty precedence
+    const ciAll = await runParityCase("mixed CI all", "ParityToken", {
+      caseSensitive: false,
+      limit: 50,
+    })
+    expect(ciAll.rows[0]?.path).toBe("fts-parity/doc-00-dirty.md")
+    expect(ciAll.rows.some((r) => r.path === "fts-parity/doc-04.md")).toBe(false)
+    expect(ciAll.rows.some((r) => r.path === "fts-parity/doc-05.md")).toBe(true)
+    expect(ciAll.rows.some((r) => r.path === "fts-parity/doc-13b-dirty.md")).toBe(
+      true
+    )
+    expect(ciAll.rows[ciAll.rows.length - 1]?.path).toBe(
+      "fts-parity/doc-99-dirty.md"
+    )
+
+    // Case-sensitive with keyset pagination across multiple batches (scanChunkSize: 4)
+    const csPaged = await runParityCase("mixed CS keyset paged", "ParityToken", {
+      caseSensitive: true,
+      limit: 20,
+      scanChunkSize: 4,
+    })
+    expect(csPaged.rows.map((r) => r.path)).toEqual([
+      "fts-parity/doc-00-dirty.md",
+      "fts-parity/doc-05.md",
+      "fts-parity/doc-08.md",
+      "fts-parity/doc-12.md",
+      "fts-parity/doc-13b-dirty.md",
+      "fts-parity/doc-16.md",
+      "fts-parity/doc-20.md",
+      "fts-parity/doc-24.md",
+    ])
+
+    // Unicode js-unicode-lower parity across clean + dirty docs
+    const unicodeRes = await runParityCase("Unicode CI js-unicode-lower", "übercafé", {
+      caseSensitive: false,
+      limit: 50,
+    })
+    expect(unicodeRes.rows.map((r) => r.path)).toContain(
+      "fts-parity/doc-00-dirty.md"
+    )
+    expect(unicodeRes.rows.map((r) => r.path)).toContain("fts-parity/doc-05.md")
+
+    // Tight maxScanBytes / budgetExhausted parity
+    const tightBudget = await runParityCase("tight maxScanBytes", "ParityToken", {
+      caseSensitive: false,
+      limit: 50,
+      maxScanBytes: 180,
+      scanChunkSize: 4,
+    })
+    expect(tightBudget.res.budgetExhausted).toBe(true)
+    expect(tightBudget.rows.length).toBeGreaterThan(0)
+    expect(tightBudget.rows.length).toBeLessThan(10)
+
+    // Visitor early-stop semantics when replaying worker results
+    const stoppedPaths: string[] = []
+    await db.forEachSearchCandidateAsync(
+      "ParityToken",
+      { caseSensitive: false, limit: 20 },
+      (row) => {
+        stoppedPaths.push(row.path)
+        if (stoppedPaths.length >= 2) return false
+      }
+    )
+    expect(stoppedPaths).toEqual([
+      "fts-parity/doc-00-dirty.md",
+      "fts-parity/doc-01.md",
+    ])
+
+    // HTTP GET /api/vault/search contract stays identical and sees WAL dirty writes
+    const postResp = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        path: "fts-parity/doc-00-http.md",
+        content: "HTTP dirty ParityToken\n",
+      }),
+    })
+    expect(postResp.status).toBe(201)
+    const putResp = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent("fts-parity/doc-04.md")}`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          content: "HTTP edit removing exact token\n",
+        }),
+      }
+    )
+    expect(putResp.status).toBe(200)
+    const workerFtsBeforeHttp = db.searchWorkerFtsSearchCount
+    const httpResp = await fetch(
+      `${baseUrl}/api/vault/search?q=ParityToken&caseSensitive=1`
+    )
+    expect(httpResp.status).toBe(200)
+    expect(db.searchWorkerFtsSearchCount).toBe(workerFtsBeforeHttp + 1)
+    const httpJson = (await httpResp.json()) as {
+      results: Array<{ path: string; matches: Array<{ line: number; text: string }> }>
+    }
+    expect(httpJson.results.map((r) => r.path)).toContain(
+      "fts-parity/doc-00-http.md"
+    )
+    expect(httpJson.results.map((r) => r.path)).not.toContain(
+      "fts-parity/doc-04.md"
+    )
+
+    // :memory: DB cleanly uses in-process bounded/batched fallback without spawning a worker
+    const memDb = new HavocDatabase(":memory:")
+    try {
+      memDb.upsertSearchContentsBatch([
+        { path: "mem/01.md", mtimeMs: 1, content: "MemToken alpha\n" },
+        { path: "mem/02.md", mtimeMs: 2, content: "memtoken beta\n" },
+      ])
+      memDb.flushSearchIndex()
+      memDb.upsertSearchContent("mem/00-dirty.md", 3, "MemToken dirty\n", {
+        ftsQuietDebounceMs: 60_000,
+      })
+      const memHits: string[] = []
+      const memRes = await memDb.forEachSearchCandidateAsync(
+        "MemToken",
+        { caseSensitive: false, limit: 10 },
+        (row) => {
+          memHits.push(row.path)
+        }
+      )
+      expect(memRes.aborted).toBe(false)
+      expect(memDb.hasActiveSearchWorker).toBe(false)
+      expect(memHits).toEqual(["mem/00-dirty.md", "mem/01.md", "mem/02.md"])
+    } finally {
+      memDb.close()
+    }
+  })
+
+  test("dirty case-insensitive FTS5 search bounds candidates to safeLimit and runs O(1) batched queries in both worker and fallback modes (ec85ca42)", async () => {
+    const root = tempDir("havoc-fts-bounded-batched-regression-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.closeAsync())
+
+    // Seed 120 clean docs matching BatchedFtsToken (> safeLimit=50).
+    const entries = Array.from({ length: 120 }, (_, i) => ({
+      path: `corpus/doc-${String(i + 1).padStart(3, "0")}.md`,
+      mtimeMs: 10_000 + i,
+      content: `Document ${i + 1} BatchedFtsToken payload\n`,
+    }))
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+    expect(db.pendingFtsCount).toBe(0)
+
+    // Add 10 dirty pending paths (new hits, overwritten stale doc, non-matching dirty doc).
+    db.upsertSearchContent(
+      "corpus/doc-000-dirty.md",
+      20_000,
+      "Dirty early BatchedFtsToken\n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+    db.upsertSearchContent(
+      "corpus/doc-010.md",
+      20_001,
+      "Dirty removed token from doc 010\n",
+      { ftsQuietDebounceMs: 60_000 }
+    )
+    for (let j = 1; j <= 8; j++) {
+      db.upsertSearchContent(
+        `corpus/doc-0${String(j * 5)}b-dirty.md`,
+        20_001 + j,
+        j % 2 === 0
+          ? `Dirty mid hit batchedftstoken ${j}\n`
+          : `Dirty mid miss ${j}\n`,
+        { ftsQuietDebounceMs: 60_000 }
+      )
+    }
+    expect(db.pendingFtsCount).toBe(10)
+
+    const dbInternal = db as unknown as {
+      searchWorkerUnavailable: boolean
+      stmt: (sql: string) => {
+        get: (...args: unknown[]) => unknown
+        all: (...args: unknown[]) => unknown[]
+        iterate: (...args: unknown[]) => IterableIterator<unknown>
+      }
+    }
+    const origStmt = dbInternal.stmt.bind(db)
+
+    let mainThreadTotalQueries = 0
+    let mainThreadNPlusOneQueries = 0
+    let mainThreadFtsSql = ""
+    let mainThreadFtsCandidateRows = 0
+    const spy = vi.spyOn(dbInternal, "stmt").mockImplementation((sql: string) => {
+      const prepared = origStmt(sql)
+      return {
+        ...prepared,
+        get: (...args: unknown[]) => {
+          mainThreadTotalQueries++
+          if (
+            /FROM document_search_content\s+WHERE (?:rowid|path) = \?/i.test(
+              sql
+            )
+          ) {
+            mainThreadNPlusOneQueries++
+          }
+          return prepared.get(...args)
+        },
+        all: (...args: unknown[]) => {
+          mainThreadTotalQueries++
+          if (
+            /FROM document_search_content\s+WHERE (?:rowid|path) = \?/i.test(
+              sql
+            )
+          ) {
+            mainThreadNPlusOneQueries++
+          }
+          const rows = prepared.all(...args)
+          if (/FROM document_search_fts\b/i.test(sql)) {
+            mainThreadFtsSql = sql
+            mainThreadFtsCandidateRows += rows.length
+          }
+          return rows
+        },
+        iterate: (...args: unknown[]) => {
+          mainThreadTotalQueries++
+          return prepared.iterate(...args)
+        },
+      }
+    })
+
+    try {
+      // 1. Worker mode: 0 main-thread queries, <= 4 worker SQLite queries, <= safeLimit (50) FTS5 candidates!
+      const workerHits: Array<{ path: string; content: string }> = []
+      const workerFtsBefore = db.searchWorkerFtsSearchCount
+      const workerRes = await db.forEachSearchCandidateAsync(
+        "BatchedFtsToken",
+        { caseSensitive: false, limit: 50 },
+        (row) => {
+          workerHits.push(row)
+        }
+      )
+      expect(workerRes.aborted).toBe(false)
+      expect(workerRes.budgetExhausted).toBe(false)
+      expect(db.searchWorkerFtsSearchCount).toBe(workerFtsBefore + 1)
+      expect(mainThreadTotalQueries).toBe(0)
+      expect(db.lastSearchWorkerFtsCandidateCount).toBeLessThanOrEqual(50)
+      expect(db.lastSearchWorkerQueryCount).toBeLessThanOrEqual(4)
+      expect(workerHits.length).toBe(50)
+      expect(workerHits[0]?.path).toBe("corpus/doc-000-dirty.md")
+      expect(workerHits.some((r) => r.path === "corpus/doc-010.md")).toBe(false)
+
+      // 2. In-process fallback mode: <= 4 SQLite queries total, 0 N+1 point queries, LIMIT ? present, <= 50 FTS candidates!
+      mainThreadTotalQueries = 0
+      mainThreadNPlusOneQueries = 0
+      mainThreadFtsSql = ""
+      mainThreadFtsCandidateRows = 0
+      dbInternal.searchWorkerUnavailable = true
+      const fallbackHits: Array<{ path: string; content: string }> = []
+      const fallbackRes = await db.forEachSearchCandidateAsync(
+        "BatchedFtsToken",
+        { caseSensitive: false, limit: 50 },
+        (row) => {
+          fallbackHits.push(row)
+        }
+      )
+      expect(fallbackRes.aborted).toBe(false)
+      expect(fallbackRes.budgetExhausted).toBe(false)
+      expect(mainThreadNPlusOneQueries).toBe(0)
+      expect(mainThreadTotalQueries).toBeLessThanOrEqual(4)
+      expect(mainThreadFtsSql).toMatch(/\bLIMIT\s+\?/i)
+      expect(mainThreadFtsSql).toMatch(
+        /NOT IN \(SELECT value FROM json_each\(\?\)\)/i
+      )
+      expect(mainThreadFtsCandidateRows).toBeLessThanOrEqual(50)
+      expect(fallbackHits).toEqual(workerHits)
+      expect(fallbackRes.scannedBytes).toBe(workerRes.scannedBytes)
+    } finally {
+      dbInternal.searchWorkerUnavailable = false
+      spy.mockRestore()
+    }
+  })
+
+  test("handles worker FTS5 error fallback, concurrent AbortSignal cancellation, and Dekker db.close() safety during in-flight fts-search (ec85ca42)", async () => {
+    const root = tempDir("havoc-fts-worker-abort-close-")
+    const db = new HavocDatabase(root)
+    cleanups.push(async () => db.closeAsync())
+
+    const pad = "k".repeat(24 * 1024)
+    const entries = Array.from({ length: 48 }, (_, i) => {
+      const tag = i === 44 ? "AlphaHit" : i === 45 ? "BetaHit" : "alphahit"
+      return {
+        path: `fts-conc/doc-${String(i).padStart(3, "0")}.md`,
+        mtimeMs: 10_000 + i,
+        content: `${tag} ${pad}\n`,
+      }
+    })
+    db.upsertSearchContentsBatch(entries)
+    db.flushSearchIndex()
+
+    // 1. Concurrent worker FTS5 searches with independent AbortSignal cancellation.
+    const abortCtrl = new AbortController()
+    const abortedVisitor = vi.fn()
+    const hitsAlpha: string[] = []
+    const hitsBeta: string[] = []
+
+    const pAbort = db.forEachSearchCandidateAsync(
+      "AlphaHit",
+      {
+        caseSensitive: true,
+        maxScanBytes: 8 * 1024 * 1024,
+        scanChunkSize: 2,
+        signal: abortCtrl.signal,
+      },
+      abortedVisitor
+    )
+    const pAlpha = db.forEachSearchCandidateAsync(
+      "AlphaHit",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024, scanChunkSize: 8 },
+      (row) => {
+        hitsAlpha.push(row.path)
+      }
+    )
+    const pBeta = db.forEachSearchCandidateAsync(
+      "BetaHit",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024, scanChunkSize: 8 },
+      (row) => {
+        hitsBeta.push(row.path)
+      }
+    )
+
+    abortCtrl.abort()
+    const [resAbort, resAlpha, resBeta] = await Promise.all([
+      pAbort,
+      pAlpha,
+      pBeta,
+    ])
+    expect(resAbort.aborted).toBe(true)
+    expect(abortedVisitor).not.toHaveBeenCalled()
+    expect(resAlpha.aborted).toBe(false)
+    expect(resBeta.aborted).toBe(false)
+    expect(hitsAlpha).toEqual(["fts-conc/doc-044.md"])
+    expect(hitsBeta).toEqual(["fts-conc/doc-045.md"])
+    expect(db.hasActiveSearchWorker).toBe(true)
+    expect(db.searchWorkerFtsSearchCount).toBeGreaterThanOrEqual(2)
+
+    // 2. Worker FTS5 error (e.g. dropped/unavailable FTS virtual table on worker read)
+    // returns structured FTS_ERROR and falls back cleanly to non-FTS5 worker scan.
+    const ftsErrRoot = tempDir("havoc-fts-worker-syntax-fallback-")
+    const ftsErrDb = new HavocDatabase(ftsErrRoot)
+    try {
+      ftsErrDb.upsertSearchContentsBatch([
+        { path: "err/a.md", mtimeMs: 1, content: "FallbackNeedle one\n" },
+        { path: "err/b.md", mtimeMs: 2, content: "other text\n" },
+      ])
+      ftsErrDb.flushSearchIndex()
+      // Drop document_search_fts while keeping fts5TrigramEnabled=true to trigger worker FTS_ERROR.
+      ftsErrDb.db.exec("DROP TABLE document_search_fts;")
+      const fallbackHits: string[] = []
+      const fallbackRes = await ftsErrDb.forEachSearchCandidateAsync(
+        "FallbackNeedle",
+        { caseSensitive: true },
+        (row) => {
+          fallbackHits.push(row.path)
+        }
+      )
+      expect(fallbackRes.aborted).toBe(false)
+      expect(fallbackHits).toEqual(["err/a.md"])
+      expect(ftsErrDb.hasActiveSearchWorker).toBe(true)
+    } finally {
+      await ftsErrDb.closeAsync()
+    }
+
+    // 3. Dekker handshake safety: calling db.close() while an fts-search is in-flight terminates cleanly.
+    const closeVisitor = vi.fn()
+    const inFlightFts = db.forEachSearchCandidateAsync(
+      "AlphaHit",
+      { caseSensitive: true, maxScanBytes: 8 * 1024 * 1024, scanChunkSize: 2 },
+      closeVisitor
+    )
+    db.close()
+
+    expect(db.isClosed()).toBe(true)
+    expect(db.hasActiveSearchWorker).toBe(false)
+    const closedRes = await inFlightFts
+    expect(closedRes.aborted).toBe(true)
+    expect(closeVisitor).not.toHaveBeenCalled()
   })
 })
 
