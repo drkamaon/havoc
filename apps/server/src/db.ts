@@ -304,6 +304,48 @@ export interface YjsSnapshotRow {
   updated_at: number
 }
 
+export interface YjsSnapshotWithUpdates {
+  baseSnapshot: Uint8Array | null
+  baseUpdatedAt: number | null
+  updates: Uint8Array[]
+  deltaBytes: number
+  latestUpdatedAt: number | null
+}
+
+export interface SaveYjsSnapshotOptions {
+  updatedAt?: number
+  maxTotalBytes?: number
+}
+
+export interface AppendYjsSnapshotUpdatesOptions {
+  updatedAt?: number
+  maxDocBytes?: number
+  maxTotalBytes?: number
+  requireBase?: boolean
+  minExistingDeltaCount?: number
+}
+
+export interface AppendYjsSnapshotUpdatesResult {
+  appendedCount: number
+  appendedBytes: number
+  baseBytes: number
+  hasBase: boolean
+  previousDeltaCount: number
+  totalDeltaBytes: number
+  deltaCount: number
+  totalDocBytes: number
+  totalBytes: number
+  baseEvicted: boolean
+}
+
+export interface YjsSnapshotStats {
+  snapshotBytes: number
+  deltaBytes: number
+  totalBytes: number
+  snapshotCount: number
+  deltaCount: number
+}
+
 export interface PluginConfigRow {
   plugin_id: string
   enabled: number
@@ -530,6 +572,20 @@ export class HavocDatabase {
         updated_at INTEGER NOT NULL,
         bytes INTEGER NOT NULL DEFAULT 0
       );
+
+      CREATE TABLE IF NOT EXISTS yjs_snapshot_updates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        doc_path TEXT NOT NULL,
+        update_blob BLOB NOT NULL,
+        bytes INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_yjs_snapshot_updates_doc_path_id
+        ON yjs_snapshot_updates (doc_path, id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_yjs_snapshot_updates_doc_stats
+        ON yjs_snapshot_updates (doc_path, created_at, bytes);
 
       CREATE TABLE IF NOT EXISTS typer_profiles (
         id TEXT PRIMARY KEY,
@@ -1647,6 +1703,7 @@ export class HavocDatabase {
     try {
       this.stmt(`DELETE FROM documents WHERE path = ?`).run(docPath)
       this.stmt(`DELETE FROM yjs_snapshots WHERE doc_path = ?`).run(docPath)
+      this.stmt(`DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`).run(docPath)
       this.stmt(`DELETE FROM revisions WHERE doc_path = ?`).run(docPath)
       this.deleteSearchContentRow(docPath)
       this.db.exec("COMMIT")
@@ -3131,38 +3188,187 @@ export class HavocDatabase {
     return this.getYjsSnapshotWithMeta(docPath)?.state ?? null
   }
 
-  saveYjsSnapshot(docPath: string, state: Uint8Array): void {
+  getYjsSnapshotWithUpdates(docPath: string): YjsSnapshotWithUpdates | null {
+    const baseRow = this.getYjsSnapshotWithMeta(docPath)
+    const updateRows = this.stmt(
+      `SELECT update_blob, bytes, created_at
+       FROM yjs_snapshot_updates
+       WHERE doc_path = ?
+       ORDER BY id ASC`
+    ).all(docPath) as Array<{
+      update_blob: Uint8Array
+      bytes: number
+      created_at: number
+    }>
+
+    if (!baseRow && updateRows.length === 0) {
+      return null
+    }
+
+    const updates: Uint8Array[] = []
+    let deltaBytes = 0
+    let latestUpdatedAt: number | null = baseRow ? baseRow.updated_at : null
+    for (const row of updateRows) {
+      const blob =
+        row.update_blob instanceof Uint8Array
+          ? row.update_blob
+          : new Uint8Array(row.update_blob)
+      updates.push(blob)
+      deltaBytes += blob.byteLength
+      const createdAt = Number(row.created_at)
+      if (latestUpdatedAt === null || createdAt > latestUpdatedAt) {
+        latestUpdatedAt = createdAt
+      }
+    }
+
+    return {
+      baseSnapshot: baseRow?.state ?? null,
+      baseUpdatedAt: baseRow?.updated_at ?? null,
+      updates,
+      deltaBytes,
+      latestUpdatedAt,
+    }
+  }
+
+  getYjsSnapshotStats(docPath?: string): YjsSnapshotStats {
+    if (docPath !== undefined) {
+      const snapRow = this.stmt(
+        `SELECT COALESCE(SUM(bytes), 0) AS total_bytes, COUNT(*) AS row_count
+         FROM yjs_snapshots
+         WHERE doc_path = ?`
+      ).get(docPath) as { total_bytes: number; row_count: number } | undefined
+      const deltaRow = this.stmt(
+        `SELECT COALESCE(SUM(bytes), 0) AS total_bytes, COUNT(*) AS row_count
+         FROM yjs_snapshot_updates INDEXED BY idx_yjs_snapshot_updates_doc_stats
+         WHERE doc_path = ?`
+      ).get(docPath) as { total_bytes: number; row_count: number } | undefined
+      const snapshotBytes = Number(snapRow?.total_bytes ?? 0)
+      const deltaBytes = Number(deltaRow?.total_bytes ?? 0)
+      return {
+        snapshotBytes,
+        deltaBytes,
+        totalBytes: snapshotBytes + deltaBytes,
+        snapshotCount: Number(snapRow?.row_count ?? 0),
+        deltaCount: Number(deltaRow?.row_count ?? 0),
+      }
+    }
+
+    const snapRow = this.stmt(
+      `SELECT COALESCE(SUM(bytes), 0) AS total_bytes, COUNT(*) AS row_count
+       FROM yjs_snapshots INDEXED BY idx_yjs_snapshots_fifo_bytes`
+    ).get() as { total_bytes: number; row_count: number } | undefined
+    const deltaRow = this.stmt(
+      `SELECT COALESCE(SUM(bytes), 0) AS total_bytes, COUNT(*) AS row_count
+       FROM yjs_snapshot_updates INDEXED BY idx_yjs_snapshot_updates_doc_stats`
+    ).get() as { total_bytes: number; row_count: number } | undefined
+    const snapshotBytes = Number(snapRow?.total_bytes ?? 0)
+    const deltaBytes = Number(deltaRow?.total_bytes ?? 0)
+    return {
+      snapshotBytes,
+      deltaBytes,
+      totalBytes: snapshotBytes + deltaBytes,
+      snapshotCount: Number(snapRow?.row_count ?? 0),
+      deltaCount: Number(deltaRow?.row_count ?? 0),
+    }
+  }
+
+  private getOtherYjsStoredBytes(excludeDocPath: string): number {
+    const snapRow = this.stmt(
+      `SELECT COALESCE(SUM(bytes), 0) AS total_bytes
+       FROM yjs_snapshots INDEXED BY idx_yjs_snapshots_fifo_bytes
+       WHERE doc_path <> ?`
+    ).get(excludeDocPath) as { total_bytes: number } | undefined
+    const deltaRow = this.stmt(
+      `SELECT COALESCE(SUM(bytes), 0) AS total_bytes
+       FROM yjs_snapshot_updates INDEXED BY idx_yjs_snapshot_updates_doc_stats
+       WHERE doc_path <> ?`
+    ).get(excludeDocPath) as { total_bytes: number } | undefined
+    return Number(snapRow?.total_bytes ?? 0) + Number(deltaRow?.total_bytes ?? 0)
+  }
+
+  private evictOldestYjsDocsInTx(
+    excludeDocPath: string,
+    bytesToFree: number
+  ): number {
+    if (bytesToFree <= 0) return 0
+    const oldest = this.stmt(
+      `SELECT
+         doc_path,
+         SUM(bytes) AS total_bytes,
+         MAX(activity_at) AS latest_at
+       FROM (
+         SELECT doc_path, bytes, updated_at AS activity_at
+         FROM yjs_snapshots
+         WHERE doc_path <> ?
+         UNION ALL
+         SELECT doc_path, bytes, created_at AS activity_at
+         FROM yjs_snapshot_updates
+         WHERE doc_path <> ?
+       )
+       GROUP BY doc_path
+       ORDER BY latest_at ASC, doc_path ASC`
+    ).iterate(excludeDocPath, excludeDocPath) as IterableIterator<{
+      doc_path: string
+      total_bytes: number
+      latest_at: number
+    }>
+    const pathsToDelete: string[] = []
+    let freedBytes = 0
+    try {
+      for (const row of oldest) {
+        pathsToDelete.push(row.doc_path)
+        freedBytes += Number(row.total_bytes)
+        if (freedBytes >= bytesToFree) break
+      }
+    } finally {
+      oldest.return?.()
+    }
+    const deleteSnapByPath = this.stmt(
+      `DELETE FROM yjs_snapshots WHERE doc_path = ?`
+    )
+    const deleteUpdatesByPath = this.stmt(
+      `DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`
+    )
+    for (const oldPath of pathsToDelete) {
+      deleteSnapByPath.run(oldPath)
+      deleteUpdatesByPath.run(oldPath)
+    }
+    return freedBytes
+  }
+
+  saveYjsSnapshot(
+    docPath: string,
+    state: Uint8Array,
+    options?: SaveYjsSnapshotOptions
+  ): void {
     const bytes = state.byteLength
-    const quota = this.maxYjsSnapshotTotalBytes
+    const quota =
+      options?.maxTotalBytes !== undefined &&
+      Number.isFinite(options.maxTotalBytes) &&
+      options.maxTotalBytes >= 0
+        ? Math.floor(options.maxTotalBytes)
+        : this.maxYjsSnapshotTotalBytes
     if (bytes > quota) {
       throw new YjsSnapshotQuotaError(
         `Yjs snapshot size (${bytes} bytes) exceeds snapshot storage quota (${quota} bytes)`
       )
     }
+    const updatedAt =
+      options?.updatedAt !== undefined && Number.isFinite(options.updatedAt)
+        ? Math.trunc(options.updatedAt)
+        : Date.now()
 
     this.db.exec("BEGIN IMMEDIATE")
     try {
-      const { total_bytes } = this.stmt(
-        `SELECT COALESCE(SUM(bytes), 0) AS total_bytes
-         FROM yjs_snapshots INDEXED BY idx_yjs_snapshots_fifo_bytes
-         WHERE doc_path <> ?`
-      ).get(docPath) as { total_bytes: number }
-      let totalBytes = total_bytes + bytes
+      const otherBytes = this.getOtherYjsStoredBytes(docPath)
+      const totalBytes = otherBytes + bytes
       if (totalBytes > quota) {
-        const oldest = this.stmt(
-          `SELECT doc_path, bytes FROM yjs_snapshots INDEXED BY idx_yjs_snapshots_fifo_bytes
-           WHERE doc_path <> ? ORDER BY updated_at ASC, doc_path ASC`
-        ).iterate(docPath) as IterableIterator<{ doc_path: string; bytes: number }>
-        const pathsToDelete: string[] = []
-        for (const row of oldest) {
-          pathsToDelete.push(row.doc_path)
-          totalBytes -= row.bytes
-          if (totalBytes <= quota) break
-        }
-        const deleteByPath = this.stmt(`DELETE FROM yjs_snapshots WHERE doc_path = ?`)
-        for (const oldPath of pathsToDelete) deleteByPath.run(oldPath)
+        this.evictOldestYjsDocsInTx(docPath, totalBytes - quota)
       }
 
+      this.stmt(`DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`).run(
+        docPath
+      )
       this.stmt(
         `INSERT INTO yjs_snapshots (doc_path, state, updated_at, bytes)
          VALUES (?, ?, ?, ?)
@@ -3170,10 +3376,165 @@ export class HavocDatabase {
            state = excluded.state,
            updated_at = excluded.updated_at,
            bytes = excluded.bytes`
-      ).run(docPath, state, Date.now(), bytes)
+      ).run(docPath, state, updatedAt, bytes)
       this.db.exec("COMMIT")
     } catch (err) {
-      this.db.exec("ROLLBACK")
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
+      throw err
+    }
+  }
+
+  appendYjsSnapshotUpdates(
+    docPath: string,
+    updates: readonly Uint8Array[],
+    options?: AppendYjsSnapshotUpdatesOptions
+  ): AppendYjsSnapshotUpdatesResult {
+    const quota =
+      options?.maxTotalBytes !== undefined &&
+      Number.isFinite(options.maxTotalBytes) &&
+      options.maxTotalBytes >= 0
+        ? Math.floor(options.maxTotalBytes)
+        : this.maxYjsSnapshotTotalBytes
+    const maxDocBytes =
+      options?.maxDocBytes !== undefined &&
+      Number.isFinite(options.maxDocBytes) &&
+      options.maxDocBytes >= 0
+        ? Math.floor(options.maxDocBytes)
+        : undefined
+    const createdAt =
+      options?.updatedAt !== undefined && Number.isFinite(options.updatedAt)
+        ? Math.trunc(options.updatedAt)
+        : Date.now()
+
+    const nonEmpty: Uint8Array[] = []
+    let appendedBytes = 0
+    for (const update of updates) {
+      if (update.byteLength > 0) {
+        nonEmpty.push(update)
+        appendedBytes += update.byteLength
+      }
+    }
+
+    if (maxDocBytes !== undefined && appendedBytes > maxDocBytes) {
+      throw new YjsSnapshotQuotaError(
+        `Yjs update batch size (${appendedBytes} bytes) exceeds document size limit (${maxDocBytes} bytes)`
+      )
+    }
+    if (appendedBytes > quota) {
+      throw new YjsSnapshotQuotaError(
+        `Yjs update batch size (${appendedBytes} bytes) exceeds snapshot storage quota (${quota} bytes)`
+      )
+    }
+
+    this.db.exec("BEGIN IMMEDIATE")
+    try {
+      const baseRow = this.stmt(
+        `SELECT bytes FROM yjs_snapshots WHERE doc_path = ?`
+      ).get(docPath) as { bytes: number } | undefined
+      const hasBase = baseRow !== undefined
+      const baseBytes = Number(baseRow?.bytes ?? 0)
+
+      const deltaRow = this.stmt(
+        `SELECT COALESCE(SUM(bytes), 0) AS total_bytes, COUNT(*) AS delta_count
+         FROM yjs_snapshot_updates INDEXED BY idx_yjs_snapshot_updates_doc_stats
+         WHERE doc_path = ?`
+      ).get(docPath) as { total_bytes: number; delta_count: number } | undefined
+      const existingDeltaBytes = Number(deltaRow?.total_bytes ?? 0)
+      const previousDeltaCount = Number(deltaRow?.delta_count ?? 0)
+
+      const otherBytes = this.getOtherYjsStoredBytes(docPath)
+
+      if (
+        (options?.requireBase && !hasBase) ||
+        (options?.minExistingDeltaCount !== undefined &&
+          previousDeltaCount < options.minExistingDeltaCount)
+      ) {
+        this.db.exec("COMMIT")
+        const existingDocBytes = baseBytes + existingDeltaBytes
+        return {
+          appendedCount: 0,
+          appendedBytes: 0,
+          baseBytes,
+          hasBase,
+          previousDeltaCount,
+          totalDeltaBytes: existingDeltaBytes,
+          deltaCount: previousDeltaCount,
+          totalDocBytes: existingDocBytes,
+          totalBytes: otherBytes + existingDocBytes,
+          baseEvicted: true,
+        }
+      }
+
+      if (nonEmpty.length === 0) {
+        this.db.exec("COMMIT")
+        const existingDocBytes = baseBytes + existingDeltaBytes
+        return {
+          appendedCount: 0,
+          appendedBytes: 0,
+          baseBytes,
+          hasBase,
+          previousDeltaCount,
+          totalDeltaBytes: existingDeltaBytes,
+          deltaCount: previousDeltaCount,
+          totalDocBytes: existingDocBytes,
+          totalBytes: otherBytes + existingDocBytes,
+          baseEvicted: false,
+        }
+      }
+
+      const nextDeltaBytes = existingDeltaBytes + appendedBytes
+      const nextDocBytes = baseBytes + nextDeltaBytes
+      if (maxDocBytes !== undefined && nextDocBytes > maxDocBytes) {
+        throw new YjsSnapshotQuotaError(
+          `Yjs snapshot size (${nextDocBytes} bytes) exceeds document size limit (${maxDocBytes} bytes)`
+        )
+      }
+      if (nextDocBytes > quota) {
+        throw new YjsSnapshotQuotaError(
+          `Yjs snapshot size (${nextDocBytes} bytes) exceeds snapshot storage quota (${quota} bytes)`
+        )
+      }
+
+      let totalBytes = otherBytes + nextDocBytes
+      if (totalBytes > quota) {
+        const freedBytes = this.evictOldestYjsDocsInTx(
+          docPath,
+          totalBytes - quota
+        )
+        totalBytes -= freedBytes
+      }
+
+      const insertStmt = this.stmt(
+        `INSERT INTO yjs_snapshot_updates (doc_path, update_blob, bytes, created_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      for (const update of nonEmpty) {
+        insertStmt.run(docPath, update, update.byteLength, createdAt)
+      }
+
+      this.db.exec("COMMIT")
+      return {
+        appendedCount: nonEmpty.length,
+        appendedBytes,
+        baseBytes,
+        hasBase,
+        previousDeltaCount,
+        totalDeltaBytes: nextDeltaBytes,
+        deltaCount: previousDeltaCount + nonEmpty.length,
+        totalDocBytes: nextDocBytes,
+        totalBytes,
+        baseEvicted: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // Transaction may already be rolled back by SQLite.
+      }
       throw err
     }
   }
