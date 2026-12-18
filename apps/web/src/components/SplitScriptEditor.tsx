@@ -22,6 +22,7 @@ import {
   normalizeBcp47Lang,
 } from "../lib/a11y"
 import {
+  createActiveBlockStore,
   useIsBlockActive,
   type ActiveBlockStore,
 } from "../lib/activeBlockStore"
@@ -93,6 +94,95 @@ const BLOCK_LIST_FALLBACK_VIEWPORT_HEIGHT = 800
 
 function escapeAttrValue(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+}
+
+const FOCUSABLE_ELEMENT_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "summary",
+  "iframe",
+  '[contenteditable]:not([contenteditable="false"])',
+  "[tabindex]",
+].join(", ")
+
+function isElementHiddenOrDisabled(el: HTMLElement): boolean {
+  if (el.hidden) return true
+  if (
+    (el as HTMLButtonElement).disabled === true ||
+    el.hasAttribute("disabled")
+  ) {
+    return true
+  }
+  if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return true
+  let node: HTMLElement | null = el
+  while (node) {
+    const display = node.style?.display
+    const visibility = node.style?.visibility
+    if (display === "none" || visibility === "hidden") return true
+    node = node.parentElement
+  }
+  return false
+}
+
+function isTabbableElement(el: HTMLElement): boolean {
+  if (isElementHiddenOrDisabled(el)) return false
+  if (el.hasAttribute("tabindex")) {
+    const parsed = Number.parseInt(el.getAttribute("tabindex") ?? "", 10)
+    return !Number.isNaN(parsed) && parsed >= 0
+  }
+  return true
+}
+
+function getTabbableElements(root: ParentNode): HTMLElement[] {
+  const candidates = root.querySelectorAll<HTMLElement>(
+    FOCUSABLE_ELEMENT_SELECTOR
+  )
+  const result: HTMLElement[] = []
+  for (const el of candidates) {
+    if (isTabbableElement(el)) {
+      result.push(el)
+    }
+  }
+  return result
+}
+
+function focusAdjacentOutsideFeed(
+  feedEl: HTMLElement,
+  direction: "before" | "after"
+): boolean {
+  const doc = feedEl.ownerDocument
+  const scope = doc.body ?? doc
+  const candidates = getTabbableElements(scope)
+  if (direction === "before") {
+    let prev: HTMLElement | null = null
+    for (const el of candidates) {
+      if (el === feedEl || feedEl.contains(el) || el.contains(feedEl)) continue
+      const rel = feedEl.compareDocumentPosition(el)
+      if (rel & Node.DOCUMENT_POSITION_PRECEDING) {
+        prev = el
+      } else if (rel & Node.DOCUMENT_POSITION_FOLLOWING) {
+        break
+      }
+    }
+    if (prev) {
+      prev.focus()
+      return true
+    }
+    return false
+  }
+  for (const el of candidates) {
+    if (el === feedEl || feedEl.contains(el) || el.contains(feedEl)) continue
+    const rel = feedEl.compareDocumentPosition(el)
+    if (rel & Node.DOCUMENT_POSITION_FOLLOWING) {
+      el.focus()
+      return true
+    }
+  }
+  return false
 }
 
 function measureListOffset(
@@ -499,6 +589,7 @@ export const DraftTextareaField = React.memo(function DraftTextareaField({
 
 const ScriptBlockCard = React.memo(function ScriptBlockCard({
   blockId,
+  headingId,
   blockType,
   skip,
   src,
@@ -523,6 +614,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
   onApplyPrefix,
 }: {
   blockId: string
+  headingId?: string
   blockType: RegionType
   skip: boolean
   src: string
@@ -590,9 +682,12 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
       }`}
     >
       <div className="mb-2.5 flex flex-wrap items-center gap-2">
-        <span className="rounded bg-[var(--ui-secondary)] px-2 py-0.5 font-mono text-xs font-semibold">
+        <h3
+          id={headingId}
+          className="m-0 rounded bg-[var(--ui-secondary)] px-2 py-0.5 font-mono text-xs font-semibold"
+        >
           {blockId}
-        </span>
+        </h3>
 
         <span
           className={`rounded px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold uppercase tracking-wide ${
@@ -758,6 +853,11 @@ interface VirtualizedBlockCardSharedProps {
 
 const VirtualizedBlockItem = React.memo(function VirtualizedBlockItem({
   block,
+  index,
+  setSize,
+  isFirstMounted,
+  rovingBlockStore,
+  mountedBlockIdsRef,
   marginBottom,
   srcLang,
   tgtLang,
@@ -778,12 +878,35 @@ const VirtualizedBlockItem = React.memo(function VirtualizedBlockItem({
   onAddNote,
   onApplyPrefix,
   onRegisterNode,
+  onItemKeyDown,
 }: Omit<VirtualizedBlockCardSharedProps, "activeBlockId"> & {
   block: ScriptBlock
+  index: number
+  setSize: number
+  isFirstMounted: boolean
+  rovingBlockStore: ActiveBlockStore
+  mountedBlockIdsRef: React.RefObject<ReadonlySet<string>>
   marginBottom: number
   isActive?: boolean
   onRegisterNode: (blockId: string, node: HTMLDivElement | null) => void
+  onItemKeyDown: (
+    index: number,
+    event: React.KeyboardEvent<HTMLDivElement>
+  ) => void
 }) {
+  const headingId = React.useId()
+  const isRovingTabStop = React.useSyncExternalStore(
+    rovingBlockStore.subscribe,
+    () => {
+      const current = rovingBlockStore.getSnapshot()
+      if (current !== null && mountedBlockIdsRef.current.has(current)) {
+        return current === block.id
+      }
+      return isFirstMounted
+    },
+    () => isFirstMounted
+  )
+
   const itemRef = React.useCallback(
     (node: HTMLDivElement | null) => {
       onRegisterNode(block.id, node)
@@ -791,14 +914,39 @@ const VirtualizedBlockItem = React.memo(function VirtualizedBlockItem({
     [block.id, onRegisterNode]
   )
 
+  const handleArticleFocus = React.useCallback(
+    (event: React.FocusEvent<HTMLDivElement>) => {
+      if (event.target === event.currentTarget) {
+        onFocusBlock(block.id)
+      }
+    },
+    [block.id, onFocusBlock]
+  )
+
+  const handleArticleKeyDown = React.useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      onItemKeyDown(index, event)
+    },
+    [index, onItemKeyDown]
+  )
+
   return (
     <div
       ref={itemRef}
+      role="article"
+      aria-setsize={setSize}
+      aria-posinset={index + 1}
+      aria-labelledby={headingId}
+      tabIndex={isRovingTabStop ? 0 : -1}
       data-virtual-block-item={block.id}
+      className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ui-ring)]"
       style={marginBottom > 0 ? { marginBottom } : undefined}
+      onFocus={handleArticleFocus}
+      onKeyDown={handleArticleKeyDown}
     >
       <ScriptBlockCard
         blockId={block.id}
+        headingId={headingId}
         blockType={block.type ?? "bubble"}
         skip={block.skip}
         src={block.src}
@@ -840,6 +988,7 @@ function isSameVisibleRange(
 
 const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
   blocks,
+  labelledById,
   scrollContainerRef,
   scrollController,
   resetKey,
@@ -864,12 +1013,18 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
   onApplyPrefix,
 }: VirtualizedBlockCardSharedProps & {
   blocks: ScriptBlock[]
+  labelledById: string
   scrollContainerRef: React.RefObject<HTMLDivElement | null>
   scrollController: ScrollContainerController
   resetKey: string
   handleRef?: React.Ref<VirtualizedBlockListHandle>
 }) {
   const listRef = React.useRef<HTMLDivElement | null>(null)
+  const [rovingBlockStore] = React.useState(() => createActiveBlockStore(null))
+  const [pendingMountBlockId, setPendingMountBlockId] = React.useState<
+    string | null
+  >(null)
+  const mountedBlockIdsRef = React.useRef<ReadonlySet<string>>(new Set())
   const estimatedCardHeight = useScaledRowHeight(
     BLOCK_CARD_ESTIMATED_HEIGHT_REM,
     BLOCK_CARD_FALLBACK_HEIGHT_PX
@@ -994,13 +1149,16 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
     focusedBlockIdRef.current = null
     wasPinnedOutOfWindowRef.current = false
     scrollClearForcedRef.current = false
+    pendingScrollFocusRef.current = null
+    setPendingMountBlockId(null)
+    rovingBlockStore.setActiveBlockId(null)
     if (forcedBlockIdRef.current !== null) {
       forcedBlockIdRef.current = null
       setForcedBlockId(null)
     }
     refreshGeometry()
     flushScrollWindow()
-  }, [resetKey, refreshGeometry, flushScrollWindow])
+  }, [resetKey, refreshGeometry, flushScrollWindow, rovingBlockStore])
 
   React.useLayoutEffect(() => {
     flushScrollWindow()
@@ -1123,6 +1281,8 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
       scrollClearForcedRef.current = false
       const alreadyMounted = blockIdToNodeRef.current.has(blockId)
       if (alreadyMounted) {
+        pendingScrollFocusRef.current = null
+        setPendingMountBlockId(null)
         flushScrollWindow()
         return "mounted"
       }
@@ -1130,6 +1290,7 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
       pendingScrollFocusRef.current = onMounted ? { blockId, onMounted } : null
       forcedBlockIdRef.current = blockId
       setForcedBlockId(blockId)
+      setPendingMountBlockId(blockId)
       flushScrollWindow()
       return "pending"
     },
@@ -1147,37 +1308,65 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
 
   React.useLayoutEffect(() => {
     const pending = pendingScrollFocusRef.current
-    if (!pending) return
-    if (!blockIdToNodeRef.current.has(pending.blockId)) return
-    pendingScrollFocusRef.current = null
-    pending.onMounted()
+    if (pending && blockIdToNodeRef.current.has(pending.blockId)) {
+      pendingScrollFocusRef.current = null
+      pending.onMounted()
+    }
+    if (
+      pendingMountBlockId !== null &&
+      (blockIdToNodeRef.current.has(pendingMountBlockId) ||
+        !layoutRef.current.blocks.some((b) => b.id === pendingMountBlockId))
+    ) {
+      setPendingMountBlockId(null)
+    }
+    const currentRoving = rovingBlockStore.getSnapshot()
+    if (
+      currentRoving !== null &&
+      !mountedBlockIdsRef.current.has(currentRoving)
+    ) {
+      rovingBlockStore.setActiveBlockId(null)
+    }
   })
 
-  // Keep focus tracking in refs so moving focus between already-mounted cards
-  // causes zero re-renders of VirtualizedBlockList or SplitScriptEditor.
+  // Keep focus tracking in refs and a leaf roving store so moving focus
+  // between already-mounted cards causes zero re-renders of
+  // VirtualizedBlockList or SplitScriptEditor.
   const handleFocusCapture = React.useCallback(
     (event: React.FocusEvent<HTMLDivElement>) => {
       const target = event.target as HTMLElement | null
+      const itemEl = target?.closest<HTMLElement>("[data-virtual-block-item]")
       const cardEl = target?.closest<HTMLElement>("[data-block-id]")
-      const nextId = cardEl?.getAttribute("data-block-id") ?? null
+      const nextId =
+        itemEl?.getAttribute("data-virtual-block-item") ??
+        cardEl?.getAttribute("data-block-id") ??
+        null
       const prevId = focusedBlockIdRef.current
       focusedBlockIdRef.current = nextId
+      if (nextId !== null) {
+        rovingBlockStore.setActiveBlockId(nextId)
+      }
       if (wasPinnedOutOfWindowRef.current && prevId !== nextId) {
         wasPinnedOutOfWindowRef.current = false
         setPinVersion((v) => v + 1)
       }
     },
-    []
+    [rovingBlockStore]
   )
 
   const handleBlurCapture = React.useCallback(
     (event: React.FocusEvent<HTMLDivElement>) => {
       const related = event.relatedTarget as HTMLElement | null
-      const nextCardEl =
-        related && listRef.current?.contains(related)
-          ? related.closest<HTMLElement>("[data-block-id]")
-          : null
-      const nextId = nextCardEl?.getAttribute("data-block-id") ?? null
+      const inList = Boolean(related && listRef.current?.contains(related))
+      const nextItemEl = inList
+        ? related!.closest<HTMLElement>("[data-virtual-block-item]")
+        : null
+      const nextCardEl = inList
+        ? related!.closest<HTMLElement>("[data-block-id]")
+        : null
+      const nextId =
+        nextItemEl?.getAttribute("data-virtual-block-item") ??
+        nextCardEl?.getAttribute("data-block-id") ??
+        null
       if (nextId === focusedBlockIdRef.current) return
       focusedBlockIdRef.current = nextId
       if (wasPinnedOutOfWindowRef.current) {
@@ -1186,6 +1375,137 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
       }
     },
     []
+  )
+
+  const focusArticleTarget = React.useCallback(
+    (targetBlockId: string, mode: "article" | "first" | "last") => {
+      const node = blockIdToNodeRef.current.get(targetBlockId)
+      if (!node) return
+      rovingBlockStore.setActiveBlockId(targetBlockId)
+      if (mode === "article") {
+        node.focus()
+        return
+      }
+      const tabbables = getTabbableElements(node)
+      if (tabbables.length === 0) {
+        node.focus()
+        return
+      }
+      const target =
+        mode === "first" ? tabbables[0] : tabbables[tabbables.length - 1]
+      target.focus()
+    },
+    [rovingBlockStore]
+  )
+
+  const focusBlockInFeed = React.useCallback(
+    (targetBlockId: string, mode: "article" | "first" | "last") => {
+      const status = scrollToBlock(targetBlockId, () => {
+        focusArticleTarget(targetBlockId, mode)
+      })
+      if (status === "mounted") {
+        focusArticleTarget(targetBlockId, mode)
+      }
+    },
+    [scrollToBlock, focusArticleTarget]
+  )
+
+  const handleItemKeyDown = React.useCallback(
+    (index: number, event: React.KeyboardEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null
+      const articleEl = event.currentTarget
+      if (!target || !articleEl.contains(target)) {
+        return
+      }
+
+      if (
+        (event.key === "PageDown" || event.key === "PageUp") &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey
+      ) {
+        if (target !== articleEl) return
+        const targetIndex = event.key === "PageDown" ? index + 1 : index - 1
+        const currentBlocks = layoutRef.current.blocks
+        if (targetIndex >= 0 && targetIndex < currentBlocks.length) {
+          event.preventDefault()
+          focusBlockInFeed(currentBlocks[targetIndex].id, "article")
+        }
+        return
+      }
+
+      if (
+        (event.key === "Home" || event.key === "End") &&
+        event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.shiftKey
+      ) {
+        if (
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "INPUT" ||
+          target.isContentEditable
+        ) {
+          return
+        }
+        const feedEl = listRef.current
+        if (!feedEl) return
+        const moved = focusAdjacentOutsideFeed(
+          feedEl,
+          event.key === "Home" ? "before" : "after"
+        )
+        if (moved) {
+          event.preventDefault()
+        }
+        return
+      }
+
+      if (
+        event.key === "Tab" &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey
+      ) {
+        const currentBlocks = layoutRef.current.blocks
+        const tabbables = getTabbableElements(articleEl)
+        if (!event.shiftKey) {
+          const isLeavingForward =
+            (tabbables.length === 0 && target === articleEl) ||
+            (tabbables.length > 0 &&
+              target === tabbables[tabbables.length - 1])
+          if (!isLeavingForward) return
+          const nextIndex = index + 1
+          if (nextIndex >= currentBlocks.length) return
+          const nextBlock = currentBlocks[nextIndex]
+          const nextNode = blockIdToNodeRef.current.get(nextBlock.id)
+          const isNextMountedAdjacent = Boolean(
+            nextNode && articleEl.nextElementSibling === nextNode
+          )
+          if (!isNextMountedAdjacent) {
+            event.preventDefault()
+            focusBlockInFeed(nextBlock.id, "first")
+          }
+        } else {
+          const isLeavingBackward =
+            target === articleEl ||
+            (tabbables.length > 0 && target === tabbables[0])
+          if (!isLeavingBackward) return
+          const prevIndex = index - 1
+          if (prevIndex < 0) return
+          const prevBlock = currentBlocks[prevIndex]
+          const prevNode = blockIdToNodeRef.current.get(prevBlock.id)
+          const isPrevMountedAdjacent = Boolean(
+            prevNode && articleEl.previousElementSibling === prevNode
+          )
+          if (!isPrevMountedAdjacent) {
+            event.preventDefault()
+            focusBlockInFeed(prevBlock.id, "last")
+          }
+        }
+      }
+    },
+    [focusBlockInFeed]
   )
 
   const startIndex = Math.min(visibleRange.startIndex, blocks.length)
@@ -1224,6 +1544,12 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
   for (let i = startIndex; i < endIndex; i++) mountedIndices.push(i)
   for (const idx of pinnedAfter) mountedIndices.push(idx)
 
+  const mountedIds = new Set<string>()
+  for (const idx of mountedIndices) {
+    mountedIds.add(blocks[idx].id)
+  }
+  mountedBlockIdsRef.current = mountedIds
+
   const children: React.ReactNode[] = []
   if (mountedIndices.length === 0) {
     children.push(
@@ -1261,6 +1587,11 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
         <VirtualizedBlockItem
           key={block.id}
           block={block}
+          index={idx}
+          setSize={blocks.length}
+          isFirstMounted={pos === 0}
+          rovingBlockStore={rovingBlockStore}
+          mountedBlockIdsRef={mountedBlockIdsRef}
           marginBottom={adjacentToNext ? cardGap : 0}
           srcLang={srcLang}
           tgtLang={tgtLang}
@@ -1281,6 +1612,7 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
           onAddNote={onAddNote}
           onApplyPrefix={onApplyPrefix}
           onRegisterNode={registerItemNode}
+          onItemKeyDown={handleItemKeyDown}
         />
       )
       if (nextIdx !== null && !adjacentToNext) {
@@ -1315,6 +1647,9 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
   return (
     <div
       ref={listRef}
+      role="feed"
+      aria-labelledby={labelledById}
+      aria-busy={pendingMountBlockId !== null}
       data-virtual-block-list=""
       className="flex flex-col"
       onFocusCapture={handleFocusCapture}
@@ -2046,6 +2381,8 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   const srcLangErrorId = React.useId()
   const tgtLangErrorId = React.useId()
   const statusErrorId = React.useId()
+  const orphanHeadingId = React.useId()
+  const activePageHeadingId = React.useId()
 
   const toFrontmatterText = (value: unknown): string =>
     typeof value === "string" ? value : value == null ? "" : String(value)
@@ -2571,7 +2908,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
             {doc.orphanBlocks.length > 0 ? (
               <section className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]">
                 <div className="border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-3 py-1.5">
-                  <h2 className="text-sm font-semibold">
+                  <h2 id={orphanHeadingId} className="text-sm font-semibold">
                     Orphan blocks
                     <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
                       {doc.orphanBlocks.length} outside any page
@@ -2581,6 +2918,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
                 <div className="p-3">
                   <VirtualizedBlockList
                     blocks={doc.orphanBlocks}
+                    labelledById={orphanHeadingId}
                     scrollContainerRef={scriptScrollRef}
                     scrollController={scrollController}
                     resetKey={docResetKey}
@@ -2614,7 +2952,10 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
                 className="rounded border border-[var(--havoc-hairline)] bg-[var(--ui-card)]"
               >
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--havoc-hairline)] bg-[var(--ui-secondary)] px-3 py-1.5">
-                  <h2 className="text-sm font-semibold">
+                  <h2
+                    id={activePageHeadingId}
+                    className="text-sm font-semibold"
+                  >
                     {activePage.heading}
                     {activePage.imageEmbed ? (
                       <span className="ml-2 font-mono text-xs font-normal text-[var(--ui-muted-foreground)]">
@@ -2641,6 +2982,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
                   ) : (
                     <VirtualizedBlockList
                       blocks={activePage.blocks}
+                      labelledById={activePageHeadingId}
                       scrollContainerRef={scriptScrollRef}
                       scrollController={scrollController}
                       resetKey={`${docResetKey}\u0000${clampedPageIdx}`}
