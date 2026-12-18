@@ -137,12 +137,12 @@ describe("Issue #17 (8f3ff9cd): ProofTableCard rem sizing and wrapping shortcut 
     }
   })
 
-  test("global index.css keeps @ui-sdk/core/web.css in layer(components) without altering global [data-slot='button'] rules", async () => {
+  test("global index.css keeps @ui-sdk/core/web.css in layer(components) without altering base [data-slot='button'] layout rules", async () => {
     const css = await readIndexCss()
     expect(css).toMatch(
       /@import\s+"tailwindcss";\s*@import\s+"@ui-sdk\/core\/web\.css"\s+layer\(components\);/s
     )
-    expect(css).not.toMatch(/\[data-slot="button"\]/)
+    expect(css).not.toMatch(/\[data-slot="button"\]\s*\{/)
   })
 })
 

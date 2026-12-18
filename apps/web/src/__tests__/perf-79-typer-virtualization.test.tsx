@@ -115,8 +115,11 @@ describe("Issue #79 / #105: TyperPanel bounded paged preview", () => {
     const nextBtn = screen.getByRole<HTMLButtonElement>("button", {
       name: "Next preview page",
     })
-    expect(prevBtn.disabled).toBe(true)
+    expect(prevBtn.disabled).toBe(false)
+    expect(prevBtn.getAttribute("aria-disabled")).toBe("true")
+    expect(prevBtn.getAttribute("data-disabled")).toBe("")
     expect(nextBtn.disabled).toBe(false)
+    expect(nextBtn.getAttribute("aria-disabled")).toBeNull()
 
     // Navigate forward with Next.
     fireEvent.click(nextBtn)
@@ -124,6 +127,7 @@ describe("Issue #79 / #105: TyperPanel bounded paged preview", () => {
     expect(page2Lines.length).toBeLessThanOrEqual(40)
     expect(Number(page2Lines[0].getAttribute("data-typer-line"))).toBe(40)
     expect(prevBtn.disabled).toBe(false)
+    expect(prevBtn.getAttribute("aria-disabled")).toBeNull()
     expect(status.textContent).toMatch(/^Page 2 of \d+, lines 41 to 80 of \d+$/)
 
     // Navigate back with Previous.
