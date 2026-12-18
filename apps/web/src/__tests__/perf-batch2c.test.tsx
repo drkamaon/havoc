@@ -203,7 +203,7 @@ describe("Batch 2C-Web-2 performance optimizations", () => {
     })
   })
 
-  test("OutlinePanel virtualizes a 500-item outline and preserves aria-current and jump", () => {
+  test("OutlinePanel virtualizes a 500-item outline and preserves aria-current and jump", async () => {
     const outline: OutlineSymbol[] = Array.from({ length: 500 }, (_, i) => ({
       id: `sym-${i + 1}`,
       label: `p01_${String(i + 1).padStart(3, "0")}`,
@@ -234,6 +234,11 @@ describe("Batch 2C-Web-2 performance optimizations", () => {
 
     const scrollRegion = container.querySelector(".havoc-tree") as HTMLElement
     fireEvent.scroll(scrollRegion, { target: { scrollTop: 24 * 250 } })
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve())
+      })
+    })
 
     const scrolledButtons = container.querySelectorAll("button")
     expect(scrolledButtons.length).toBeLessThan(80)

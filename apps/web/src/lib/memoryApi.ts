@@ -10,6 +10,8 @@ import type {
   VaultTreeNode,
 } from "./httpApi"
 
+export const DEFAULT_SEARCH_MAX_MATCHES = 200
+
 export function createMemoryApiClient(seed?: {
   docs?: Record<string, string>
   profiles?: Array<{ name: string; json: unknown; active?: boolean }>
@@ -156,18 +158,26 @@ tags:
       if (!needle) return []
       const cmp = caseSensitive ? needle : needle.toLowerCase()
       const results: VaultSearchResult[] = []
-      for (const [docPath, content] of docs.entries()) {
+      const sortedDocs = Array.from(docs.entries()).sort(([a], [b]) =>
+        a.localeCompare(b)
+      )
+      let totalMatches = 0
+      for (const [docPath, content] of sortedDocs) {
+        if (totalMatches >= DEFAULT_SEARCH_MAX_MATCHES) break
         const lines = content.split("\n")
         const matches: VaultSearchMatch[] = []
-        lines.forEach((line, idx) => {
+        for (let idx = 0; idx < lines.length; idx++) {
+          if (totalMatches >= DEFAULT_SEARCH_MAX_MATCHES) break
+          const line = lines[idx]
           const hay = caseSensitive ? line : line.toLowerCase()
           if (hay.includes(cmp)) {
             matches.push({ line: idx + 1, text: line.trim() })
+            totalMatches += 1
           }
-        })
+        }
         if (matches.length > 0) results.push({ path: docPath, matches })
       }
-      return results.sort((a, b) => a.path.localeCompare(b.path))
+      return results
     },
     async getDocument(docPath) {
       const content = docs.get(docPath)

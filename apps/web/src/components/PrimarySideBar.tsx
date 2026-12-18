@@ -42,7 +42,7 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { formatLabelInName, normalizeBcp47Lang } from "../lib/a11y"
-import { useScaledRowHeight } from "../lib/scaledRowHeight"
+import { useVirtualWindow } from "../lib/useVirtualWindow"
 import {
   useActiveBlockId,
   useIsBlockActive,
@@ -246,11 +246,104 @@ export function computeLineDiff(
   return out
 }
 
+const EXPLORER_SMALL_VAULT_MAX_DOCS = 100
+const EXPLORER_ROW_HEIGHT_REM = 1.5
+const EXPLORER_FALLBACK_ROW_HEIGHT = 24
+const EXPLORER_ROW_GAP = 2
+const EXPLORER_OVERSCAN = 6
+
+function countVaultDocs(nodes: VaultTreeNode[]): number {
+  let count = 0
+  const stack = [...nodes]
+  while (stack.length > 0) {
+    const node = stack.pop()!
+    if (node.kind === "doc") {
+      count += 1
+    } else if (node.children) {
+      for (const child of node.children) {
+        stack.push(child)
+      }
+    }
+  }
+  return count
+}
+
+function collectAncestorFolderPaths(activeDocPath: string | null): string[] {
+  if (!activeDocPath) return []
+  const ancestors: string[] = []
+  let slash = activeDocPath.indexOf("/")
+  while (slash !== -1) {
+    ancestors.push(activeDocPath.slice(0, slash))
+    slash = activeDocPath.indexOf("/", slash + 1)
+  }
+  return ancestors
+}
+
+function buildInitialExpandedPaths(
+  tree: VaultTreeNode[],
+  activeDocPath: string | null,
+  smallVault: boolean
+): Set<string> {
+  const expanded = new Set<string>(collectAncestorFolderPaths(activeDocPath))
+  if (smallVault) {
+    for (const node of tree) {
+      if (node.kind === "folder") {
+        expanded.add(node.path)
+      }
+    }
+  }
+  return expanded
+}
+
+interface FlatVaultRow {
+  kind: "folder" | "doc"
+  node: VaultTreeNode
+  path: string
+  depth: number
+  isExpanded: boolean
+}
+
+function flattenVisibleVaultTree(
+  nodes: VaultTreeNode[],
+  expandedPaths: ReadonlySet<string>
+): FlatVaultRow[] {
+  const rows: FlatVaultRow[] = []
+  const walk = (list: VaultTreeNode[], depth: number) => {
+    for (const node of list) {
+      if (node.kind === "folder") {
+        const isExpanded = expandedPaths.has(node.path)
+        rows.push({
+          kind: "folder",
+          node,
+          path: node.path,
+          depth,
+          isExpanded,
+        })
+        if (isExpanded && node.children && node.children.length > 0) {
+          walk(node.children, depth + 1)
+        }
+      } else {
+        rows.push({
+          kind: "doc",
+          node,
+          path: node.path,
+          depth,
+          isExpanded: false,
+        })
+      }
+    }
+  }
+  walk(nodes, 0)
+  return rows
+}
+
 export interface ExplorerTreeNodeProps {
   node: VaultTreeNode
   depth: number
-  smallVault: boolean
+  isExpanded?: boolean
+  smallVault?: boolean
   activeDocPath: string | null
+  onToggleFolder?: (path: string) => void
   onSelectDoc: (path: string, line?: number) => void
 }
 
@@ -261,7 +354,9 @@ function areExplorerTreeNodePropsEqual(
   if (
     prev.node !== next.node ||
     prev.depth !== next.depth ||
+    prev.isExpanded !== next.isExpanded ||
     prev.smallVault !== next.smallVault ||
+    prev.onToggleFolder !== next.onToggleFolder ||
     prev.onSelectDoc !== next.onSelectDoc
   ) {
     return false
@@ -282,50 +377,36 @@ function areExplorerTreeNodePropsEqual(
 export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
   node,
   depth,
-  smallVault,
+  isExpanded = false,
   activeDocPath,
+  onToggleFolder,
   onSelectDoc,
 }: ExplorerTreeNodeProps) {
-  const isAncestorOfActive = Boolean(
-    activeDocPath && activeDocPath.startsWith(`${node.path}/`)
-  )
-  const [open, setOpen] = React.useState(
-    () => isAncestorOfActive || (depth === 0 && smallVault)
-  )
-
-  React.useEffect(() => {
-    if (isAncestorOfActive) setOpen(true)
-  }, [isAncestorOfActive])
+  const indentStyle =
+    depth > 0
+      ? { paddingInlineStart: `calc(${depth} * 0.875rem + 0.5rem)` }
+      : undefined
 
   if (node.kind === "folder") {
     return (
-      <Collapsible open={open} onOpenChange={setOpen}>
-        <CollapsibleTrigger className="flex w-full items-center gap-1 rounded px-1 py-1 text-xs font-medium text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]">
-          <ChevronRightIcon
-            className="size-3.5 transition-transform motion-reduce:transition-none in-data-open:rotate-90"
-            aria-hidden="true"
-          />
-          <FolderIcon
-            className="size-3.5 shrink-0 text-[var(--ui-primary)]"
-            aria-hidden="true"
-          />
-          <span className="truncate">{node.name}</span>
-        </CollapsibleTrigger>
-        <CollapsiblePanel className="ms-3 flex flex-col gap-0.5 border-s border-[var(--havoc-hairline)] ps-1">
-          {open
-            ? (node.children ?? []).map((child) => (
-                <ExplorerTreeNode
-                  key={child.path}
-                  node={child}
-                  depth={depth + 1}
-                  smallVault={smallVault}
-                  activeDocPath={activeDocPath}
-                  onSelectDoc={onSelectDoc}
-                />
-              ))
-            : null}
-        </CollapsiblePanel>
-      </Collapsible>
+      <Button
+        type="button"
+        aria-expanded={isExpanded}
+        data-open={isExpanded ? "" : undefined}
+        onClick={() => onToggleFolder?.(node.path)}
+        style={indentStyle}
+        className="flex min-h-6 h-6 w-full min-w-0 items-center justify-start gap-1 rounded border-0 bg-transparent px-1 py-1 text-left text-xs font-medium text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
+      >
+        <ChevronRightIcon
+          className="size-3.5 shrink-0 transition-transform motion-reduce:transition-none in-data-open:rotate-90"
+          aria-hidden="true"
+        />
+        <FolderIcon
+          className="size-3.5 shrink-0 text-[var(--ui-primary)]"
+          aria-hidden="true"
+        />
+        <span className="truncate">{node.name}</span>
+      </Button>
     )
   }
 
@@ -337,6 +418,7 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
       data-active={isActive ? "" : undefined}
       aria-current={isActive ? "page" : undefined}
       onClick={() => onSelectDoc(node.path)}
+      style={indentStyle}
       className={`havoc-sidebar-row min-h-6 h-6 w-full min-w-0 justify-start gap-1.5 ps-2 pe-1 text-left text-xs ${
         isActive
           ? "bg-[var(--ui-secondary)] font-semibold text-[var(--ui-foreground)]"
@@ -371,39 +453,121 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
   activeDocPath,
   onSelectDoc,
 }: ExplorerVaultTreeProps) {
-  const smallVault = React.useMemo(() => {
-    let folders = 0
-    for (const n of tree) {
-      if (n.kind === "folder") folders++
+  const smallVault = React.useMemo(
+    () => countVaultDocs(tree) <= EXPLORER_SMALL_VAULT_MAX_DOCS,
+    [tree]
+  )
+
+  const [expandedPaths, setExpandedPaths] = React.useState<Set<string>>(() =>
+    buildInitialExpandedPaths(tree, activeDocPath, smallVault)
+  )
+  const initializedNonEmptyTreeRef = React.useRef(tree.length > 0)
+  const prevActiveDocPathRef = React.useRef(activeDocPath)
+
+  React.useEffect(() => {
+    if (!initializedNonEmptyTreeRef.current && tree.length > 0) {
+      initializedNonEmptyTreeRef.current = true
+      if (smallVault) {
+        setExpandedPaths((prev) => {
+          let changed = false
+          const next = new Set(prev)
+          for (const node of tree) {
+            if (node.kind === "folder" && !next.has(node.path)) {
+              next.add(node.path)
+              changed = true
+            }
+          }
+          return changed ? next : prev
+        })
+      }
     }
-    return folders <= 3
-  }, [tree])
+  }, [tree, smallVault])
+
+  React.useEffect(() => {
+    if (prevActiveDocPathRef.current === activeDocPath) return
+    prevActiveDocPathRef.current = activeDocPath
+    const ancestors = collectAncestorFolderPaths(activeDocPath)
+    if (ancestors.length === 0) return
+    setExpandedPaths((prev) => {
+      let missing = false
+      for (const ancestor of ancestors) {
+        if (!prev.has(ancestor)) {
+          missing = true
+          break
+        }
+      }
+      if (!missing) return prev
+      const next = new Set(prev)
+      for (const ancestor of ancestors) {
+        next.add(ancestor)
+      }
+      return next
+    })
+  }, [activeDocPath])
+
+  const handleToggleFolder = React.useCallback((folderPath: string) => {
+    setExpandedPaths((prev) => {
+      const next = new Set(prev)
+      if (next.has(folderPath)) {
+        next.delete(folderPath)
+      } else {
+        next.add(folderPath)
+      }
+      return next
+    })
+  }, [])
+
+  const flatRows = React.useMemo(
+    () => flattenVisibleVaultTree(tree, expandedPaths),
+    [tree, expandedPaths]
+  )
+
+  const { scrollRef, startIndex, endIndex, totalHeight, offsetY } =
+    useVirtualWindow({
+      count: flatRows.length,
+      rowHeightRem: EXPLORER_ROW_HEIGHT_REM,
+      fallbackRowHeight: EXPLORER_FALLBACK_ROW_HEIGHT,
+      gap: EXPLORER_ROW_GAP,
+      overscan: EXPLORER_OVERSCAN,
+    })
+
+  const visibleRows = flatRows.slice(startIndex, endIndex)
 
   return (
-    <Collapsible defaultOpen>
-      <CollapsibleTrigger className="flex w-full items-center gap-1 border-b border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
+    <Collapsible defaultOpen className="flex min-h-0 flex-1 flex-col">
+      <CollapsibleTrigger className="flex w-full shrink-0 items-center gap-1 border-b border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
         <ChevronRightIcon
           className="size-3.5 transition-transform motion-reduce:transition-none in-data-open:rotate-90"
           aria-hidden="true"
         />
         <span>Havoc Vault</span>
       </CollapsibleTrigger>
-      <CollapsiblePanel>
+      <CollapsiblePanel className="flex min-h-0 flex-1 flex-col">
         <div
+          ref={scrollRef}
           aria-label="Vault Explorer"
           role="group"
-          className="havoc-tree flex flex-col gap-0.5 px-1 py-1"
+          className="havoc-tree min-h-0 flex-1 overflow-y-auto px-1 py-1"
         >
-          {tree.map((node) => (
-            <ExplorerTreeNode
-              key={node.path}
-              node={node}
-              depth={0}
-              smallVault={smallVault}
-              activeDocPath={activeDocPath}
-              onSelectDoc={onSelectDoc}
-            />
-          ))}
+          <div style={{ height: totalHeight, position: "relative" }}>
+            <div
+              className="flex flex-col gap-0.5"
+              style={{ transform: `translateY(${offsetY}px)` }}
+            >
+              {visibleRows.map((row) => (
+                <ExplorerTreeNode
+                  key={row.path}
+                  node={row.node}
+                  depth={row.depth}
+                  isExpanded={row.isExpanded}
+                  smallVault={smallVault}
+                  activeDocPath={activeDocPath}
+                  onToggleFolder={handleToggleFolder}
+                  onSelectDoc={onSelectDoc}
+                />
+              ))}
+            </div>
+          </div>
         </div>
       </CollapsiblePanel>
     </Collapsible>
@@ -428,8 +592,8 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
   } = props
 
   return (
-    <div className="flex min-w-0 flex-col">
-      <div className="flex flex-wrap items-center justify-end gap-0.5 border-b border-[var(--havoc-hairline)] px-1.5 py-1">
+    <div className="flex h-full min-h-0 min-w-0 flex-col">
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-0.5 border-b border-[var(--havoc-hairline)] px-1.5 py-1">
         <Button
           aria-label="New Comic Script"
           className="havoc-icon-btn"
@@ -456,7 +620,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
       </div>
 
       {activeDocPath && editorMode !== "split" ? (
-        <div className="border-b border-[var(--havoc-hairline)] p-2">
+        <div className="shrink-0 border-b border-[var(--havoc-hairline)] p-2">
           <Field className="min-w-0">
             <FieldLabel className="text-[0.6875rem]">Script Status</FieldLabel>
             <Select
@@ -490,7 +654,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
         onSelectDoc={onSelectDoc}
       />
 
-      <Collapsible defaultOpen>
+      <Collapsible defaultOpen className="shrink-0">
         <CollapsibleTrigger className="flex w-full items-center gap-1 border-y border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
           <ChevronRightIcon
             className="size-3.5 transition-transform motion-reduce:transition-none in-data-open:rotate-90"
@@ -498,7 +662,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
           />
           <span>Open Editors ({openDocPaths.length})</span>
         </CollapsibleTrigger>
-        <CollapsiblePanel className="px-1 py-1">
+        <CollapsiblePanel className="max-h-40 overflow-y-auto px-1 py-1">
           {openDocPaths.length === 0 ? (
             <p className="px-2 py-1 text-xs text-[var(--ui-muted-foreground)]">
               No open tabs
@@ -581,6 +745,21 @@ export function shouldAutoSearchVault(query: string): boolean {
   return Array.from(trimmed).length >= 3
 }
 
+type SearchFlatRow =
+  | { kind: "file"; key: string; path: string; isFirstFile: boolean }
+  | {
+      kind: "match"
+      key: string
+      path: string
+      line: number
+      text: string
+      isLastInFile: boolean
+    }
+
+const SEARCH_FILE_ROW_ESTIMATE = 30
+const SEARCH_MATCH_ROW_ESTIMATE = 32
+const SEARCH_OVERSCAN = 6
+
 export const SearchPanel = React.memo(function SearchPanel({
   api,
   onSelectDoc,
@@ -588,6 +767,7 @@ export const SearchPanel = React.memo(function SearchPanel({
   const [searchQuery, setSearchQuery] = React.useState("")
   const [caseSensitive, setCaseSensitive] = React.useState(false)
   const [searchResults, setSearchResults] = React.useState<VaultSearchResult[]>([])
+  const [searchResultVersion, setSearchResultVersion] = React.useState(0)
   const [searchError, setSearchError] = React.useState("")
   const [hasSearchedQuery, setHasSearchedQuery] = React.useState(false)
   const [isSearching, setIsSearching] = React.useState(false)
@@ -627,6 +807,7 @@ export const SearchPanel = React.memo(function SearchPanel({
           !controller.signal.aborted
         ) {
           setSearchResults(results)
+          setSearchResultVersion((v) => v + 1)
           setHasSearchedQuery(true)
           setIsSearching(false)
         }
@@ -639,6 +820,7 @@ export const SearchPanel = React.memo(function SearchPanel({
           return
         }
         setSearchResults([])
+        setSearchResultVersion((v) => v + 1)
         setHasSearchedQuery(false)
         setIsSearching(false)
         setSearchError(
@@ -708,16 +890,60 @@ export const SearchPanel = React.memo(function SearchPanel({
     hasSearchedQuery &&
     !isSearching &&
     !searchError
-  const totalMatchCount = searchResults.reduce(
-    (sum, r) => sum + r.matches.length,
-    0
+  const totalMatchCount = React.useMemo(
+    () => searchResults.reduce((sum, r) => sum + r.matches.length, 0),
+    [searchResults]
   )
   const searchStatusText = `${totalMatchCount} ${totalMatchCount === 1 ? "match" : "matches"} in ${searchResults.length} ${searchResults.length === 1 ? "file" : "files"}`
 
+  const flatRows = React.useMemo<SearchFlatRow[]>(() => {
+    const rows: SearchFlatRow[] = []
+    for (let fileIdx = 0; fileIdx < searchResults.length; fileIdx++) {
+      const file = searchResults[fileIdx]
+      rows.push({
+        kind: "file",
+        key: `file:${file.path}`,
+        path: file.path,
+        isFirstFile: fileIdx === 0,
+      })
+      const lastMatchIdx = file.matches.length - 1
+      for (let matchIdx = 0; matchIdx < file.matches.length; matchIdx++) {
+        const match = file.matches[matchIdx]
+        rows.push({
+          kind: "match",
+          key: `match:${file.path}:${match.line}:${matchIdx}`,
+          path: file.path,
+          line: match.line,
+          text: match.text,
+          isLastInFile: matchIdx === lastMatchIdx,
+        })
+      }
+    }
+    return rows
+  }, [searchResults])
+
+  const estimateRowHeight = React.useCallback(
+    (index: number) =>
+      flatRows[index]?.kind === "file"
+        ? SEARCH_FILE_ROW_ESTIMATE
+        : SEARCH_MATCH_ROW_ESTIMATE,
+    [flatRows]
+  )
+
+  const { scrollRef, startIndex, endIndex, totalHeight, offsetY, measureElement } =
+    useVirtualWindow({
+      count: flatRows.length,
+      estimateRowHeight,
+      overscan: SEARCH_OVERSCAN,
+      resetKey: searchResultVersion,
+    })
+
+  const visibleRows = flatRows.slice(startIndex, endIndex)
+
   return (
-    <div className="flex min-w-0 flex-col gap-3 p-3">
+    <div className="flex h-full min-h-0 min-w-0 flex-col gap-3 p-3">
       <form
-        className="flex flex-wrap items-end gap-1.5"
+        className="flex shrink-0 flex-wrap items-end gap-1.5"
         onSubmit={(event) => {
           event.preventDefault()
           handleExplicitSearch()
@@ -764,40 +990,62 @@ export const SearchPanel = React.memo(function SearchPanel({
         aria-atomic="true"
         className={
           showSearchStatus
-            ? "text-[0.6875rem] text-[var(--ui-muted-foreground)]"
+            ? "shrink-0 text-[0.6875rem] text-[var(--ui-muted-foreground)]"
             : "sr-only"
         }
       >
         {showSearchStatus ? searchStatusText : ""}
       </div>
       {searchError ? null : showSearchStatus ? (
-        searchResults.length > 0 ? (
-          <div className="space-y-2">
-            {searchResults.map((file) => (
+        flatRows.length > 0 ? (
+          <div
+            ref={scrollRef}
+            className="min-h-0 flex-1 overflow-y-auto"
+          >
+            <div style={{ height: totalHeight, position: "relative" }}>
               <div
-                key={file.path}
-                className="rounded border border-[var(--ui-border)] bg-[var(--ui-card)]"
+                className="flex flex-col"
+                style={{ transform: `translateY(${offsetY}px)` }}
               >
-                <div className="break-words border-b border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
-                  {file.path}
-                </div>
-                <ul className="divide-y divide-[var(--ui-border)]">
-                  {file.matches.map((m, idx) => (
-                    <li key={`${file.path}-${m.line}-${idx}`}>
+                {visibleRows.map((row, offset) => {
+                  const rowIndex = startIndex + offset
+                  if (row.kind === "file") {
+                    return (
+                      <div
+                        key={row.key}
+                        ref={(el) => measureElement(rowIndex, el)}
+                        className={row.isFirstFile ? "" : "pt-2"}
+                      >
+                        <div className="break-words rounded-t border border-[var(--ui-border)] bg-[var(--ui-secondary)] px-2 py-1 font-mono text-[0.6875rem] font-semibold">
+                          {row.path}
+                        </div>
+                      </div>
+                    )
+                  }
+                  return (
+                    <div
+                      key={row.key}
+                      ref={(el) => measureElement(rowIndex, el)}
+                      className={`border-x border-b border-[var(--ui-border)] bg-[var(--ui-card)] ${
+                        row.isLastInFile ? "rounded-b" : ""
+                      }`}
+                    >
                       <Button
-                        onClick={() => onSelectDoc(file.path, m.line)}
-                        className="h-auto w-full min-w-0 justify-start border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+                        onClick={() => onSelectDoc(row.path, row.line)}
+                        className="h-auto w-full min-w-0 items-start justify-start whitespace-normal break-words border-0 bg-transparent px-2 py-1.5 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
                       >
                         <span className="me-2 shrink-0 font-mono text-[0.6875rem] text-[var(--havoc-vermilion-ink)]">
-                          {m.line}
+                          {row.line}
                         </span>
-                        <span className="min-w-0 flex-1 truncate">{m.text}</span>
+                        <span className="min-w-0 flex-1 break-words">
+                          {row.text}
+                        </span>
                       </Button>
-                    </li>
-                  ))}
-                </ul>
+                    </div>
+                  )
+                })}
               </div>
-            ))}
+            </div>
           </div>
         ) : null
       ) : isSearching ? null : needsExplicitSubmit ? (
@@ -1258,6 +1506,11 @@ const ValidatorActiveBlockBadge = React.memo(function ValidatorActiveBlockBadge(
   )
 })
 
+const VALIDATOR_ROW_ESTIMATE_REM = 2.25
+const VALIDATOR_FALLBACK_ROW_HEIGHT = 36
+const VALIDATOR_ROW_GAP = 4
+const VALIDATOR_OVERSCAN = 6
+
 export const ValidatorPanel = React.memo(function ValidatorPanel({
   issues,
   inspectorContext,
@@ -1270,9 +1523,34 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
   const validator = plugins.find((p) => p.manifest.id === "script-validator")
   const importer = plugins.find((p) => p.manifest.id === "legacy-importer")
 
+  const issuesVersionRef = React.useRef(0)
+  const prevIssuesRef = React.useRef(issues)
+  if (prevIssuesRef.current !== issues) {
+    prevIssuesRef.current = issues
+    issuesVersionRef.current += 1
+  }
+
+  const { scrollRef, startIndex, endIndex, totalHeight, offsetY, measureElement } =
+    useVirtualWindow({
+      count: issues.length,
+      estimateRowHeightRem: VALIDATOR_ROW_ESTIMATE_REM,
+      fallbackRowHeight: VALIDATOR_FALLBACK_ROW_HEIGHT,
+      gap: VALIDATOR_ROW_GAP,
+      overscan: VALIDATOR_OVERSCAN,
+      resetKey: issuesVersionRef.current,
+    })
+
+  const visibleIssues = issues.slice(startIndex, endIndex)
+
   return (
-    <div className="flex min-w-0 flex-col">
-      <div className="border-b border-[var(--ui-border)] p-3">
+    <div className="flex h-full min-h-0 min-w-0 flex-col">
+      <div
+        className={
+          issues.length > 0
+            ? "flex min-h-0 flex-1 flex-col border-b border-[var(--ui-border)] p-3"
+            : "shrink-0 border-b border-[var(--ui-border)] p-3"
+        }
+      >
         <div role="status" aria-live="polite" className="sr-only">
           {issues.length === 0
             ? "No validation problems in the active script."
@@ -1284,49 +1562,66 @@ export const ValidatorPanel = React.memo(function ValidatorPanel({
             <span>No problems detected in the active script.</span>
           </div>
         ) : (
-          <ul className="space-y-1">
-            {issues.map((issue, idx) => (
-              <li key={`${issue.line}-${idx}`}>
-                <Button
-                  className="h-auto w-full min-w-0 items-start justify-start gap-2 whitespace-normal break-words border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
-                  onClick={() => {
-                    if (onJumpToIssue) {
-                      onJumpToIssue(issue)
-                    } else {
-                      onSelectDoc(issue.filePath ?? "", issue.line)
-                    }
-                  }}
-                >
-                  <AlertTriangleIcon
-                    className="size-3.5 shrink-0 text-[var(--havoc-amber)]"
-                    aria-hidden="true"
-                  />
-                  <span className="shrink-0 font-mono text-[var(--havoc-vermilion-ink)]">
-                    Ln {issue.line}
-                  </span>
-                  {issue.blockId ? (
-                    <span className="shrink-0 rounded bg-[var(--ui-secondary)] px-1 font-mono text-[0.6875rem]">
-                      {issue.blockId}
-                    </span>
-                  ) : null}
-                  <span className="min-w-0 flex-1 break-words">{issue.message}</span>
-                </Button>
-              </li>
-            ))}
-          </ul>
+          <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+            <div style={{ height: totalHeight, position: "relative" }}>
+              <ul
+                className="flex flex-col gap-1"
+                style={{ transform: `translateY(${offsetY}px)` }}
+              >
+                {visibleIssues.map((issue, offset) => {
+                  const idx = startIndex + offset
+                  return (
+                    <li
+                      key={`${issue.line}-${idx}`}
+                      ref={(el) => measureElement(idx, el)}
+                    >
+                      <Button
+                        className="h-auto w-full min-w-0 items-start justify-start gap-2 whitespace-normal break-words border-0 bg-transparent px-1 py-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
+                        onClick={() => {
+                          if (onJumpToIssue) {
+                            onJumpToIssue(issue)
+                          } else {
+                            onSelectDoc(issue.filePath ?? "", issue.line)
+                          }
+                        }}
+                      >
+                        <AlertTriangleIcon
+                          className="size-3.5 shrink-0 text-[var(--havoc-amber)]"
+                          aria-hidden="true"
+                        />
+                        <span className="shrink-0 font-mono text-[var(--havoc-vermilion-ink)]">
+                          Ln {issue.line}
+                        </span>
+                        {issue.blockId ? (
+                          <span className="shrink-0 rounded bg-[var(--ui-secondary)] px-1 font-mono text-[0.6875rem]">
+                            {issue.blockId}
+                          </span>
+                        ) : null}
+                        <span className="min-w-0 flex-1 break-words">
+                          {issue.message}
+                        </span>
+                      </Button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          </div>
         )}
       </div>
 
-      {validator?.renderInspector && isEnabled("script-validator")
-        ? validator.renderInspector(inspectorContext)
-        : null}
-      {importer?.renderInspector && isEnabled("legacy-importer")
-        ? importer.renderInspector(inspectorContext)
-        : null}
-      <ValidatorActiveBlockBadge
-        activeBlockStore={activeBlockStore ?? inspectorContext.activeBlockStore}
-        fallbackBlockId={activeBlockId}
-      />
+      <div className="shrink-0">
+        {validator?.renderInspector && isEnabled("script-validator")
+          ? validator.renderInspector(inspectorContext)
+          : null}
+        {importer?.renderInspector && isEnabled("legacy-importer")
+          ? importer.renderInspector(inspectorContext)
+          : null}
+        <ValidatorActiveBlockBadge
+          activeBlockStore={activeBlockStore ?? inspectorContext.activeBlockStore}
+          fallbackBlockId={activeBlockId}
+        />
+      </div>
     </div>
   )
 })
@@ -1457,31 +1752,14 @@ export const OutlinePanel = React.memo(function OutlinePanel({
   activeBlockId,
   activeBlockStore,
 }: OutlinePanelProps) {
-  const scrollRef = React.useRef<HTMLDivElement>(null)
-  const [scrollTop, setScrollTop] = React.useState(0)
-  const [viewportHeight, setViewportHeight] = React.useState(
-    OUTLINE_FALLBACK_HEIGHT
-  )
-  const rowHeight = useScaledRowHeight(
-    OUTLINE_ROW_HEIGHT_REM,
-    OUTLINE_FALLBACK_ROW_HEIGHT
-  )
-
-  React.useEffect(() => {
-    const el = scrollRef.current
-    if (!el || typeof ResizeObserver === "undefined") return
-    const update = (height: number) => {
-      if (height > 0) setViewportHeight(height)
-    }
-    update(el.clientHeight)
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        update(entry.contentRect.height)
-      }
+  const { scrollRef, startIndex, endIndex, totalHeight, offsetY } =
+    useVirtualWindow({
+      count: outline.length,
+      rowHeightRem: OUTLINE_ROW_HEIGHT_REM,
+      fallbackRowHeight: OUTLINE_FALLBACK_ROW_HEIGHT,
+      overscan: OUTLINE_OVERSCAN,
+      fallbackViewportHeight: OUTLINE_FALLBACK_HEIGHT,
     })
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [outline.length])
 
   if (outline.length === 0) {
     return (
@@ -1491,32 +1769,23 @@ export const OutlinePanel = React.memo(function OutlinePanel({
     )
   }
 
-  const maxStart = Math.max(0, outline.length - 1)
-  const startIndex = Math.min(
-    maxStart,
-    Math.max(0, Math.floor(scrollTop / rowHeight) - OUTLINE_OVERSCAN)
-  )
-  const visibleCount =
-    Math.ceil(viewportHeight / rowHeight) + OUTLINE_OVERSCAN * 2
-  const endIndex = Math.min(outline.length, startIndex + visibleCount)
   const visibleRows = outline.slice(startIndex, endIndex)
 
   return (
     <div
       ref={scrollRef}
-      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
       className="havoc-tree h-full min-h-0 overflow-y-auto p-1"
     >
       <div
         style={{
-          height: outline.length * rowHeight,
+          height: totalHeight,
           position: "relative",
         }}
       >
         <div
           className="flex flex-col"
           style={{
-            transform: `translateY(${startIndex * rowHeight}px)`,
+            transform: `translateY(${offsetY}px)`,
           }}
         >
           {visibleRows.map((sym) => (
