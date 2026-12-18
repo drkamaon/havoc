@@ -6,9 +6,6 @@ import {
   MenuItemIndicator,
   MenuRadioGroup,
   MenuSeparator,
-  MenuSub,
-  MenuSubContent,
-  MenuSubTrigger,
   MenuTrigger,
 } from "@ui-sdk/react/menu"
 import {
@@ -57,6 +54,7 @@ import type { BlockFormatByIdLookup } from "../lib/blockIndex"
 import { useMediaQuery } from "../lib/mediaQuery"
 import * as React from "react"
 import type { EditorMode } from "./types"
+import { ResponsiveMenuSub } from "./ResponsiveMenuSub"
 import { WorkbenchMenuRadioItem } from "./WorkbenchMenuRadioItem"
 import { WorkbenchSelectItem } from "./WorkbenchSelectItem"
 
@@ -259,6 +257,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
   onRichInsert,
 }: EditorToolbarProps) {
   const narrow = useMediaQuery("(max-width: 899.98px)")
+  const compact = useMediaQuery("(max-width: 639.98px)")
   const [toolbarController] = React.useState(createToolbarController)
   const hadFocusWithinRef = React.useRef(false)
   const prevNarrowRef = React.useRef(narrow)
@@ -664,7 +663,11 @@ export const EditorToolbar = React.memo(function EditorToolbar({
             <ToolbarButton render={<MenuTrigger />} aria-label="Overflow Actions">
               <MoreHorizontalIcon className="size-4" aria-hidden="true" />
             </ToolbarButton>
-            <MenuContent align="end">
+            <MenuContent
+              align="end"
+              collisionPadding={8}
+              className="havoc-compact-menu-content"
+            >
               <MenuItem value="quick-open">Open File…</MenuItem>
               <MenuItem value="save-snapshot">Save Snapshot…</MenuItem>
               <MenuSeparator />
@@ -674,72 +677,70 @@ export const EditorToolbar = React.memo(function EditorToolbar({
               <MenuItem value="paste">Paste</MenuItem>
               <MenuSeparator />
               {mode === "rich" ? (
-                <MenuSub>
-                  <MenuSubTrigger>
-                    Rich Formatting
-                    <ChevronRightIcon className="ms-auto size-3.5" aria-hidden="true" />
-                  </MenuSubTrigger>
-                  <MenuSubContent>
-                    <MenuRadioGroup
-                      name="rich-block"
-                      value={richFormat.blockType}
-                      onValueChange={(value) => {
-                        if (typeof value === "string") onRichBlockType(value)
-                      }}
-                    >
-                      {RICH_BLOCK_ITEMS.map((item) => (
-                        <WorkbenchMenuRadioItem key={item.value} value={item.value}>
-                          {item.label}
-                        </WorkbenchMenuRadioItem>
-                      ))}
-                    </MenuRadioGroup>
-                    <MenuSeparator />
-                    <MenuCheckboxItem
-                      value="rich-format:bold"
-                      checked={richFormat.bold}
-                      onCheckedChange={() => onRichFormat("bold")}
-                    >
-                      Bold
-                      <MenuItemIndicator>
-                        <CheckIcon className="size-3.5" aria-hidden="true" />
-                      </MenuItemIndicator>
-                    </MenuCheckboxItem>
-                    <MenuCheckboxItem
-                      value="rich-format:italic"
-                      checked={richFormat.italic}
-                      onCheckedChange={() => onRichFormat("italic")}
-                    >
-                      Italic
-                      <MenuItemIndicator>
-                        <CheckIcon className="size-3.5" aria-hidden="true" />
-                      </MenuItemIndicator>
-                    </MenuCheckboxItem>
-                    <MenuCheckboxItem
-                      value="rich-format:strikethrough"
-                      checked={richFormat.strikethrough}
-                      onCheckedChange={() => onRichFormat("strikethrough")}
-                    >
-                      Strikethrough
-                      <MenuItemIndicator>
-                        <CheckIcon className="size-3.5" aria-hidden="true" />
-                      </MenuItemIndicator>
-                    </MenuCheckboxItem>
-                    <MenuCheckboxItem
-                      value="rich-format:code"
-                      checked={richFormat.code}
-                      onCheckedChange={() => onRichFormat("code")}
-                    >
-                      Inline Code
-                      <MenuItemIndicator>
-                        <CheckIcon className="size-3.5" aria-hidden="true" />
-                      </MenuItemIndicator>
-                    </MenuCheckboxItem>
-                    <MenuSeparator />
-                    <MenuItem value="rich-insert:wikilink">Insert [[Wikilink]]</MenuItem>
-                    <MenuItem value="rich-insert:embed">Insert ![[Embed]]</MenuItem>
-                    <MenuItem value="rich-insert:comment">Insert %% Note %%</MenuItem>
-                  </MenuSubContent>
-                </MenuSub>
+                <ResponsiveMenuSub
+                  compact={compact}
+                  label="Rich Formatting"
+                  showSeparatorAfter
+                >
+                  <MenuRadioGroup
+                    name="rich-block"
+                    value={richFormat.blockType}
+                    onValueChange={(value) => {
+                      if (typeof value === "string") onRichBlockType(value)
+                    }}
+                  >
+                    {RICH_BLOCK_ITEMS.map((item) => (
+                      <WorkbenchMenuRadioItem key={item.value} value={item.value}>
+                        {item.label}
+                      </WorkbenchMenuRadioItem>
+                    ))}
+                  </MenuRadioGroup>
+                  <MenuSeparator />
+                  <MenuCheckboxItem
+                    value="rich-format:bold"
+                    checked={richFormat.bold}
+                    onCheckedChange={() => onRichFormat("bold")}
+                  >
+                    Bold
+                    <MenuItemIndicator>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                    </MenuItemIndicator>
+                  </MenuCheckboxItem>
+                  <MenuCheckboxItem
+                    value="rich-format:italic"
+                    checked={richFormat.italic}
+                    onCheckedChange={() => onRichFormat("italic")}
+                  >
+                    Italic
+                    <MenuItemIndicator>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                    </MenuItemIndicator>
+                  </MenuCheckboxItem>
+                  <MenuCheckboxItem
+                    value="rich-format:strikethrough"
+                    checked={richFormat.strikethrough}
+                    onCheckedChange={() => onRichFormat("strikethrough")}
+                  >
+                    Strikethrough
+                    <MenuItemIndicator>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                    </MenuItemIndicator>
+                  </MenuCheckboxItem>
+                  <MenuCheckboxItem
+                    value="rich-format:code"
+                    checked={richFormat.code}
+                    onCheckedChange={() => onRichFormat("code")}
+                  >
+                    Inline Code
+                    <MenuItemIndicator>
+                      <CheckIcon className="size-3.5" aria-hidden="true" />
+                    </MenuItemIndicator>
+                  </MenuCheckboxItem>
+                  <MenuSeparator />
+                  <MenuItem value="rich-insert:wikilink">Insert [[Wikilink]]</MenuItem>
+                  <MenuItem value="rich-insert:embed">Insert ![[Embed]]</MenuItem>
+                  <MenuItem value="rich-insert:comment">Insert %% Note %%</MenuItem>
+                </ResponsiveMenuSub>
               ) : null}
               <MenuItem value="prev-page" disabled={splitPageIndex <= 0}>
                 Previous Page
