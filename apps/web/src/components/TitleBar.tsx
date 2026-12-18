@@ -394,16 +394,28 @@ export const TitleBar = React.memo(function TitleBar({
         <Button
           aria-label="Go Back"
           className="havoc-icon-btn"
-          disabled={!canGoBack}
-          onClick={onGoBack}
+          aria-disabled={!canGoBack}
+          onClick={(e) => {
+            if (!canGoBack) {
+              e.preventDefault()
+              return
+            }
+            onGoBack()
+          }}
         >
           <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
         </Button>
         <Button
           aria-label="Go Forward"
           className="havoc-icon-btn"
-          disabled={!canGoForward}
-          onClick={onGoForward}
+          aria-disabled={!canGoForward}
+          onClick={(e) => {
+            if (!canGoForward) {
+              e.preventDefault()
+              return
+            }
+            onGoForward()
+          }}
         >
           <ArrowRightIcon className="size-3.5" aria-hidden="true" />
         </Button>
