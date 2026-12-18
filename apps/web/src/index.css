@@ -688,7 +688,8 @@ body,
 
 @media (prefers-reduced-motion: reduce) {
   .havoc-sheet,
-  .havoc-panel-float {
+  .havoc-panel-float,
+  .havoc-workbench [data-slot="resizable-handle"]::after {
     transition: none;
     animation: none;
   }

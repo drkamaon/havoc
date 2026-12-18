@@ -427,7 +427,7 @@ const ScriptBlockCard = React.memo(function ScriptBlockCard({
       onBlur={onFlushDrafts}
       data-block-id={blockId}
       data-skipped={skip ? "" : undefined}
-      className={`rounded-md border p-3 transition-colors ${
+      className={`rounded-md border p-3 transition-colors motion-reduce:transition-none ${
         isActive
           ? "border-[var(--ui-ring-border)] bg-[var(--ui-card)]"
           : "border-[var(--havoc-hairline)] bg-[var(--ui-card)]"
