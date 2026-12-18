@@ -109,7 +109,7 @@ describe("Issue #7 (04d7781b): Disable remaining interactive UI transitions unde
     )
 
     const vaultTrigger = screen.getByRole("button", { name: "Havoc Vault" })
-    const folderTrigger = screen.getByRole("button", { name: "chapters" })
+    const folderTrigger = screen.getByRole("treeitem", { name: "chapters" })
     const openEditorsTrigger = screen.getByRole("button", {
       name: "Open Editors (1)",
     })
