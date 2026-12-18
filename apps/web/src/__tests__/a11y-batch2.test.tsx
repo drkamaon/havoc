@@ -284,6 +284,20 @@ test("SplitScriptEditor compact Meta disclosure exposes aria-expanded/aria-contr
 })
 
 test("EditorToolbar exposes drawer aria-expanded and semantic radio/checkbox Rich Formatting menu items", () => {
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(max-width: 899.98px)",
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+  )
+
   const onRichFormat = vi.fn()
   const onRichBlockType = vi.fn()
   render(
