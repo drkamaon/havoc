@@ -326,16 +326,18 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
     )
   }
 
+  const isActive = node.path === activeDocPath
+
   return (
     <Button
       aria-label={`Open ${node.path}`}
-      data-active={node.path === activeDocPath ? "" : undefined}
-      aria-current={node.path === activeDocPath ? "page" : undefined}
+      data-active={isActive ? "" : undefined}
+      aria-current={isActive ? "page" : undefined}
       onClick={() => onSelectDoc(node.path)}
-      className={`min-h-6 h-6 w-full min-w-0 justify-start gap-1.5 px-1 text-left text-xs font-normal ${
-        node.path === activeDocPath
-          ? "bg-[var(--ui-secondary)] text-[var(--ui-foreground)]"
-          : "bg-transparent text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
+      className={`havoc-sidebar-row min-h-6 h-6 w-full min-w-0 justify-start gap-1.5 ps-2 pe-1 text-left text-xs ${
+        isActive
+          ? "bg-[var(--ui-secondary)] font-semibold text-[var(--ui-foreground)]"
+          : "bg-transparent font-normal text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
       }`}
     >
       {node.docKind === "script" ? (
@@ -507,9 +509,11 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
                 return (
                   <li
                     key={tabPath}
-                    className={`flex items-center justify-between gap-1 rounded px-1.5 py-0.5 text-xs ${
+                    data-open-editor-row=""
+                    data-active={active ? "" : undefined}
+                    className={`havoc-sidebar-row flex min-h-6 items-center justify-between gap-1 rounded ps-2 pe-1.5 py-0.5 text-xs ${
                       active
-                        ? "bg-[var(--ui-secondary)] text-[var(--ui-foreground)]"
+                        ? "bg-[var(--ui-secondary)] font-semibold text-[var(--ui-foreground)]"
                         : "hover:bg-[var(--ui-secondary)]"
                     }`}
                   >
@@ -518,7 +522,11 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
                       aria-label={`Focus open editor ${tabPath}${isDirty ? ", unsaved changes" : ""}`}
                       aria-current={active ? "page" : undefined}
                       onClick={() => onSelectDoc(tabPath)}
-                      className="min-h-6 h-6 min-w-0 flex-1 justify-start truncate border-0 bg-transparent px-1 text-left text-xs font-normal"
+                      className={`min-h-6 h-6 min-w-0 flex-1 justify-start truncate border-0 bg-transparent px-1 text-left text-xs ${
+                        active
+                          ? "font-semibold text-[var(--ui-foreground)]"
+                          : "font-normal"
+                      }`}
                     >
                       <span className="truncate">{name}</span>
                       {isDirty ? (
@@ -1385,33 +1393,37 @@ export const OutlinePanel = React.memo(function OutlinePanel({
             transform: `translateY(${startIndex * rowHeight}px)`,
           }}
         >
-          {visibleRows.map((sym) => (
-            <Button
-              key={sym.id}
-              aria-label={formatLabelInName(
-                `${sym.label} :${sym.line}`,
-                "Jump to outline"
-              )}
-              aria-current={
-                sym.blockId && sym.blockId === activeBlockId
-                  ? "location"
-                  : undefined
-              }
-              onClick={() => onJumpToOutline(sym)}
-              className="h-6 w-full min-w-0 justify-start gap-1.5 px-1 text-left text-xs font-normal hover:bg-[var(--ui-secondary)]"
-            >
-              <TimelineIcon
-                className="size-3 shrink-0 text-[var(--havoc-teal)]"
-                aria-hidden="true"
-              />
-              <span className="truncate font-mono text-[0.6875rem]">
-                {sym.label}
-              </span>
-              <span className="ms-auto shrink-0 text-[0.625rem] text-[var(--ui-muted-foreground)]">
-                :{sym.line}
-              </span>
-            </Button>
-          ))}
+          {visibleRows.map((sym) => {
+            const isActive = Boolean(sym.blockId && sym.blockId === activeBlockId)
+            return (
+              <Button
+                key={sym.id}
+                aria-label={formatLabelInName(
+                  `${sym.label} :${sym.line}`,
+                  "Jump to outline"
+                )}
+                data-active={isActive ? "" : undefined}
+                aria-current={isActive ? "location" : undefined}
+                onClick={() => onJumpToOutline(sym)}
+                className={`havoc-sidebar-row min-h-6 h-6 w-full min-w-0 justify-start gap-1.5 ps-2 pe-1 text-left text-xs ${
+                  isActive
+                    ? "bg-[var(--ui-secondary)] font-semibold text-[var(--ui-foreground)]"
+                    : "bg-transparent font-normal text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]"
+                }`}
+              >
+                <TimelineIcon
+                  className="size-3 shrink-0 text-[var(--havoc-teal)]"
+                  aria-hidden="true"
+                />
+                <span className="truncate font-mono text-[0.6875rem]">
+                  {sym.label}
+                </span>
+                <span className="ms-auto shrink-0 text-[0.625rem] text-[var(--ui-muted-foreground)]">
+                  :{sym.line}
+                </span>
+              </Button>
+            )
+          })}
         </div>
       </div>
     </div>
