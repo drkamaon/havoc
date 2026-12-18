@@ -9,7 +9,7 @@ import { WebSocket, WebSocketServer } from "ws"
 import * as awarenessProtocol from "y-protocols/awareness"
 import * as syncProtocol from "y-protocols/sync"
 import * as Y from "yjs"
-import { YjsSnapshotQuotaError, type HavocDatabase, type YjsSnapshotRow } from "./db.js"
+import { YjsSnapshotQuotaError, type HavocDatabase } from "./db.js"
 import { DEFAULT_ALLOWED_ORIGINS, isOriginAllowed } from "./config.js"
 import {
   readVaultDocumentAsync,
@@ -62,6 +62,8 @@ const DEFAULT_YJS_SNAPSHOT_QUIET_MS = 6_000
 const DEFAULT_YJS_SNAPSHOT_MAX_AGE_MS = 30_000
 const DEFAULT_YJS_SNAPSHOT_MAX_BYTES = 64 * 1024
 const DEFAULT_YJS_SNAPSHOT_MIN_INTERVAL_MS = 1_000
+export const DEFAULT_YJS_COMPACT_DELTA_BYTES = 256 * 1024
+export const DEFAULT_YJS_COMPACT_DELTA_COUNT = 64
 
 export interface CollabHubOptions {
   maxCollabRooms?: number
@@ -73,6 +75,8 @@ export interface CollabHubOptions {
   yjsSnapshotMaxAgeMs?: number
   yjsSnapshotMaxBytes?: number
   yjsSnapshotMinIntervalMs?: number
+  yjsCompactDeltaBytes?: number
+  yjsCompactDeltaCount?: number
   maxSyncStep1PerWindow?: number
   maxRoomSyncStep1PerWindow?: number
   maxGlobalSyncStep1PerWindow?: number
@@ -115,6 +119,13 @@ interface RoomState {
   snapshotDirtySince: number | null
   snapshotDirtyBytes: number
   lastSnapshotPersistedAt: number
+  pendingSnapshotUpdates: Uint8Array[]
+  pendingSnapshotUpdateBytes: number
+  hasPersistedBase: boolean
+  persistedBaseBytes: number
+  uncompactedDeltaBytes: number
+  uncompactedDeltaCount: number
+  needsCompaction: boolean
   persistPromise: Promise<void> | null
   persistPending: boolean
   persistAllowClose: boolean
@@ -304,6 +315,9 @@ export class CollabHub {
   private readonly yjsSnapshotMaxAgeMs: number
   private readonly yjsSnapshotMaxBytes: number
   private readonly yjsSnapshotMinIntervalMs: number
+  private readonly yjsCompactDeltaBytes: number
+  private readonly yjsCompactDeltaCount: number
+  private yjsFullSnapshotEncodeCountValue = 0
   private readonly maxSyncStep1PerWindow: number
   private readonly maxRoomSyncStep1PerWindow: number
   private readonly maxGlobalSyncStep1PerWindow: number
@@ -485,6 +499,16 @@ export class CollabHub {
       options.yjsSnapshotMinIntervalMs >= 0
         ? Math.floor(options.yjsSnapshotMinIntervalMs)
         : DEFAULT_YJS_SNAPSHOT_MIN_INTERVAL_MS
+    this.yjsCompactDeltaBytes =
+      options.yjsCompactDeltaBytes !== undefined &&
+      options.yjsCompactDeltaBytes > 0
+        ? Math.floor(options.yjsCompactDeltaBytes)
+        : DEFAULT_YJS_COMPACT_DELTA_BYTES
+    this.yjsCompactDeltaCount =
+      options.yjsCompactDeltaCount !== undefined &&
+      options.yjsCompactDeltaCount > 0
+        ? Math.floor(options.yjsCompactDeltaCount)
+        : DEFAULT_YJS_COMPACT_DELTA_COUNT
     this.allowedOrigins = options.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS
     const maxPayload =
       options.maxWsPayloadBytes !== undefined && options.maxWsPayloadBytes > 0
@@ -951,6 +975,10 @@ export class CollabHub {
     }
   }
 
+  get yjsFullSnapshotEncodeCount(): number {
+    return this.yjsFullSnapshotEncodeCountValue
+  }
+
   private saveRoomSnapshot(docPath: string, snapshot: Uint8Array): boolean {
     try {
       if (snapshot.byteLength > this.maxYjsDocBytes) {
@@ -1003,7 +1031,7 @@ export class CollabHub {
         } else {
           this.schedulePersist(room)
         }
-        this.markSnapshotDirty(room, update.byteLength)
+        this.markSnapshotDirty(room, update)
       }
     })
   }
@@ -1100,18 +1128,53 @@ export class CollabHub {
 
     let doc = createMarkdownOnlyDoc()
     let yText = doc.getText("markdown")
-    let snapshotMeta: YjsSnapshotRow | undefined
+    let loadedLatestUpdatedAt: number | null = null
     let initialEncodedBytes: number | undefined
     let snapshotPersisted = false
+    let hasPersistedBase = false
+    let persistedBaseBytes = 0
+    let uncompactedDeltaBytes = 0
+    let uncompactedDeltaCount = 0
+    let needsCompaction = false
     try {
-      snapshotMeta = this.db.getYjsSnapshotWithMeta(docPath)
-      if (snapshotMeta) {
-        if (snapshotMeta.state.byteLength > this.maxYjsDocBytes) {
-          snapshotMeta = undefined
-        } else {
-          Y.applyUpdate(doc, snapshotMeta.state, "bootstrap")
-          initialEncodedBytes = snapshotMeta.state.byteLength
+      const persisted = this.db.getYjsSnapshotWithUpdates(docPath)
+      if (persisted) {
+        const baseBytes = persisted.baseSnapshot?.byteLength ?? 0
+        const combinedBytes = baseBytes + persisted.deltaBytes
+        if (baseBytes <= this.maxYjsDocBytes) {
+          if (persisted.baseSnapshot) {
+            Y.applyUpdate(doc, persisted.baseSnapshot, "bootstrap")
+            hasPersistedBase = true
+            persistedBaseBytes = baseBytes
+          }
+          for (const delta of persisted.updates) {
+            Y.applyUpdate(doc, delta, "bootstrap")
+          }
+          uncompactedDeltaBytes = persisted.deltaBytes
+          uncompactedDeltaCount = persisted.updates.length
+          loadedLatestUpdatedAt = persisted.latestUpdatedAt
           snapshotPersisted = true
+          if (persisted.updates.length === 0 && persisted.baseSnapshot) {
+            initialEncodedBytes = persisted.baseSnapshot.byteLength
+          } else if (combinedBytes <= this.maxYjsDocBytes) {
+            initialEncodedBytes = combinedBytes
+          } else {
+            const actualBytes = Y.encodeStateAsUpdate(doc).byteLength
+            if (actualBytes > this.maxYjsDocBytes) {
+              doc.destroy()
+              doc = createMarkdownOnlyDoc()
+              yText = doc.getText("markdown")
+              loadedLatestUpdatedAt = null
+              initialEncodedBytes = undefined
+              snapshotPersisted = false
+              hasPersistedBase = false
+              persistedBaseBytes = 0
+              uncompactedDeltaBytes = 0
+              uncompactedDeltaCount = 0
+            } else {
+              initialEncodedBytes = actualBytes
+            }
+          }
         }
       }
     } catch (err) {
@@ -1121,9 +1184,13 @@ export class CollabHub {
       doc.destroy()
       doc = createMarkdownOnlyDoc()
       yText = doc.getText("markdown")
-      snapshotMeta = undefined
+      loadedLatestUpdatedAt = null
       initialEncodedBytes = undefined
       snapshotPersisted = false
+      hasPersistedBase = false
+      persistedBaseBytes = 0
+      uncompactedDeltaBytes = 0
+      uncompactedDeltaCount = 0
     }
     let diskSynced = false
     try {
@@ -1132,9 +1199,9 @@ export class CollabHub {
       if (!st.isSymbolicLink() && st.isFile()) {
         const docRow = this.db.getDocument(docPath)
         const diskIsNewer =
-          !snapshotMeta ||
-          st.mtimeMs > snapshotMeta.updated_at ||
-          (docRow !== undefined && docRow.updated_at > snapshotMeta.updated_at)
+          loadedLatestUpdatedAt === null ||
+          st.mtimeMs > loadedLatestUpdatedAt ||
+          (docRow !== undefined && docRow.updated_at > loadedLatestUpdatedAt)
         if (diskIsNewer) {
           const diskDoc = await readVaultDocumentAsync(this.vaultDir, docPath)
           if (isCancelled()) {
@@ -1176,6 +1243,15 @@ export class CollabHub {
             initialEncodedBytes = reconciledState.byteLength
             if (!isCancelled()) {
               snapshotPersisted = this.saveRoomSnapshot(docPath, reconciledState)
+              if (snapshotPersisted) {
+                hasPersistedBase = true
+                persistedBaseBytes = reconciledState.byteLength
+                uncompactedDeltaBytes = 0
+                uncompactedDeltaCount = 0
+                needsCompaction = false
+              } else {
+                needsCompaction = true
+              }
             }
           }
         }
@@ -1227,6 +1303,13 @@ export class CollabHub {
       snapshotDirtySince: null,
       snapshotDirtyBytes: 0,
       lastSnapshotPersistedAt: snapshotPersisted ? Date.now() : 0,
+      pendingSnapshotUpdates: [],
+      pendingSnapshotUpdateBytes: 0,
+      hasPersistedBase,
+      persistedBaseBytes,
+      uncompactedDeltaBytes,
+      uncompactedDeltaCount,
+      needsCompaction,
       persistPromise: null,
       persistPending: false,
       persistAllowClose: false,
@@ -1241,9 +1324,10 @@ export class CollabHub {
       pendingUpdateBytes: 0,
       lastEncodedRefreshAt: 0,
       lastPersistedMarkdownHash: diskSynced ? sha256Hex(initialMarkdown) : null,
-      lastPersistedStateVector: snapshotPersisted
-        ? Y.encodeStateVector(doc)
-        : null,
+      lastPersistedStateVector:
+        snapshotPersisted && uncompactedDeltaCount === 0 && hasPersistedBase
+          ? Y.encodeStateVector(doc)
+          : null,
     }
 
     this.attachDocListeners(room)
@@ -1641,7 +1725,10 @@ export class CollabHub {
     room.snapshotTimer.unref?.()
   }
 
-  private markSnapshotDirty(room: RoomState, updateBytes: number): void {
+  private markSnapshotDirty(
+    room: RoomState,
+    updateOrBytes: Uint8Array | number
+  ): void {
     if (
       this.closed ||
       room.destroyed ||
@@ -1650,6 +1737,19 @@ export class CollabHub {
     ) {
       return
     }
+    const updateBytes =
+      updateOrBytes instanceof Uint8Array
+        ? updateOrBytes.byteLength
+        : updateOrBytes
+    if (
+      updateOrBytes instanceof Uint8Array &&
+      updateOrBytes.byteLength > 0 &&
+      !room.needsCompaction
+    ) {
+      room.pendingSnapshotUpdates.push(updateOrBytes.slice())
+      room.pendingSnapshotUpdateBytes += updateOrBytes.byteLength
+    }
+
     const now = Date.now()
     room.snapshotDirty = true
     if (room.snapshotDirtySince === null) {
@@ -1680,31 +1780,12 @@ export class CollabHub {
     this.scheduleDeferredSnapshot(room)
   }
 
-  private flushRoomSnapshot(
+  private compactRoomSnapshot(
     room: RoomState,
-    options?: { allowDuringClose?: boolean }
+    precomputedStateVector?: Uint8Array
   ): boolean {
-    this.clearSnapshotTimer(room)
-    if (
-      (this.closed && !options?.allowDuringClose) ||
-      room.destroyed ||
-      room.discarded ||
-      this.isDiscarding(room.docPath)
-    ) {
-      return false
-    }
-    const stateVector = Y.encodeStateVector(room.doc)
-    const stateChanged = !uint8ArrayEquals(
-      stateVector,
-      room.lastPersistedStateVector
-    )
-    if (!stateChanged) {
-      room.snapshotDirty = false
-      room.snapshotDirtySince = null
-      room.snapshotDirtyBytes = 0
-      return false
-    }
-
+    const stateVector = precomputedStateVector ?? Y.encodeStateVector(room.doc)
+    this.yjsFullSnapshotEncodeCountValue++
     const state = Y.encodeStateAsUpdate(room.doc)
     const now = Date.now()
     room.encodedStateBytes = state.byteLength
@@ -1715,11 +1796,122 @@ export class CollabHub {
     room.snapshotDirty = false
     room.snapshotDirtySince = null
     room.snapshotDirtyBytes = 0
+    room.pendingSnapshotUpdates.length = 0
+    room.pendingSnapshotUpdateBytes = 0
     if (saved) {
       room.lastPersistedStateVector = stateVector
       room.lastSnapshotPersistedAt = now
+      room.hasPersistedBase = true
+      room.persistedBaseBytes = state.byteLength
+      room.uncompactedDeltaBytes = 0
+      room.uncompactedDeltaCount = 0
+      room.needsCompaction = false
+    } else {
+      room.needsCompaction = true
     }
     return saved
+  }
+
+  private appendRoomSnapshotUpdates(room: RoomState): boolean {
+    const now = Date.now()
+    try {
+      const result = this.db.appendYjsSnapshotUpdates(
+        room.docPath,
+        room.pendingSnapshotUpdates,
+        {
+          updatedAt: now,
+          maxDocBytes: this.maxYjsDocBytes,
+          maxTotalBytes: this.maxYjsSnapshotTotalBytes,
+          requireBase: room.hasPersistedBase,
+          minExistingDeltaCount: room.uncompactedDeltaCount,
+        }
+      )
+      if (result.baseEvicted) {
+        return this.compactRoomSnapshot(room)
+      }
+      room.pendingSnapshotUpdates.length = 0
+      room.pendingSnapshotUpdateBytes = 0
+      room.snapshotDirty = false
+      room.snapshotDirtySince = null
+      room.snapshotDirtyBytes = 0
+      room.lastSnapshotPersistedAt = now
+      room.persistedBaseBytes = result.baseBytes
+      room.uncompactedDeltaBytes = result.totalDeltaBytes
+      room.uncompactedDeltaCount = result.deltaCount
+      return true
+    } catch (err) {
+      if (!(err instanceof YjsSnapshotQuotaError)) throw err
+      // Base + uncompacted deltas exceeded quota; attempt compaction so
+      // tombstoned/overwritten edits can still fit, or refuse cleanly if truly over quota.
+      return this.compactRoomSnapshot(room)
+    }
+  }
+
+  private flushRoomSnapshot(
+    room: RoomState,
+    options?: { allowDuringClose?: boolean; mode?: "delta" | "compact" }
+  ): boolean {
+    this.clearSnapshotTimer(room)
+    if (
+      (this.closed && !options?.allowDuringClose) ||
+      room.destroyed ||
+      room.discarded ||
+      this.isDiscarding(room.docPath)
+    ) {
+      return false
+    }
+
+    const mode = options?.mode ?? "delta"
+    if (mode === "compact") {
+      const stateVector = Y.encodeStateVector(room.doc)
+      const stateChanged = !uint8ArrayEquals(
+        stateVector,
+        room.lastPersistedStateVector
+      )
+      if (
+        !stateChanged &&
+        room.uncompactedDeltaCount === 0 &&
+        room.pendingSnapshotUpdates.length === 0 &&
+        !room.needsCompaction &&
+        room.hasPersistedBase
+      ) {
+        room.snapshotDirty = false
+        room.snapshotDirtySince = null
+        room.snapshotDirtyBytes = 0
+        return false
+      }
+      return this.compactRoomSnapshot(room, stateVector)
+    }
+
+    if (room.needsCompaction) {
+      return this.compactRoomSnapshot(room)
+    }
+
+    if (room.pendingSnapshotUpdates.length === 0) {
+      room.snapshotDirty = false
+      room.snapshotDirtySince = null
+      room.snapshotDirtyBytes = 0
+      if (
+        room.uncompactedDeltaBytes >= this.yjsCompactDeltaBytes ||
+        room.uncompactedDeltaCount >= this.yjsCompactDeltaCount
+      ) {
+        return this.compactRoomSnapshot(room)
+      }
+      return false
+    }
+
+    const projectedDeltaBytes =
+      room.uncompactedDeltaBytes + room.pendingSnapshotUpdateBytes
+    const projectedDeltaCount =
+      room.uncompactedDeltaCount + room.pendingSnapshotUpdates.length
+    if (
+      projectedDeltaBytes >= this.yjsCompactDeltaBytes ||
+      projectedDeltaCount >= this.yjsCompactDeltaCount
+    ) {
+      return this.compactRoomSnapshot(room)
+    }
+
+    return this.appendRoomSnapshotUpdates(room)
   }
 
   private schedulePersist(room: RoomState): void {
@@ -1810,6 +2002,7 @@ export class CollabHub {
             room.persistFlushSnapshot = false
             this.flushRoomSnapshot(room, {
               allowDuringClose: room.persistAllowClose,
+              mode: "compact",
             })
           }
         } catch (err) {
@@ -2096,6 +2289,8 @@ export class CollabHub {
       room.lastEncodedRefreshAt = now
       room.lastPersistedMarkdownHash = sha256Hex(normalized)
       room.lastPersistedStateVector = null
+      room.pendingSnapshotUpdates.length = 0
+      room.pendingSnapshotUpdateBytes = 0
       this.clearSnapshotTimer(room)
       if (this.saveRoomSnapshot(docPath, freshState)) {
         room.lastPersistedStateVector = Y.encodeStateVector(freshDoc)
@@ -2103,7 +2298,13 @@ export class CollabHub {
         room.snapshotDirty = false
         room.snapshotDirtySince = null
         room.snapshotDirtyBytes = 0
+        room.hasPersistedBase = true
+        room.persistedBaseBytes = freshState.byteLength
+        room.uncompactedDeltaBytes = 0
+        room.uncompactedDeltaCount = 0
+        room.needsCompaction = false
       } else {
+        room.needsCompaction = true
         this.markSnapshotDirty(room, freshState.byteLength)
       }
 

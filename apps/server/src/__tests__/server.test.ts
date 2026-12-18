@@ -27,7 +27,12 @@ import * as syncProtocol from "y-protocols/sync"
 import * as decoding from "lib0/decoding"
 import * as encoding from "lib0/encoding"
 import * as Y from "yjs"
-import { applyMinimalYTextDiff, type CollabHub } from "../collab.js"
+import {
+  applyMinimalYTextDiff,
+  CollabHub,
+  DEFAULT_YJS_COMPACT_DELTA_BYTES,
+  DEFAULT_YJS_COMPACT_DELTA_COUNT,
+} from "../collab.js"
 import { loadConfig } from "../config.js"
 import {
   computeRevisionEntryBytes,
@@ -5322,8 +5327,9 @@ describe("havoc server hardening", () => {
     const room = instance.collab["rooms"].get(docPath)!
 
     const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
+    const appendDeltaSpy = vi.spyOn(instance.db, "appendYjsSnapshotUpdates")
     try {
-      // Multiple active autosaves persist markdown to disk without calling saveYjsSnapshot each time.
+      // Multiple active autosaves persist markdown to disk without flushing snapshots/deltas each time.
       client.getText("markdown").insert(5, "edit-1\n")
       await vi.waitFor(() =>
         expect(room.doc.getText("markdown").toString()).toBe("seed\nedit-1\n")
@@ -5331,6 +5337,7 @@ describe("havoc server hardening", () => {
       await instance.collab["persistRoomAsync"](room)
       expect(readFileSync(absPath, "utf8")).toBe("seed\nedit-1\n")
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
 
       client.getText("markdown").insert(12, "edit-2\n")
       await vi.waitFor(() =>
@@ -5341,15 +5348,18 @@ describe("havoc server hardening", () => {
       await instance.collab["persistRoomAsync"](room)
       expect(readFileSync(absPath, "utf8")).toBe("seed\nedit-1\nedit-2\n")
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
 
-      // Waiting past yjsSnapshotQuietMs flushes the snapshot once.
-      await vi.waitFor(() => expect(saveSnapSpy).toHaveBeenCalledTimes(1), {
+      // Waiting past yjsSnapshotQuietMs flushes incremental deltas once without full re-encode.
+      await vi.waitFor(() => expect(appendDeltaSpy).toHaveBeenCalledTimes(1), {
         timeout: 1500,
         interval: 25,
       })
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
 
-      // External REST update into open room also defers snapshot rather than writing synchronously.
+      // External REST update into open room also defers delta flush rather than writing synchronously.
       saveSnapSpy.mockClear()
+      appendDeltaSpy.mockClear()
       const putRes = await fetch(
         `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
         {
@@ -5360,19 +5370,22 @@ describe("havoc server hardening", () => {
       )
       expect(putRes.status).toBe(200)
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
 
-      // Exceeding yjsSnapshotMaxBytes triggers an immediate snapshot flush.
+      // Exceeding yjsSnapshotMaxBytes triggers an immediate incremental delta flush.
       const largeChunk = "B".repeat(4200)
       client
         .getText("markdown")
         .insert(client.getText("markdown").length, largeChunk)
-      await vi.waitFor(() => expect(saveSnapSpy).toHaveBeenCalledTimes(1), {
+      await vi.waitFor(() => expect(appendDeltaSpy).toHaveBeenCalledTimes(1), {
         timeout: 1500,
         interval: 25,
       })
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
 
-      // Final edit followed immediately by disconnect flushes exact latest state on teardown.
+      // Final edit followed immediately by disconnect compacts exact latest state on teardown.
       saveSnapSpy.mockClear()
+      appendDeltaSpy.mockClear()
       client
         .getText("markdown")
         .insert(client.getText("markdown").length, "\nFINAL_MARKER")
@@ -5380,12 +5393,14 @@ describe("havoc server hardening", () => {
         expect(room.doc.getText("markdown").toString()).toContain("FINAL_MARKER")
       )
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
 
       ws.close()
       await vi.waitFor(() =>
         expect(instance.collab["rooms"].has(docPath)).toBe(false)
       )
       expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      expect(instance.db.getYjsSnapshotStats(docPath).deltaCount).toBe(0)
 
       // Reopening the room reconciles the exact latest text with zero data loss.
       const reopened = new Y.Doc()
@@ -5403,6 +5418,7 @@ describe("havoc server hardening", () => {
       expect(reopened.getText("markdown").toString()).toContain(largeChunk)
     } finally {
       saveSnapSpy.mockRestore()
+      appendDeltaSpy.mockRestore()
     }
   })
 
@@ -9655,6 +9671,400 @@ describe("havoc server hardening", () => {
     const closedRes = await inFlightFts
     expect(closedRes.aborted).toBe(true)
     expect(closeVisitor).not.toHaveBeenCalled()
+  })
+
+  test("[d44c9427] persists incremental Yjs update deltas on active flushes without full Y.encodeStateAsUpdate", async () => {
+    expect(DEFAULT_YJS_COMPACT_DELTA_BYTES).toBe(256 * 1024)
+    expect(DEFAULT_YJS_COMPACT_DELTA_COUNT).toBe(64)
+
+    const { instance, port, tmpVault } = await boot({
+      yjsSnapshotMaxBytes: 64 * 1024,
+      yjsSnapshotMinIntervalMs: 0,
+      yjsSnapshotQuietMs: 6_000,
+      yjsSnapshotMaxAgeMs: 30_000,
+      maxUpdateBytesPerConnPerWindow: 4 * 1024 * 1024,
+      maxUpdateBytesPerRoomPerWindow: 12 * 1024 * 1024,
+    })
+
+    const docPath = "notes/delta-hot-path.md"
+    const absPath = path.join(tmpVault, docPath)
+    mkdirSync(path.dirname(absPath), { recursive: true })
+    const initialBody = `BASE:${"A".repeat(128 * 1024)}\n`
+    writeFileSync(absPath, initialBody, "utf8")
+
+    // Seed a compacted base snapshot via initial open + close.
+    const seedDoc = new Y.Doc()
+    cleanups.push(async () => seedDoc.destroy())
+    const seedWs = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+      seedDoc
+    )
+    await vi.waitFor(() =>
+      expect(seedDoc.getText("markdown").length).toBe(initialBody.length)
+    )
+    seedWs.close()
+    await vi.waitFor(() =>
+      expect(instance.collab["rooms"].has(docPath)).toBe(false)
+    )
+    expect(instance.db.getYjsSnapshot(docPath)).not.toBeNull()
+    expect(instance.db.getYjsSnapshotStats(docPath).deltaCount).toBe(0)
+
+    // Reopen and stream 3 active 66 KiB collaborative updates (< 256 KiB compaction threshold).
+    const clientDoc = new Y.Doc()
+    cleanups.push(async () => clientDoc.destroy())
+    const ws = await connectYjsClient(
+      `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`,
+      clientDoc
+    )
+    cleanups.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close()
+    })
+    await vi.waitFor(() =>
+      expect(clientDoc.getText("markdown").length).toBe(initialBody.length)
+    )
+
+    const room = instance.collab["rooms"].get(docPath)!
+    const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
+    const appendDeltaSpy = vi.spyOn(instance.db, "appendYjsSnapshotUpdates")
+    const encodeCountBefore = instance.collab.yjsFullSnapshotEncodeCount
+    try {
+      const chunk = "D".repeat(66 * 1024)
+      for (let i = 0; i < 3; i++) {
+        clientDoc.transact(() => {
+          const yText = clientDoc.getText("markdown")
+          yText.insert(yText.length, `CHUNK-${i}:${chunk}\n`)
+        })
+        await vi.waitFor(
+          () =>
+            expect(room.doc.getText("markdown").toString()).toContain(
+              `CHUNK-${i}:`
+            ),
+          { timeout: 2000, interval: 20 }
+        )
+        await vi.waitFor(
+          () => expect(appendDeltaSpy).toHaveBeenCalledTimes(i + 1),
+          { timeout: 2000, interval: 20 }
+        )
+      }
+
+      // Active flushes appended deltas into yjs_snapshot_updates with 0 full re-encodes.
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(instance.collab.yjsFullSnapshotEncodeCount).toBe(encodeCountBefore)
+
+      const stats = instance.db.getYjsSnapshotStats(docPath)
+      expect(stats.snapshotCount).toBe(1)
+      expect(stats.deltaCount).toBe(3)
+      expect(stats.deltaBytes).toBeGreaterThanOrEqual(3 * 66 * 1024)
+      expect(stats.totalBytes).toBe(stats.snapshotBytes + stats.deltaBytes)
+
+      // 4th 66 KiB update pushes cumulative deltas >= 256 KiB and triggers compaction atomically.
+      clientDoc.transact(() => {
+        const yText = clientDoc.getText("markdown")
+        yText.insert(yText.length, `CHUNK-3:${chunk}\n`)
+      })
+      await vi.waitFor(() => expect(saveSnapSpy).toHaveBeenCalledTimes(1), {
+        timeout: 2000,
+        interval: 20,
+      })
+      expect(instance.collab.yjsFullSnapshotEncodeCount).toBe(
+        encodeCountBefore + 1
+      )
+      const afterCompact = instance.db.getYjsSnapshotStats(docPath)
+      expect(afterCompact.snapshotCount).toBe(1)
+      expect(afterCompact.deltaCount).toBe(0)
+      expect(afterCompact.deltaBytes).toBe(0)
+    } finally {
+      saveSnapSpy.mockRestore()
+      appendDeltaSpy.mockRestore()
+    }
+  })
+
+  test("[d44c9427] recovers exact Y.Doc CRDT state after crash from base + deltas, delta-only, and legacy base-only DBs", async () => {
+    const tmpVault = tempDir("havoc-yjs-crash-recovery-")
+    mkdirSync(path.join(tmpVault, "notes"), { recursive: true })
+    const db = new HavocDatabase(tmpVault)
+    cleanups.push(async () => db.closeAsync())
+
+    // 1. Base snapshot + multiple uncompacted delta rows (simulating crash before teardown compaction).
+    const crashPath = "notes/crash-recover.md"
+    const crashAbs = path.join(tmpVault, crashPath)
+    writeFileSync(crashAbs, "stale disk content\n", "utf8")
+    const fileMtime = statSync(crashAbs).mtimeMs
+
+    const producer = new Y.Doc()
+    cleanups.push(async () => producer.destroy())
+    const deltas: Uint8Array[] = []
+    producer.getText("markdown").insert(0, "base line\n")
+    const baseState = Y.encodeStateAsUpdate(producer)
+    producer.on("update", (u: Uint8Array) => {
+      deltas.push(u.slice())
+    })
+    producer.getText("markdown").insert(producer.getText("markdown").length, "delta-1\n")
+    producer.getText("markdown").insert(producer.getText("markdown").length, "delta-2\n")
+    producer.getText("markdown").insert(0, "PREFIX:")
+    expect(deltas.length).toBe(3)
+    const expectedText = producer.getText("markdown").toString()
+    const expectedStateVector = Y.encodeStateVector(producer)
+
+    // Base timestamp is older than disk mtime, while latest delta created_at is newer than disk mtime.
+    db.saveYjsSnapshot(crashPath, baseState, { updatedAt: Math.floor(fileMtime - 5_000) })
+    db.appendYjsSnapshotUpdates(crashPath, [deltas[0]!], {
+      updatedAt: Math.floor(fileMtime - 2_000),
+    })
+    const latestDeltaTs = Math.ceil(fileMtime + 5_000)
+    db.appendYjsSnapshotUpdates(crashPath, [deltas[1]!, deltas[2]!], {
+      updatedAt: latestDeltaTs,
+    })
+
+    const persisted = db.getYjsSnapshotWithUpdates(crashPath)
+    expect(persisted).not.toBeNull()
+    expect(persisted!.baseSnapshot).toEqual(baseState)
+    expect(persisted!.updates.length).toBe(3)
+    expect(persisted!.latestUpdatedAt).toBe(latestDeltaTs)
+
+    // Fresh CollabHub (simulated restart after crash) reopens room without teardown compaction.
+    const hub = new CollabHub(tmpVault, db)
+    cleanups.push(async () => hub.close())
+    const recoveredRoom = await hub["loadRoomAsync"](crashPath)
+    expect(recoveredRoom.doc.getText("markdown").toString()).toBe(expectedText)
+    expect(Y.encodeStateVector(recoveredRoom.doc)).toEqual(expectedStateVector)
+    expect(recoveredRoom.uncompactedDeltaCount).toBe(3)
+    expect(recoveredRoom.uncompactedDeltaBytes).toBe(persisted!.deltaBytes)
+    expect(recoveredRoom.pendingSnapshotUpdates.length).toBe(0)
+
+    // Closing the recovered room compacts all 3 crash-recovered deltas into yjs_snapshots.
+    await hub.closeRoom(crashPath)
+    expect(db.getYjsSnapshotStats(crashPath).deltaCount).toBe(0)
+    expect(db.getYjsSnapshotStats(crashPath).snapshotCount).toBe(1)
+
+    // 2. Delta-only recovery (no base snapshot row, only yjs_snapshot_updates rows).
+    const deltaOnlyPath = "notes/delta-only.md"
+    const deltaOnlyAbs = path.join(tmpVault, deltaOnlyPath)
+    writeFileSync(deltaOnlyAbs, "older disk\n", "utf8")
+    const deltaOnlyMtime = statSync(deltaOnlyAbs).mtimeMs
+    const deltaOnlyDoc = new Y.Doc()
+    cleanups.push(async () => deltaOnlyDoc.destroy())
+    const rawDeltas: Uint8Array[] = []
+    deltaOnlyDoc.on("update", (u: Uint8Array) => rawDeltas.push(u.slice()))
+    deltaOnlyDoc.getText("markdown").insert(0, "first-")
+    deltaOnlyDoc.getText("markdown").insert(6, "second")
+    db.appendYjsSnapshotUpdates(deltaOnlyPath, rawDeltas, {
+      updatedAt: Math.ceil(deltaOnlyMtime + 5_000),
+    })
+    expect(db.getYjsSnapshot(deltaOnlyPath)).toBeNull()
+    const deltaOnlyRoom = await hub["loadRoomAsync"](deltaOnlyPath)
+    expect(deltaOnlyRoom.doc.getText("markdown").toString()).toBe("first-second")
+    expect(Y.encodeStateVector(deltaOnlyRoom.doc)).toEqual(
+      Y.encodeStateVector(deltaOnlyDoc)
+    )
+    await hub.closeRoom(deltaOnlyPath)
+    expect(db.getYjsSnapshotStats(deltaOnlyPath).deltaCount).toBe(0)
+    expect(db.getYjsSnapshot(deltaOnlyPath)).not.toBeNull()
+
+    // 3. Backward compatibility: legacy vault DB with only yjs_snapshots table rows loads identically.
+    const legacyVault = tempDir("havoc-yjs-legacy-only-")
+    mkdirSync(path.join(legacyVault, ".havoc"), { recursive: true })
+    mkdirSync(path.join(legacyVault, "notes"), { recursive: true })
+    const legacyDocPath = "notes/legacy.md"
+    const legacyAbs = path.join(legacyVault, legacyDocPath)
+    writeFileSync(legacyAbs, "legacy content\n", "utf8")
+    const legacyMtime = statSync(legacyAbs).mtimeMs
+    const legacyDoc = new Y.Doc()
+    cleanups.push(async () => legacyDoc.destroy())
+    legacyDoc.getText("markdown").insert(0, "legacy content\n")
+    const legacyState = Y.encodeStateAsUpdate(legacyDoc)
+    const rawLegacyDb = new DatabaseSync(path.join(legacyVault, ".havoc", "havoc.db"))
+    try {
+      rawLegacyDb.exec(`
+        CREATE TABLE yjs_snapshots (doc_path TEXT PRIMARY KEY, state BLOB NOT NULL, updated_at INTEGER NOT NULL);
+      `)
+      rawLegacyDb
+        .prepare(`INSERT INTO yjs_snapshots (doc_path, state, updated_at) VALUES (?, ?, ?)`)
+        .run(legacyDocPath, legacyState, Math.ceil(legacyMtime + 5_000))
+    } finally {
+      rawLegacyDb.close()
+    }
+    const upgradedDb = new HavocDatabase(legacyVault)
+    cleanups.push(async () => upgradedDb.closeAsync())
+    const legacyHub = new CollabHub(legacyVault, upgradedDb)
+    cleanups.push(async () => legacyHub.close())
+    const loadedLegacy = await legacyHub["loadRoomAsync"](legacyDocPath)
+    expect(loadedLegacy.doc.getText("markdown").toString()).toBe("legacy content\n")
+    expect(loadedLegacy.uncompactedDeltaCount).toBe(0)
+    expect(loadedLegacy.hasPersistedBase).toBe(true)
+    expect(upgradedDb.getYjsSnapshotStats(legacyDocPath).deltaCount).toBe(0)
+  })
+
+  test("[d44c9427] compacts on delta entry-count threshold, teardown, and concurrent FIFO base eviction", async () => {
+    const tmpVault = tempDir("havoc-yjs-compaction-")
+    mkdirSync(path.join(tmpVault, "notes"), { recursive: true })
+    const db = new HavocDatabase(tmpVault, { maxYjsSnapshotTotalBytes: 64 * 1024 })
+    cleanups.push(async () => db.closeAsync())
+
+    const hub = new CollabHub(tmpVault, db, {
+      yjsSnapshotMaxBytes: 1,
+      yjsSnapshotMinIntervalMs: 0,
+      yjsCompactDeltaBytes: 256 * 1024,
+      yjsCompactDeltaCount: 64,
+    })
+    cleanups.push(async () => hub.close())
+
+    // 1. Entry-count threshold: 63 flushes append deltas; 64th triggers atomic compaction.
+    const countPath = "notes/count-threshold.md"
+    writeFileSync(path.join(tmpVault, countPath), "init\n", "utf8")
+    const countRoom = await hub["loadRoomAsync"](countPath)
+
+    const saveSnapSpy = vi.spyOn(db, "saveYjsSnapshot")
+    const appendSpy = vi.spyOn(db, "appendYjsSnapshotUpdates")
+    const encodesBefore = hub.yjsFullSnapshotEncodeCount
+    try {
+      for (let i = 0; i < 63; i++) {
+        countRoom.doc.transact(() => {
+          const t = countRoom.doc.getText("markdown")
+          t.insert(t.length, `${i}`)
+        }, "test-client")
+      }
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+      expect(appendSpy).toHaveBeenCalledTimes(63)
+      expect(hub.yjsFullSnapshotEncodeCount).toBe(encodesBefore)
+      expect(db.getYjsSnapshotStats(countPath).deltaCount).toBe(63)
+
+      // 64th update crosses DEFAULT_YJS_COMPACT_DELTA_COUNT -> compacts into yjs_snapshots with 0 deltas left.
+      countRoom.doc.transact(() => {
+        const t = countRoom.doc.getText("markdown")
+        t.insert(t.length, "63")
+      }, "test-client")
+      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      expect(hub.yjsFullSnapshotEncodeCount).toBe(encodesBefore + 1)
+      expect(db.getYjsSnapshotStats(countPath).deltaCount).toBe(0)
+      expect(db.getYjsSnapshotStats(countPath).snapshotCount).toBe(1)
+
+      // 2. Teardown compaction via persistRoomAsync folds pending & persisted deltas with 0 leftover rows.
+      saveSnapSpy.mockClear()
+      countRoom.doc.transact(() => {
+        const t = countRoom.doc.getText("markdown")
+        t.insert(t.length, "-pre-teardown")
+      }, "test-client")
+      expect(db.getYjsSnapshotStats(countPath).deltaCount).toBe(1)
+      expect(saveSnapSpy).toHaveBeenCalledTimes(0)
+
+      await hub["persistRoomAsync"](countRoom, { isTeardown: true })
+      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      expect(db.getYjsSnapshotStats(countPath).deltaCount).toBe(0)
+
+      // 3. Concurrent FIFO eviction of an open room's base snapshot causes next active flush to compact
+      //    so the DB never ends up with orphaned deltas missing their base.
+      saveSnapSpy.mockClear()
+      const evictTarget = "notes/evicted-while-open.md"
+      writeFileSync(path.join(tmpVault, evictTarget), "important base text\n", "utf8")
+      const openRoom = await hub["loadRoomAsync"](evictTarget)
+      expect(openRoom.hasPersistedBase).toBe(true)
+      // Evict openRoom's base snapshot by writing another document that fills the 64 KiB quota.
+      db.saveYjsSnapshot("notes/other-huge.md", new Uint8Array(64 * 1024))
+      expect(db.getYjsSnapshotWithUpdates(evictTarget)).toBeNull()
+
+      // Next edit in openRoom detects baseEvicted and restores a self-contained base snapshot.
+      saveSnapSpy.mockClear()
+      openRoom.doc.transact(() => {
+        const t = openRoom.doc.getText("markdown")
+        t.insert(t.length, "after-eviction\n")
+      }, "test-client")
+      expect(saveSnapSpy).toHaveBeenCalledTimes(1)
+      const restored = db.getYjsSnapshotWithUpdates(evictTarget)
+      expect(restored).not.toBeNull()
+      expect(restored!.baseSnapshot).not.toBeNull()
+      expect(restored!.updates.length).toBe(0)
+      const checkDoc = new Y.Doc()
+      cleanups.push(async () => checkDoc.destroy())
+      Y.applyUpdate(checkDoc, restored!.baseSnapshot!)
+      expect(checkDoc.getText("markdown").toString()).toBe(
+        "important base text\nafter-eviction\n"
+      )
+    } finally {
+      saveSnapSpy.mockRestore()
+      appendSpy.mockRestore()
+    }
+  })
+
+  test("[d44c9427] enforces dual-table FIFO quota, deleteDocument cleanup, and YjsSnapshotQuotaError rollback semantics", () => {
+    const tmpVault = tempDir("havoc-yjs-dual-quota-")
+    const db = new HavocDatabase(tmpVault, { maxYjsSnapshotTotalBytes: 100 })
+    cleanups.push(async () => db.closeAsync())
+
+    // Seed three docs totaling exactly 100 bytes across yjs_snapshots + yjs_snapshot_updates:
+    // - doc-old.md: base 30B (t=20) + deltas 10B+10B (t=25) => 50B, latest_activity = 25
+    // - doc-mid.md: base 20B (t=10, older base!) + delta 10B (t=40) => 30B, latest_activity = 40
+    // - doc-delta-only.md: no base + delta 20B (t=30) => 20B, latest_activity = 30
+    db.saveYjsSnapshot("doc-old.md", new Uint8Array(30), { updatedAt: 20 })
+    db.appendYjsSnapshotUpdates("doc-old.md", [new Uint8Array(10), new Uint8Array(10)], {
+      updatedAt: 25,
+    })
+    db.saveYjsSnapshot("doc-mid.md", new Uint8Array(20), { updatedAt: 10 })
+    db.appendYjsSnapshotUpdates("doc-mid.md", [new Uint8Array(10)], {
+      updatedAt: 40,
+    })
+    db.appendYjsSnapshotUpdates("doc-delta-only.md", [new Uint8Array(20)], {
+      updatedAt: 30,
+    })
+
+    expect(db.getYjsSnapshotStats()).toEqual({
+      snapshotBytes: 50,
+      deltaBytes: 50,
+      totalBytes: 100,
+      snapshotCount: 2,
+      deltaCount: 4,
+    })
+
+    // Appending 40B to doc-new.md requires freeing 40B:
+    // FIFO orders by MAX(updated_at, MAX(created_at)), so doc-old.md (latest=25) is evicted BEFORE
+    // doc-mid.md (base=10, delta=40) and doc-delta-only.md (latest=30), removing both its base & deltas atomically.
+    const appendRes = db.appendYjsSnapshotUpdates("doc-new.md", [new Uint8Array(40)], {
+      updatedAt: 50,
+    })
+    expect(appendRes.totalBytes).toBe(90)
+    expect(db.getYjsSnapshotWithUpdates("doc-old.md")).toBeNull()
+    expect(db.getYjsSnapshotWithUpdates("doc-mid.md")).not.toBeNull()
+    expect(db.getYjsSnapshotWithUpdates("doc-delta-only.md")).not.toBeNull()
+    expect(db.getYjsSnapshotStats().totalBytes).toBe(90)
+
+    // Saving a 25B snapshot for doc-save.md requires freeing 15B -> evicts doc-delta-only.md (latest=30, 20B).
+    db.saveYjsSnapshot("doc-save.md", new Uint8Array(25), { updatedAt: 60 })
+    expect(db.getYjsSnapshotWithUpdates("doc-delta-only.md")).toBeNull()
+    expect(db.getYjsSnapshotWithUpdates("doc-mid.md")).not.toBeNull()
+    expect(db.getYjsSnapshotWithUpdates("doc-new.md")).not.toBeNull()
+    expect(db.getYjsSnapshotStats().totalBytes).toBe(95)
+
+    // Quota refusal: exceeding maxDocBytes or maxYjsSnapshotTotalBytes throws YjsSnapshotQuotaError
+    // and rolls back atomically without mutating or evicting any rows.
+    expect(() =>
+      db.appendYjsSnapshotUpdates("doc-mid.md", [new Uint8Array(15)], {
+        maxDocBytes: 40, // existing 30B + 15B = 45B > 40B
+      })
+    ).toThrow(YjsSnapshotQuotaError)
+    expect(() =>
+      db.appendYjsSnapshotUpdates("doc-mid.md", [new Uint8Array(71)]) // existing 30B + 71B = 101B > 100B
+    ).toThrow(YjsSnapshotQuotaError)
+    expect(db.getYjsSnapshotStats().totalBytes).toBe(95)
+    expect(db.getYjsSnapshotStats("doc-mid.md")).toEqual({
+      snapshotBytes: 20,
+      deltaBytes: 10,
+      totalBytes: 30,
+      snapshotCount: 1,
+      deltaCount: 1,
+    })
+
+    // deleteDocument removes matching rows from BOTH yjs_snapshots and yjs_snapshot_updates.
+    db.deleteDocument("doc-mid.md")
+    expect(db.getYjsSnapshot("doc-mid.md")).toBeNull()
+    expect(db.getYjsSnapshotWithUpdates("doc-mid.md")).toBeNull()
+    expect(db.getYjsSnapshotStats("doc-mid.md")).toEqual({
+      snapshotBytes: 0,
+      deltaBytes: 0,
+      totalBytes: 0,
+      snapshotCount: 0,
+      deltaCount: 0,
+    })
+    expect(db.getYjsSnapshotStats().totalBytes).toBe(65)
   })
 })
 
