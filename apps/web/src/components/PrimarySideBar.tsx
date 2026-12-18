@@ -299,7 +299,7 @@ export const ExplorerTreeNode = React.memo(function ExplorerTreeNodeInner({
       <Collapsible open={open} onOpenChange={setOpen}>
         <CollapsibleTrigger className="flex w-full items-center gap-1 rounded px-1 py-1 text-xs font-medium text-[var(--ui-secondary-foreground)] hover:bg-[var(--ui-secondary)]">
           <ChevronRightIcon
-            className="size-3.5 transition-transform in-data-open:rotate-90"
+            className="size-3.5 transition-transform motion-reduce:transition-none in-data-open:rotate-90"
             aria-hidden="true"
           />
           <FolderIcon
@@ -378,7 +378,7 @@ export const ExplorerVaultTree = React.memo(function ExplorerVaultTree({
     <Collapsible defaultOpen>
       <CollapsibleTrigger className="flex w-full items-center gap-1 border-b border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
         <ChevronRightIcon
-          className="size-3.5 transition-transform in-data-open:rotate-90"
+          className="size-3.5 transition-transform motion-reduce:transition-none in-data-open:rotate-90"
           aria-hidden="true"
         />
         <span>Havoc Vault</span>
@@ -488,7 +488,7 @@ export const ExplorerPanel = React.memo(function ExplorerPanel(
       <Collapsible defaultOpen>
         <CollapsibleTrigger className="flex w-full items-center gap-1 border-y border-[var(--havoc-hairline)] px-2 py-1.5 text-xs font-semibold text-[var(--ui-foreground)] hover:bg-[var(--ui-secondary)]">
           <ChevronRightIcon
-            className="size-3.5 transition-transform in-data-open:rotate-90"
+            className="size-3.5 transition-transform motion-reduce:transition-none in-data-open:rotate-90"
             aria-hidden="true"
           />
           <span>Open Editors ({openDocPaths.length})</span>
