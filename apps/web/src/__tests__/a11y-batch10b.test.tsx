@@ -123,7 +123,7 @@ describe("Batch 10B-Web-A11y", () => {
       expect(document.querySelectorAll("[data-rem-probe]")).toHaveLength(0)
     })
 
-    test("MarkdownCodeView scales gutter geometry at 200% root font size and reaches lines 240-242", () => {
+    test("MarkdownCodeView scales gutter geometry at 200% root font size and reaches lines 240-242", async () => {
       document.documentElement.style.fontSize = "32px"
       const totalLines = 242
       const markdown = Array.from(
@@ -145,6 +145,11 @@ describe("Batch 10B-Web-A11y", () => {
 
       const textarea = screen.getByLabelText("Obsidian Markdown Source")
       fireEvent.scroll(textarea, { target: { scrollTop: 235 * 48 } })
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve())
+        })
+      })
 
       expect(gutter?.textContent).toContain("240")
       expect(gutter?.textContent).toContain("241")

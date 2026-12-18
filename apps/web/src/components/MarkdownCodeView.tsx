@@ -4,7 +4,20 @@ import { Textarea } from "@ui-sdk/react/textarea"
 import * as React from "react"
 import { normalizeBcp47Lang } from "../lib/a11y"
 import { useScaledRowHeight } from "../lib/scaledRowHeight"
+import { useVirtualizedScrollWindow } from "../lib/useVirtualizedScrollWindow"
 import type { EditorFocusRequest, MarkdownChangeMeta } from "./types"
+
+interface CodeGutterWindow {
+  startLine: number
+  visibleCount: number
+}
+
+function isSameCodeGutterWindow(
+  a: CodeGutterWindow,
+  b: CodeGutterWindow
+): boolean {
+  return a.startLine === b.startLine && a.visibleCount === b.visibleCount
+}
 
 const ROW_HEIGHT_REM = 1.5
 const FALLBACK_ROW_HEIGHT = 24
@@ -169,10 +182,32 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
   const onCursorChangeRef = React.useRef(onCursorChange)
   onCursorChangeRef.current = onCursorChange
   const lastHandledFocusSeqRef = React.useRef<number>(0)
-  const [scrollTop, setScrollTop] = React.useState(0)
-  const [viewportHeight, setViewportHeight] = React.useState(
-    FALLBACK_VIEWPORT_HEIGHT
-  )
+  const latestScrollTopRef = React.useRef(0)
+  const viewportHeightRef = React.useRef(FALLBACK_VIEWPORT_HEIGHT)
+
+  const computeCodeWindow = React.useCallback((): CodeGutterWindow => {
+    const effectiveRowHeight =
+      rowHeightRef.current > 0 ? rowHeightRef.current : FALLBACK_ROW_HEIGHT
+    const startLine = Math.max(
+      0,
+      Math.floor(latestScrollTopRef.current / effectiveRowHeight) - OVERSCAN
+    )
+    const visibleCount =
+      Math.ceil(viewportHeightRef.current / effectiveRowHeight) + OVERSCAN * 2
+    return { startLine, visibleCount }
+  }, [])
+
+  const {
+    window: gutterWindow,
+    schedule: scheduleGutterWindow,
+    flush: flushGutterWindow,
+    cancel: cancelGutterWindow,
+  } = useVirtualizedScrollWindow<CodeGutterWindow>({
+    initialWindow: computeCodeWindow,
+    computeWindow: computeCodeWindow,
+    isEqual: isSameCodeGutterWindow,
+    resetKey: docKey ?? "",
+  })
 
   const cancelPendingFlush = React.useCallback(() => {
     if (flushTimerRef.current !== null) {
@@ -214,6 +249,17 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
       prevDocKeyRef.current = docKey
       cancelPendingFlush()
       cancelCursorRaf()
+      cancelGutterWindow()
+      latestScrollTopRef.current = 0
+      const textarea =
+        containerRef.current?.querySelector<HTMLTextAreaElement>("textarea")
+      if (textarea) {
+        textarea.scrollTop = 0
+      }
+      if (gutterRef.current) {
+        gutterRef.current.scrollTop = 0
+      }
+      flushGutterWindow()
       lastCommittedRef.current = markdown
       lastEmittedRef.current = null
       draftRef.current = markdown
@@ -235,14 +281,22 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
     draftRef.current = markdown
     setDraft(markdown)
     setLineCount(countLines(markdown))
-  }, [markdown, docKey, cancelPendingFlush, cancelCursorRaf])
+  }, [
+    markdown,
+    docKey,
+    cancelPendingFlush,
+    cancelCursorRaf,
+    cancelGutterWindow,
+    flushGutterWindow,
+  ])
 
   React.useEffect(() => {
     return () => {
       flushDraft()
       cancelCursorRaf()
+      cancelGutterWindow()
     }
-  }, [flushDraft, cancelCursorRaf])
+  }, [flushDraft, cancelCursorRaf, cancelGutterWindow])
 
   React.useLayoutEffect(() => {
     const textarea =
@@ -250,8 +304,9 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
       null
     const syncRowHeight = () => {
       const next = measureTextareaLineHeight(textarea, scaledRowHeight)
+      if (Math.abs(rowHeightRef.current - next) < 0.01) return
       rowHeightRef.current = next
-      setRowHeight((prev) => (Math.abs(prev - next) < 0.01 ? prev : next))
+      setRowHeight(next)
     }
 
     syncRowHeight()
@@ -336,7 +391,8 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
       if (gutterRef.current) {
         gutterRef.current.scrollTop = nextScrollTop
       }
-      setScrollTop(nextScrollTop)
+      latestScrollTopRef.current = nextScrollTop
+      flushGutterWindow()
       onCursorChangeRef.current?.(targetLine, 1)
     }
     const rafId =
@@ -349,13 +405,20 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
         cancelAnimationFrame(rafId)
       }
     }
-  }, [focusRequest])
+  }, [focusRequest, flushGutterWindow])
+
+  React.useLayoutEffect(() => {
+    flushGutterWindow()
+  }, [rowHeight, flushGutterWindow])
 
   React.useEffect(() => {
     const el = gutterRef.current
     if (!el || typeof ResizeObserver === "undefined") return
     const update = (height: number) => {
-      if (height > 0) setViewportHeight(height)
+      if (height > 0 && Math.abs(viewportHeightRef.current - height) >= 0.5) {
+        viewportHeightRef.current = height
+        flushGutterWindow()
+      }
     }
     update(el.clientHeight)
     const observer = new ResizeObserver((entries) => {
@@ -365,10 +428,9 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [])
+  }, [flushGutterWindow])
 
-  const startLine = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN)
-  const visibleCount = Math.ceil(viewportHeight / rowHeight) + OVERSCAN * 2
+  const { startLine, visibleCount } = gutterWindow
   const endLine = Math.min(lineCount, startLine + visibleCount)
 
   const gutterLines: React.ReactNode[] = []
@@ -445,6 +507,56 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
     })
   }, [])
 
+  const handleTextareaScroll = React.useCallback(
+    (e: React.UIEvent<HTMLTextAreaElement>) => {
+      const nextScrollTop = e.currentTarget.scrollTop
+      if (gutterRef.current) {
+        gutterRef.current.scrollTop = nextScrollTop
+      }
+      latestScrollTopRef.current = nextScrollTop
+      scheduleGutterWindow()
+    },
+    [scheduleGutterWindow]
+  )
+
+  const handleCursorEvent = React.useCallback(
+    (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+      scheduleCursorReport(e.currentTarget)
+    },
+    [scheduleCursorReport]
+  )
+
+  // Memoize the Field/Textarea subtree so virtualized gutter scroll updates
+  // never re-render the textarea or its ui-sdk primitives.
+  const editorField = React.useMemo(
+    () => (
+      <Field className="flex min-h-0 flex-1 flex-col">
+        <FieldLabel className="sr-only">Obsidian Markdown Source</FieldLabel>
+        <Textarea
+          lang={contentLang}
+          value={draft}
+          onValueChange={handleValueChange}
+          onBlur={flushDraft}
+          onScroll={handleTextareaScroll}
+          onSelect={handleCursorEvent}
+          onKeyUp={handleCursorEvent}
+          onClick={handleCursorEvent}
+          wrap={wordWrap ? "soft" : "off"}
+          className="h-full min-h-0 w-full flex-1 resize-none rounded-none border-0 bg-transparent px-4 py-3 font-mono text-[0.8125rem] leading-6 text-[var(--ui-foreground)] focus:outline-none"
+        />
+      </Field>
+    ),
+    [
+      contentLang,
+      draft,
+      handleValueChange,
+      flushDraft,
+      handleTextareaScroll,
+      handleCursorEvent,
+      wordWrap,
+    ]
+  )
+
   return (
     <div
       ref={containerRef}
@@ -462,27 +574,7 @@ export const MarkdownCodeView = React.memo(function MarkdownCodeView({
         </div>
       </div>
 
-      <Field className="flex min-h-0 flex-1 flex-col">
-        <FieldLabel className="sr-only">Obsidian Markdown Source</FieldLabel>
-        <Textarea
-          lang={contentLang}
-          value={draft}
-          onValueChange={handleValueChange}
-          onBlur={flushDraft}
-          onScroll={(e) => {
-            const nextScrollTop = e.currentTarget.scrollTop
-            if (gutterRef.current) {
-              gutterRef.current.scrollTop = nextScrollTop
-            }
-            setScrollTop(nextScrollTop)
-          }}
-          onSelect={(e) => scheduleCursorReport(e.currentTarget)}
-          onKeyUp={(e) => scheduleCursorReport(e.currentTarget)}
-          onClick={(e) => scheduleCursorReport(e.currentTarget)}
-          wrap={wordWrap ? "soft" : "off"}
-          className="h-full min-h-0 w-full flex-1 resize-none rounded-none border-0 bg-transparent px-4 py-3 font-mono text-[0.8125rem] leading-6 text-[var(--ui-foreground)] focus:outline-none"
-        />
-      </Field>
+      {editorField}
     </div>
   )
 })

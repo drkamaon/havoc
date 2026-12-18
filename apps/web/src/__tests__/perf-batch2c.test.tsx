@@ -67,7 +67,7 @@ describe("Batch 2C-Web-2 performance optimizations", () => {
     window.localStorage.clear()
   })
 
-  test("MarkdownCodeView virtualizes a 2,000-line doc and updates on scroll", () => {
+  test("MarkdownCodeView virtualizes a 2,000-line doc and updates on scroll", async () => {
     const markdown = Array.from({ length: 2000 }, (_, i) => `Line ${i + 1}`).join(
       "\n"
     )
@@ -89,6 +89,11 @@ describe("Batch 2C-Web-2 performance optimizations", () => {
       "Obsidian Markdown Source"
     )
     fireEvent.scroll(textarea, { target: { scrollTop: 24 * 500 } })
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve())
+      })
+    })
 
     const scrolledGutterLines = container.querySelectorAll("[data-gutter-line]")
     expect(scrolledGutterLines.length).toBeLessThan(80)

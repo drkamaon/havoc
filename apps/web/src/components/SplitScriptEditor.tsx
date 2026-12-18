@@ -27,6 +27,11 @@ import {
 } from "../lib/activeBlockStore"
 import { buildBlockByIdMap, type BlockByIdLookup } from "../lib/blockIndex"
 import { useScaledRowHeight } from "../lib/scaledRowHeight"
+import {
+  createScrollContainerController,
+  useVirtualizedScrollWindow,
+  type ScrollContainerController,
+} from "../lib/useVirtualizedScrollWindow"
 import { Field, FieldLabel } from "@ui-sdk/react/field"
 import { FileInput, FileInputTrigger } from "@ui-sdk/react/file-input"
 import { Input } from "@ui-sdk/react/input"
@@ -821,10 +826,22 @@ const VirtualizedBlockItem = React.memo(function VirtualizedBlockItem({
   )
 })
 
+interface VisibleBlockRange {
+  startIndex: number
+  endIndex: number
+}
+
+function isSameVisibleRange(
+  a: VisibleBlockRange,
+  b: VisibleBlockRange
+): boolean {
+  return a.startIndex === b.startIndex && a.endIndex === b.endIndex
+}
+
 const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
   blocks,
   scrollContainerRef,
-  scrollContentRef,
+  scrollController,
   resetKey,
   handleRef,
   srcLang,
@@ -848,7 +865,7 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
 }: VirtualizedBlockCardSharedProps & {
   blocks: ScriptBlock[]
   scrollContainerRef: React.RefObject<HTMLDivElement | null>
-  scrollContentRef: React.RefObject<HTMLDivElement | null>
+  scrollController: ScrollContainerController
   resetKey: string
   handleRef?: React.Ref<VirtualizedBlockListHandle>
 }) {
@@ -865,16 +882,13 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
   const measuredHeightsRef = React.useRef(new Map<string, number>())
   const prevResetKeyRef = React.useRef(resetKey)
   const prevEstimatedHeightRef = React.useRef(estimatedCardHeight)
-  const [, setMeasureVersion] = React.useState(0)
+  const [measureVersion, setMeasureVersion] = React.useState(0)
   const [, setPinVersion] = React.useState(0)
   const [forcedBlockId, setForcedBlockId] = React.useState<string | null>(null)
-  const [viewportHeight, setViewportHeight] = React.useState(
-    BLOCK_LIST_FALLBACK_VIEWPORT_HEIGHT
-  )
-  const [scrollState, setScrollState] = React.useState(() => ({
-    scrollTop: scrollContainerRef.current?.scrollTop ?? 0,
-    listOffset: 0,
-  }))
+  const forcedBlockIdRef = React.useRef<string | null>(null)
+  const scrollClearForcedRef = React.useRef(false)
+  const listOffsetRef = React.useRef(0)
+  const viewportHeightRef = React.useRef(BLOCK_LIST_FALLBACK_VIEWPORT_HEIGHT)
 
   const focusedBlockIdRef = React.useRef<string | null>(null)
   const wasPinnedOutOfWindowRef = React.useRef(false)
@@ -895,95 +909,117 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
     measuredHeightsRef.current.clear()
   }
 
-  React.useLayoutEffect(() => {
-    focusedBlockIdRef.current = null
-    wasPinnedOutOfWindowRef.current = false
-    setForcedBlockId(null)
-    const scrollEl = scrollContainerRef.current
-    const nextScrollTop = scrollEl ? scrollEl.scrollTop : 0
-    const nextListOffset = measureListOffset(scrollEl, listRef.current)
-    setScrollState((prev) =>
-      prev.scrollTop === nextScrollTop &&
-      Math.abs(prev.listOffset - nextListOffset) < 0.5
-        ? prev
-        : { scrollTop: nextScrollTop, listOffset: nextListOffset }
+  const layout = React.useMemo(() => {
+    void resetKey
+    void measureVersion
+    return computeBlockLayout(
+      blocks,
+      measuredHeightsRef.current,
+      estimatedCardHeight,
+      cardGap
     )
-  }, [resetKey, scrollContainerRef])
+  }, [blocks, measureVersion, estimatedCardHeight, cardGap, resetKey])
 
-  const layout = computeBlockLayout(
-    blocks,
-    measuredHeightsRef.current,
-    estimatedCardHeight,
-    cardGap
-  )
+  const estimatedStride = estimatedCardHeight + cardGap
   const layoutRef = React.useRef<{
     blocks: ScriptBlock[]
     offsets: Float64Array
     heights: Float64Array
     totalHeight: number
+    estimatedStride: number
   }>({
     blocks,
     offsets: layout.offsets,
     heights: layout.heights,
     totalHeight: layout.totalHeight,
+    estimatedStride,
   })
   layoutRef.current = {
     blocks,
     offsets: layout.offsets,
     heights: layout.heights,
     totalHeight: layout.totalHeight,
+    estimatedStride,
   }
 
-  const syncScroll = React.useCallback(() => {
+  const refreshGeometry = React.useCallback(() => {
     const scrollEl = scrollContainerRef.current
     if (!scrollEl) return
-    const nextScrollTop = scrollEl.scrollTop
-    const nextListOffset = measureListOffset(scrollEl, listRef.current)
+    listOffsetRef.current = measureListOffset(scrollEl, listRef.current)
     if (scrollEl.clientHeight > 0) {
-      setViewportHeight((prev) =>
-        Math.abs(prev - scrollEl.clientHeight) < 0.5
-          ? prev
-          : scrollEl.clientHeight
-      )
+      viewportHeightRef.current = scrollEl.clientHeight
     }
-    setScrollState((prev) =>
-      prev.scrollTop === nextScrollTop &&
-      Math.abs(prev.listOffset - nextListOffset) < 0.5
-        ? prev
-        : { scrollTop: nextScrollTop, listOffset: nextListOffset }
+  }, [scrollContainerRef])
+
+  const computeNextRange = React.useCallback((): VisibleBlockRange => {
+    const scrollEl = scrollContainerRef.current
+    const currentScrollTop = scrollEl ? scrollEl.scrollTop : 0
+    const relativeScrollTop = currentScrollTop - listOffsetRef.current
+    const currentLayout = layoutRef.current
+    return computeVisibleRange(
+      currentLayout,
+      relativeScrollTop,
+      viewportHeightRef.current,
+      BLOCK_LIST_OVERSCAN,
+      currentLayout.estimatedStride
     )
   }, [scrollContainerRef])
 
+  const handleBeforeScrollCommit = React.useCallback(() => {
+    if (!scrollClearForcedRef.current) return
+    scrollClearForcedRef.current = false
+    if (
+      pendingScrollFocusRef.current === null &&
+      forcedBlockIdRef.current !== null
+    ) {
+      forcedBlockIdRef.current = null
+      setForcedBlockId(null)
+    }
+  }, [])
+
+  const {
+    window: visibleRange,
+    schedule: scheduleScrollWindow,
+    flush: flushScrollWindow,
+  } = useVirtualizedScrollWindow<VisibleBlockRange>({
+    initialWindow: computeNextRange,
+    computeWindow: computeNextRange,
+    isEqual: isSameVisibleRange,
+    resetKey,
+    scheduler: scrollController.scheduler,
+    onBeforeCommit: handleBeforeScrollCommit,
+  })
+
+  React.useLayoutEffect(() => {
+    focusedBlockIdRef.current = null
+    wasPinnedOutOfWindowRef.current = false
+    scrollClearForcedRef.current = false
+    if (forcedBlockIdRef.current !== null) {
+      forcedBlockIdRef.current = null
+      setForcedBlockId(null)
+    }
+    refreshGeometry()
+    flushScrollWindow()
+  }, [resetKey, refreshGeometry, flushScrollWindow])
+
+  React.useLayoutEffect(() => {
+    flushScrollWindow()
+  }, [layout, flushScrollWindow])
+
+  const syncScroll = React.useCallback(() => {
+    refreshGeometry()
+    flushScrollWindow()
+  }, [refreshGeometry, flushScrollWindow])
+
   React.useEffect(() => {
-    const scrollEl = scrollContainerRef.current
-    if (!scrollEl) return
-
-    const onScroll = () => {
-      if (pendingScrollFocusRef.current === null) {
-        setForcedBlockId((prev) => (prev !== null ? null : prev))
-      }
-      syncScroll()
-    }
-
-    syncScroll()
-    scrollEl.addEventListener("scroll", onScroll, { passive: true })
-
-    let resizeObserver: ResizeObserver | null = null
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(() => {
-        syncScroll()
-      })
-      resizeObserver.observe(scrollEl)
-      if (scrollContentRef.current) {
-        resizeObserver.observe(scrollContentRef.current)
-      }
-    }
-
-    return () => {
-      scrollEl.removeEventListener("scroll", onScroll)
-      resizeObserver?.disconnect()
-    }
-  }, [scrollContainerRef, scrollContentRef, syncScroll])
+    return scrollController.subscribe({
+      onScroll: () => {
+        scrollClearForcedRef.current = true
+        scheduleScrollWindow()
+      },
+      onResize: syncScroll,
+    })
+  }, [scrollController, scheduleScrollWindow, syncScroll])
 
   React.useEffect(() => {
     if (typeof ResizeObserver === "undefined") return
@@ -1060,12 +1096,17 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
 
       const scrollEl = scrollContainerRef.current
       const currentListOffset = measureListOffset(scrollEl, listRef.current)
-      const targetTop = currentListOffset + offsets[index]
-      const targetBottom = targetTop + heights[index]
+      listOffsetRef.current = currentListOffset
       const vpHeight =
         scrollEl && scrollEl.clientHeight > 0
           ? scrollEl.clientHeight
-          : BLOCK_LIST_FALLBACK_VIEWPORT_HEIGHT
+          : viewportHeightRef.current
+      if (scrollEl && scrollEl.clientHeight > 0) {
+        viewportHeightRef.current = scrollEl.clientHeight
+      }
+
+      const targetTop = currentListOffset + offsets[index]
+      const targetBottom = targetTop + heights[index]
       const currentScrollTop = scrollEl ? scrollEl.scrollTop : 0
 
       let nextScrollTop = currentScrollTop
@@ -1079,28 +1120,20 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
         scrollEl.scrollTop = nextScrollTop
       }
 
+      scrollClearForcedRef.current = false
       const alreadyMounted = blockIdToNodeRef.current.has(blockId)
       if (alreadyMounted) {
-        setScrollState((prev) =>
-          prev.scrollTop === nextScrollTop &&
-          Math.abs(prev.listOffset - currentListOffset) < 0.5
-            ? prev
-            : { scrollTop: nextScrollTop, listOffset: currentListOffset }
-        )
+        flushScrollWindow()
         return "mounted"
       }
 
       pendingScrollFocusRef.current = onMounted ? { blockId, onMounted } : null
+      forcedBlockIdRef.current = blockId
       setForcedBlockId(blockId)
-      setScrollState((prev) =>
-        prev.scrollTop === nextScrollTop &&
-        Math.abs(prev.listOffset - currentListOffset) < 0.5
-          ? prev
-          : { scrollTop: nextScrollTop, listOffset: currentListOffset }
-      )
+      flushScrollWindow()
       return "pending"
     },
-    [scrollContainerRef]
+    [scrollContainerRef, flushScrollWindow]
   )
 
   React.useImperativeHandle(
@@ -1155,13 +1188,10 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
     []
   )
 
-  const relativeScrollTop = scrollState.scrollTop - scrollState.listOffset
-  const { startIndex, endIndex } = computeVisibleRange(
-    layout,
-    relativeScrollTop,
-    viewportHeight,
-    BLOCK_LIST_OVERSCAN,
-    estimatedCardHeight + cardGap
+  const startIndex = Math.min(visibleRange.startIndex, blocks.length)
+  const endIndex = Math.min(
+    Math.max(startIndex, visibleRange.endIndex),
+    blocks.length
   )
 
   const pinnedBefore: number[] = []
@@ -1411,6 +1441,21 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   const scriptPaneRef = React.useRef<HTMLDivElement | null>(null)
   const scriptScrollRef = React.useRef<HTMLDivElement | null>(null)
   const scriptScrollContentRef = React.useRef<HTMLDivElement | null>(null)
+  const [scrollController] = React.useState(createScrollContainerController)
+  const handleScriptScrollRef = React.useCallback(
+    (node: HTMLDivElement | null) => {
+      scriptScrollRef.current = node
+      scrollController.setScrollElement(node)
+    },
+    [scrollController]
+  )
+  const handleScriptScrollContentRef = React.useCallback(
+    (node: HTMLDivElement | null) => {
+      scriptScrollContentRef.current = node
+      scrollController.setContentElement(node)
+    },
+    [scrollController]
+  )
   const orphanListRef = React.useRef<VirtualizedBlockListHandle | null>(null)
   const pageListRef = React.useRef<VirtualizedBlockListHandle | null>(null)
   const lastFocusSeqRef = React.useRef<number>(0)
@@ -1581,8 +1626,9 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   React.useEffect(
     () => () => {
       flushPendingDrafts()
+      scrollController.cancel()
     },
-    [flushPendingDrafts]
+    [flushPendingDrafts, scrollController]
   )
 
   // Reconcile genuinely external document updates (collab, restore) without
@@ -1606,6 +1652,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
         flushTimerRef.current = null
       }
       pendingDraftsRef.current = new Map()
+      scrollController.cancel()
       if (scriptScrollRef.current) {
         scriptScrollRef.current.scrollTop = 0
       }
@@ -1615,18 +1662,19 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     }
     if (pendingDraftsRef.current.size === 0) return
     commitBlockEdit(null)
-  }, [commitBlockEdit, doc.frontmatter.chapter, markdown])
+  }, [commitBlockEdit, doc.frontmatter.chapter, markdown, scrollController])
 
   const prevPageIdxRef = React.useRef(clampedPageIdx)
   React.useLayoutEffect(() => {
     if (prevPageIdxRef.current === clampedPageIdx) return
     prevPageIdxRef.current = clampedPageIdx
+    scrollController.cancel()
     if (scriptScrollRef.current) {
       scriptScrollRef.current.scrollTop = 0
     }
     orphanListRef.current?.syncScroll()
     pageListRef.current?.syncScroll()
-  }, [clampedPageIdx])
+  }, [clampedPageIdx, scrollController])
 
   const flushBlockDraft = React.useCallback(
     (blockId: string) => {
@@ -2493,11 +2541,11 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
         )}
 
         <div
-          ref={scriptScrollRef}
+          ref={handleScriptScrollRef}
           data-script-scroll-container=""
           className="relative min-h-0 flex-1 overflow-y-auto p-4"
         >
-          <div ref={scriptScrollContentRef} className="space-y-5">
+          <div ref={handleScriptScrollContentRef} className="space-y-5">
             {doc.pages.length === 0 ? (
               <div className="rounded-lg border border-dashed border-[var(--ui-border)] p-6 text-center text-sm text-[var(--ui-muted-foreground)]">
                 This document has no comic script pages yet. Click <strong>Add Page</strong> to scaffold a chapter script.
@@ -2518,7 +2566,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
                   <VirtualizedBlockList
                     blocks={doc.orphanBlocks}
                     scrollContainerRef={scriptScrollRef}
-                    scrollContentRef={scriptScrollContentRef}
+                    scrollController={scrollController}
                     resetKey={docResetKey}
                     handleRef={orphanListRef}
                     srcLang={srcLang}
@@ -2578,7 +2626,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
                     <VirtualizedBlockList
                       blocks={activePage.blocks}
                       scrollContainerRef={scriptScrollRef}
-                      scrollContentRef={scriptScrollContentRef}
+                      scrollController={scrollController}
                       resetKey={`${docResetKey}\u0000${clampedPageIdx}`}
                       handleRef={pageListRef}
                       srcLang={srcLang}

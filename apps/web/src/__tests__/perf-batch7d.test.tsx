@@ -722,7 +722,7 @@ describe("Batch 7D-Web-Perf-1 optimizations", () => {
     })
   })
 
-  test("[404c965f] MarkdownCodeView updates gutter lineCount incrementally without scanning the full document", () => {
+  test("[404c965f] MarkdownCodeView updates gutter lineCount incrementally without scanning the full document", async () => {
     const bigDoc = Array.from({ length: 2000 }, (_, i) => `Line ${i + 1}`).join(
       "\n"
     )
@@ -749,6 +749,11 @@ describe("Batch 7D-Web-Perf-1 optimizations", () => {
     expect(charCodeAtSpy.mock.calls.length).toBeLessThan(100)
 
     fireEvent.scroll(textarea, { target: { scrollTop: 24 * 1995 } })
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve())
+      })
+    })
     expect(container.querySelector('[data-gutter-line="2002"]')).toBeTruthy()
   })
 
