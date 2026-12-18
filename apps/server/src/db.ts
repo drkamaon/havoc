@@ -828,6 +828,10 @@ export class HavocDatabase {
     return this.searchWorkerScanCountValue
   }
 
+  get isWalModeEnabled(): boolean {
+    return this.walModeEnabled
+  }
+
   get searchWorkerFtsSearchCount(): number {
     return this.searchWorkerFtsSearchCountValue
   }
@@ -3510,6 +3514,43 @@ export class HavocDatabase {
 
   getYjsSnapshot(docPath: string): Uint8Array | null {
     return this.getYjsSnapshotWithMeta(docPath)?.state ?? null
+  }
+
+  getYjsSnapshotLatestMeta(docPath: string): {
+    latestUpdatedAt: number | null
+    baseBytes: number
+    deltaCount: number
+  } | null {
+    const baseRow = this.stmt(
+      `SELECT updated_at, bytes FROM yjs_snapshots WHERE doc_path = ?`
+    ).get(docPath) as { updated_at: number; bytes: number } | undefined
+    const deltaRow = this.stmt(
+      `SELECT MAX(created_at) AS max_created_at, COUNT(*) AS row_count
+       FROM yjs_snapshot_updates INDEXED BY idx_yjs_snapshot_updates_doc_stats
+       WHERE doc_path = ?`
+    ).get(docPath) as
+      | { max_created_at: number | null; row_count: number }
+      | undefined
+    const deltaCount = Number(deltaRow?.row_count ?? 0)
+    if (!baseRow && deltaCount === 0) return null
+    const baseUpdatedAt = baseRow ? Number(baseRow.updated_at) : null
+    const maxDeltaCreatedAt =
+      deltaRow?.max_created_at !== null &&
+      deltaRow?.max_created_at !== undefined
+        ? Number(deltaRow.max_created_at)
+        : null
+    let latestUpdatedAt = baseUpdatedAt
+    if (
+      maxDeltaCreatedAt !== null &&
+      (latestUpdatedAt === null || maxDeltaCreatedAt > latestUpdatedAt)
+    ) {
+      latestUpdatedAt = maxDeltaCreatedAt
+    }
+    return {
+      latestUpdatedAt,
+      baseBytes: baseRow ? Number(baseRow.bytes) : 0,
+      deltaCount,
+    }
   }
 
   getYjsSnapshotWithUpdates(docPath: string): YjsSnapshotWithUpdates | null {
