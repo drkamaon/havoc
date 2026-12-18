@@ -371,7 +371,7 @@ export function createApp(deps: {
     try {
       const refreshParam = c.req.query("refresh")
       const forceStat = refreshParam === "1" || refreshParam === "true"
-      const { tree, etag } = await buildVaultTreeWithMetaAsync(
+      const { etag, jsonBuffer } = await buildVaultTreeWithMetaAsync(
         config.vaultDir,
         db,
         {
@@ -384,7 +384,15 @@ export function createApp(deps: {
       if (matchesIfNoneMatch(c.req.header("if-none-match"), etag)) {
         return c.body(null, 304)
       }
-      return c.json({ tree })
+      c.header("Content-Type", "application/json; charset=UTF-8")
+      return c.body(
+        new Uint8Array(
+          jsonBuffer.buffer as ArrayBuffer,
+          jsonBuffer.byteOffset,
+          jsonBuffer.byteLength
+        ),
+        200
+      )
     } catch (err) {
       return respondWithSafeError(c, err)
     }
