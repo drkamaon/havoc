@@ -9,29 +9,28 @@ import {
   XIcon,
 } from "lucide-react"
 import * as React from "react"
+import {
+  clearPanelOpener,
+  clearPendingPanelFocusHandoff,
+  consumePendingPanelFocusHandoff,
+  consumeSuppressedFloatingFocus,
+  findFirstFocusableInFrame,
+  findPanelActionControl,
+  focusElementWithoutOutsideDismiss,
+  isRestoringPanelFocus,
+  restoreFocusAfterClose,
+  setPanelOpener,
+  setPendingPanelFocusHandoff,
+} from "../lib/panelFocus"
 import { PANEL_META } from "../lib/panelLayout"
 import { LoadingStatusFallback } from "./LoadingStatusFallback"
 import type { PanelId, PanelSide } from "./types"
 
-/**
- * Move focus to a stable owner after this panel disappears. The rail toggle is
- * hidden below 900px (`index.css`), so visibility is probed before falling back
- * to the main editor region.
- */
 const PORTALED_OVERLAY_SELECTOR =
   '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="menu-content"], [data-slot="popover-content"], [data-slot="select-content"], [popover]'
 
 const ESCAPE_OVERLAY_SELECTOR =
   '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="menu-content"], [data-slot="popover-content"], [data-slot="select-content"]'
-
-const FOCUSABLE_SELECTOR = [
-  "a[href]",
-  "button:not([disabled])",
-  'input:not([disabled]):not([type="hidden"])',
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  '[tabindex]:not([tabindex="-1"])',
-].join(", ")
 
 function isOverlayVisible(el: Element): boolean {
   return (
@@ -42,88 +41,6 @@ function isOverlayVisible(el: Element): boolean {
       (getComputedStyle(el).display !== "none" &&
         getComputedStyle(el).visibility !== "hidden"))
   )
-}
-
-function isStyleOrAttrHidden(el: HTMLElement): boolean {
-  if (!el.isConnected) return true
-  let current: HTMLElement | null = el
-  while (current) {
-    if (
-      current.hasAttribute("hidden") ||
-      current.hasAttribute("inert") ||
-      current.getAttribute("aria-hidden") === "true"
-    ) {
-      return true
-    }
-    const style = window.getComputedStyle(current)
-    if (style.display === "none" || style.visibility === "hidden") {
-      return true
-    }
-    current = current.parentElement
-  }
-  return false
-}
-
-function isElementDisabled(el: HTMLElement): boolean {
-  if (el.getAttribute("aria-disabled") === "true") return true
-  if ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) {
-    return true
-  }
-  return false
-}
-
-function isFocusableCandidate(el: HTMLElement): boolean {
-  return !isStyleOrAttrHidden(el) && !isElementDisabled(el)
-}
-
-function hasLayoutBox(el: HTMLElement): boolean {
-  return el.getClientRects().length > 0
-}
-
-function hasRealLayoutEngine(): boolean {
-  return (
-    document.documentElement.getClientRects().length > 0 ||
-    (document.body?.getClientRects().length ?? 0) > 0
-  )
-}
-
-function findFirstFocusableInFrame(frame: HTMLElement): HTMLElement {
-  const candidates = Array.from(
-    frame.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-  ).filter(isFocusableCandidate)
-  if (hasRealLayoutEngine()) {
-    return candidates.find(hasLayoutBox) ?? frame
-  }
-  return candidates.find(hasLayoutBox) ?? candidates[0] ?? frame
-}
-
-function restoreFocusAfterClose(
-  panelId: PanelId,
-  opener?: HTMLElement | null
-) {
-  const realLayout = hasRealLayoutEngine()
-  const matchingToggles = Array.from(
-    document.querySelectorAll<HTMLElement>(
-      `[data-panel-toggle="${panelId}"]`
-    )
-  ).filter(isFocusableCandidate)
-  const visibleToggle = matchingToggles.find(hasLayoutBox)
-
-  if (opener && isFocusableCandidate(opener)) {
-    if (hasLayoutBox(opener) || (!realLayout && !visibleToggle)) {
-      opener.focus()
-      return
-    }
-  }
-
-  const targetToggle =
-    visibleToggle ?? (!realLayout ? matchingToggles[0] : undefined)
-  if (targetToggle) {
-    targetToggle.focus()
-    return
-  }
-
-  document.getElementById("main-editor")?.focus()
 }
 
 const PANEL_BODY_FALLBACK = (
@@ -158,7 +75,7 @@ export const PanelFrame = React.memo(function PanelFrame({
 }) {
   const meta = PANEL_META[panelId]
   const frameRef = React.useRef<HTMLElement | null>(null)
-  const restoringFocusRef = React.useRef(false)
+  const frameOwnerRef = React.useRef({})
   const openerRef = React.useRef<HTMLElement | null>(null)
   const prevFloatingStateRef = React.useRef<{
     floating: boolean
@@ -177,16 +94,44 @@ export const PanelFrame = React.memo(function PanelFrame({
   }, [panelId])
 
   React.useLayoutEffect(() => {
+    const owner = frameOwnerRef.current
+    return () => {
+      clearPanelOpener(panelId, owner)
+    }
+  }, [panelId])
+
+  React.useLayoutEffect(() => {
     const prev = prevFloatingStateRef.current
     prevFloatingStateRef.current = { floating, panelId }
 
-    if (!floating) {
-      openerRef.current = null
+    const frame = frameRef.current
+    const handoff = consumePendingPanelFocusHandoff(panelId)
+    if (handoff) {
+      if (handoff.opener) {
+        openerRef.current = handoff.opener
+        setPanelOpener(panelId, handoff.opener, frameOwnerRef.current)
+      } else {
+        openerRef.current = null
+        clearPanelOpener(panelId, frameOwnerRef.current)
+      }
+      if (frame) {
+        const target = findPanelActionControl(frame, handoff.action)
+        focusElementWithoutOutsideDismiss(target, { preventScroll: true })
+      }
       return
     }
 
-    const frame = frameRef.current
+    if (!floating) {
+      openerRef.current = null
+      clearPanelOpener(panelId, frameOwnerRef.current)
+      return
+    }
+
     if (!frame) return
+
+    if (consumeSuppressedFloatingFocus(panelId)) {
+      return
+    }
 
     const isFreshFloatingMount = prev === null
     const isFloatingPanelSwitch =
@@ -202,21 +147,24 @@ export const PanelFrame = React.memo(function PanelFrame({
       !frame.contains(active)
     ) {
       openerRef.current = active
+      setPanelOpener(panelId, active, frameOwnerRef.current)
     }
 
     if (!frame.contains(document.activeElement)) {
       const target = findFirstFocusableInFrame(frame)
       target.focus({ preventScroll: true })
     }
-  }, [floating, panelId])
+  }, [floating, panelId, pinned, side])
 
   React.useEffect(() => {
     if (!floating) return
     // Popovers/menus render in the top layer but stay inside the panel subtree,
     // so containment covers them; portaled overlays are excluded explicitly.
     const isOutsideDismissTarget = (target: EventTarget | null): boolean => {
+      const frame = frameRef.current
+      if (!frame || !frame.isConnected) return false
       if (!(target instanceof Element)) return false
-      if (frameRef.current?.contains(target)) return false
+      if (frame.contains(target)) return false
       if (target.closest("[data-panel-toggle]")) return false
       if (target.closest(PORTALED_OVERLAY_SELECTOR)) return false
       return true
@@ -226,11 +174,13 @@ export const PanelFrame = React.memo(function PanelFrame({
       onCloseRef.current()
     }
     const onFocusIn = (event: FocusEvent) => {
-      if (restoringFocusRef.current) return
+      if (isRestoringPanelFocus()) return
       if (!isOutsideDismissTarget(event.target)) return
       onCloseRef.current()
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      const frame = frameRef.current
+      if (!frame || !frame.isConnected) return
       if (event.key !== "Escape" || event.defaultPrevented) return
       if (event.isComposing || event.keyCode === 229) return
       if (
@@ -240,15 +190,11 @@ export const PanelFrame = React.memo(function PanelFrame({
       ) {
         return
       }
-      const hadFocus = frameRef.current?.contains(document.activeElement) ?? false
+      const hadFocus = frame.contains(document.activeElement)
+      clearPendingPanelFocusHandoff(panelIdRef.current)
       onCloseRef.current()
       if (hadFocus) {
-        restoringFocusRef.current = true
-        try {
-          restoreFocusAfterClose(panelIdRef.current, openerRef.current)
-        } finally {
-          restoringFocusRef.current = false
-        }
+        restoreFocusAfterClose(panelIdRef.current, openerRef.current)
       }
     }
     document.addEventListener("pointerdown", onPointerDown)
@@ -264,18 +210,39 @@ export const PanelFrame = React.memo(function PanelFrame({
 
   const handleClose = React.useCallback(() => {
     const hadFocus = frameRef.current?.contains(document.activeElement) ?? false
+    clearPendingPanelFocusHandoff(panelId)
     onCloseRef.current()
     // Only reclaim focus when it would otherwise drop to <body> because the
     // focused control lived inside this panel.
     if (hadFocus) {
-      restoringFocusRef.current = true
-      try {
-        restoreFocusAfterClose(panelId, openerRef.current)
-      } finally {
-        restoringFocusRef.current = false
-      }
+      restoreFocusAfterClose(panelId, openerRef.current)
     }
   }, [panelId])
+
+  const handleTogglePin = React.useCallback(
+    (nextPinned: boolean) => {
+      if (frameRef.current?.contains(document.activeElement)) {
+        setPendingPanelFocusHandoff({
+          panelId,
+          action: "pin",
+          opener: openerRef.current,
+        })
+      }
+      onTogglePin(nextPinned)
+    },
+    [onTogglePin, panelId]
+  )
+
+  const handleMove = React.useCallback(() => {
+    if (frameRef.current?.contains(document.activeElement)) {
+      setPendingPanelFocusHandoff({
+        panelId,
+        action: "move",
+        opener: openerRef.current,
+      })
+    }
+    onMove()
+  }, [onMove, panelId])
 
   return (
     <section
@@ -352,8 +319,9 @@ export const PanelFrame = React.memo(function PanelFrame({
             aria-label={`Move ${meta.title} to ${
               side === "left" ? "Right" : "Left"
             } Rail`}
+            data-panel-action="move"
             className="havoc-icon-btn"
-            onClick={onMove}
+            onClick={handleMove}
           >
             {side === "left" ? (
               <ArrowRightIcon className="size-3.5" aria-hidden="true" />
@@ -363,8 +331,9 @@ export const PanelFrame = React.memo(function PanelFrame({
           </Button>
           <Toggle
             aria-label={pinned ? "Unpin Panel" : "Pin Panel"}
+            data-panel-action="pin"
             pressed={pinned}
-            onPressedChange={onTogglePin}
+            onPressedChange={handleTogglePin}
             className="havoc-icon-btn"
           >
             <PinIcon className="size-3.5" aria-hidden="true" />
