@@ -390,6 +390,29 @@ export const TitleBar = React.memo(function TitleBar({
 }) {
   const compact = useMediaQuery("(max-width: 639.98px)")
   const peerCount = useCollabPeerCount(awarenessStore, peers?.length ?? 0)
+  const [notificationStatusMessage, setNotificationStatusMessage] =
+    React.useState("")
+  const closeNotificationsRef = React.useRef<HTMLButtonElement>(null)
+  const notificationHistoryRef = React.useRef<HTMLDivElement>(null)
+
+  React.useEffect(() => {
+    if (notifications.length > 0) {
+      setNotificationStatusMessage("")
+    }
+  }, [notifications])
+
+  const handleNotificationsOpenChange = React.useCallback((open: boolean) => {
+    if (!open) {
+      setNotificationStatusMessage("")
+    }
+  }, [])
+
+  const handleClearNotifications = React.useCallback(() => {
+    // Transfer focus before Clear All unmounts so focus never drops to document.body.
+    ;(closeNotificationsRef.current ?? notificationHistoryRef.current)?.focus()
+    setNotificationStatusMessage("Notifications cleared. No new notifications.")
+    onClearNotifications()
+  }, [onClearNotifications])
 
   const syncLabel =
     syncStatus === "synced"
@@ -541,7 +564,7 @@ export const TitleBar = React.memo(function TitleBar({
           <span className="hidden sm:inline">{syncLabel}</span>
         </Button>
 
-        <Popover>
+        <Popover onOpenChange={handleNotificationsOpenChange}>
           <PopoverTrigger
             aria-label={
               notifications.length > 0
@@ -567,7 +590,10 @@ export const TitleBar = React.memo(function TitleBar({
             <div className="flex items-center justify-between">
               <PopoverTitle>Notifications</PopoverTitle>
               {notifications.length > 0 ? (
-                <Button onClick={onClearNotifications} className="min-h-[24px] px-2 text-xs">
+                <Button
+                  onClick={handleClearNotifications}
+                  className="min-h-[24px] px-2 text-xs"
+                >
                   Clear All
                 </Button>
               ) : null}
@@ -575,7 +601,16 @@ export const TitleBar = React.memo(function TitleBar({
             <PopoverDescription>
               Recent workspace events and export confirmations.
             </PopoverDescription>
+            <span
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              className="sr-only"
+            >
+              {notificationStatusMessage}
+            </span>
             <div
+              ref={notificationHistoryRef}
               tabIndex={0}
               role="region"
               aria-label="Notification history"
@@ -602,7 +637,9 @@ export const TitleBar = React.memo(function TitleBar({
               )}
             </div>
             <div className="mt-3 flex justify-end">
-              <PopoverClose data-variant="solid">Close Notifications</PopoverClose>
+              <PopoverClose ref={closeNotificationsRef} data-variant="solid">
+                Close Notifications
+              </PopoverClose>
             </div>
           </PopoverContent>
         </Popover>
