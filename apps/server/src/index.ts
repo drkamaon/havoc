@@ -93,7 +93,7 @@ export function startServer(overrides: Partial<ServerConfig> = {}) {
           server.closeAllConnections()
         }
       })
-      db.close()
+      await db.closeAsync()
     },
   }
 }
