@@ -154,8 +154,9 @@ export const TyperStudioInspector = React.memo(function TyperStudioInspector({
           <Select
             items={profileItems}
             value={activeProfile?.id ?? null}
-            onValueChange={async (val) => {
+            onValueChange={async (val, details) => {
               if (typeof val !== "string") return
+              details.cancel()
               setProfileError("")
               try {
                 await ctx.onSelectProfile(val)

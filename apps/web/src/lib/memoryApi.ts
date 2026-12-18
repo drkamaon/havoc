@@ -4,6 +4,7 @@ import type {
   ApiClient,
   PluginConfigState,
   RevisionDetail,
+  RevisionSummary,
   StoredTyperProfile,
   VaultSearchMatch,
   VaultSearchResult,
@@ -11,6 +12,18 @@ import type {
 } from "./httpApi"
 
 export const DEFAULT_SEARCH_MAX_MATCHES = 200
+
+function toRevisionSummary(rev: RevisionDetail): RevisionSummary {
+  return {
+    id: rev.id,
+    doc_path: rev.doc_path,
+    message: rev.message,
+    author: rev.author,
+    created_at: rev.created_at,
+    bytes: rev.bytes,
+    lines: rev.lines,
+  }
+}
 
 export function createMemoryApiClient(seed?: {
   docs?: Record<string, string>
@@ -66,6 +79,7 @@ tags:
   const profiles: StoredTyperProfile[] = (seed?.profiles ?? []).map((p, i) => ({
     ...parseTyperExport(p.json, p.name),
     active: p.active ?? i === 0,
+    updatedAt: Date.now() - ((seed?.profiles?.length ?? 0) - i),
   }))
   if (profiles.length === 0) {
     profiles.push({
@@ -106,8 +120,18 @@ tags:
       ignoreLinePrefixes: ["##"],
       ignoreTags: [],
       active: true,
+      updatedAt: Date.now(),
     })
   }
+
+  const sortProfiles = () => {
+    profiles.sort(
+      (a, b) =>
+        Number(b.active) - Number(a.active) ||
+        (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+    )
+  }
+  sortProfiles()
 
   const pluginConfigs = new Map<string, PluginConfigState>()
 
@@ -194,7 +218,7 @@ tags:
       const target = input.path.endsWith(".md") ? input.path : `${input.path}.md`
       docs.set(target, input.content)
       const revList = revisions.get(target) ?? []
-      revList.unshift({
+      const createdRevision: RevisionDetail = {
         id: nextRevId++,
         doc_path: target,
         message: input.snapshotMessage ?? "Created document",
@@ -204,20 +228,23 @@ tags:
         created_at: Date.now(),
         bytes: input.content.length,
         lines: input.content.split("\n").length,
-      })
+      }
+      revList.unshift(createdRevision)
       revisions.set(target, revList)
       return {
         path: target,
         content: input.content,
         kind: isComicScript(input.content) ? "script" : "note",
         revisionCount: revList.length,
+        revision: toRevisionSummary(createdRevision),
       }
     },
     async saveDocument(docPath, input) {
       docs.set(docPath, input.content)
+      let createdRevision: RevisionDetail | null = null
       if (input.snapshotMessage) {
         const revList = revisions.get(docPath) ?? []
-        revList.unshift({
+        createdRevision = {
           id: nextRevId++,
           doc_path: docPath,
           message: input.snapshotMessage,
@@ -227,13 +254,17 @@ tags:
           created_at: Date.now(),
           bytes: input.content.length,
           lines: input.content.split("\n").length,
-        })
+        }
+        revList.unshift(createdRevision)
         revisions.set(docPath, revList)
       }
       return {
         path: docPath,
         kind: isComicScript(input.content) ? "script" : "note",
         revisionCount: (revisions.get(docPath) ?? []).length,
+        ...(createdRevision
+          ? { revision: toRevisionSummary(createdRevision) }
+          : {}),
       }
     },
     async deleteDocument(docPath) {
@@ -273,7 +304,7 @@ tags:
       const target = list.find((r) => r.id === id)
       if (!target) throw new Error("Revision not found")
       docs.set(docPath, target.content)
-      list.unshift({
+      const restoredRevision: RevisionDetail = {
         id: nextRevId++,
         doc_path: docPath,
         message: `Restored from #${id}`,
@@ -283,12 +314,14 @@ tags:
         created_at: Date.now(),
         bytes: target.content.length,
         lines: target.content.split("\n").length,
-      })
+      }
+      list.unshift(restoredRevision)
       return {
         path: docPath,
         content: target.content,
         kind: isComicScript(target.content) ? "script" : "note",
         revisionCount: list.length,
+        revision: toRevisionSummary(restoredRevision),
       }
     },
     async uploadAsset(file) {
@@ -298,19 +331,42 @@ tags:
       return `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='120'><rect width='200' height='120' fill='%23eee'/><text x='16' y='64' font-size='14' fill='%23333'>${encodeURIComponent(ref)}</text></svg>`
     },
     async listTyperProfiles() {
-      return profiles
+      return profiles.map((p) => ({ ...p }))
     },
     async importTyperProfile(input) {
       const parsed = parseTyperExport(input.json, input.name)
-      if (input.activate) {
+      const id =
+        parsed.id || `profile_${Math.random().toString(36).slice(2, 8)}`
+      const name = input.name?.trim() || parsed.name
+      const activate = Boolean(input.activate ?? true)
+      const existingIdx = profiles.findIndex((p) => p.id === id)
+      const active =
+        activate || (existingIdx >= 0 ? profiles[existingIdx].active : false)
+      if (activate) {
         for (const p of profiles) p.active = false
       }
-      profiles.push({ ...parsed, active: Boolean(input.activate) })
+      const stored: StoredTyperProfile = {
+        ...parsed,
+        id,
+        name,
+        active,
+        updatedAt: Date.now(),
+      }
+      if (existingIdx >= 0) {
+        profiles[existingIdx] = stored
+      } else {
+        profiles.push(stored)
+      }
+      sortProfiles()
+      return { ...stored }
     },
     async activateTyperProfile(id) {
+      const exists = profiles.some((p) => p.id === id)
+      if (!exists) throw new Error("Profile not found")
       for (const p of profiles) {
         p.active = p.id === id
       }
+      sortProfiles()
     },
     async listPluginConfigs() {
       return Array.from(pluginConfigs.values())

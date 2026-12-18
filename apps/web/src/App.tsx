@@ -437,6 +437,16 @@ const BUILTIN_PLUGINS: HavocWebPlugin[] = [
   },
 ]
 
+function sortTyperProfiles(
+  list: StoredTyperProfile[]
+): StoredTyperProfile[] {
+  return [...list].sort(
+    (a, b) =>
+      Number(b.active) - Number(a.active) ||
+      (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+  )
+}
+
 function findFirstDocPath(nodes: VaultTreeNode[]): string | null {
   for (const n of nodes) {
     if (n.kind === "doc") return n.path
@@ -1766,25 +1776,33 @@ function HavocWorkbench({
       await api.deleteDocument(docPath)
       openTabCacheRef.current.delete(docPath)
       collabRef.current.evictDoc(docPath)
-      const nextTree = await api.getVaultTree()
-      setTree(nextTree)
       const nextDocs = openDocPathsRef.current.filter((item) => item !== docPath)
       setOpenDocPaths(nextDocs)
-      if (activePathRef.current === docPath) {
-        const next = nextDocs[0] ?? findFirstDocPath(nextTree)
-        if (next) {
-          await openDocument(next, { recordHistory: false })
-        } else {
-          openRequestIdRef.current++
-          revisionRequestIdRef.current++
-          revisionsDocPathRef.current = null
-          setActiveDocPath(null)
-          setActiveBlockId(null)
-          cursorStore.set(1, 1)
-          syncDocumentState("", EMPTY_PARSED_DOC)
-          setRevisions([])
-          setRevisionCount(0)
-          document.getElementById("main-editor")?.focus()
+      if (activePathRef.current === docPath && nextDocs[0]) {
+        const [nextTree] = await Promise.all([
+          api.getVaultTree(),
+          openDocument(nextDocs[0], { recordHistory: false }),
+        ])
+        setTree(nextTree)
+      } else {
+        const nextTree = await api.getVaultTree()
+        setTree(nextTree)
+        if (activePathRef.current === docPath) {
+          const next = findFirstDocPath(nextTree)
+          if (next) {
+            await openDocument(next, { recordHistory: false })
+          } else {
+            openRequestIdRef.current++
+            revisionRequestIdRef.current++
+            revisionsDocPathRef.current = null
+            setActiveDocPath(null)
+            setActiveBlockId(null)
+            cursorStore.set(1, 1)
+            syncDocumentState("", EMPTY_PARSED_DOC)
+            setRevisions([])
+            setRevisionCount(0)
+            document.getElementById("main-editor")?.focus()
+          }
         }
       }
       notify("Deleted document", docPath)
@@ -1816,7 +1834,23 @@ function HavocWorkbench({
         return next
       })
       if (scmOpenRef.current) {
-        await loadRevisions(currentPath)
+        const createdRevision = saved.revision
+        if (
+          createdRevision &&
+          revisionsDocPathRef.current === currentPath &&
+          activePathRef.current === currentPath
+        ) {
+          revisionRequestIdRef.current++
+          setRevisions((prev) =>
+            [
+              createdRevision,
+              ...prev.filter((r) => r.id !== createdRevision.id),
+            ].slice(0, 50)
+          )
+          setRevisionCount(nextRevCount)
+        } else {
+          await loadRevisions(currentPath)
+        }
       } else {
         revisionsDocPathRef.current = null
         setRevisions([])
@@ -1847,7 +1881,23 @@ function HavocWorkbench({
       syncDocumentState(restored.content, restoredDoc)
       collabRef.current.evictDoc(currentPath, { reconnect: true })
       if (scmOpenRef.current) {
-        await loadRevisions(currentPath)
+        const createdRevision = restored.revision
+        if (
+          createdRevision &&
+          revisionsDocPathRef.current === currentPath &&
+          activePathRef.current === currentPath
+        ) {
+          revisionRequestIdRef.current++
+          setRevisions((prev) =>
+            [
+              createdRevision,
+              ...prev.filter((r) => r.id !== createdRevision.id),
+            ].slice(0, 50)
+          )
+          setRevisionCount(nextRevCount)
+        } else {
+          await loadRevisions(currentPath)
+        }
       } else {
         revisionsDocPathRef.current = null
         setRevisions([])
@@ -2504,17 +2554,36 @@ function HavocWorkbench({
   const handleSelectProfile = React.useCallback(
     async (id: string) => {
       await api.activateTyperProfile(id)
-      await loadProfiles()
+      setProfiles((prev) =>
+        sortTyperProfiles(
+          prev.map((profile) => ({
+            ...profile,
+            active: profile.id === id,
+          }))
+        )
+      )
     },
-    [api, loadProfiles]
+    [api]
   )
 
   const handleImportProfile = React.useCallback(
     async (name: string, json: unknown) => {
-      await api.importTyperProfile({ name, json, activate: true })
-      await loadProfiles()
+      const imported = await api.importTyperProfile({
+        name,
+        json,
+        activate: true,
+      })
+      setProfiles((prev) => {
+        const next = prev
+          .filter((profile) => profile.id !== imported.id)
+          .map((profile) =>
+            imported.active ? { ...profile, active: false } : profile
+          )
+        next.push(imported)
+        return sortTyperProfiles(next)
+      })
     },
-    [api, loadProfiles]
+    [api]
   )
 
   const handleCreateDocumentFromImport = React.useCallback(

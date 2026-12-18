@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { Stats } from "node:fs"
 import { createReadStream, existsSync } from "node:fs"
 import { lstat, realpath } from "node:fs/promises"
@@ -452,11 +453,34 @@ export function createApp(deps: {
       const clean = requireMarkdownPath(rawPath)
       const doc = await readVaultDocumentAsync(config.vaultDir, clean)
       const row = db.getDocument(doc.path)
+      const revisionCount = db.countRevisions(doc.path)
+      const storedUpdatedAt = row?.updated_at ?? 0
+      const lastAuthor = row?.last_author ?? null
+      const digest = createHash("sha256")
+        .update(doc.path)
+        .update("\0")
+        .update(doc.kind)
+        .update("\0")
+        .update(String(storedUpdatedAt))
+        .update("\0")
+        .update(lastAuthor ?? "")
+        .update("\0")
+        .update(String(revisionCount))
+        .update("\0")
+        .update(doc.content)
+        .digest("hex")
+        .slice(0, 24)
+      const etag = `W/"${digest}"`
+      c.header("ETag", etag)
+      c.header("Cache-Control", "no-cache")
+      if (matchesIfNoneMatch(c.req.header("if-none-match"), etag)) {
+        return c.body(null, 304)
+      }
       return c.json({
         ...doc,
         updatedAt: row?.updated_at ?? Date.now(),
-        lastAuthor: row?.last_author ?? null,
-        revisionCount: db.countRevisions(doc.path),
+        lastAuthor,
+        revisionCount,
       })
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -574,13 +598,20 @@ export function createApp(deps: {
           path: saved.path,
           kind: saved.kind,
           revisionCount,
+          ...(saved.revision ? { revision: saved.revision } : {}),
         })
         return c.body(payload, 200, {
           "Content-Type": "application/json",
           "Content-Length": String(Buffer.byteLength(payload, "utf8")),
         })
       }
-      return c.json({ ...saved, revisionCount })
+      return c.json({
+        path: saved.path,
+        content: saved.content,
+        kind: saved.kind,
+        revisionCount,
+        ...(saved.revision ? { revision: saved.revision } : {}),
+      })
     } catch (err) {
       return respondWithSafeError(c, err)
     }
@@ -757,7 +788,13 @@ export function createApp(deps: {
         }
       )
       await collab.pushExternalContent(saved.path, saved.content)
-      return c.json({ ...saved, revisionCount: db.countRevisions(saved.path) })
+      return c.json({
+        path: saved.path,
+        content: saved.content,
+        kind: saved.kind,
+        revisionCount: db.countRevisions(saved.path),
+        ...(saved.revision ? { revision: saved.revision } : {}),
+      })
     } catch (err) {
       return respondWithSafeError(c, err)
     }
@@ -977,14 +1014,27 @@ export function createApp(deps: {
           429
         )
       }
-      db.upsertTyperProfile({
+      const stored = db.upsertTyperProfile({
         id,
         name,
         jsonData: jsonStr,
         summaryJson,
         active: body.activate ?? true,
       })
-      return c.json({ ok: true, id, profile: parsed }, 201)
+      return c.json(
+        {
+          ok: true,
+          id,
+          profile: {
+            ...parsed,
+            id,
+            name,
+            active: stored.active,
+            updatedAt: stored.updatedAt,
+          },
+        },
+        201
+      )
     } catch (err) {
       if (
         err instanceof TyperProfileQuotaError ||
