@@ -2,8 +2,16 @@ import { act, fireEvent, render, screen } from "@testing-library/react"
 import * as React from "react"
 import { afterEach, expect, test, vi } from "vitest"
 import { PanelFrame } from "../components/PanelFrame"
+import {
+  clearPendingPanelFocusHandoff,
+  clearSuppressedFloatingFocus,
+  consumePendingPanelFocusHandoff,
+  setPendingPanelFocusHandoff,
+} from "../lib/panelFocus"
 
 afterEach(() => {
+  clearPendingPanelFocusHandoff()
+  clearSuppressedFloatingFocus()
   vi.restoreAllMocks()
 })
 
@@ -416,6 +424,101 @@ test("cf309456: narrow-viewport close restores toolbar opener (never unrelated F
   flagsBtn.remove()
   hiddenRailBtn.remove()
   toolbarExplorerBtn.remove()
+})
+
+test("5ac1325d: PanelFrame exposes data-panel-action attributes and hands off focus across pin and rail-move remounts", () => {
+  const opener = document.createElement("button")
+  opener.setAttribute("data-panel-toggle", "explorer")
+  document.body.appendChild(opener)
+  opener.focus()
+
+  function Harness() {
+    const [pinned, setPinned] = React.useState(false)
+    const [side, setSide] = React.useState<"left" | "right">("left")
+    const [open, setOpen] = React.useState(true)
+    if (!open) return null
+    const frame = (
+      <PanelFrame
+        key={`${side}-${pinned ? "docked" : "floating"}`}
+        panelId="explorer"
+        side={side}
+        pinned={pinned}
+        floating={!pinned}
+        onClose={() => setOpen(false)}
+        onTogglePin={setPinned}
+        onMove={() => setSide((s) => (s === "left" ? "right" : "left"))}
+      >
+        <div>panel body</div>
+      </PanelFrame>
+    )
+    return pinned ? <div data-dock={side}>{frame}</div> : <div data-float={side}>{frame}</div>
+  }
+
+  const focusSpy = vi.spyOn(HTMLElement.prototype, "focus")
+  render(<Harness />)
+
+  const pinBtn = screen.getByLabelText("Pin Panel")
+  expect(pinBtn.getAttribute("data-panel-action")).toBe("pin")
+  const moveBtn = screen.getByLabelText("Move Explorer to Right Rail")
+  expect(moveBtn.getAttribute("data-panel-action")).toBe("move")
+
+  // Pinning remounts floating -> docked and hands off focus to Unpin Panel with preventScroll.
+  act(() => {
+    pinBtn.focus()
+    fireEvent.click(pinBtn)
+  })
+  const unpinBtn = screen.getByLabelText("Unpin Panel")
+  expect(document.activeElement).toBe(unpinBtn)
+  expect(focusSpy).toHaveBeenLastCalledWith({ preventScroll: true })
+
+  // Moving remounts left -> right and hands off focus to opposite-rail Move button.
+  const dockedMoveBtn = screen.getByLabelText("Move Explorer to Right Rail")
+  act(() => {
+    dockedMoveBtn.focus()
+    fireEvent.click(dockedMoveBtn)
+  })
+  const oppositeMoveBtn = screen.getByLabelText("Move Explorer to Left Rail")
+  expect(document.activeElement).toBe(oppositeMoveBtn)
+  expect(focusSpy).toHaveBeenLastCalledWith({ preventScroll: true })
+
+  // Opener survived both pin and move remounts and is restored on Close.
+  const closeBtn = screen.getByLabelText("Close Panel")
+  act(() => {
+    closeBtn.focus()
+    fireEvent.click(closeBtn)
+  })
+  expect(document.activeElement).toBe(opener)
+
+  opener.remove()
+})
+
+test("5ac1325d: pending panel focus handoff consumes once, ignores mismatches, and auto-expires if unused", () => {
+  vi.useFakeTimers()
+  try {
+    setPendingPanelFocusHandoff({
+      panelId: "explorer",
+      action: "pin",
+      opener: null,
+    })
+    expect(consumePendingPanelFocusHandoff("validator")).toBeNull()
+    expect(consumePendingPanelFocusHandoff("explorer")).toEqual({
+      panelId: "explorer",
+      action: "pin",
+      opener: null,
+    })
+    expect(consumePendingPanelFocusHandoff("explorer")).toBeNull()
+
+    // Unused handoff expires on next macrotask so stale handoffs never linger.
+    setPendingPanelFocusHandoff({
+      panelId: "explorer",
+      action: "move",
+      opener: null,
+    })
+    vi.runAllTimers()
+    expect(consumePendingPanelFocusHandoff("explorer")).toBeNull()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 // Keep React referenced for JSX transform parity in some runners.

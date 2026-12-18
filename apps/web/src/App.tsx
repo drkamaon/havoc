@@ -65,6 +65,12 @@ import {
   type VaultTreeNode,
 } from "./lib/httpApi"
 import {
+  clearPendingPanelFocusHandoff,
+  getPanelOpener,
+  restoreFocusAfterClose,
+  suppressNextFloatingFocus,
+} from "./lib/panelFocus"
+import {
   closePanelSide,
   focusPanel,
   movePanel,
@@ -527,12 +533,23 @@ function readStoredTheme(): WorkbenchTheme {
   return "cutting-mat"
 }
 
-function useIsWide(minWidth = 900): boolean {
+function useIsWide(minWidth = 900, onNarrowTransition?: () => void): boolean {
   const [wide, setWide] = React.useState(() =>
     typeof window === "undefined" ? true : window.innerWidth >= minWidth
   )
+  const wideRef = React.useRef(wide)
+  wideRef.current = wide
+  const onNarrowRef = React.useRef(onNarrowTransition)
+  onNarrowRef.current = onNarrowTransition
   React.useEffect(() => {
-    const update = () => setWide(window.innerWidth >= minWidth)
+    const update = () => {
+      const next = window.innerWidth >= minWidth
+      if (wideRef.current && !next) {
+        onNarrowRef.current?.()
+      }
+      wideRef.current = next
+      setWide(next)
+    }
     update()
     window.addEventListener("resize", update)
     return () => window.removeEventListener("resize", update)
@@ -736,7 +753,6 @@ function HavocWorkbench({
   const [collabMounted, setCollabMounted] = React.useState(false)
   const collabRef = React.useRef<CollabBridgeHandle>(NOOP_COLLAB_HANDLE)
 
-  const isWide = useIsWide()
   const saveTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map()
   )
@@ -764,6 +780,25 @@ function HavocWorkbench({
   treeRef.current = tree
   const panelLayoutRef = React.useRef(panelLayout)
   panelLayoutRef.current = panelLayout
+  const handleNarrowTransition = React.useCallback(() => {
+    const layout = panelLayoutRef.current
+    const activePinned: PanelId[] = []
+    if (layout.left.activeId && layout.left.pinned) {
+      activePinned.push(layout.left.activeId)
+    }
+    if (layout.right.activeId && layout.right.pinned) {
+      activePinned.push(layout.right.activeId)
+    }
+    for (const id of activePinned) {
+      const frame = document.querySelector<HTMLElement>(
+        `[data-panel-frame="${id}"]`
+      )
+      if (!frame?.contains(document.activeElement)) {
+        suppressNextFloatingFocus(id)
+      }
+    }
+  }, [])
+  const isWide = useIsWide(900, handleNarrowTransition)
   const scmOpen =
     panelLayout.left.activeId === "scm" || panelLayout.right.activeId === "scm"
   const scmOpenRef = React.useRef(scmOpen)
@@ -1515,6 +1550,28 @@ function HavocWorkbench({
     setSettingsOpen(true)
   }, [])
 
+  const togglePanelWithFocus = React.useCallback((id: PanelId) => {
+    const current = panelLayoutRef.current
+    const isCurrentlyOpen =
+      current.left.activeId === id || current.right.activeId === id
+    const frame = isCurrentlyOpen
+      ? document.querySelector<HTMLElement>(`[data-panel-frame="${id}"]`)
+      : null
+    const hadFocusInsideFrame =
+      frame !== null && frame.contains(document.activeElement)
+    const opener = hadFocusInsideFrame ? getPanelOpener(id) : null
+
+    if (isCurrentlyOpen) {
+      clearPendingPanelFocusHandoff(id)
+    }
+
+    setPanelLayout((prev) => togglePanel(prev, id))
+
+    if (hadFocusInsideFrame) {
+      restoreFocusAfterClose(id, opener)
+    }
+  }, [])
+
   useShortcut(
     "mod+alt+n",
     () => requestNewDoc("script"),
@@ -1530,12 +1587,12 @@ function HavocWorkbench({
   })
   useShortcut(
     "mod+b",
-    () => setPanelLayout((prev) => togglePanel(prev, "explorer")),
+    () => togglePanelWithFocus("explorer"),
     { allowInInput: true, description: "Toggle Explorer Panel" }
   )
   useShortcut(
     "mod+j",
-    () => setPanelLayout((prev) => togglePanel(prev, "validator")),
+    () => togglePanelWithFocus("validator"),
     { allowInInput: true, description: "Toggle Proof Validator Panel" }
   )
   useShortcut("mod+s", () => activeDocPath && openSnapshotDialog(), {
@@ -1861,7 +1918,7 @@ function HavocWorkbench({
     (action: string) => {
       if (action.startsWith("panel:")) {
         const id = action.slice("panel:".length) as PanelId
-        setPanelLayout((prev) => togglePanel(prev, id))
+        togglePanelWithFocus(id)
         return
       }
       if (action.startsWith("theme:")) {
@@ -1975,6 +2032,7 @@ function HavocWorkbench({
           setPanelLayout((prev) => focusPanel(prev, "validator"))
           break
         case "panels-reset":
+          clearPendingPanelFocusHandoff()
           setPanelLayout((prev) => ({
             ...prev,
             left: { activeId: null, pinned: false },
@@ -2069,6 +2127,7 @@ function HavocWorkbench({
       requestDeleteDoc,
       requestNewDoc,
       runEditorCommand,
+      togglePanelWithFocus,
       updateActiveBlock,
     ]
   )
@@ -2552,10 +2611,7 @@ function HavocWorkbench({
     },
     [handleDeleteDoc]
   )
-  const handleTogglePanel = React.useCallback(
-    (id: PanelId) => setPanelLayout((prev) => togglePanel(prev, id)),
-    []
-  )
+  const handleTogglePanel = togglePanelWithFocus
   const handleCursorChange = React.useCallback((line: number, col: number) => {
     setCursorLine((prevLine) => (prevLine === line ? prevLine : line))
     setCursorCol((prevCol) => (prevCol === col ? prevCol : col))
