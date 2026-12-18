@@ -378,7 +378,7 @@ export const EditorArea = React.memo(function EditorArea({
                             <>
                               <span
                                 aria-hidden="true"
-                                className="size-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
+                                className="havoc-unsaved-dot size-1.5 shrink-0 rounded-full bg-[var(--ui-primary)]"
                               />
                               <span className="sr-only"> (unsaved)</span>
                             </>
