@@ -2310,7 +2310,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
               <div className="flex shrink-0 items-center gap-1">
                 <Button
                   aria-expanded={compactMetaOpen}
-                  aria-controls="compact-script-meta"
+                  aria-controls={compactMetaOpen ? "compact-script-meta" : undefined}
                   className="havoc-icon-btn h-6 px-2 text-[0.6875rem]"
                   onClick={() => setCompactMetaOpen((prev) => !prev)}
                 >

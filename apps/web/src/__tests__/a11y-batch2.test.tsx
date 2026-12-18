@@ -255,27 +255,50 @@ test("SplitScriptEditor compact Meta disclosure exposes aria-expanded/aria-contr
     }))
   )
 
-  render(
-    <SplitScriptEditor
-      markdown={SAMPLE_SCRIPT}
-      onChange={() => {}}
-      activeProfile={null}
-      resolveAssetUrl={(ref) => `/api/assets/${ref}`}
-      onUploadAsset={async (file) => ({ path: `assets/${file.name}`, name: file.name })}
-      activeBlockId={null}
-      onFocusBlock={() => {}}
-    />
-  )
+  const baseProps = {
+    markdown: SAMPLE_SCRIPT,
+    onChange: () => {},
+    activeProfile: null,
+    resolveAssetUrl: (ref: string) => `/api/assets/${ref}`,
+    onUploadAsset: async (file: File) => ({
+      path: `assets/${file.name}`,
+      name: file.name,
+    }),
+    activeBlockId: null,
+    onFocusBlock: () => {},
+  }
+
+  const { rerender } = render(<SplitScriptEditor {...baseProps} />)
 
   expect(screen.getByRole("region", { name: "Script Split View" })).toBeTruthy()
   const metaBtn = screen.getByRole("button", { name: "Meta" })
   expect(metaBtn.getAttribute("aria-expanded")).toBe("false")
-  expect(metaBtn.getAttribute("aria-controls")).toBe("compact-script-meta")
+  expect(metaBtn.hasAttribute("aria-controls")).toBe(false)
+  expect(metaBtn.getAttribute("aria-controls")).toBeNull()
   expect(document.getElementById("compact-script-meta")).toBeNull()
 
   fireEvent.click(metaBtn)
   expect(metaBtn.getAttribute("aria-expanded")).toBe("true")
+  expect(metaBtn.getAttribute("aria-controls")).toBe("compact-script-meta")
   expect(metaBtn.textContent).toBe("Hide Meta")
+  expect(document.getElementById("compact-script-meta")).toBeTruthy()
+
+  fireEvent.click(metaBtn)
+  expect(metaBtn.getAttribute("aria-expanded")).toBe("false")
+  expect(metaBtn.hasAttribute("aria-controls")).toBe(false)
+  expect(metaBtn.getAttribute("aria-controls")).toBeNull()
+  expect(metaBtn.textContent).toBe("Meta")
+  expect(document.getElementById("compact-script-meta")).toBeNull()
+
+  // Programmatic expansion via focusRequest.frontmatterField binds aria-controls and mounts panel
+  rerender(
+    <SplitScriptEditor
+      {...baseProps}
+      focusRequest={{ seq: 1, frontmatterField: "chapter" }}
+    />
+  )
+  expect(metaBtn.getAttribute("aria-expanded")).toBe("true")
+  expect(metaBtn.getAttribute("aria-controls")).toBe("compact-script-meta")
   expect(document.getElementById("compact-script-meta")).toBeTruthy()
 
   // Switch to scan pane and verify Page scan viewport region role
