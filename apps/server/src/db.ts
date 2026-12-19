@@ -28,6 +28,19 @@ import {
   type FtsWorkerResponse,
 } from "./ftsWorker.js"
 import {
+  PERSIST_CONTROL_BUFFER_BYTES,
+  PERSIST_CONTROL_BUSY_IDX,
+  PERSIST_CONTROL_CANCEL_GEN_IDX,
+  PERSIST_CONTROL_DB_OPEN_IDX,
+  PERSIST_CONTROL_SHUTDOWN_IDX,
+  type PersistWorkerErrorPayload,
+  type PersistWorkerFlushRequest,
+  type PersistWorkerInitData,
+  type PersistWorkerRequest,
+  type PersistWorkerResponse,
+  type PersistWorkerSaveRequest,
+} from "./persistWorker.js"
+import {
   DEFAULT_SEARCH_MAX_MATCHES,
   extractMatchesFromContent,
   type SearchLineMatch,
@@ -266,8 +279,10 @@ export interface PersistDocumentSaveRevisionInput {
   message: string
   author: string
   content?: string
+  contentHash?: string
   force?: boolean
   maxRevisionTotalBytes?: number
+  isolateQuotaError?: boolean
 }
 
 export interface PersistDocumentSaveInput {
@@ -275,12 +290,14 @@ export interface PersistDocumentSaveInput {
   mtimeMs: number
   content: string
   ftsQuietDebounceMs?: number
+  returnContentHash?: boolean
   revision?: PersistDocumentSaveRevisionInput
 }
 
 export interface PersistDocumentSaveResult {
   revision: RevisionSummaryRow | null
   revisionQuotaExceeded: boolean
+  contentHash?: string
 }
 
 export interface CreateRevisionInput {
@@ -288,6 +305,7 @@ export interface CreateRevisionInput {
   message: string
   author: string
   content: string
+  contentHash?: string
   force?: boolean
   maxRevisionTotalBytes?: number
   includeContent?: boolean
@@ -455,6 +473,20 @@ interface PendingWorkerStream {
   cleanupAbort?: () => void
 }
 
+interface PendingPersistSaveJob {
+  id: number
+  readonly opSeq: number
+  readonly docPath: string
+  readonly contentVersion: number
+  readonly debounceMs: number
+  readonly requestBase: Omit<PersistWorkerSaveRequest, "id" | "cancelGen">
+  readonly originalInput: PersistDocumentSaveInput
+  readonly settledPromise: Promise<void>
+  resolveSettled: () => void
+  resolve: (res: PersistDocumentSaveResult) => void
+  reject: (err: Error) => void
+}
+
 export function countLines(content: string): number {
   let lines = 1
   let idx = content.indexOf("\n")
@@ -527,6 +559,27 @@ export class HavocDatabase {
   >()
   private ftsWorkerTerminatePromise: Promise<number> | null = null
   private pendingFtsOrphanCleanup = false
+  private persistWorker: Worker | null = null
+  private persistWorkerControl: Int32Array | null = null
+  private persistWorkerUnavailable = false
+  private persistWorkerEverSucceeded = false
+  private persistWorkerSaveCountValue = 0
+  private persistWorkerNextId = 1
+  private persistOpSeq = 0
+  private readonly pendingPersistSaves = new Map<
+    number,
+    PendingPersistSaveJob
+  >()
+  private readonly inFlightPersistByPath = new Map<
+    string,
+    Set<PendingPersistSaveJob>
+  >()
+  private readonly persistPathFenceSeq = new Map<string, number>()
+  private readonly pendingPersistFlushes = new Map<
+    number,
+    { resolve: () => void; reject: (err: Error) => void }
+  >()
+  private persistWorkerTerminatePromise: Promise<number> | null = null
   private walModeEnabled = false
   private searchWorker: Worker | null = null
   private searchWorkerControl: Int32Array | null = null
@@ -962,6 +1015,18 @@ export class HavocDatabase {
 
   get ftsWorkerDeleteCount(): number {
     return this.ftsWorkerDeleteCountValue
+  }
+
+  get hasActivePersistWorker(): boolean {
+    return this.persistWorker !== null
+  }
+
+  get persistWorkerSaveCount(): number {
+    return this.persistWorkerSaveCountValue
+  }
+
+  get pendingPersistSaveCount(): number {
+    return this.pendingPersistSaves.size
   }
 
   get pendingFtsOrphanCount(): number {
@@ -1868,6 +1933,388 @@ export class HavocDatabase {
     this.ftsWorkerTerminatePromise = worker.terminate().catch(() => 0)
   }
 
+  private canUsePersistWorker(): boolean {
+    return (
+      !this.closed &&
+      !this.closing &&
+      !this.persistWorkerUnavailable &&
+      this.walModeEnabled &&
+      this.dbPath.length > 0 &&
+      this.dbPath !== ":memory:" &&
+      !this.dbPath.startsWith("file::memory:")
+    )
+  }
+
+  private updatePersistWorkerRef(): void {
+    const worker = this.persistWorker
+    if (!worker) return
+    if (
+      this.pendingPersistSaves.size > 0 ||
+      this.pendingPersistFlushes.size > 0
+    ) {
+      worker.ref()
+    } else {
+      worker.unref()
+    }
+  }
+
+  private removePendingPersistJob(job: PendingPersistSaveJob): void {
+    this.pendingPersistSaves.delete(job.id)
+    const byPath = this.inFlightPersistByPath.get(job.docPath)
+    if (byPath) {
+      byPath.delete(job)
+      if (byPath.size === 0) {
+        this.inFlightPersistByPath.delete(job.docPath)
+        this.persistPathFenceSeq.delete(job.docPath)
+      }
+    }
+    this.updatePersistWorkerRef()
+  }
+
+  private reconstructPersistWorkerError(
+    payload: PersistWorkerErrorPayload
+  ): Error {
+    if (payload.kind === "revision-quota") {
+      return new RevisionQuotaError(payload.message)
+    }
+    const err = new Error(payload.message) as Error & {
+      errcode?: number
+      errstr?: string
+    }
+    if (payload.errcode !== undefined) {
+      err.errcode = payload.errcode
+    }
+    if (payload.errstr !== undefined) {
+      err.errstr = payload.errstr
+    }
+    return err
+  }
+
+  private dispatchPersistJobToWorker(job: PendingPersistSaveJob): boolean {
+    const worker = this.ensurePersistWorker()
+    const control = this.persistWorkerControl
+    if (!worker || !control) return false
+
+    const cancelGen = Atomics.load(control, PERSIST_CONTROL_CANCEL_GEN_IDX)
+    const msg: PersistWorkerSaveRequest = {
+      ...job.requestBase,
+      id: job.id,
+      cancelGen,
+    }
+    this.updatePersistWorkerRef()
+    try {
+      worker.postMessage(msg)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private ensurePersistWorker(): Worker | null {
+    if (!this.canUsePersistWorker()) return null
+    if (this.persistWorker) return this.persistWorker
+
+    const currentPath = fileURLToPath(import.meta.url)
+    const currentExt = path.extname(currentPath)
+    const isTsRuntime = currentExt === ".ts" || currentExt === ".mts"
+    const workerUrl = new URL(
+      isTsRuntime ? "./persistWorker.ts" : "./persistWorker.js",
+      import.meta.url
+    )
+    const hasNativeTs = Boolean(
+      (process.features as { typescript?: string | boolean }).typescript
+    )
+    const execArgv = isTsRuntime
+      ? hasNativeTs
+        ? []
+        : ["--experimental-strip-types"]
+      : []
+
+    const controlBuffer = new SharedArrayBuffer(PERSIST_CONTROL_BUFFER_BYTES)
+    const controlView = new Int32Array(controlBuffer)
+    const workerData: PersistWorkerInitData = {
+      dbPath: this.dbPath,
+      controlBuffer,
+      sqliteSynchronous: this.sqliteSynchronous,
+      maxRevisionsPerDoc: this.maxRevisionsPerDoc,
+      maxTotalRevisions: this.maxTotalRevisions,
+      maxRevisionTotalBytes: this.maxRevisionTotalBytes,
+    }
+
+    let worker: Worker
+    try {
+      worker = new Worker(workerUrl, {
+        workerData,
+        execArgv,
+      })
+    } catch {
+      this.persistWorkerUnavailable = true
+      return null
+    }
+
+    worker.unref()
+    this.persistWorker = worker
+    this.persistWorkerControl = controlView
+
+    worker.on("message", (msg: PersistWorkerResponse) => {
+      if (this.persistWorker !== worker) return
+
+      if (msg.type === "flushed") {
+        this.persistWorkerEverSucceeded = true
+        const pending = this.pendingPersistFlushes.get(msg.id)
+        if (pending) {
+          this.pendingPersistFlushes.delete(msg.id)
+          this.updatePersistWorkerRef()
+          pending.resolve()
+        }
+        return
+      }
+
+      if (msg.type === "save-result") {
+        const job = this.pendingPersistSaves.get(msg.id)
+        if (!job) return
+
+        if (msg.status === "fenced") {
+          const fenceSeq = this.persistPathFenceSeq.get(job.docPath) ?? 0
+          if (this.closed || this.closing) {
+            this.removePendingPersistJob(job)
+            job.reject(new Error("Database is closed"))
+            job.resolveSettled()
+            return
+          }
+          if (job.opSeq < fenceSeq) {
+            this.removePendingPersistJob(job)
+            job.resolve({ revision: null, revisionQuotaExceeded: false })
+            job.resolveSettled()
+            return
+          }
+          // Collateral fence from a sync write/delete on another path: retry on
+          // the worker with the updated cancel generation.
+          this.pendingPersistSaves.delete(job.id)
+          const nextId = ++this.persistWorkerNextId
+          job.id = nextId
+          this.pendingPersistSaves.set(nextId, job)
+          if (!this.dispatchPersistJobToWorker(job)) {
+            this.removePendingPersistJob(job)
+            try {
+              const fallbackRes = this.persistDocumentSave(job.originalInput)
+              job.resolve(fallbackRes)
+            } catch (err) {
+              job.reject(err instanceof Error ? err : new Error(String(err)))
+            } finally {
+              job.resolveSettled()
+            }
+          }
+          return
+        }
+
+        const isFenced =
+          job.opSeq < (this.persistPathFenceSeq.get(job.docPath) ?? 0)
+        this.removePendingPersistJob(job)
+
+        if (msg.status === "error") {
+          job.reject(this.reconstructPersistWorkerError(msg.error))
+          job.resolveSettled()
+          return
+        }
+
+        this.persistWorkerEverSucceeded = true
+        this.persistWorkerSaveCountValue++
+
+        if (!this.closed && !this.closing && !isFenced) {
+          const prevVersion = this.pendingFtsVersions.get(job.docPath) ?? 0
+          if (job.contentVersion >= prevVersion) {
+            const now = Date.now()
+            this.markSearchContentDirty(
+              job.docPath,
+              now + job.debounceMs,
+              job.contentVersion
+            )
+            this.scheduleFtsDrain(now)
+          }
+        }
+
+        job.resolve({
+          revision: msg.revision,
+          revisionQuotaExceeded: msg.revisionQuotaExceeded,
+          ...(msg.contentHash !== undefined
+            ? { contentHash: msg.contentHash }
+            : {}),
+        })
+        job.resolveSettled()
+      }
+    })
+
+    const handleWorkerFailure = (reason: string): void => {
+      if (this.persistWorker !== worker) return
+      this.persistWorker = null
+      this.persistWorkerControl = null
+      if (!this.closed && !this.closing && !this.persistWorkerEverSucceeded) {
+        this.persistWorkerUnavailable = true
+      }
+
+      for (const [id, pending] of Array.from(this.pendingPersistFlushes)) {
+        this.pendingPersistFlushes.delete(id)
+        if (this.closed || this.closing) {
+          pending.resolve()
+        } else {
+          pending.reject(new Error(reason))
+        }
+      }
+
+      const jobs = Array.from(this.pendingPersistSaves.values())
+      for (const job of jobs) {
+        const isFenced =
+          job.opSeq < (this.persistPathFenceSeq.get(job.docPath) ?? 0)
+        this.removePendingPersistJob(job)
+        if (this.closed || this.closing) {
+          job.reject(new Error("Database is closed"))
+          job.resolveSettled()
+          continue
+        }
+        if (isFenced) {
+          job.resolve({ revision: null, revisionQuotaExceeded: false })
+          job.resolveSettled()
+          continue
+        }
+        try {
+          const fallbackRes = this.persistDocumentSave(job.originalInput)
+          job.resolve(fallbackRes)
+        } catch (err) {
+          job.reject(err instanceof Error ? err : new Error(String(err)))
+        } finally {
+          job.resolveSettled()
+        }
+      }
+    }
+
+    worker.on("error", (err) => {
+      handleWorkerFailure(err instanceof Error ? err.message : String(err))
+    })
+
+    worker.on("exit", (code) => {
+      if (this.persistWorker === worker) {
+        handleWorkerFailure(`Persist worker exited with code ${code}`)
+      }
+    })
+
+    return worker
+  }
+
+  private pauseAndFencePersistWorkerSync(): void {
+    const control = this.persistWorkerControl
+    if (!control) return
+    Atomics.add(control, PERSIST_CONTROL_CANCEL_GEN_IDX, 1)
+    if (Atomics.load(control, PERSIST_CONTROL_BUSY_IDX) !== 0) {
+      try {
+        Atomics.wait(control, PERSIST_CONTROL_BUSY_IDX, 1, 2000)
+      } catch {
+        // Non-fatal: SQLite busy_timeout still protects the transaction.
+      }
+    }
+  }
+
+  private fencePersistPathSync(docPath: string): void {
+    if (!this.inFlightPersistByPath.has(docPath)) return
+    this.persistPathFenceSeq.set(docPath, ++this.persistOpSeq)
+    this.pauseAndFencePersistWorkerSync()
+  }
+
+  private fencePersistPathsSync(docPaths: readonly string[]): void {
+    let anyInFlight = false
+    for (const docPath of docPaths) {
+      if (this.inFlightPersistByPath.has(docPath)) {
+        this.persistPathFenceSeq.set(docPath, ++this.persistOpSeq)
+        anyInFlight = true
+      }
+    }
+    if (anyInFlight) {
+      this.pauseAndFencePersistWorkerSync()
+    }
+  }
+
+  private shutdownPersistWorker(): void {
+    const worker = this.persistWorker
+    const control = this.persistWorkerControl
+    this.persistWorker = null
+    this.persistWorkerControl = null
+
+    for (const [id, pending] of Array.from(this.pendingPersistFlushes)) {
+      this.pendingPersistFlushes.delete(id)
+      pending.resolve()
+    }
+
+    for (const job of Array.from(this.pendingPersistSaves.values())) {
+      this.pendingPersistSaves.delete(job.id)
+      job.reject(new Error("Database is closed"))
+      job.resolveSettled()
+    }
+    this.inFlightPersistByPath.clear()
+    this.persistPathFenceSeq.clear()
+
+    if (control) {
+      Atomics.store(control, PERSIST_CONTROL_SHUTDOWN_IDX, 1)
+      Atomics.add(control, PERSIST_CONTROL_CANCEL_GEN_IDX, 1)
+    }
+
+    if (!worker) return
+
+    try {
+      const closeMsg: PersistWorkerRequest = { type: "close" }
+      worker.postMessage(closeMsg)
+    } catch {
+      // Worker may already be exiting.
+    }
+
+    if (control && Atomics.load(control, PERSIST_CONTROL_DB_OPEN_IDX) !== 0) {
+      try {
+        Atomics.wait(control, PERSIST_CONTROL_DB_OPEN_IDX, 1, 1500)
+      } catch {
+        // Non-fatal: proceed to terminate worker.
+      }
+    }
+
+    worker.unref()
+    this.persistWorkerTerminatePromise = worker.terminate().catch(() => 0)
+  }
+
+  async flushPersistWorkerAsync(docPath?: string): Promise<void> {
+    if (docPath !== undefined) {
+      const jobs = Array.from(this.inFlightPersistByPath.get(docPath) ?? [])
+      if (jobs.length > 0) {
+        await Promise.all(jobs.map((job) => job.settledPromise))
+      }
+      return
+    }
+
+    const jobs = Array.from(this.pendingPersistSaves.values())
+    if (jobs.length > 0) {
+      await Promise.all(jobs.map((job) => job.settledPromise))
+    }
+
+    const worker = this.persistWorker
+    if (!worker || this.closed) return
+
+    const id = ++this.persistWorkerNextId
+    const flushPromise = new Promise<void>((resolve, reject) => {
+      this.pendingPersistFlushes.set(id, { resolve, reject })
+    })
+    this.updatePersistWorkerRef()
+    try {
+      const msg: PersistWorkerFlushRequest = { type: "flush", id }
+      worker.postMessage(msg)
+    } catch {
+      this.pendingPersistFlushes.delete(id)
+      this.updatePersistWorkerRef()
+      return
+    }
+    try {
+      await flushPromise
+    } catch {
+      // Worker exited or failed; any in-flight saves already fell back or settled.
+    }
+  }
+
   private dispatchReadyFtsToWorker(now: number, forceAll = false): boolean {
     if (!this.canUseFtsWorker()) return false
 
@@ -2522,6 +2969,9 @@ export class HavocDatabase {
    * synchronous in-process draining otherwise.
    */
   async flushSearchIndexAsync(): Promise<void> {
+    if (this.pendingPersistSaves.size > 0) {
+      await this.flushPersistWorkerAsync()
+    }
     if (this.ftsDrainTimer) {
       clearTimeout(this.ftsDrainTimer)
       this.ftsDrainTimer = null
@@ -2614,8 +3064,9 @@ export class HavocDatabase {
       this.ftsDrainTimer = null
     }
     this.ftsDrainTargetAt = 0
-    // Shut down the background FTS5 worker first so its SQLite handle is closed
-    // before the final in-process flush and WAL truncate checkpoint.
+    // Shut down the persistence and FTS5 workers first so their SQLite handles
+    // are closed before the final in-process flush and WAL truncate checkpoint.
+    this.shutdownPersistWorker()
     this.shutdownFtsWorker()
     try {
       this.flushSearchIndex()
@@ -2645,6 +3096,13 @@ export class HavocDatabase {
     }
     this.closeAsyncPromise = (async () => {
       if (!this.closed && !this.closing) {
+        if (this.persistWorker !== null || this.pendingPersistSaves.size > 0) {
+          try {
+            await this.flushPersistWorkerAsync()
+          } catch {
+            // Best-effort flush before terminating the persistence worker.
+          }
+        }
         if (
           this.ftsWorker !== null &&
           (this.pendingFtsPaths.size > 0 ||
@@ -2663,6 +3121,11 @@ export class HavocDatabase {
           this.ftsDrainTimer = null
         }
         this.ftsDrainTargetAt = 0
+        this.shutdownPersistWorker()
+        if (this.persistWorkerTerminatePromise) {
+          await this.persistWorkerTerminatePromise
+          this.persistWorkerTerminatePromise = null
+        }
         this.shutdownFtsWorker()
         if (this.ftsWorkerTerminatePromise) {
           await this.ftsWorkerTerminatePromise
@@ -2692,6 +3155,10 @@ export class HavocDatabase {
         }
         this.db.close()
         return
+      }
+      if (this.persistWorkerTerminatePromise) {
+        await this.persistWorkerTerminatePromise
+        this.persistWorkerTerminatePromise = null
       }
       if (this.ftsWorkerTerminatePromise) {
         await this.ftsWorkerTerminatePromise
@@ -2728,6 +3195,7 @@ export class HavocDatabase {
 
   upsertDocument(input: UpsertDocumentInput): void {
     assertValidAuthor(input.author)
+    this.fencePersistPathSync(input.path)
     this.upsertDocumentRow(input, Date.now())
   }
 
@@ -2736,6 +3204,7 @@ export class HavocDatabase {
     for (const input of items) {
       assertValidAuthor(input.author)
     }
+    this.fencePersistPathsSync(items.map((item) => item.path))
     const stmt = this.stmt(`
       INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -2789,6 +3258,7 @@ export class HavocDatabase {
   }
 
   deleteDocument(docPath: string): void {
+    this.fencePersistPathSync(docPath)
     const deferFtsDelete = this.canUseFtsWorker()
     let queuedOrphans = false
     this.db.exec("BEGIN IMMEDIATE")
@@ -2812,6 +3282,13 @@ export class HavocDatabase {
     if (queuedOrphans) {
       this.notifyFtsWorkerOrphans()
     }
+  }
+
+  async deleteDocumentAsync(docPath: string): Promise<void> {
+    if (this.closed) return
+    await this.flushPersistWorkerAsync(docPath)
+    if (this.closed) return
+    this.deleteDocument(docPath)
   }
 
   private deleteSearchContentRow(
@@ -2905,6 +3382,7 @@ export class HavocDatabase {
     content: string,
     options?: { ftsQuietDebounceMs?: number }
   ): void {
+    this.fencePersistPathSync(docPath)
     const now = Date.now()
     const debounceMs = this.resolveFtsQuietDebounceMs(
       options?.ftsQuietDebounceMs
@@ -2927,11 +3405,26 @@ export class HavocDatabase {
       assertValidRevisionMessage(input.revision.message)
     }
 
+    this.fencePersistPathSync(input.document.path)
+
     const now = Date.now()
     const debounceMs = this.resolveFtsQuietDebounceMs(input.ftsQuietDebounceMs)
     const contentVersion = ++this.ftsVersionSeq
     let revision: RevisionSummaryRow | null = null
     let revisionQuotaExceeded = false
+
+    let revHash: string | undefined
+    let docContentHash: string | undefined
+    if (input.revision) {
+      const revContent = input.revision.content ?? input.content
+      revHash = input.revision.contentHash ?? sha256(revContent)
+      if (input.returnContentHash) {
+        docContentHash =
+          revContent === input.content ? revHash : sha256(input.content)
+      }
+    } else if (input.returnContentHash) {
+      docContentHash = sha256(input.content)
+    }
 
     this.db.exec("BEGIN IMMEDIATE")
     try {
@@ -2946,29 +3439,33 @@ export class HavocDatabase {
       )
 
       if (input.revision) {
-        this.db.exec("SAVEPOINT persist_doc_save_revision")
-        try {
-          revision = this.createRevisionInTx(
-            {
-              docPath: input.document.path,
-              message: input.revision.message,
-              author: input.revision.author,
-              content: input.revision.content ?? input.content,
-              force: input.revision.force,
-              maxRevisionTotalBytes: input.revision.maxRevisionTotalBytes,
-              includeContent: false,
-            },
-            now
-          )
-          this.db.exec("RELEASE SAVEPOINT persist_doc_save_revision")
-        } catch (err) {
-          if (err instanceof RevisionQuotaError) {
-            this.db.exec("ROLLBACK TO SAVEPOINT persist_doc_save_revision")
+        const isolateQuota = input.revision.isolateQuotaError !== false
+        const revisionInput: CreateRevisionInput & { includeContent: false } = {
+          docPath: input.document.path,
+          message: input.revision.message,
+          author: input.revision.author,
+          content: input.revision.content ?? input.content,
+          contentHash: revHash,
+          force: input.revision.force,
+          maxRevisionTotalBytes: input.revision.maxRevisionTotalBytes,
+          includeContent: false,
+        }
+        if (isolateQuota) {
+          this.db.exec("SAVEPOINT persist_doc_save_revision")
+          try {
+            revision = this.createRevisionInTx(revisionInput, now)
             this.db.exec("RELEASE SAVEPOINT persist_doc_save_revision")
-            revisionQuotaExceeded = true
-          } else {
-            throw err
+          } catch (err) {
+            if (err instanceof RevisionQuotaError) {
+              this.db.exec("ROLLBACK TO SAVEPOINT persist_doc_save_revision")
+              this.db.exec("RELEASE SAVEPOINT persist_doc_save_revision")
+              revisionQuotaExceeded = true
+            } else {
+              throw err
+            }
           }
+        } else {
+          revision = this.createRevisionInTx(revisionInput, now)
         }
       }
 
@@ -2989,11 +3486,119 @@ export class HavocDatabase {
     )
     this.scheduleFtsDrain(now)
 
-    return { revision, revisionQuotaExceeded }
+    return {
+      revision,
+      revisionQuotaExceeded,
+      ...(docContentHash !== undefined ? { contentHash: docContentHash } : {}),
+    }
+  }
+
+  async persistDocumentSaveAsync(
+    input: PersistDocumentSaveInput
+  ): Promise<PersistDocumentSaveResult> {
+    if (this.closed || this.closing) {
+      throw new Error("Database is closed")
+    }
+    assertValidAuthor(input.document.author)
+    if (input.revision) {
+      assertValidAuthor(input.revision.author)
+      assertValidRevisionMessage(input.revision.message)
+    }
+
+    if (!this.canUsePersistWorker()) {
+      return this.persistDocumentSave(input)
+    }
+
+    const now = Date.now()
+    const debounceMs = this.resolveFtsQuietDebounceMs(input.ftsQuietDebounceMs)
+    const contentVersion = ++this.ftsVersionSeq
+    const opSeq = ++this.persistOpSeq
+    const id = ++this.persistWorkerNextId
+
+    const requestBase: Omit<PersistWorkerSaveRequest, "id" | "cancelGen"> = {
+      type: "save",
+      now,
+      contentVersion,
+      document: {
+        path: input.document.path,
+        title: input.document.title,
+        kind: input.document.kind,
+        frontmatterJson: input.document.frontmatterJson,
+        author: input.document.author ?? null,
+      },
+      mtimeMs: input.mtimeMs,
+      content: input.content,
+      ...(input.returnContentHash ? { returnContentHash: true } : {}),
+      ...(input.revision
+        ? {
+            revision: {
+              message: input.revision.message,
+              author: input.revision.author,
+              ...(input.revision.content !== undefined &&
+              input.revision.content !== input.content
+                ? { content: input.revision.content }
+                : {}),
+              ...(input.revision.contentHash !== undefined
+                ? { contentHash: input.revision.contentHash }
+                : {}),
+              ...(input.revision.force ? { force: true } : {}),
+              ...(input.revision.maxRevisionTotalBytes !== undefined
+                ? {
+                    maxRevisionTotalBytes: input.revision.maxRevisionTotalBytes,
+                  }
+                : {}),
+              ...(input.revision.isolateQuotaError === false
+                ? { isolateQuotaError: false }
+                : {}),
+            },
+          }
+        : {}),
+    }
+
+    let resolveSettled!: () => void
+    const settledPromise = new Promise<void>((r) => {
+      resolveSettled = r
+    })
+
+    return new Promise<PersistDocumentSaveResult>((resolve, reject) => {
+      const job: PendingPersistSaveJob = {
+        id,
+        opSeq,
+        docPath: input.document.path,
+        contentVersion,
+        debounceMs,
+        requestBase,
+        originalInput: input,
+        settledPromise,
+        resolveSettled,
+        resolve,
+        reject,
+      }
+
+      this.pendingPersistSaves.set(id, job)
+      let byPath = this.inFlightPersistByPath.get(job.docPath)
+      if (!byPath) {
+        byPath = new Set()
+        this.inFlightPersistByPath.set(job.docPath, byPath)
+      }
+      byPath.add(job)
+
+      if (!this.dispatchPersistJobToWorker(job)) {
+        this.removePendingPersistJob(job)
+        try {
+          resolve(this.persistDocumentSave(input))
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)))
+        } finally {
+          resolveSettled()
+        }
+      }
+    })
   }
 
   upsertSearchContentsBatch(entries: readonly SearchContentEntry[]): void {
     if (entries.length === 0 || this.closed) return
+    this.fencePersistPathsSync(entries.map((entry) => entry.path))
     const now = Date.now()
     const versions: Array<{ path: string; contentVersion: number }> = []
     this.db.exec("BEGIN IMMEDIATE")
@@ -3038,6 +3643,7 @@ export class HavocDatabase {
 
   deleteSearchContent(docPath: string): void {
     if (this.closed) return
+    this.fencePersistPathSync(docPath)
     const deferFtsDelete = this.canUseFtsWorker()
     let queuedOrphans = false
     this.db.exec("BEGIN IMMEDIATE")
@@ -3061,6 +3667,7 @@ export class HavocDatabase {
 
   deleteSearchContentsBatch(docPaths: readonly string[]): void {
     if (docPaths.length === 0 || this.closed) return
+    this.fencePersistPathsSync(docPaths)
     const deferFtsDelete = this.canUseFtsWorker()
     let anyQueuedOrphans = false
     this.db.exec("BEGIN IMMEDIATE")
@@ -4362,7 +4969,7 @@ export class HavocDatabase {
     now: number
   ): RevisionRow | RevisionSummaryRow | null {
     const includeContent = input.includeContent !== false
-    const hash = sha256(input.content)
+    const hash = input.contentHash ?? sha256(input.content)
     const metrics = computeRevisionMetrics({
       docPath: input.docPath,
       message: input.message,

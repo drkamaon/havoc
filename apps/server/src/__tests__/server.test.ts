@@ -3510,7 +3510,11 @@ describe("havoc server hardening", () => {
     })
     expect(readFileSync(absPath, "utf8")).toBe("saved seed content\n")
 
-    const persistSaveSpy = vi.spyOn(instance.db, "persistDocumentSave")
+    const persistSaveAsyncSpy = vi.spyOn(
+      instance.db,
+      "persistDocumentSaveAsync"
+    )
+    const persistSaveSyncSpy = vi.spyOn(instance.db, "persistDocumentSave")
     const upsertDocSpy = vi.spyOn(instance.db, "upsertDocument")
     const upsertSearchSpy = vi.spyOn(instance.db, "upsertSearchContent")
     const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
@@ -3533,7 +3537,8 @@ describe("havoc server hardening", () => {
         expect(instance.collab["rooms"].has(docPath)).toBe(false)
         expect(instance.collab["closingPersists"].has(docPath)).toBe(false)
       })
-      expect(persistSaveSpy).not.toHaveBeenCalled()
+      expect(persistSaveAsyncSpy).not.toHaveBeenCalled()
+      expect(persistSaveSyncSpy).not.toHaveBeenCalled()
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
       expect(saveSnapSpy).not.toHaveBeenCalled()
@@ -3558,7 +3563,8 @@ describe("havoc server hardening", () => {
         )
       )
       await instance.collab["persistRoomAsync"](editRoom)
-      expect(persistSaveSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveAsyncSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveSyncSpy).not.toHaveBeenCalled()
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
       // Non-teardown autosave defers Yjs snapshot persistence until quiet period or teardown.
@@ -3570,7 +3576,8 @@ describe("havoc server hardening", () => {
         expect(instance.collab["rooms"].has(docPath)).toBe(false)
         expect(instance.collab["closingPersists"].has(docPath)).toBe(false)
       })
-      expect(persistSaveSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveAsyncSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveSyncSpy).not.toHaveBeenCalled()
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
@@ -3578,7 +3585,8 @@ describe("havoc server hardening", () => {
       expect(instance.collab.yjsFullSnapshotEncodeCount).toBe(encodesBefore + 1)
 
       // 3. Type-and-undo back to saved markdown skips disk & FTS write while persisting updated CRDT state vector.
-      persistSaveSpy.mockClear()
+      persistSaveAsyncSpy.mockClear()
+      persistSaveSyncSpy.mockClear()
       upsertDocSpy.mockClear()
       upsertSearchSpy.mockClear()
       saveSnapSpy.mockClear()
@@ -3611,7 +3619,8 @@ describe("havoc server hardening", () => {
         expect(instance.collab["rooms"].has(docPath)).toBe(false)
         expect(instance.collab["closingPersists"].has(docPath)).toBe(false)
       })
-      expect(persistSaveSpy).not.toHaveBeenCalled()
+      expect(persistSaveAsyncSpy).not.toHaveBeenCalled()
+      expect(persistSaveSyncSpy).not.toHaveBeenCalled()
       expect(upsertDocSpy).not.toHaveBeenCalled()
       expect(upsertSearchSpy).not.toHaveBeenCalled()
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
@@ -3620,7 +3629,8 @@ describe("havoc server hardening", () => {
       expect(readFileSync(absPath, "utf8")).toBe("saved seed content\nv2\n")
 
       // 4. Real edit persists reliably on CollabHub.close().
-      persistSaveSpy.mockClear()
+      persistSaveAsyncSpy.mockClear()
+      persistSaveSyncSpy.mockClear()
       upsertDocSpy.mockClear()
       saveSnapSpy.mockClear()
       const closeClient = new Y.Doc()
@@ -3643,10 +3653,12 @@ describe("havoc server hardening", () => {
       )
       await instance.collab.close()
       expect(readFileSync(absPath, "utf8")).toBe("final saved seed content\nv2\n")
-      expect(persistSaveSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveAsyncSpy).toHaveBeenCalledTimes(1)
+      expect(persistSaveSyncSpy).not.toHaveBeenCalled()
       expect(saveSnapSpy).toHaveBeenCalledTimes(1)
     } finally {
-      persistSaveSpy.mockRestore()
+      persistSaveAsyncSpy.mockRestore()
+      persistSaveSyncSpy.mockRestore()
       upsertDocSpy.mockRestore()
       upsertSearchSpy.mockRestore()
       saveSnapSpy.mockRestore()

@@ -231,6 +231,8 @@ interface RoomState {
   pendingUpdateBytes: number
   lastEncodedRefreshAt: number
   lastPersistedMarkdownHash: string | null
+  lastPersistedDocSeq: number | null
+  lastPersistedTextBytes: number | null
   lastPersistedStateVector: Uint8Array | null
   workerEpoch: number
   docSeq: number
@@ -336,6 +338,8 @@ export class CollabHub {
   private readonly yjsCompactDeltaBytes: number
   private readonly yjsCompactDeltaCount: number
   private yjsFullSnapshotEncodeCountValue = 0
+  private persistRoomMainThreadHashCountValue = 0
+  private persistRoomSkippedUnchangedCountValue = 0
   private collabWorker: Worker | null = null
   private collabWorkerControl: Int32Array | null = null
   private collabWorkerUnavailable = false
@@ -1032,6 +1036,14 @@ export class CollabHub {
 
   get yjsFullSnapshotEncodeCount(): number {
     return this.yjsFullSnapshotEncodeCountValue
+  }
+
+  get persistRoomMainThreadHashCount(): number {
+    return this.persistRoomMainThreadHashCountValue
+  }
+
+  get persistRoomSkippedUnchangedCount(): number {
+    return this.persistRoomSkippedUnchangedCountValue
   }
 
   get collabWorkerHydrationCount(): number {
@@ -1744,6 +1756,10 @@ export class CollabHub {
       pendingUpdateBytes: 0,
       lastEncodedRefreshAt: 0,
       lastPersistedMarkdownHash: params.lastPersistedMarkdownHash,
+      lastPersistedDocSeq:
+        params.lastPersistedMarkdownHash !== null ? 0 : null,
+      lastPersistedTextBytes:
+        params.lastPersistedMarkdownHash !== null ? params.textBytes : null,
       lastPersistedStateVector: params.lastPersistedStateVector,
       workerEpoch: params.workerEpoch,
       docSeq: 0,
@@ -3886,34 +3902,88 @@ export class CollabHub {
           break
         }
         try {
-          const markdown = room.doc.getText("markdown").toString()
-          const markdownHash = sha256Hex(markdown)
-          const markdownChanged = markdownHash !== room.lastPersistedMarkdownHash
+          const seqAtStart = room.docSeq
+          const docAtStart = room.doc
+          const epochAtStart = room.workerEpoch
+          const docUnchangedSincePersist =
+            room.lastPersistedDocSeq !== null &&
+            room.lastPersistedDocSeq === seqAtStart
 
-          // Refresh before awaiting disk I/O so newer edits cannot be overwritten.
-          room.textBytes = Buffer.byteLength(markdown, "utf8")
-          room.textBytesDirty = false
+          if (docUnchangedSincePersist) {
+            this.persistRoomSkippedUnchangedCountValue++
+          } else {
+            const markdown = room.doc.getText("markdown").toString()
+            const nextTextBytes = Buffer.byteLength(markdown, "utf8")
 
-          if (markdownChanged && markdown.length > 0) {
-            const now = Date.now()
-            const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
-            await writeVaultDocumentWithQuotaAsync(
-              this.vaultDir,
-              this.db,
-              room.docPath,
-              markdown,
-              this.vaultQuotas,
-              {
-                author: "collab",
-                snapshotMessage: shouldSnapshot ? "Auto-checkpoint" : undefined,
-                ftsQuietDebounceMs: room.persistTeardown
-                  ? undefined
-                  : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
+            // Refresh before awaiting disk I/O so newer edits cannot be overwritten.
+            room.textBytes = nextTextBytes
+            room.textBytesDirty = false
+
+            let markdownHash: string | undefined
+            let markdownChanged: boolean
+            if (
+              room.lastPersistedTextBytes !== null &&
+              nextTextBytes !== room.lastPersistedTextBytes
+            ) {
+              // Byte length changed, so content definitely differs from the last
+              // persisted version; let persistWorker hash off-thread.
+              markdownChanged = true
+            } else if (room.lastPersistedMarkdownHash === null) {
+              markdownChanged = true
+            } else {
+              this.persistRoomMainThreadHashCountValue++
+              markdownHash = sha256Hex(markdown)
+              markdownChanged = markdownHash !== room.lastPersistedMarkdownHash
+            }
+
+            if (markdownChanged && markdown.length > 0) {
+              const now = Date.now()
+              const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
+              const persisted = await writeVaultDocumentWithQuotaAsync(
+                this.vaultDir,
+                this.db,
+                room.docPath,
+                markdown,
+                this.vaultQuotas,
+                {
+                  author: "collab",
+                  snapshotMessage: shouldSnapshot
+                    ? "Auto-checkpoint"
+                    : undefined,
+                  ftsQuietDebounceMs: room.persistTeardown
+                    ? undefined
+                    : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
+                  contentHash: markdownHash,
+                  returnContentHash: markdownHash === undefined,
+                }
+              )
+              if (
+                room.doc === docAtStart &&
+                room.workerEpoch === epochAtStart &&
+                (room.lastPersistedDocSeq === null ||
+                  seqAtStart >= room.lastPersistedDocSeq)
+              ) {
+                const resolvedHash =
+                  persisted.contentHash ?? markdownHash ?? null
+                if (resolvedHash !== null) {
+                  room.lastPersistedMarkdownHash = resolvedHash
+                }
+                room.lastPersistedDocSeq = seqAtStart
+                room.lastPersistedTextBytes = nextTextBytes
               }
-            )
-            room.lastPersistedMarkdownHash = markdownHash
-            if (shouldSnapshot) {
-              room.lastAutoRevisionAt = now
+              if (shouldSnapshot) {
+                room.lastAutoRevisionAt = now
+              }
+            } else if (!markdownChanged) {
+              if (
+                room.doc === docAtStart &&
+                room.workerEpoch === epochAtStart &&
+                (room.lastPersistedDocSeq === null ||
+                  seqAtStart >= room.lastPersistedDocSeq)
+              ) {
+                room.lastPersistedDocSeq = seqAtStart
+                room.lastPersistedTextBytes = nextTextBytes
+              }
             }
           }
 
@@ -4167,6 +4237,8 @@ export class CollabHub {
     room.textBytesDirty = false
     room.lastEncodedRefreshAt = now
     room.lastPersistedMarkdownHash = stateHash
+    room.lastPersistedDocSeq = 0
+    room.lastPersistedTextBytes = nextTextBytes
     room.lastPersistedStateVector = null
     room.pendingSnapshotUpdates.length = 0
     room.pendingSnapshotUpdateBytes = 0
@@ -4234,6 +4306,8 @@ export class CollabHub {
       room.textBytes = nextTextBytes
       room.textBytesDirty = false
       room.lastPersistedMarkdownHash = sha256Hex(normalized)
+      room.lastPersistedDocSeq = room.docSeq
+      room.lastPersistedTextBytes = nextTextBytes
       return
     }
 
@@ -4330,6 +4404,8 @@ export class CollabHub {
         room.textBytes = nextTextBytes
         room.textBytesDirty = false
         room.lastPersistedMarkdownHash = sha256Hex(normalized)
+        room.lastPersistedDocSeq = room.docSeq
+        room.lastPersistedTextBytes = nextTextBytes
         return
       }
 
@@ -4351,6 +4427,8 @@ export class CollabHub {
         room.textBytes = nextTextBytes
         room.textBytesDirty = false
         room.lastPersistedMarkdownHash = sha256Hex(normalized)
+        room.lastPersistedDocSeq = room.docSeq
+        room.lastPersistedTextBytes = nextTextBytes
         return
       }
 
@@ -4446,6 +4524,8 @@ export class CollabHub {
         room.textBytesDirty = false
         room.lastEncodedRefreshAt = Date.now()
         room.lastPersistedMarkdownHash = workerRes.stateHash
+        room.lastPersistedDocSeq = room.docSeq
+        room.lastPersistedTextBytes = workerRes.textBytes
         return
       }
 
@@ -4503,6 +4583,8 @@ export class CollabHub {
           room.textBytes = nextTextBytes
           room.textBytesDirty = false
           room.lastPersistedMarkdownHash = sha256Hex(normalized)
+          room.lastPersistedDocSeq = room.docSeq
+          room.lastPersistedTextBytes = nextTextBytes
           return
         }
 
@@ -4524,6 +4606,8 @@ export class CollabHub {
           room.textBytes = nextTextBytes
           room.textBytesDirty = false
           room.lastPersistedMarkdownHash = sha256Hex(normalized)
+          room.lastPersistedDocSeq = room.docSeq
+          room.lastPersistedTextBytes = nextTextBytes
           return
         }
       } catch (err) {
