@@ -1394,6 +1394,8 @@ export interface WriteVaultDocumentOptions {
   author?: string
   snapshotMessage?: string
   ftsQuietDebounceMs?: number
+  contentHash?: string
+  returnContentHash?: boolean
 }
 
 async function inspectExistingTargetAsync(
@@ -1429,55 +1431,76 @@ export async function writeVaultDocumentAsync(
   relPath: string,
   content: string,
   options?: WriteVaultDocumentOptions
-): Promise<{ path: string; content: string; kind: "script" | "note" }> {
+): Promise<{
+  path: string
+  content: string
+  kind: "script" | "note"
+  contentHash?: string
+}> {
   assertValidAuthor(options?.author)
   assertValidRevisionMessage(options?.snapshotMessage)
   const { rootAbs, relPath: cleanRel, absPath } =
     await resolveVaultPathWithRootAsync(vaultDir, relPath)
-  const { existsOnDisk } = await inspectExistingTargetAsync(absPath)
-  await mkdir(path.dirname(absPath), { recursive: true })
   const normalized = normalizeNewlines(content)
   const nextBytes = Buffer.byteLength(normalized, "utf8")
   const meta = detectDocMeta(normalized, cleanRel)
-  await writeFile(absPath, normalized, "utf8")
-  let mtimeMs = Date.now()
-  try {
-    mtimeMs = (await stat(absPath)).mtimeMs
-  } catch {
-    // Fall back to wall clock if stat fails immediately after write.
-  }
-  let affectsTree = true
-  try {
-    const prevKind = db.getDocument(cleanRel)?.kind
-    affectsTree = !existsOnDisk || prevKind !== meta.kind
-    db.persistDocumentSave({
-      document: {
-        path: cleanRel,
-        title: meta.title,
-        kind: meta.kind,
-        frontmatterJson: meta.frontmatterJson,
-        author: options?.author ?? null,
-      },
-      mtimeMs,
-      content: normalized,
-      ftsQuietDebounceMs: options?.ftsQuietDebounceMs,
-      revision: options?.snapshotMessage
-        ? {
-            message: options.snapshotMessage,
-            author: options.author ?? "anonymous",
-            content: normalized,
-          }
-        : undefined,
-    })
-  } finally {
-    recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
-  }
+  const precomputedHash =
+    options?.contentHash !== undefined && normalized === content
+      ? options.contentHash
+      : undefined
 
-  return {
-    path: cleanRel,
-    content: normalized,
-    kind: meta.kind,
-  }
+  return withVaultPathLock(rootAbs, cleanRel, async () => {
+    const { existsOnDisk } = await inspectExistingTargetAsync(absPath)
+    await mkdir(path.dirname(absPath), { recursive: true })
+    await writeFile(absPath, normalized, "utf8")
+    let mtimeMs = Date.now()
+    try {
+      mtimeMs = (await stat(absPath)).mtimeMs
+    } catch {
+      // Fall back to wall clock if stat fails immediately after write.
+    }
+    let affectsTree = true
+    let persistedContentHash: string | undefined
+    try {
+      const prevKind = db.getDocument(cleanRel)?.kind
+      affectsTree = !existsOnDisk || prevKind !== meta.kind
+      const persisted = await db.persistDocumentSaveAsync({
+        document: {
+          path: cleanRel,
+          title: meta.title,
+          kind: meta.kind,
+          frontmatterJson: meta.frontmatterJson,
+          author: options?.author ?? null,
+        },
+        mtimeMs,
+        content: normalized,
+        ftsQuietDebounceMs: options?.ftsQuietDebounceMs,
+        returnContentHash: options?.returnContentHash,
+        revision: options?.snapshotMessage
+          ? {
+              message: options.snapshotMessage,
+              author: options.author ?? "anonymous",
+              content: normalized,
+              ...(precomputedHash !== undefined
+                ? { contentHash: precomputedHash }
+                : {}),
+            }
+          : undefined,
+      })
+      persistedContentHash = persisted.contentHash
+    } finally {
+      recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
+    }
+
+    return {
+      path: cleanRel,
+      content: normalized,
+      kind: meta.kind,
+      ...(persistedContentHash !== undefined
+        ? { contentHash: persistedContentHash }
+        : {}),
+    }
+  })
 }
 
 function pruneEmptyAncestorDirsSync(
@@ -1589,39 +1612,38 @@ export async function deleteVaultDocumentAsync(
   db: HavocDatabase,
   relPath: string
 ): Promise<void> {
-  const resolved = await resolveVaultPathAsync(vaultDir, relPath)
-  const { stat, missing, inaccessible } = await lstatSafeAsync(resolved.absPath)
-  if (inaccessible) {
-    throw new VaultError(
-      403,
-      "PATH_NOT_ACCESSIBLE",
-      "Vault path is not accessible"
-    )
-  }
-  if (!missing) {
-    if (stat!.isSymbolicLink()) {
+  const { rootAbs, relPath: cleanRel, absPath } =
+    await resolveVaultPathWithRootAsync(vaultDir, relPath)
+  return withVaultPathLock(rootAbs, cleanRel, async () => {
+    const { stat, missing, inaccessible } = await lstatSafeAsync(absPath)
+    if (inaccessible) {
       throw new VaultError(
         403,
-        "SYMLINK_FORBIDDEN",
-        "Path escapes vault directory: symbolic links are not allowed"
+        "PATH_NOT_ACCESSIBLE",
+        "Vault path is not accessible"
       )
     }
-    if (!stat!.isFile()) {
-      throw new VaultError(400, "NOT_A_FILE", "Not a file")
+    if (!missing) {
+      if (stat!.isSymbolicLink()) {
+        throw new VaultError(
+          403,
+          "SYMLINK_FORBIDDEN",
+          "Path escapes vault directory: symbolic links are not allowed"
+        )
+      }
+      if (!stat!.isFile()) {
+        throw new VaultError(400, "NOT_A_FILE", "Not a file")
+      }
     }
-  }
-  const rootAbs = await canonicalVaultRootAsync(vaultDir)
-  let prunedDirs: string[] = []
-  if (!missing) {
-    await rm(resolved.absPath)
-    prunedDirs = await pruneEmptyAncestorDirsAsync(
-      rootAbs,
-      resolved.absPath,
-      resolved.relPath
-    )
-  }
-  deleteDocumentUsage(rootAbs, resolved.relPath, prunedDirs)
-  db.deleteDocument(resolved.relPath)
+    await db.flushPersistWorkerAsync(cleanRel)
+    let prunedDirs: string[] = []
+    if (!missing) {
+      await rm(absPath)
+      prunedDirs = await pruneEmptyAncestorDirsAsync(rootAbs, absPath, cleanRel)
+    }
+    deleteDocumentUsage(rootAbs, cleanRel, prunedDirs)
+    await db.deleteDocumentAsync(cleanRel)
+  })
 }
 
 function emptyVaultUsage(): VaultUsageSnapshot {
@@ -1910,6 +1932,7 @@ export async function writeVaultDocumentWithQuotaAsync(
   content: string
   kind: "script" | "note"
   revision?: RevisionSummaryRow | null
+  contentHash?: string
 }> {
   assertValidAuthor(options?.author)
   assertValidRevisionMessage(options?.snapshotMessage)
@@ -1918,6 +1941,10 @@ export async function writeVaultDocumentWithQuotaAsync(
   const normalized = normalizeNewlines(content)
   const nextBytes = Buffer.byteLength(normalized, "utf8")
   const meta = detectDocMeta(normalized, cleanRel)
+  const precomputedHash =
+    options?.contentHash !== undefined && normalized === content
+      ? options.contentHash
+      : undefined
 
   return withVaultPathLock(rootAbs, cleanRel, async () => {
     const { existsOnDisk, existingBytes } =
@@ -1984,6 +2011,7 @@ export async function writeVaultDocumentWithQuotaAsync(
     }
 
     let revision: RevisionSummaryRow | null = null
+    let persistedContentHash: string | undefined
     try {
       await mkdir(path.dirname(absPath), { recursive: true })
       recordDirectoriesUsage(rootAbs, missingDirs)
@@ -1998,7 +2026,7 @@ export async function writeVaultDocumentWithQuotaAsync(
       try {
         const prevKind = db.getDocument(cleanRel)?.kind
         affectsTree = !existsOnDisk || prevKind !== meta.kind
-        const persisted = db.persistDocumentSave({
+        const persisted = await db.persistDocumentSaveAsync({
           document: {
             path: cleanRel,
             title: meta.title,
@@ -2009,15 +2037,20 @@ export async function writeVaultDocumentWithQuotaAsync(
           mtimeMs,
           content: normalized,
           ftsQuietDebounceMs: options?.ftsQuietDebounceMs,
+          returnContentHash: options?.returnContentHash,
           revision: options?.snapshotMessage
             ? {
                 message: options.snapshotMessage,
                 author: options.author ?? "anonymous",
                 content: normalized,
+                ...(precomputedHash !== undefined
+                  ? { contentHash: precomputedHash }
+                  : {}),
               }
             : undefined,
         })
         revision = persisted.revision
+        persistedContentHash = persisted.contentHash
       } finally {
         recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
       }
@@ -2031,6 +2064,9 @@ export async function writeVaultDocumentWithQuotaAsync(
       content: normalized,
       kind: meta.kind,
       ...(revision ? { revision } : {}),
+      ...(persistedContentHash !== undefined
+        ? { contentHash: persistedContentHash }
+        : {}),
     }
   })
 }
@@ -2150,13 +2186,7 @@ export async function deleteVaultDocumentLockedAsync(
   db: HavocDatabase,
   relPath: string
 ): Promise<void> {
-  const { rootAbs, relPath: cleanRel } = await resolveVaultPathWithRootAsync(
-    vaultDir,
-    relPath
-  )
-  return withVaultPathLock(rootAbs, cleanRel, async () => {
-    await deleteVaultDocumentAsync(vaultDir, db, cleanRel)
-  })
+  return deleteVaultDocumentAsync(vaultDir, db, relPath)
 }
 
 export function buildVaultTree(
