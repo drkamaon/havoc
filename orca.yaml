@@ -1,0 +1,5 @@
+# Copies gitignored fixtures and docs from the main checkout, installs dependencies, then builds.
+setupAgentStartupPolicy: wait-for-setup
+scripts:
+  setup: |
+    node -e "const fs=require('fs'),path=require('path'),cp=require('child_process');const root=path.resolve(process.env.ORCA_ROOT_PATH||'.'),real=fs.realpathSync.native;if(fs.existsSync(root)){const items=real(root)===real(process.cwd())?[]:['.spec/demo','.spec/script_format.md','.agents','AGENTS.md'];for(const p of items){const s=path.join(root,p);if(fs.existsSync(s))fs.cpSync(s,p,{recursive:true,force:false})}}else console.warn('ORCA_ROOT_PATH does not exist',root);for(const c of ['npm ci','npm run build'])cp.execSync(c,{stdio:'inherit'})"
