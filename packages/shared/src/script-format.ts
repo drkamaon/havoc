@@ -2810,6 +2810,26 @@ export interface LegacyImportResult {
   lines: string[]
   lineRoles: LegacyImportLineRole[]
   pages: ScriptPage[]
+  unusedLanguageTags: string[]
+}
+
+function resolveLegacyLanguageSections(
+  sections: Map<string, string[]>,
+  sourceTag: string,
+  targetTag: string
+) {
+  const tags = [sourceTag, targetTag].map((tag) => tag.trim().toLowerCase())
+  const exactMatches = tags.map((tag) => sections.get(tag)?.length ? tag : undefined)
+  const matches = tags.map((tag, index) => {
+    if (exactMatches[index]) return exactMatches[index]
+    const base = tag.split("-")[0]
+    const candidates = [...sections].filter(([key, lines]) =>
+      lines.length > 0 && key.split("-")[0] === base && !exactMatches.includes(key)
+    )
+    return candidates.length === 1 ? candidates[0][0] : undefined
+  })
+  const [source, target] = matches
+  return source === target ? [] : matches
 }
 
 function serializeBlockWithLineRoles(block: ScriptBlock): {
@@ -2842,7 +2862,8 @@ function serializeBlockWithLineRoles(block: ScriptBlock): {
 }
 
 function serializeComicScriptWithLineRoles(
-  doc: ComicScriptDocument
+  doc: ComicScriptDocument,
+  unusedLanguageTags: string[]
 ): LegacyImportResult {
   const lines: string[] = []
   const lineRoles: LegacyImportLineRole[] = []
@@ -2909,12 +2930,13 @@ function serializeComicScriptWithLineRoles(
     lines,
     lineRoles,
     pages: doc.pages,
+    unusedLanguageTags,
   }
 }
 
 function buildLegacyImportDocument(
   options: LegacyImportOptions
-): ComicScriptDocument {
+) {
   const fm = parseFrontmatter(options.srcText)
   const srcBody = fm.hasFrontmatter ? fm.body : normalizeNewlines(options.srcText)
   const tlBody = options.tlText ? normalizeNewlines(options.tlText) : ""
@@ -2936,6 +2958,7 @@ function buildLegacyImportDocument(
     pages: [],
     orphanBlocks: [],
   }
+  const result = { doc, unusedLanguageTags: [] as string[] }
 
   if (srcPages) {
     const tlMap = new Map<number, string[]>()
@@ -2979,13 +3002,21 @@ function buildLegacyImportDocument(
       })
     }
 
-    return doc
+    return result
   }
 
   const braced = parseBracedLangSections(srcBody)
   if (braced) {
-    const srcLines = braced.get((options.srcLang || "ja").trim().toLowerCase()) ?? []
-    const tlLines = braced.get((options.tgtLang || "vi").trim().toLowerCase()) ?? []
+    const [source, target] = resolveLegacyLanguageSections(
+      braced,
+      options.srcLang || "ja",
+      options.tgtLang || "vi"
+    )
+    const srcLines = source ? braced.get(source) ?? [] : []
+    const tlLines = target ? braced.get(target) ?? [] : []
+    result.unusedLanguageTags = [...braced]
+      .filter(([tag, lines]) => lines.length > 0 && tag !== source && tag !== target)
+      .map(([tag]) => tag)
     const count = Math.max(srcLines.length, tlLines.length)
     const blocks: ScriptBlock[] = []
     for (let i = 0; i < count; i++) {
@@ -3004,7 +3035,7 @@ function buildLegacyImportDocument(
       blocks,
       line: 1,
     })
-    return doc
+    return result
   }
 
   const rawLines = srcBody
@@ -3034,15 +3065,16 @@ function buildLegacyImportDocument(
     blocks,
     line: 1,
   })
-  return doc
+  return result
 }
 
 export function importLegacyScriptWithMetadata(
   options: LegacyImportOptions
 ): LegacyImportResult {
-  return serializeComicScriptWithLineRoles(buildLegacyImportDocument(options))
+  const { doc, unusedLanguageTags } = buildLegacyImportDocument(options)
+  return serializeComicScriptWithLineRoles(doc, unusedLanguageTags)
 }
 
 export function importLegacyScript(options: LegacyImportOptions): string {
-  return serializeComicScript(buildLegacyImportDocument(options))
+  return serializeComicScript(buildLegacyImportDocument(options).doc)
 }

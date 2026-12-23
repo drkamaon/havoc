@@ -21,6 +21,39 @@ const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
 
 const legacyLanguages = { chapter: "ch14", srcLang: "ja", tgtLang: "vi" }
 
+test.each([
+  { srcLang: "ja-JP", tgtLang: "vi-VN", sourceSection: "ja", targetSection: "vi" },
+  { srcLang: "ja", tgtLang: "vi", sourceSection: "ja-JP", targetSection: "vi-VN" },
+])("matches $srcLang and $tgtLang to {$sourceSection} and {$targetSection}", ({
+  srcLang, tgtLang, sourceSection, targetSection,
+}) => {
+  const options = {
+    ...legacyLanguages,
+    srcLang,
+    tgtLang,
+    srcText: "{" + sourceSection + "}\n一\n{" + targetSection + "}\nMột",
+  }
+  const result = importLegacyScriptWithMetadata(options)
+  expect(result.pages[0].blocks).toEqual([
+    expect.objectContaining({ src: "一", tl: "Một" }),
+  ])
+  expect(result.unusedLanguageTags).toEqual([])
+  expect(result.markdown).toBe(importLegacyScript(options))
+})
+
+test("prefers exact labels and reports ambiguous populated sections without reusing a section", () => {
+  const result = importLegacyScriptWithMetadata({
+    ...legacyLanguages,
+    srcLang: "ja-JP",
+    tgtLang: "ja",
+    srcText: "{ja}\n一\n{ja-Osaka}\n二\n{ja-Kyoto}\n三\n{en}",
+  })
+  expect(result.pages[0].blocks).toEqual([
+    expect.objectContaining({ src: "", tl: "一" }),
+  ])
+  expect(result.unusedLanguageTags).toEqual(["ja-osaka", "ja-kyoto"])
+})
+
 test("a lone named target section leaves the source empty", () => {
   const result = importLegacyScriptWithMetadata({
     ...legacyLanguages,

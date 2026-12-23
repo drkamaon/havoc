@@ -104,6 +104,15 @@ export const LegacyImporterPanel = React.memo(
       [previewResult]
     )
     const pairPageCount = Math.ceil(pairs.length / PAIRS_PER_PREVIEW_PAGE)
+    const unusedTags = previewResult?.unusedLanguageTags
+      .map((tag) => "{" + tag + "}")
+      .join(", ")
+    const previewError = previewResult && pairs.length === 0
+      ? unusedTags
+        ? "No lines match the selected languages. Check the language tags for " + unusedTags + "."
+        : "No source or translation lines were found in the pasted script."
+      : ""
+    const previewErrorId = React.useId()
     const visiblePairPage = Math.min(pairPage, Math.max(0, pairPageCount - 1))
     const firstVisiblePair = visiblePairPage * PAIRS_PER_PREVIEW_PAGE
     const unevenPageCount = pairs.some(({ block }) => block.tl)
@@ -127,7 +136,7 @@ export const LegacyImporterPanel = React.memo(
     )
 
     const handleSaveChapter = async () => {
-      if (saving || previewPending) return
+      if (saving || previewPending || previewError) return
       const nextChapterError = chapterId
         ? ""
         : "Enter a chapter ID such as ch02."
@@ -317,6 +326,12 @@ export const LegacyImporterPanel = React.memo(
               </Field>
             </div>
 
+            {previewError ? <InlineFormError id={previewErrorId} message={previewError} /> : null}
+            {unusedTags && !previewError ? (
+              <p aria-live="polite" className="mt-2 text-xs text-[var(--havoc-amber)]">
+                Unmatched sections {unusedTags} will be omitted. Check the language tags to include them.
+              </p>
+            ) : null}
             {pairs.length > 0 ? (
               <div className="mt-3 text-xs">
                 <p aria-live="polite" className="mb-2 text-[var(--havoc-amber)]">
@@ -413,8 +428,8 @@ export const LegacyImporterPanel = React.memo(
               <Button
                 ref={submitButtonRef}
                 data-variant="solid"
-                disabled={saving || previewPending}
-                aria-describedby={importError ? importErrorId : undefined}
+                disabled={saving || previewPending || Boolean(previewError)}
+                aria-describedby={previewError ? previewErrorId : importError ? importErrorId : undefined}
                 onClick={() => void handleSaveChapter()}
               >
                 Create Chapter File
