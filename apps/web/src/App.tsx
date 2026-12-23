@@ -21,6 +21,7 @@ import {
 import * as React from "react"
 import { PanelRail } from "./components/ActivityBar"
 import type { CollabBridgeHandle } from "./components/CollabBridge"
+import { createCollabPersistVerifier } from "./lib/collabPersistVerify"
 import { EditorArea, preloadSplitScriptEditor } from "./components/EditorArea"
 import {
   LoadingAnnouncementProvider,
@@ -1076,6 +1077,28 @@ function HavocWorkbench({
   const saveTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map()
   )
+  const collabVerifyRef = React.useRef<ReturnType<
+    typeof createCollabPersistVerifier
+  > | null>(null)
+  if (!collabVerifyRef.current) {
+    collabVerifyRef.current = createCollabPersistVerifier({
+      getDocumentContent: (docPath) =>
+        api.getDocument(docPath).then((doc) => doc.content),
+      isLatestContent: (docPath, expectedContent) =>
+        !(
+          docPath === activePathRef.current &&
+          latestMarkdownRef.current !== expectedContent
+        ),
+      onVerified: (docPath) => {
+        setDirtyPaths((prev) => {
+          if (!prev.has(docPath)) return prev
+          const next = new Set(prev)
+          next.delete(docPath)
+          return next
+        })
+      },
+    })
+  }
   const activePathRef = React.useRef<string | null>(activeDocPath)
   activePathRef.current = activeDocPath
   const latestMarkdownRef = React.useRef(markdown)
@@ -1196,10 +1219,12 @@ function HavocWorkbench({
 
   React.useEffect(() => {
     const timers = saveTimersRef.current
+    const verifier = collabVerifyRef.current
     return () => {
       toaster.dismiss()
       for (const timer of timers.values()) clearTimeout(timer)
       timers.clear()
+      verifier?.clearAll()
     }
   }, [toaster])
 
@@ -1520,6 +1545,17 @@ function HavocWorkbench({
     [syncDocumentState]
   )
 
+  const clearCollabVerify = React.useCallback((docPath: string) => {
+    collabVerifyRef.current?.clear(docPath)
+  }, [])
+
+  const scheduleCollabPersistVerify = React.useCallback(
+    (docPath: string, expectedContent: string) => {
+      collabVerifyRef.current?.schedule(docPath, expectedContent)
+    },
+    []
+  )
+
   const schedulePersist = React.useCallback(
     (docPath: string, nextContent: string) => {
       const timers = saveTimersRef.current
@@ -1617,10 +1653,24 @@ function HavocWorkbench({
         collabRef.current.setRemoteMarkdown(nextMarkdown, "local-ui")
       }
       if (!collabEnabled || collabRef.current.status !== "synced") {
+        clearCollabVerify(currentPath)
         schedulePersist(currentPath, nextMarkdown)
+      } else {
+        const pendingSave = saveTimersRef.current.get(currentPath)
+        if (pendingSave) {
+          clearTimeout(pendingSave)
+          saveTimersRef.current.delete(currentPath)
+        }
+        scheduleCollabPersistVerify(currentPath, nextMarkdown)
       }
     },
-    [collabEnabled, schedulePersist, syncDocumentState]
+    [
+      clearCollabVerify,
+      collabEnabled,
+      scheduleCollabPersistVerify,
+      schedulePersist,
+      syncDocumentState,
+    ]
   )
 
   const handlePlainMarkdownChange = React.useCallback(
@@ -1693,6 +1743,7 @@ function HavocWorkbench({
 
   const handleCloseDoc = React.useCallback(
     (docPath: string) => {
+      clearCollabVerify(docPath)
       openTabCacheRef.current.delete(docPath)
       collabRef.current.evictDoc(docPath)
       const currentOpen = openDocPathsRef.current
@@ -1884,6 +1935,7 @@ function HavocWorkbench({
   const handleDeleteDoc = React.useCallback(
     async (docPath: string) => {
       await api.deleteDocument(docPath)
+      clearCollabVerify(docPath)
       openTabCacheRef.current.delete(docPath)
       collabRef.current.evictDoc(docPath)
       const nextDocs = openDocPathsRef.current.filter((item) => item !== docPath)
@@ -1945,6 +1997,7 @@ function HavocWorkbench({
         parsedDoc: parsedDocRef.current,
         revisionCount: nextRevCount,
       })
+      clearCollabVerify(currentPath)
       setDirtyPaths((prev) => {
         const next = new Set(prev)
         next.delete(currentPath)

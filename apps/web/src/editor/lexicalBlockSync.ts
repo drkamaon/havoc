@@ -394,6 +394,7 @@ function unescapeLine(line: string): string {
     const idx = tildeRuns.findIndex((r) => k >= r.start && k <= r.end)
     if (idx === -1) return false
     const r = tildeRuns[idx]
+    if (!escapedIdx.has(r.start) && !escapedIdx.has(r.start + 1) && PUNCT_RE.test(cand[r.start - 1]) && tildeCloser(r)) return false
     const opens =
       tildeOpener(r) && tildeRuns.slice(idx + 1).some((x) => tildeCloser(x))
     const closes =
