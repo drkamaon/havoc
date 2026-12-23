@@ -303,107 +303,123 @@ function isWordChar(ch: string | undefined): boolean {
   return ch !== undefined && WORD_CHAR_RE.test(ch)
 }
 
-/**
- * Drops the `\_` / `\~` / `\*` escapes Lexical adds to plain text, except where the
- * unescaped characters would pair up into `_emphasis_` or `~~strike~~`.
- */
-function unescapePlainSegment(
-  segment: string,
-  prevChar: string,
-  nextChar: string,
-  atLineStart = false
-): string {
-  // Pass 1: build the fully-unescaped candidate (with one char of context on
-  // each side) and remember where each removable escape landed.
-  const pieces: Array<string | { slashes: string; ch: string; idx: number }> = []
-  let cand = prevChar
-  let last = 0
-  const re = /(\\+)([_~*])/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(segment)) !== null) {
-    const slashes = m[1]
-    const ch = m[2]
-    const before = segment.slice(last, m.index)
-    pieces.push(before)
-    cand += before
-    if (slashes.length % 2 === 1) {
-      cand += slashes.slice(1)
-      pieces.push({ slashes, ch, idx: cand.length })
-      cand += ch
-    } else {
-      const raw = `${slashes}${ch}`
-      pieces.push(raw)
-      cand += raw
-    }
-    last = m.index + m[0].length
-  }
-  const tail = segment.slice(last)
-  pieces.push(tail)
-  cand += tail + nextChar
+const PUNCT_RE = /[\p{P}\p{S}]/u
+const PROTECTED_PLACEHOLDER = "\u0001"
 
+/**
+ * Drops the `\_` / `\~` / `\*` escapes Lexical adds to plain text, except where
+ * the unescaped characters would pair up into `_emphasis_`, `*emphasis*` or
+ * `~~strike~~`. Pairing is evaluated across the whole line with protected
+ * spans (inline code, `%%` comments, link destinations) masked, and the
+ * protected span bytes are never modified.
+ */
+function unescapeLine(line: string): string {
+  const parts = line.split(PROTECTED_SPAN_RE)
+  const pieces: Array<string | { slashes: string; ch: string; idx: number }> = []
+  // Leading/trailing space stand in for the line boundaries.
+  let cand = " "
+  const escapedIdx = new Set<number>()
+  for (let p = 0; p < parts.length; p++) {
+    const part = parts[p]
+    if (p % 2 === 1) {
+      pieces.push(part)
+      cand += PROTECTED_PLACEHOLDER
+      continue
+    }
+    const re = /(\\+)([_~*])/g
+    let last = 0
+    let m: RegExpExecArray | null
+    while ((m = re.exec(part)) !== null) {
+      const slashes = m[1]
+      const ch = m[2]
+      const before = part.slice(last, m.index)
+      pieces.push(before)
+      cand += before
+      if (slashes.length % 2 === 1) {
+        cand += slashes.slice(1)
+        pieces.push({ slashes, ch, idx: cand.length })
+        escapedIdx.add(cand.length)
+        cand += ch
+      } else {
+        const raw = `${slashes}${ch}`
+        pieces.push(raw)
+        cand += raw
+      }
+      last = m.index + m[0].length
+    }
+    const tail = part.slice(last)
+    pieces.push(tail)
+    cand += tail
+  }
+  cand += " "
+
+  type Run = { start: number; end: number }
   const underscoreIdx: number[] = []
-  const tildeRuns: Array<{ start: number; end: number }> = []
-  const starRuns: Array<{ start: number; end: number }> = []
+  const tildeRuns: Run[] = []
+  const starRuns: Run[] = []
   for (let i = 0; i < cand.length; i++) {
-    if (cand[i] === "_") underscoreIdx.push(i)
-    else if (cand[i] === "~") {
+    const c = cand[i]
+    if (c === "_") underscoreIdx.push(i)
+    else if (c === "~" || c === "*") {
       let j = i
-      while (cand[j + 1] === "~") j++
-      // GFM strikethrough delimiters are exactly `~~`; longer runs never pair.
-      if (j === i + 1) tildeRuns.push({ start: i, end: j })
-      i = j
-    } else if (cand[i] === "*") {
-      let j = i
-      while (cand[j + 1] === "*") j++
-      starRuns.push({ start: i, end: j })
+      while (cand[j + 1] === c) j++
+      if (c === "*") starRuns.push({ start: i, end: j })
+      else if (j > i) tildeRuns.push({ start: i, end: j })
       i = j
     }
   }
   const usOpener = (k: number) =>
-    k + 1 < cand.length &&
-    !SPACE_RE.test(cand[k + 1]) &&
-    cand[k + 1] !== "_" &&
-    !isWordChar(cand[k - 1])
+    !SPACE_RE.test(cand[k + 1]) && cand[k + 1] !== "_" && !isWordChar(cand[k - 1])
   const usCloser = (k: number) =>
-    k > 0 &&
-    !SPACE_RE.test(cand[k - 1]) &&
-    cand[k - 1] !== "_" &&
-    !isWordChar(cand[k + 1])
+    !SPACE_RE.test(cand[k - 1]) && cand[k - 1] !== "_" && !isWordChar(cand[k + 1])
   const keepUnderscore = (k: number) =>
     (usOpener(k) && underscoreIdx.some((j) => j > k && usCloser(j))) ||
     (usCloser(k) && underscoreIdx.some((i) => i < k && usOpener(i)))
 
-  const runOpener = (r: { start: number; end: number }, ch = "~") =>
-    r.end + 1 < cand.length &&
-    !SPACE_RE.test(cand[r.end + 1]) &&
-    cand[r.end + 1] !== ch
-  const runCloser = (r: { start: number; end: number }, ch = "~") =>
-    r.start > 0 && !SPACE_RE.test(cand[r.start - 1]) && cand[r.start - 1] !== ch
+  // Runs of 3+ tildes still pair on re-import (two of them delimit), but only
+  // when hugging a word character; `~~~!?` / `~~~ ` are not delimiters.
+  const tildeOpener = (r: Run) => {
+    const n = cand[r.end + 1]
+    return r.end - r.start >= 2
+      ? isWordChar(n) || n === PROTECTED_PLACEHOLDER
+      : !SPACE_RE.test(n)
+  }
+  const tildeCloser = (r: Run) => {
+    const pv = cand[r.start - 1]
+    return r.end - r.start >= 2
+      ? isWordChar(pv) || pv === PROTECTED_PLACEHOLDER || pv === "*"
+      : !SPACE_RE.test(pv)
+  }
   const keepTilde = (k: number) => {
     const idx = tildeRuns.findIndex((r) => k >= r.start && k <= r.end)
     if (idx === -1) return false
     const r = tildeRuns[idx]
-    return (
-      (runOpener(r) && tildeRuns.slice(idx + 1).some((x) => runCloser(x))) ||
-      (runCloser(r) && tildeRuns.slice(0, idx).some((x) => runOpener(x)))
-    )
+    const opens =
+      tildeOpener(r) && tildeRuns.slice(idx + 1).some((x) => tildeCloser(x))
+    const closes =
+      tildeCloser(r) && tildeRuns.slice(0, idx).some((x) => tildeOpener(x))
+    if (opens || closes) return true
+    // Any escape touching a real (unescaped) `~~` delimiter stays.
+    let hasReal = false
+    for (let q = r.start; q <= r.end; q++) if (!escapedIdx.has(q)) hasReal = true
+    return hasReal && r.end > r.start && (tildeOpener(r) || tildeCloser(r))
   }
 
+  const starOpener = (r: Run) =>
+    !SPACE_RE.test(cand[r.end + 1]) && cand[r.end + 1] !== "*"
+  const starCloser = (r: Run) =>
+    !SPACE_RE.test(cand[r.start - 1]) && cand[r.start - 1] !== "*"
   const keepStar = (k: number) => {
     const idx = starRuns.findIndex((r) => k >= r.start && k <= r.end)
     if (idx === -1) return false
     const r = starRuns[idx]
     // A leading `* item` would become a list marker.
-    if (
-      atLineStart &&
-      cand.slice(1, r.start).trim() === "" &&
-      (r.end + 1 >= cand.length || SPACE_RE.test(cand[r.end + 1]))
-    ) {
+    if (cand.slice(1, r.start).trim() === "" && SPACE_RE.test(cand[r.end + 1])) {
       return true
     }
     return (
-      (runOpener(r, "*") && starRuns.slice(idx + 1).some((x) => runCloser(x, "*"))) ||
-      (runCloser(r, "*") && starRuns.slice(0, idx).some((x) => runOpener(x, "*")))
+      (starOpener(r) && starRuns.slice(idx + 1).some(starCloser)) ||
+      (starCloser(r) && starRuns.slice(0, idx).some(starOpener))
     )
   }
 
@@ -463,14 +479,7 @@ export function unescapeScriptMarkdown(markdown: string): string {
       lines[i] = unescapeBlockHeading(line)
       continue
     }
-    const parts = line.split(PROTECTED_SPAN_RE)
-    // Odd indices are protected spans (captured by the split group).
-    for (let p = 0; p < parts.length; p += 2) {
-      const prev = p > 0 ? parts[p - 1].slice(-1) || " " : " "
-      const next = p + 1 < parts.length ? (parts[p + 1][0] ?? " ") : " "
-      parts[p] = unescapePlainSegment(parts[p], prev, next, p === 0)
-    }
-    lines[i] = parts.join("")
+    lines[i] = unescapeLine(line)
   }
   return lines.join("\n")
 }
@@ -713,6 +722,11 @@ export function reconcileExternalMarkdown(
   }
 
   if (prefix === prevBlocks.length && prefix === nextBlocks.length) {
+    // Only blank lines between blocks may have changed externally.
+    const current = $getRoot().getChildren()
+    if (current.length === nextBlocks.length) {
+      relinkSeparators(blockCache, current, nextSplit.separators, 0, current.length)
+    }
     return "noop"
   }
 
@@ -782,8 +796,8 @@ export function reconcileExternalMarkdown(
     blockCache,
     root.getChildren(),
     nextSplit.separators,
-    prefix - 1,
-    nextChangeEnd - 1
+    0,
+    nextBlocks.length
   )
 
   if (savedRange) {

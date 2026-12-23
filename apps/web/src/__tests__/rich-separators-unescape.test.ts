@@ -2,6 +2,7 @@ import { CodeHighlightNode, CodeNode } from "@lexical/code"
 import { AutoLinkNode, LinkNode } from "@lexical/link"
 import { ListItemNode, ListNode } from "@lexical/list"
 import { HeadingNode, QuoteNode } from "@lexical/rich-text"
+import { $convertFromMarkdownString } from "@lexical/markdown"
 import {
   $getRoot,
   $isTextNode,
@@ -136,4 +137,166 @@ test("unescape keeps real pairs and protected spans", () => {
   expect(unescapeScriptMarkdown(fenced)).toBe(fenced)
   expect(unescapeScriptMarkdown("Đ\\*t")).toBe("Đ*t")
   expect(unescapeScriptMarkdown("Hả\\~\\~\\~!? ơi\\~\\~")).toBe("Hả~~~!? ơi~~")
+})
+
+function newEditor() {
+  return createEditor({
+    namespace: "sep2",
+    nodes: [
+      HeadingNode,
+      QuoteNode,
+      ListNode,
+      ListItemNode,
+      CodeNode,
+      CodeHighlightNode,
+      LinkNode,
+      AutoLinkNode,
+      ObsidianWikilinkNode,
+      ObsidianEmbedNode,
+      ObsidianCommentNode,
+    ],
+    onError(e) {
+      throw e
+    },
+  })
+}
+
+/** Formats of every text node after re-importing markdown (0 = plain). */
+function reimportFormats(md: string): number[] {
+  const editor = newEditor()
+  const out: number[] = []
+  editor.update(
+    () => {
+      $convertFromMarkdownString(md, getObsidianTransformers(true))
+    },
+    { discrete: true }
+  )
+  editor.getEditorState().read(() => {
+    const visit = (n: LexicalNode) => {
+      if ($isTextNode(n)) out.push(n.getFormat())
+      ;(n as unknown as { getChildren?: () => LexicalNode[] })
+        .getChildren?.()
+        .forEach(visit)
+    }
+    $getRoot().getChildren().forEach(visit)
+  })
+  return out
+}
+
+test("round trip: unescaped output re-imports as plain text", () => {
+  for (const exported of [
+    "[i]Hả\\~\\~\\~mille ơi\\~\\~ nhé",
+    "\\~\\~\\~x\\~\\~\\~",
+    "ơi\\~\\~\\~x\\~\\~ y",
+    "[i]Hả\\~\\~\\~!? Mille-nium ơi\\~\\~",
+    "Đ\\*t",
+  ]) {
+    const un = unescapeScriptMarkdown(exported)
+    const expectedPlain = exported.replace(/\\([~*])/g, "$1")
+    const formatsOfLiteral = reimportFormats(exported)
+    expect(formatsOfLiteral.every((f) => f === 0)).toBe(true)
+    // Whatever is unescaped must still re-import with no strike/italic.
+    expect(reimportFormats(un).every((f) => f === 0)).toBe(true)
+    if (exported.includes("!?") || exported.includes("Đ")) {
+      expect(un).toBe(expectedPlain)
+    }
+  }
+})
+
+test("escapes guarding real pairs stay, including across protected spans", () => {
+  for (const k of [
+    "\\~\\~ơi\\~\\~\\~",
+    "\\~\\~a\\~\\~\\~b\\~\\~",
+    "\\*a `code` b\\*",
+    "\\~\\~a `code` b\\~\\~",
+    "\\~\\~a %%c%% b\\~\\~",
+    "\\~\\~\\~x\\~\\~\\~",
+  ]) {
+    expect(unescapeScriptMarkdown(k)).toBe(k)
+  }
+  expect(unescapeScriptMarkdown("Hả\\~\\~\\~mille ơi\\~\\~ nhé")).toContain("\\~")
+})
+
+function makeSeeded(src: string) {
+  const transformers = getObsidianTransformers(true)
+  const editor = newEditor()
+  const cache = new Map<NodeKey, CachedBlockEntry>()
+  editor.update(
+    () => {
+      reconcileExternalMarkdown("", src, transformers, cache, { forceFull: true })
+    },
+    { discrete: true }
+  )
+  const serialize = (dirty: Set<NodeKey> = new Set()) => {
+    let out = ""
+    editor.getEditorState().read(() => {
+      out = serializeBlocksIncremental(transformers, cache, dirty)
+    })
+    return out
+  }
+  const external = (prev: string, next: string) => {
+    let outcome = ""
+    editor.update(
+      () => {
+        outcome = reconcileExternalMarkdown(prev, next, transformers, cache)
+      },
+      { discrete: true }
+    )
+    return outcome
+  }
+  const editText = (find: string, repl: string) => {
+    let dirty = new Set<NodeKey>()
+    const off = editor.registerUpdateListener(
+      ({ editorState, dirtyElements, dirtyLeaves }) => {
+        editorState.read(() => {
+          dirty = findDirtyTopLevelKeys(dirtyElements, dirtyLeaves)
+        })
+      }
+    )
+    editor.update(
+      () => {
+        const visit = (n: LexicalNode) => {
+          if ($isTextNode(n) && n.getTextContent().includes(find)) {
+            n.setTextContent(n.getTextContent().replace(find, repl))
+          }
+          ;(n as unknown as { getChildren?: () => LexicalNode[] })
+            .getChildren?.()
+            .forEach(visit)
+        }
+        $getRoot().getChildren().forEach(visit)
+      },
+      { discrete: true }
+    )
+    off()
+    return serialize(dirty)
+  }
+  return { serialize, external, editText }
+}
+
+test("external blank-line-only change is honoured by a later Rich edit", () => {
+  const a = "## P\n### p01\n[n]one\n### p02\n[n]two"
+  const b = "## P\n\n### p01\n\n[n]one\n\n### p02\n[n]two"
+  const h = makeSeeded(a)
+  expect(h.external(a, b)).toBe("noop")
+  expect(h.serialize()).toBe(b)
+  expect(h.editText("[n]two", "[n]TWO")).toBe(b.replace("[n]two", "[n]TWO"))
+})
+
+test("separators survive external structural insert, delete and reorder", () => {
+  const a = "### p01\n[n]one\n\n### p02\n[n]two\n### p03\n[n]three"
+  const cases = [
+    // insert
+    "### p01\n[n]one\n\n### p02\n[n]two\n\n### p02b\n[n]new\n### p03\n[n]three",
+    // delete
+    "### p01\n[n]one\n\n### p03\n[n]three",
+    // reorder
+    "### p03\n[n]three\n### p02\n[n]two\n\n### p01\n[n]one",
+  ]
+  for (const next of cases) {
+    const h = makeSeeded(a)
+    h.external(a, next)
+    expect(h.serialize()).toBe(next)
+    const edited = h.editText("[n]three", "[n]THREE")
+    expect(edited).toBe(next.replace("[n]three", "[n]THREE"))
+  }
 })
