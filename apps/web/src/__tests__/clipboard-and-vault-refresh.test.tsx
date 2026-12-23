@@ -62,6 +62,37 @@ test("Edit > Copy uses the last Code selection after the menu takes focus", asyn
   expect(document.activeElement).toBe(source)
 })
 
+test.each(["Code", "Split"])(
+  "Edit > Copy then Paste keeps the %s field when Chromium exposes its selection",
+  async (mode) => {
+    const user = userEvent.setup()
+    await openChapter()
+    if (mode === "Code") fireEvent.click(screen.getByText("Code"))
+    const field = await screen.findByLabelText<HTMLTextAreaElement | HTMLInputElement>(
+      mode === "Code" ? "Obsidian Markdown Source" : "Chapter ID"
+    )
+    const original = field.value
+    const selected = original.slice(2, 4)
+    field.focus()
+    field.setSelectionRange(2, 4)
+    await user.click(screen.getByText("Edit"))
+    const copy = await screen.findByRole("menuitem", { name: "Copy" })
+
+    const selection = window.getSelection()!
+    vi.spyOn(selection, "anchorNode", "get").mockReturnValue(field.parentElement)
+    vi.spyOn(selection, "isCollapsed", "get").mockReturnValue(true)
+    vi.spyOn(selection, "toString").mockReturnValue(selected)
+    fireEvent(document, new Event("selectionchange"))
+    await user.click(copy)
+
+    expect(await navigator.clipboard.readText()).toBe(selected)
+    expect(document.activeElement).toBe(field)
+    field.setSelectionRange(original.length, original.length)
+    await editMenu(user, "Paste")
+    expect(field.value).toBe(original + selected)
+  }
+)
+
 test("Edit > Paste replaces the remembered selection in a Split input", async () => {
   const user = userEvent.setup()
   await navigator.clipboard.writeText("07")
@@ -170,6 +201,7 @@ test("Edit > Copy preserves a page text selection ahead of a remembered input", 
   pageSelection.removeAllRanges()
   pageSelection.addRange(range)
   expect(pageSelection.toString()).toBe("Page 01")
+  fireEvent(document, new Event("selectionchange"))
 
   fireEvent.click(copy)
   expect(await navigator.clipboard.readText()).toBe("Page 01")

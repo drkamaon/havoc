@@ -472,6 +472,20 @@ type TextInputSelection = {
   direction: "forward" | "backward" | "none"
 }
 
+function getPageSelectionText(field?: TextInputSelection["element"]): string {
+  const selection = window.getSelection()
+  // Chromium exposes native field text in toString() while the DOM range
+  // stays collapsed at the field's wrapper.
+  if (
+    !selection?.anchorNode ||
+    selection.isCollapsed ||
+    field?.contains(selection.anchorNode)
+  ) {
+    return ""
+  }
+  return selection.toString()
+}
+
 function readTextInputSelection(
   element: TextInputSelection["element"]
 ): TextInputSelection {
@@ -2428,7 +2442,9 @@ function HavocWorkbench({
     const onSelectionChange = () => {
       const active = document.activeElement
       if (isSelectableTextInput(active)) rememberSelection(active)
-      else if (window.getSelection()?.toString()) lastEditorSelection.current = null
+      else if (getPageSelectionText(lastEditorSelection.current?.element)) {
+        lastEditorSelection.current = null
+      }
     }
 
     document.addEventListener("focusin", onFocusIn)
@@ -2451,14 +2467,10 @@ function HavocWorkbench({
   }, [])
 
   const handleCopy = React.useCallback(async () => {
-    let text = window.getSelection()?.toString() ?? ""
-    if (text) {
-      lastEditorSelection.current = null
-    } else {
-      const selection = getClipboardSelection()
-      if (selection && restoreTextInputSelection(selection)) {
-        text = selection.element.value.slice(selection.start, selection.end)
-      }
+    const selection = getClipboardSelection()
+    let text = getPageSelectionText(selection?.element)
+    if (!text && selection && restoreTextInputSelection(selection)) {
+      text = selection.element.value.slice(selection.start, selection.end)
     }
     if (!text) {
       notify("Nothing selected", "Select text in the editor to copy")
