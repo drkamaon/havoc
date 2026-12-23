@@ -24,10 +24,19 @@ import {
 export interface CachedBlockEntry {
   markdown: string
   isEmptyParagraph: boolean
+  /** Original source text between this block and the next seeded block. */
+  sepAfter?: string
+  /** Key of the node `sepAfter` was recorded against; stale when it differs. */
+  sepNextKey?: NodeKey
 }
 
 export interface SplitMarkdownBlocksResult {
   blocks: string[]
+  /**
+   * `separators[i]` is the verbatim source text between `blocks[i]` and
+   * `blocks[i + 1]` (`"\n"` for tight blocks, `"\n\n"` for one blank line).
+   */
+  separators: string[]
   hasUnclosedFence: boolean
 }
 
@@ -89,17 +98,30 @@ export function splitTopLevelMarkdownBlocks(
 ): SplitMarkdownBlocksResult {
   const normalized = normalizeNewlines(markdown)
   if (normalized.length === 0) {
-    return { blocks: [], hasUnclosedFence: false }
+    return { blocks: [], separators: [], hasUnclosedFence: false }
   }
 
   const lines = normalized.split("\n")
   const blocks: string[] = []
   let currentLines: string[] = []
   let currentKind: BlockKind | null = null
+  let currentStart = 0
+  const starts: number[] = []
+  const ends: number[] = []
+
+  const pushBlock = (text: string, start: number, end: number) => {
+    blocks.push(text)
+    starts.push(start)
+    ends.push(end)
+  }
 
   const flushCurrent = () => {
     if (currentLines.length > 0) {
-      blocks.push(currentLines.join("\n"))
+      pushBlock(
+        currentLines.join("\n"),
+        currentStart,
+        currentStart + currentLines.length - 1
+      )
       currentLines = []
       currentKind = null
     }
@@ -124,7 +146,7 @@ export function splitTopLevelMarkdownBlocks(
       const afterFence = line.slice((codeMatch.index ?? 0) + fence.length)
       const singleLineEndRe = new RegExp("`{" + fenceLen + ",}$")
       if (singleLineEndRe.test(afterFence)) {
-        blocks.push(line)
+        pushBlock(line, i, i)
         continue
       }
       const multilineEndRe = new RegExp("^[ \\t]*`{" + fenceLen + ",}$")
@@ -136,9 +158,9 @@ export function splitTopLevelMarkdownBlocks(
         }
       }
       if (endIdx === -1) {
-        return { blocks: [], hasUnclosedFence: true }
+        return { blocks: [], separators: [], hasUnclosedFence: true }
       }
-      blocks.push(lines.slice(i, endIdx + 1).join("\n"))
+      pushBlock(lines.slice(i, endIdx + 1).join("\n"), i, endIdx)
       i = endIdx
       continue
     }
@@ -146,7 +168,7 @@ export function splitTopLevelMarkdownBlocks(
     // Heading is always a standalone 1-line top-level block.
     if (HEADING_RE.test(line)) {
       flushCurrent()
-      blocks.push(line)
+      pushBlock(line, i, i)
       continue
     }
 
@@ -158,6 +180,7 @@ export function splitTopLevelMarkdownBlocks(
         flushCurrent()
         currentKind = "quote"
         currentLines = [line]
+        currentStart = i
       }
       continue
     }
@@ -170,6 +193,7 @@ export function splitTopLevelMarkdownBlocks(
         flushCurrent()
         currentKind = "check"
         currentLines = [line]
+        currentStart = i
       }
       continue
     }
@@ -181,6 +205,7 @@ export function splitTopLevelMarkdownBlocks(
         flushCurrent()
         currentKind = "ul"
         currentLines = [line]
+        currentStart = i
       }
       continue
     }
@@ -192,6 +217,7 @@ export function splitTopLevelMarkdownBlocks(
         flushCurrent()
         currentKind = "ol"
         currentLines = [line]
+        currentStart = i
       }
       continue
     }
@@ -203,11 +229,16 @@ export function splitTopLevelMarkdownBlocks(
     } else {
       currentKind = "paragraph"
       currentLines = [line]
+        currentStart = i
     }
   }
 
   flushCurrent()
-  return { blocks, hasUnclosedFence: false }
+  const separators: string[] = []
+  for (let b = 0; b + 1 < blocks.length; b++) {
+    separators.push(["", ...lines.slice(ends[b] + 1, starts[b + 1]), ""].join("\n"))
+  }
+  return { blocks, separators, hasUnclosedFence: false }
 }
 
 /**
@@ -272,81 +303,123 @@ function isWordChar(ch: string | undefined): boolean {
   return ch !== undefined && WORD_CHAR_RE.test(ch)
 }
 
-/**
- * Drops the `\_` / `\~` escapes Lexical adds to plain text, except where the
- * unescaped characters would pair up into `_emphasis_` or `~~strike~~`.
- */
-function unescapePlainSegment(
-  segment: string,
-  prevChar: string,
-  nextChar: string
-): string {
-  // Pass 1: build the fully-unescaped candidate (with one char of context on
-  // each side) and remember where each removable escape landed.
-  const pieces: Array<string | { slashes: string; ch: string; idx: number }> = []
-  let cand = prevChar
-  let last = 0
-  const re = /(\\+)([_~])/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(segment)) !== null) {
-    const slashes = m[1]
-    const ch = m[2]
-    const before = segment.slice(last, m.index)
-    pieces.push(before)
-    cand += before
-    if (slashes.length % 2 === 1) {
-      cand += slashes.slice(1)
-      pieces.push({ slashes, ch, idx: cand.length })
-      cand += ch
-    } else {
-      const raw = `${slashes}${ch}`
-      pieces.push(raw)
-      cand += raw
-    }
-    last = m.index + m[0].length
-  }
-  const tail = segment.slice(last)
-  pieces.push(tail)
-  cand += tail + nextChar
+const PUNCT_RE = /[\p{P}\p{S}]/u
+const PROTECTED_PLACEHOLDER = "\u0001"
 
+/**
+ * Drops the `\_` / `\~` / `\*` escapes Lexical adds to plain text, except where
+ * the unescaped characters would pair up into `_emphasis_`, `*emphasis*` or
+ * `~~strike~~`. Pairing is evaluated across the whole line with protected
+ * spans (inline code, `%%` comments, link destinations) masked, and the
+ * protected span bytes are never modified.
+ */
+function unescapeLine(line: string): string {
+  const parts = line.split(PROTECTED_SPAN_RE)
+  const pieces: Array<string | { slashes: string; ch: string; idx: number }> = []
+  // Leading/trailing space stand in for the line boundaries.
+  let cand = " "
+  const escapedIdx = new Set<number>()
+  for (let p = 0; p < parts.length; p++) {
+    const part = parts[p]
+    if (p % 2 === 1) {
+      pieces.push(part)
+      cand += PROTECTED_PLACEHOLDER
+      continue
+    }
+    const re = /(\\+)([_~*])/g
+    let last = 0
+    let m: RegExpExecArray | null
+    while ((m = re.exec(part)) !== null) {
+      const slashes = m[1]
+      const ch = m[2]
+      const before = part.slice(last, m.index)
+      pieces.push(before)
+      cand += before
+      if (slashes.length % 2 === 1) {
+        cand += slashes.slice(1)
+        pieces.push({ slashes, ch, idx: cand.length })
+        escapedIdx.add(cand.length)
+        cand += ch
+      } else {
+        const raw = `${slashes}${ch}`
+        pieces.push(raw)
+        cand += raw
+      }
+      last = m.index + m[0].length
+    }
+    const tail = part.slice(last)
+    pieces.push(tail)
+    cand += tail
+  }
+  cand += " "
+
+  type Run = { start: number; end: number }
   const underscoreIdx: number[] = []
-  const tildeRuns: Array<{ start: number; end: number }> = []
+  const tildeRuns: Run[] = []
+  const starRuns: Run[] = []
   for (let i = 0; i < cand.length; i++) {
-    if (cand[i] === "_") underscoreIdx.push(i)
-    else if (cand[i] === "~") {
+    const c = cand[i]
+    if (c === "_") underscoreIdx.push(i)
+    else if (c === "~" || c === "*") {
       let j = i
-      while (cand[j + 1] === "~") j++
-      if (j > i) tildeRuns.push({ start: i, end: j })
+      while (cand[j + 1] === c) j++
+      if (c === "*") starRuns.push({ start: i, end: j })
+      else if (j > i) tildeRuns.push({ start: i, end: j })
       i = j
     }
   }
   const usOpener = (k: number) =>
-    k + 1 < cand.length &&
-    !SPACE_RE.test(cand[k + 1]) &&
-    cand[k + 1] !== "_" &&
-    !isWordChar(cand[k - 1])
+    !SPACE_RE.test(cand[k + 1]) && cand[k + 1] !== "_" && !isWordChar(cand[k - 1])
   const usCloser = (k: number) =>
-    k > 0 &&
-    !SPACE_RE.test(cand[k - 1]) &&
-    cand[k - 1] !== "_" &&
-    !isWordChar(cand[k + 1])
+    !SPACE_RE.test(cand[k - 1]) && cand[k - 1] !== "_" && !isWordChar(cand[k + 1])
   const keepUnderscore = (k: number) =>
     (usOpener(k) && underscoreIdx.some((j) => j > k && usCloser(j))) ||
     (usCloser(k) && underscoreIdx.some((i) => i < k && usOpener(i)))
 
-  const runOpener = (r: { start: number; end: number }) =>
-    r.end + 1 < cand.length &&
-    !SPACE_RE.test(cand[r.end + 1]) &&
-    cand[r.end + 1] !== "~"
-  const runCloser = (r: { start: number; end: number }) =>
-    r.start > 0 && !SPACE_RE.test(cand[r.start - 1]) && cand[r.start - 1] !== "~"
+  // Normal flanking rule for every run of 2+ tildes: punctuation next to a
+  // run only counts as a delimiter edge when the other side is space/punct.
+  const edge = (c: string) =>
+    SPACE_RE.test(c) || PUNCT_RE.test(c) || c === PROTECTED_PLACEHOLDER
+  const tildeOpener = (r: Run) => {
+    const pv = cand[r.start - 1]
+    const n = cand[r.end + 1]
+    return !SPACE_RE.test(n) && (!PUNCT_RE.test(n) || edge(pv))
+  }
+  const tildeCloser = (r: Run) => {
+    const pv = cand[r.start - 1]
+    const n = cand[r.end + 1]
+    return !SPACE_RE.test(pv) && (!PUNCT_RE.test(pv) || edge(n))
+  }
   const keepTilde = (k: number) => {
     const idx = tildeRuns.findIndex((r) => k >= r.start && k <= r.end)
     if (idx === -1) return false
     const r = tildeRuns[idx]
+    const opens =
+      tildeOpener(r) && tildeRuns.slice(idx + 1).some((x) => tildeCloser(x))
+    const closes =
+      tildeCloser(r) && tildeRuns.slice(0, idx).some((x) => tildeOpener(x))
+    if (opens || closes) return true
+    // Any escape touching a real (unescaped) `~~` delimiter stays.
+    let hasReal = false
+    for (let q = r.start; q <= r.end; q++) if (!escapedIdx.has(q)) hasReal = true
+    return hasReal && r.end > r.start
+  }
+
+  const starOpener = (r: Run) =>
+    !SPACE_RE.test(cand[r.end + 1]) && cand[r.end + 1] !== "*"
+  const starCloser = (r: Run) =>
+    !SPACE_RE.test(cand[r.start - 1]) && cand[r.start - 1] !== "*"
+  const keepStar = (k: number) => {
+    const idx = starRuns.findIndex((r) => k >= r.start && k <= r.end)
+    if (idx === -1) return false
+    const r = starRuns[idx]
+    // A leading `* item` would become a list marker.
+    if (cand.slice(1, r.start).trim() === "" && SPACE_RE.test(cand[r.end + 1])) {
+      return true
+    }
     return (
-      (runOpener(r) && tildeRuns.slice(idx + 1).some(runCloser)) ||
-      (runCloser(r) && tildeRuns.slice(0, idx).some(runOpener))
+      (starOpener(r) && starRuns.slice(idx + 1).some(starCloser)) ||
+      (starCloser(r) && starRuns.slice(0, idx).some(starOpener))
     )
   }
 
@@ -354,7 +427,11 @@ function unescapePlainSegment(
     .map((piece) => {
       if (typeof piece === "string") return piece
       const keep =
-        piece.ch === "_" ? keepUnderscore(piece.idx) : keepTilde(piece.idx)
+        piece.ch === "_"
+          ? keepUnderscore(piece.idx)
+          : piece.ch === "*"
+            ? keepStar(piece.idx)
+            : keepTilde(piece.idx)
       return keep
         ? `${piece.slashes}${piece.ch}`
         : `${piece.slashes.slice(1)}${piece.ch}`
@@ -402,14 +479,7 @@ export function unescapeScriptMarkdown(markdown: string): string {
       lines[i] = unescapeBlockHeading(line)
       continue
     }
-    const parts = line.split(PROTECTED_SPAN_RE)
-    // Odd indices are protected spans (captured by the split group).
-    for (let p = 0; p < parts.length; p += 2) {
-      const prev = p > 0 ? parts[p - 1].slice(-1) || " " : " "
-      const next = p + 1 < parts.length ? (parts[p + 1][0] ?? " ") : " "
-      parts[p] = unescapePlainSegment(parts[p], prev, next)
-    }
-    lines[i] = parts.join("")
+    lines[i] = unescapeLine(line)
   }
   return lines.join("\n")
 }
@@ -425,14 +495,38 @@ export function unescapeScriptMarkdown(markdown: string): string {
 export function seedBlockCacheFromSource(
   blockCache: Map<NodeKey, CachedBlockEntry>,
   nodes: LexicalNode[],
-  sourceBlocks: string[]
+  sourceBlocks: string[],
+  separators?: string[]
 ): void {
   if (nodes.length !== sourceBlocks.length) return
   for (let i = 0; i < nodes.length; i++) {
-    blockCache.set(nodes[i].getKey(), {
+    const entry: CachedBlockEntry = {
       markdown: sourceBlocks[i],
       isEmptyParagraph: isEmptyParagraphNode(nodes[i]),
-    })
+    }
+    const sep = separators?.[i]
+    if (sep !== undefined && i + 1 < nodes.length) {
+      entry.sepAfter = sep
+      entry.sepNextKey = nodes[i + 1].getKey()
+    }
+    blockCache.set(nodes[i].getKey(), entry)
+  }
+}
+
+/** Re-links original separators across the boundary of a reconciled range. */
+function relinkSeparators(
+  blockCache: Map<NodeKey, CachedBlockEntry>,
+  children: LexicalNode[],
+  separators: string[],
+  from: number,
+  to: number
+): void {
+  for (let i = Math.max(0, from); i <= to && i + 1 < children.length; i++) {
+    const entry = blockCache.get(children[i].getKey())
+    const sep = separators[i]
+    if (!entry || sep === undefined) continue
+    entry.sepAfter = sep
+    entry.sepNextKey = children[i + 1].getKey()
   }
 }
 
@@ -453,6 +547,7 @@ export function serializeBlocksIncremental(
   const activeKeys = new Set<NodeKey>()
   const output: string[] = []
   let prevWasEmpty = false
+  let prevEntry: CachedBlockEntry | undefined
 
   for (let i = 0; i < children.length; i++) {
     const child = children[i]
@@ -466,18 +561,31 @@ export function serializeBlocksIncremental(
       if (exported === null) {
         blockCache.delete(key)
         prevWasEmpty = isEmpty
+        prevEntry = undefined
         continue
       }
+      const old = blockCache.get(key)
       entry = { markdown: exported, isEmptyParagraph: isEmpty }
+      if (old?.sepAfter !== undefined) {
+        entry.sepAfter = old.sepAfter
+        entry.sepNextKey = old.sepNextKey
+      }
       blockCache.set(key, entry)
       onSerializeBlock?.(key)
     }
 
-    output.push(
-      i > 0 && !entry.isEmptyParagraph && !prevWasEmpty
-        ? `\n${entry.markdown}`
-        : entry.markdown
-    )
+    let piece = entry.markdown
+    if (i > 0 && !entry.isEmptyParagraph && !prevWasEmpty) {
+      // Reuse the original separator only between two blocks that were
+      // adjacent in the source; blocks inserted by the user get `\n\n`.
+      const orig =
+        prevEntry?.sepAfter !== undefined && prevEntry.sepNextKey === key
+          ? prevEntry.sepAfter
+          : "\n\n"
+      piece = `${orig.slice(1)}${piece}`
+    }
+    output.push(piece)
+    prevEntry = entry
     prevWasEmpty = entry.isEmptyParagraph
   }
 
@@ -567,7 +675,12 @@ export function reconcileExternalMarkdown(
     $convertFromMarkdownString(nextBody, transformers)
     const split = splitTopLevelMarkdownBlocks(nextNorm)
     if (!split.hasUnclosedFence) {
-      seedBlockCacheFromSource(blockCache, $getRoot().getChildren(), split.blocks)
+      seedBlockCacheFromSource(
+        blockCache,
+        $getRoot().getChildren(),
+        split.blocks,
+        split.separators
+      )
     }
     return "full"
   }
@@ -609,6 +722,11 @@ export function reconcileExternalMarkdown(
   }
 
   if (prefix === prevBlocks.length && prefix === nextBlocks.length) {
+    // Only blank lines between blocks may have changed externally.
+    const current = $getRoot().getChildren()
+    if (current.length === nextBlocks.length) {
+      relinkSeparators(blockCache, current, nextSplit.separators, 0, current.length)
+    }
     return "noop"
   }
 
@@ -668,7 +786,19 @@ export function reconcileExternalMarkdown(
   }
 
   root.splice(prefix, prevChangeEnd - prefix, replacementNodes)
-  seedBlockCacheFromSource(blockCache, replacementNodes, nextChangedBlocks)
+  seedBlockCacheFromSource(
+    blockCache,
+    replacementNodes,
+    nextChangedBlocks,
+    nextSplit.separators.slice(prefix, nextChangeEnd - 1)
+  )
+  relinkSeparators(
+    blockCache,
+    root.getChildren(),
+    nextSplit.separators,
+    0,
+    nextBlocks.length
+  )
 
   if (savedRange) {
     restoreRangeSelection(savedRange)
