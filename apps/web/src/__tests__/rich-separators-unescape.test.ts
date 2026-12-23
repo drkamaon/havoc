@@ -300,3 +300,27 @@ test("separators survive external structural insert, delete and reorder", () => 
     expect(edited).toBe(next.replace("[n]three", "[n]THREE"))
   }
 })
+
+test("punctuation-adjacent tilde runs round-trip without forming strikethrough", () => {
+  const cases = [
+    "~~a!~~~",
+    '~~~"~~',
+    "[i]~~wow!~~~",
+    "[i]~~~(wow)~~",
+    "[i]Hả~~~!? Mille-nium ơi~~",
+  ]
+  for (const plain of cases) {
+    const exported = plain.replace(/~/g, "\\~")
+    const un = unescapeScriptMarkdown(exported)
+    // Whatever we emit must re-import with the same formatting as the
+    // fully escaped (all plain) form.
+    expect(reimportFormats(un)).toEqual(reimportFormats(exported))
+  }
+  const clean = "[i]Hả\\~\\~\\~!? Mille-nium ơi\\~\\~"
+  expect(unescapeScriptMarkdown(clean)).toBe("[i]Hả~~~!? Mille-nium ơi~~")
+  // Struck `a!~` keeps the escape touching the real closing `~~`.
+  const struck = "\\~\\~a!\\~\\~\\~ !"
+  expect(reimportFormats(unescapeScriptMarkdown(struck))).toEqual(
+    reimportFormats(struck)
+  )
+})

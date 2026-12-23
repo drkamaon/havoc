@@ -376,19 +376,19 @@ function unescapeLine(line: string): string {
     (usOpener(k) && underscoreIdx.some((j) => j > k && usCloser(j))) ||
     (usCloser(k) && underscoreIdx.some((i) => i < k && usOpener(i)))
 
-  // Runs of 3+ tildes still pair on re-import (two of them delimit), but only
-  // when hugging a word character; `~~~!?` / `~~~ ` are not delimiters.
+  // Normal flanking rule for every run of 2+ tildes: punctuation next to a
+  // run only counts as a delimiter edge when the other side is space/punct.
+  const edge = (c: string) =>
+    SPACE_RE.test(c) || PUNCT_RE.test(c) || c === PROTECTED_PLACEHOLDER
   const tildeOpener = (r: Run) => {
+    const pv = cand[r.start - 1]
     const n = cand[r.end + 1]
-    return r.end - r.start >= 2
-      ? isWordChar(n) || n === PROTECTED_PLACEHOLDER
-      : !SPACE_RE.test(n)
+    return !SPACE_RE.test(n) && (!PUNCT_RE.test(n) || edge(pv))
   }
   const tildeCloser = (r: Run) => {
     const pv = cand[r.start - 1]
-    return r.end - r.start >= 2
-      ? isWordChar(pv) || pv === PROTECTED_PLACEHOLDER || pv === "*"
-      : !SPACE_RE.test(pv)
+    const n = cand[r.end + 1]
+    return !SPACE_RE.test(pv) && (!PUNCT_RE.test(pv) || edge(n))
   }
   const keepTilde = (k: number) => {
     const idx = tildeRuns.findIndex((r) => k >= r.start && k <= r.end)
@@ -402,7 +402,7 @@ function unescapeLine(line: string): string {
     // Any escape touching a real (unescaped) `~~` delimiter stays.
     let hasReal = false
     for (let q = r.start; q <= r.end; q++) if (!escapedIdx.has(q)) hasReal = true
-    return hasReal && r.end > r.start && (tildeOpener(r) || tildeCloser(r))
+    return hasReal && r.end > r.start
   }
 
   const starOpener = (r: Run) =>
