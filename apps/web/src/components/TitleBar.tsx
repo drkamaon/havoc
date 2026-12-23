@@ -100,6 +100,7 @@ export const TitleBarMenus = React.memo(function TitleBarMenus({
       <MenuItem value="new-script" shortcut="mod+alt+n">
         New Comic Script
       </MenuItem>
+      <MenuItem value="open-file">Open File…</MenuItem>
       <MenuItem value="quick-open" shortcut="mod+p">
         Quick Open File
       </MenuItem>

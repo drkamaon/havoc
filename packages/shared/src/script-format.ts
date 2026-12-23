@@ -116,12 +116,17 @@ function bumpStructuralRevision(prevRevision?: number): number {
 const PAGE_HEADING_RE = /^##\s+Page\s+(\d+).*$/
 const ANY_H2_RE = /^##(?!#)\s+(.*)$/
 const BLOCK_HEADING_RE =
-  /^###\s+([A-Za-z0-9_-]+)(?:\s+`(bubble|free)`)?(?:\s+(#skip))?\s*$/
+  /^###\s+((?:\\?_|[A-Za-z0-9-])+)(?:\s+`(bubble|free)`)?(?:\s+(#skip))?\s*$/
 const ANY_H3_RE = /^###\s*(.*)$/
 const EMBED_LINE_RE = /^!\[\[([^\]]+)\]\]\s*$/
 const HEADING_H1_RE = /^#\s+(.+)$/
 const HEADING_H2_RE = /^##\s+(.+)$/
-const HEADING_H3_RE = /^###\s+([A-Za-z0-9_-]+)(.*)$/
+const HEADING_H3_RE = /^###\s+((?:\\?_|[A-Za-z0-9-])+)(.*)$/
+
+/** Strip markdown escapes (`p01\_001`) left by damaged Rich-mode saves. */
+function cleanBlockId(raw: string): string {
+  return raw.replace(/\\_/g, "_")
+}
 const FIRST_DEFINED_AT_LINE_RE = /\(first defined at line (\d+)\)/
 
 export function normalizeNewlines(text: string): string {
@@ -571,7 +576,7 @@ export function parseComicScript(markdown: string): ComicScriptDocument {
       expectingEmbed = false
       inNonPageH2 = false
       currentBlock = {
-        id: blockMatch[1],
+        id: cleanBlockId(blockMatch[1]),
         type: blockMatch[2] as "bubble" | "free" | undefined,
         skip: Boolean(blockMatch[3]),
         line: lineNum,
@@ -2395,7 +2400,7 @@ export function validateComicScript(
       return
     }
 
-    const blockId = match[1]
+    const blockId = cleanBlockId(match[1])
     const prevLine = seenIds.get(blockId)
     if (prevLine !== undefined) {
       issues.push({
@@ -2453,7 +2458,7 @@ export function extractComicScriptOutline(
       if (h2) symbols.push({ id: `h2-${lineNum}`, label: h2[1].trim(), level: 2, line: lineNum })
       else {
         const h3 = HEADING_H3_RE.exec(line)
-        if (h3) symbols.push({ id: `h3-${lineNum}`, label: `${h3[1]} ${h3[2].trim()}`.trim(), level: 3, line: lineNum, blockId: h3[1] })
+        if (h3) symbols.push({ id: `h3-${lineNum}`, label: `${cleanBlockId(h3[1])} ${h3[2].trim()}`.trim(), level: 3, line: lineNum, blockId: cleanBlockId(h3[1]) })
       }
     }
   }

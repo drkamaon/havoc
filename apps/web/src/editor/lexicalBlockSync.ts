@@ -256,7 +256,22 @@ function exportSingleTopLevelChild(
   const singleChildRoot = {
     getChildren: () => [child],
   } as unknown as ElementNode
-  return $convertToMarkdownString(transformers, singleChildRoot)
+  return unescapeScriptMarkdown(
+    $convertToMarkdownString(transformers, singleChildRoot)
+  )
+}
+
+/**
+ * Lexical's exporter escapes `_` and `~` in plain text (`p01\_001`, `ơi\~`).
+ * Script files never need those escapes and block headings break with them, so
+ * drop an escape when its backslash is itself unescaped (odd run length).
+ */
+export function unescapeScriptMarkdown(markdown: string): string {
+  return markdown.replace(
+    /(\\+)([_~])/g,
+    (match, slashes: string, ch: string) =>
+      slashes.length % 2 === 1 ? `${slashes.slice(1)}${ch}` : match
+  )
 }
 
 /**

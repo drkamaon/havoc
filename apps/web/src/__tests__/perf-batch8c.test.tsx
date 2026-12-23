@@ -45,6 +45,7 @@ import {
   reconcileExternalMarkdown,
   serializeBlocksIncremental,
   type CachedBlockEntry,
+  unescapeScriptMarkdown,
 } from "../editor/lexicalBlockSync"
 import { ObsidianEditorProvider } from "../editor/ObsidianContext"
 import {
@@ -551,7 +552,9 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
     let fullBaseline = ""
     editor.getEditorState().read(() => {
       baseline = serializeBlocksIncremental(transformers, blockCache, new Set())
-      fullBaseline = $convertToMarkdownString(transformers)
+      fullBaseline = unescapeScriptMarkdown(
+        $convertToMarkdownString(transformers)
+      )
     })
     expect(baseline).toBe(fullBaseline)
     expect(blockCache.size).toBe(10)
@@ -589,7 +592,9 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
         capturedDirty,
         (key) => serializedKeys.push(key)
       )
-      fullAfterEdit = $convertToMarkdownString(transformers)
+      fullAfterEdit = unescapeScriptMarkdown(
+        $convertToMarkdownString(transformers)
+      )
     })
 
     // Only the 1 dirty block was re-serialized!
@@ -633,7 +638,9 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
         dirtyStruct,
         (key) => serializedAfterStruct.push(key)
       )
-      fullStruct = $convertToMarkdownString(transformers)
+      fullStruct = unescapeScriptMarkdown(
+        $convertToMarkdownString(transformers)
+      )
     })
 
     // Only the newly appended block (plus at most its adjacent sibling whose

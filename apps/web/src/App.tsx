@@ -64,6 +64,7 @@ import {
 } from "./lib/collabStore"
 import { createCursorStore, type CursorStore } from "./lib/cursorStore"
 import type { DocumentEngine } from "./lib/documentEngine"
+import { DocumentHistory } from "./lib/documentHistory"
 import {
   createHttpApiClient,
   type ApiClient,
@@ -458,6 +459,41 @@ function findFirstDocPath(nodes: VaultTreeNode[]): string | null {
   return null
 }
 
+function readLocalFileText(file: File): Promise<string> {
+  if (typeof file.text === "function") return file.text()
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ""))
+    reader.onerror = () => reject(reader.error ?? new Error("Could not read file"))
+    reader.readAsText(file)
+  })
+}
+
+/** Pick a vault path for a locally chosen file that does not collide with an existing document. */
+export function pickLocalFileVaultPath(
+  fileName: string,
+  nodes: VaultTreeNode[]
+): string {
+  const taken = new Set<string>()
+  const stack = [...nodes]
+  while (stack.length > 0) {
+    const n = stack.pop()!
+    if (n.kind === "doc") taken.add(n.path.toLowerCase())
+    if (n.children) stack.push(...n.children)
+  }
+  const base =
+    fileName
+      .replace(/^.*[\\/]/, "")
+      .replace(/\.(md|markdown|txt)$/i, "")
+      .replace(/[^\p{L}\p{N} ._-]+/gu, "-")
+      .trim() || "untitled"
+  let candidate = `chapters/${base}.md`
+  for (let n = 2; taken.has(candidate.toLowerCase()); n++) {
+    candidate = `chapters/${base}-${n}.md`
+  }
+  return candidate
+}
+
 function findMatchingDoc(nodes: VaultTreeNode[], target: string): string | null {
   const clean = target.replace(/\.md$/i, "").toLowerCase()
   const stack = [...nodes]
@@ -642,7 +678,7 @@ export function resolveJumpTarget(
 }
 
 const SPLIT_BLOCK_HEADING_RE =
-  /^###\s+([A-Za-z0-9_-]+)(?:\s+`(bubble|free)`)?(?:\s+(#skip))?\s*$/
+  /^###\s+((?:\\?_|[A-Za-z0-9-])+)(?:\s+`(bubble|free)`)?(?:\s+(#skip))?\s*$/
 const SPLIT_ANY_H3_RE = /^###\s*(.*)$/
 const SPLIT_ANY_H2_RE = /^##(?!#)\s+/
 
@@ -976,6 +1012,7 @@ function HavocWorkbench({
   const [richFormat, setRichFormat] =
     React.useState<RichFormatState>(EMPTY_RICH_FORMAT)
   const richHandleRef = React.useRef<RichEditorHandle | null>(null)
+  const openFileInputRef = React.useRef<HTMLInputElement | null>(null)
 
   const [historyBack, setHistoryBack] = React.useState<string[]>([])
   const [historyForward, setHistoryForward] = React.useState<string[]>([])
@@ -1008,6 +1045,7 @@ function HavocWorkbench({
   const activePathRef = React.useRef<string | null>(activeDocPath)
   activePathRef.current = activeDocPath
   const latestMarkdownRef = React.useRef(markdown)
+  const documentHistoryRef = React.useRef(new DocumentHistory())
   latestMarkdownRef.current = markdown
   const parsedDocRef = React.useRef(parsedDoc)
   parsedDocRef.current = parsedDoc
@@ -1217,6 +1255,7 @@ function HavocWorkbench({
       if (collabEnabled) {
         setCollabMounted(true)
       }
+      if (targetPath !== activePathRef.current) documentHistoryRef.current.clear()
       setActiveDocPath(targetPath)
       setOpenDocPaths((prev) =>
         prev.includes(targetPath) ? prev : [...prev, targetPath]
@@ -1469,6 +1508,16 @@ function HavocWorkbench({
 
   const handleMarkdownChange = React.useCallback(
     (nextMarkdown: string, meta?: MarkdownChangeMeta) => {
+      // A change that leaves the document byte-identical (e.g. a mode switch
+      // re-serializing unchanged content) must not touch disk or dirty state.
+      if (nextMarkdown === latestMarkdownRef.current) return
+      if (!meta?.skipHistory) {
+        documentHistoryRef.current.record(
+          latestMarkdownRef.current,
+          nextMarkdown,
+          { patch: meta?.patch }
+        )
+      }
       const engine = cachedDocumentEngine
       const nextDoc =
         meta?.parsedDoc ??
@@ -2278,6 +2327,12 @@ function HavocWorkbench({
       else richHandleRef.current.redo()
       return
     }
+    const history = documentHistoryRef.current
+    const replay = command === "undo" ? history.undo() : history.redo()
+    if (replay !== null) {
+      handleMarkdownChange(replay, { skipHistory: true })
+      return
+    }
     if (typeof document.execCommand === "function") {
       try {
         document.execCommand(command)
@@ -2285,7 +2340,7 @@ function HavocWorkbench({
         // Browsers may refuse without a focused editable.
       }
     }
-  }, [])
+  }, [handleMarkdownChange])
 
   const handleCopy = React.useCallback(async () => {
     const el = document.activeElement
@@ -2463,8 +2518,10 @@ function HavocWorkbench({
           break
         case "command-palette":
         case "quick-open":
-        case "open-file":
           openCommandPalette()
+          break
+        case "open-file":
+          openFileInputRef.current?.click()
           break
         case "close-tab":
           if (currentPath) handleCloseDoc(currentPath)
@@ -2587,13 +2644,17 @@ function HavocWorkbench({
   )
 
   const handleCreateDocumentFromImport = React.useCallback(
-    async (path: string, content: string) => {
+    async (
+      path: string,
+      content: string,
+      opts?: { snapshotMessage?: string; notifyTitle?: string }
+    ) => {
       const [created, engine] = await Promise.all([
         api.createDocument({
           path,
           content,
           author: userNameRef.current,
-          snapshotMessage: "Imported from legacy script",
+          snapshotMessage: opts?.snapshotMessage ?? "Imported from legacy script",
         }),
         loadDocumentEngine(),
         loadEditorToolbar(),
@@ -2636,9 +2697,36 @@ function HavocWorkbench({
         const entry = openTabCacheRef.current.get(created.path)
         if (entry) entry.revisionCount = revs.length
       }
-      notify("Imported legacy script", created.path)
+      notify(opts?.notifyTitle ?? "Imported legacy script", created.path)
     },
     [api, applyLoadedDocument, collabEnabled, notify]
+  )
+
+  const handleLocalFileSelected = React.useCallback(
+    async (event: React.ChangeEvent<HTMLInputElement>) => {
+      const input = event.currentTarget
+      const file = input.files?.[0]
+      // Reset so picking the same file again still fires onChange.
+      input.value = ""
+      if (!file) return
+      try {
+        const content = await readLocalFileText(file)
+        await handleCreateDocumentFromImport(
+          pickLocalFileVaultPath(file.name, treeRef.current),
+          content,
+          {
+            snapshotMessage: "Opened from local file",
+            notifyTitle: "Opened file",
+          }
+        )
+      } catch (err) {
+        notify(
+          "Could not open file",
+          err instanceof Error ? err.message : String(err)
+        )
+      }
+    },
+    [handleCreateDocumentFromImport, notify]
   )
 
   const getLatestMarkdown = React.useCallback(
@@ -3126,6 +3214,16 @@ function HavocWorkbench({
       <a href="#main-editor" className="havoc-skip-link">
         Skip to editor
       </a>
+      <input
+        ref={openFileInputRef}
+        type="file"
+        accept=".md,.markdown,.txt,text/markdown,text/plain"
+        data-testid="open-file-input"
+        aria-label="Open local file"
+        tabIndex={-1}
+        className="hidden"
+        onChange={(e) => void handleLocalFileSelected(e)}
+      />
       {collabEnabled && collabMounted ? (
         cachedCollabBridge ? (
           React.createElement(cachedCollabBridge, {

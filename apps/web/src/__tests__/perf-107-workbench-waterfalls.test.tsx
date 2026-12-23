@@ -441,7 +441,7 @@ describe("Issue #107 (91f2dec4): workbench mutation waterfalls & document ETag c
     })
     Object.defineProperty(gammaFile, "text", { value: async () => gammaText })
     const fileInput = document.querySelector(
-      'input[type="file"]'
+      'input[type="file"]:not([data-testid="open-file-input"])'
     ) as HTMLInputElement
     expect(fileInput).toBeTruthy()
     fireEvent.change(fileInput, { target: { files: [gammaFile] } })
