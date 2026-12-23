@@ -547,6 +547,7 @@ export function createApp(deps: {
         {
           author: body.author ?? "user",
           snapshotMessage: body.snapshotMessage ?? "Created document",
+          createOnly: true,
         }
       )
       await collab.pushExternalContent(saved.path, saved.content)

@@ -71,6 +71,7 @@ import {
   type StoredTyperProfile,
   type VaultTreeNode,
 } from "./lib/httpApi"
+import { suggestChapterPath } from "./lib/chapterPath"
 import {
   clearPendingPanelFocusHandoff,
   getPanelOpener,
@@ -988,7 +989,7 @@ function HavocWorkbench({
   const [snapshotMounted, setSnapshotMounted] = React.useState(false)
   const [newDocOpen, setNewDocOpen] = React.useState(false)
   const [newDocMounted, setNewDocMounted] = React.useState(false)
-  const [newDocPath, setNewDocPath] = React.useState("chapters/ch02.md")
+  const [newDocPath, setNewDocPath] = React.useState<string | null>(null)
   const [newDocTemplate, setNewDocTemplate] = React.useState<"script" | "note">(
     "script"
   )
@@ -1931,7 +1932,7 @@ function HavocWorkbench({
   const requestNewDoc = React.useCallback((template: "script" | "note") => {
     setNewDocMounted(true)
     setNewDocTemplate(template)
-    setNewDocPath(template === "script" ? "chapters/ch02.md" : "notes/untitled.md")
+    setNewDocPath(template === "script" ? null : "notes/untitled.md")
     setNewDocOpen(true)
   }, [])
 
@@ -2050,17 +2051,6 @@ function HavocWorkbench({
       cached.docPath === activeDocPath &&
       cached.structuralRevision === revision
     ) {
-      if (cached.issues.length === 0) {
-        if (cached.doc !== deferredParsedDoc) {
-          validationCacheRef.current = {
-            docPath: activeDocPath,
-            doc: deferredParsedDoc,
-            structuralRevision: revision,
-            issues: cached.issues,
-          }
-        }
-        return cached.issues
-      }
       const nextIssues = engine.shiftValidationIssuesIncremental(
         cached.doc,
         deferredParsedDoc,
@@ -2656,6 +2646,10 @@ function HavocWorkbench({
     deferredParsedDoc.frontmatter.status ?? "draft"
   )
 
+  const suggestedChapterPath = React.useMemo(
+    () => suggestChapterPath(tree),
+    [tree]
+  )
   const inspectorContext = React.useMemo<PluginInspectorContext>(
     () => ({
       docPath: activeDocPath,
@@ -2674,6 +2668,7 @@ function HavocWorkbench({
       onImportProfile: handleImportProfile,
       onApplyPrefixToActiveBlock: applyPrefixToActiveBlock,
       onCreateDocumentFromImport: handleCreateDocumentFromImport,
+      suggestedChapterPath,
       notify,
     }),
     [
@@ -2694,6 +2689,7 @@ function HavocWorkbench({
       issues,
       notify,
       profiles,
+      suggestedChapterPath,
     ]
   )
 
@@ -2962,13 +2958,14 @@ function HavocWorkbench({
           panel="DatasetPanel"
           panelProps={{
             parsedDoc: deferredParsedDoc,
+            getParsedDoc: getLatestParsedDoc,
             activeDocPath,
             issues,
             onNotify: notify,
           }}
         />
       ) : null,
-    [datasetOpen, deferredParsedDoc, activeDocPath, issues, notify]
+    [datasetOpen, deferredParsedDoc, getLatestParsedDoc, activeDocPath, issues, notify]
   )
 
   const getPanelBody = (id: PanelId): React.ReactNode => {
@@ -3369,7 +3366,7 @@ function HavocWorkbench({
           dialog="NewDocDialog"
           dialogProps={{
             open: newDocOpen,
-            path: newDocPath,
+            path: newDocPath ?? suggestedChapterPath,
             template: newDocTemplate,
             onPathChange: setNewDocPath,
             onTemplateChange: setNewDocTemplate,

@@ -68,6 +68,7 @@ export interface ComicScriptDocument {
 
 export interface ValidationIssue {
   severity: "error" | "warning"
+  code?: "MISSING_TRANSLATION"
   line: number
   blockId?: string
   filePath?: string
@@ -917,6 +918,20 @@ export function shiftValidationIssuesIncremental(
 ): ValidationIssue[] | null {
   const deltas = collectBodyEditLineDeltas(prevDoc, nextDoc)
   if (deltas === null) return null
+  const hasChangedTranslationCoverage = (previous: ScriptBlock[], next: ScriptBlock[]) =>
+    previous !== next &&
+    next.some((block, index) =>
+      block !== previous[index] &&
+      needsTranslation(block) !== needsTranslation(previous[index])
+    )
+  if (
+    hasChangedTranslationCoverage(prevDoc.orphanBlocks, nextDoc.orphanBlocks) ||
+    nextDoc.pages.some((page, index) =>
+      hasChangedTranslationCoverage(prevDoc.pages[index].blocks, page.blocks)
+    )
+  ) {
+    return null
+  }
   if (prevIssues.length === 0 || deltas.length === 0) {
     return prevIssues as ValidationIssue[]
   }
@@ -2318,34 +2333,26 @@ export function validateComicScript(
   filePath?: string
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = []
-  const hasDocBodyLines =
-    typeof input !== "string" && hasBodyLinesStore(input)
-  const fm =
-    typeof input === "string"
-      ? parseFrontmatter(input)
-      : hasDocBodyLines
-        ? {
-            hasFrontmatter: input.hasFrontmatter,
-            frontmatter: input.frontmatter,
-            error: input.frontmatterError,
-            body: "",
-            bodyStartLine: input.bodyStartLine ?? 1,
-          }
-        : parseFrontmatter(serializeComicScript(input))
+  const doc = typeof input === "string"
+    ? parseComicScript(input)
+    : hasBodyLinesStore(input)
+      ? input
+      : parseComicScript(serializeComicScript(input))
+  const { frontmatter, frontmatterError, bodyStartLine = 1 } = doc
 
-  if (!fm.hasFrontmatter) {
+  if (!doc.hasFrontmatter) {
     issues.push({
       severity: "error",
       line: 1,
       filePath,
       message: "Missing YAML frontmatter block at line 1.",
     })
-  } else if (fm.error) {
+  } else if (frontmatterError) {
     issues.push({
       severity: "error",
       line: 1,
       filePath,
-      message: fm.error,
+      message: frontmatterError,
     })
   } else {
     const required: Array<keyof ScriptFrontmatter> = [
@@ -2355,7 +2362,7 @@ export function validateComicScript(
       "status",
     ]
     for (const key of required) {
-      const value = fm.frontmatter[key]
+      const value = frontmatter[key]
       if (typeof value !== "string" || value.trim() === "") {
         issues.push({
           severity: "error",
@@ -2366,22 +2373,22 @@ export function validateComicScript(
       }
     }
     if (
-      typeof fm.frontmatter.status === "string" &&
-      fm.frontmatter.status !== "draft" &&
-      fm.frontmatter.status !== "done"
+      typeof frontmatter.status === "string" &&
+      frontmatter.status !== "draft" &&
+      frontmatter.status !== "done"
     ) {
       issues.push({
         severity: "error",
         line: 1,
         filePath,
-        message: `Invalid frontmatter status '${fm.frontmatter.status}'. Allowed values: 'draft', 'done'.`,
+        message: `Invalid frontmatter status '${frontmatter.status}'. Allowed values: 'draft', 'done'.`,
       })
     }
   }
 
   const seenIds = new Map<string, number>()
   const visitLine = (line: string, i: number) => {
-    const lineNum = fm.bodyStartLine + i
+    const lineNum = bodyStartLine + i
     if (!ANY_H3_RE.test(line)) return
 
     const match = BLOCK_HEADING_RE.exec(line)
@@ -2410,18 +2417,23 @@ export function validateComicScript(
     }
   }
 
-  if (typeof input === "string") {
-    const lines = fm.body.split("\n")
-    for (let i = 0; i < lines.length; i++) {
-      visitLine(lines[i], i)
-    }
-  } else if (!forEachDocBodyLine(input, visitLine)) {
-    const lines = fm.body.split("\n")
-    for (let i = 0; i < lines.length; i++) {
-      visitLine(lines[i], i)
-    }
-  }
+  forEachDocBodyLine(doc, visitLine)
 
+  const checkTranslations = (blocks: ScriptBlock[], pageIndex: number) => {
+    blocks.forEach((block, blockIndex) => {
+      if (!needsTranslation(block)) return
+      issues.push({
+        severity: "warning",
+        code: "MISSING_TRANSLATION",
+        line: getBlockLine(doc, pageIndex, blockIndex),
+        blockId: block.id,
+        filePath,
+        message: "Source text has no translation. Add TL text or mark the block #skip.",
+      })
+    })
+  }
+  checkTranslations(doc.orphanBlocks, -1)
+  doc.pages.forEach((page, index) => checkTranslations(page.blocks, index))
   return issues
 }
 
@@ -2501,6 +2513,12 @@ function hasSanitizedContent(text: string, mode: "src" | "tl"): boolean {
   return result.trim() !== ""
 }
 
+function needsTranslation(block: ScriptBlock): boolean {
+  return !block.skip &&
+    hasSanitizedContent(block.src, "src") &&
+    !hasSanitizedContent(block.tl, "tl")
+}
+
 interface CachedDatasetBlock {
   id: string
   src: string
@@ -2535,7 +2553,7 @@ export function extractDatasetPairs(
       : validateComicScript(doc, filePath)
   const status = doc.frontmatter.status
 
-  if (status !== "done") {
+  if (status !== "done" || issues.some((issue) => issue.code === "MISSING_TRANSLATION")) {
     return {
       eligible: false,
       pairs: [],
@@ -2776,6 +2794,7 @@ export interface LegacyImportResult {
   markdown: string
   lines: string[]
   lineRoles: LegacyImportLineRole[]
+  pages: ScriptPage[]
 }
 
 function serializeBlockWithLineRoles(block: ScriptBlock): {
@@ -2874,6 +2893,7 @@ function serializeComicScriptWithLineRoles(
     markdown: lines.join("\n"),
     lines,
     lineRoles,
+    pages: doc.pages,
   }
 }
 
@@ -2908,7 +2928,13 @@ function buildLegacyImportDocument(
       tlMap.set(tp.pageIndex, tp.lines)
     }
 
-    for (const sp of srcPages) {
+    const sourcePageNumbers = new Set(srcPages.map((page) => page.pageIndex))
+    const pages = srcPages.concat(
+      [...tlMap.keys()]
+        .filter((pageIndex) => !sourcePageNumbers.has(pageIndex))
+        .map((pageIndex) => ({ pageIndex, lines: [] }))
+    )
+    for (const sp of pages) {
       const pLabel = String(sp.pageIndex).padStart(2, "0")
       const tlLines = tlMap.get(sp.pageIndex) ?? []
       const count = Math.max(sp.lines.length, tlLines.length)

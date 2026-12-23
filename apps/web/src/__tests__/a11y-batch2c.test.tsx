@@ -94,12 +94,17 @@ test("omits lang when frontmatter has non-string or invalid values", () => {
 
 test("New Document rejects bad paths and shows API failures without closing", async () => {
   const api = createMemoryApiClient()
+  await api.createDocument({ path: "chapters/ch02.md", content: script })
+  await api.createDocument({ path: "chapters/ch04.md", content: script })
   const create = vi.spyOn(api, "createDocument").mockRejectedValue(new Error("File already exists. Choose a different path."))
   render(<App apiClient={api} collabEnabled={false} />)
+  fireEvent.click(screen.getByLabelText("Panel: Explorer"))
+  await screen.findByText("ch04.md")
   const open = () => fireEvent.click(screen.getByText("New Comic Script"))
   open()
   const dialog = within(await screen.findByRole("dialog", { name: "Create New Document" }))
-  const path = dialog.getByRole("textbox", { name: "Document Path" })
+  const path = dialog.getByRole<HTMLInputElement>("textbox", { name: "Document Path" })
+  expect(path.value).toBe("chapters/ch03.md")
   const submit = dialog.getByRole("button", { name: "Create File" })
 
   for (const value of ["", "chapters/../outside.md", "chapters/ch02", "chapters/ch02.txt"]) {
@@ -116,6 +121,7 @@ test("New Document rejects bad paths and shows API failures without closing", as
   await waitFor(() =>
     expectInlineError(path, dialog.getByRole("alert"), "File already exists")
   )
+  expect(path.value).toBe("chapters/ch02.md")
   fireEvent.click(dialog.getByRole("button", { name: "Cancel" }))
   open()
   const reopened = within(await screen.findByRole("dialog", { name: "Create New Document" }))

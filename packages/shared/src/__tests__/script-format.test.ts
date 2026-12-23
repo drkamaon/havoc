@@ -9,13 +9,40 @@ import {
   isComicScript,
   parseComicScript,
   parseFrontmatter,
+  patchComicScriptBlock,
   sanitizeText,
   serializeComicScript,
+  shiftValidationIssuesIncremental,
   validateComicScript,
 } from "../script-format.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
+
+test("an uneven legacy import flags untranslated source and blocks dataset export until repaired", () => {
+  const markdown = importLegacyScript({
+    chapter: "ch14",
+    srcLang: "ja",
+    tgtLang: "vi",
+    srcText: "{ja}\n一\n二\n{vi}\nMột",
+  }).replace("status: draft", "status: done")
+  const doc = parseComicScript(markdown)
+  const issues = validateComicScript(doc)
+  expect(issues).toEqual(validateComicScript(markdown))
+  expect(issues).toEqual([
+    expect.objectContaining({ code: "MISSING_TRANSLATION", blockId: "p01_002" }),
+  ])
+  expect(extractDatasetPairs(doc)).toMatchObject({ eligible: false, pairs: [], issues })
+
+  const fixed = patchComicScriptBlock(markdown, doc, 0, 1, (block) => ({
+    ...block,
+    tl: "Hai",
+  }))!
+  expect(shiftValidationIssuesIncremental(doc, fixed.doc, issues)).toBeNull()
+  expect(shiftValidationIssuesIncremental(fixed.doc, doc, [])).toBeNull()
+  expect(validateComicScript(fixed.doc)).toEqual([])
+  expect(extractDatasetPairs(fixed.doc)).toMatchObject({ eligible: true, pairCount: 2 })
+})
 
 const REFERENCE_SCRIPT = `---
 chapter: ch01
@@ -190,7 +217,9 @@ c
       tlText,
       imageExt: "jpg",
     })
-    expect(validateComicScript(converted)).toEqual([])
+    expect(validateComicScript(converted).map(({ code, blockId }) => [code, blockId]))
+      .toEqual(["p02_004", "p08_007", "p08_008", "p11_007", "p11_008", "p15_012", "p20_009"]
+        .map((id) => ["MISSING_TRANSLATION", id]))
     const parsed = parseComicScript(converted)
     expect(parsed.pages.length).toBeGreaterThan(10)
     expect(parsed.pages[0].imageEmbed).toBe("p01.jpg")

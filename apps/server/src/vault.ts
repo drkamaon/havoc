@@ -1391,6 +1391,7 @@ export function writeVaultDocument(
 }
 
 export interface WriteVaultDocumentOptions {
+  createOnly?: boolean
   author?: string
   snapshotMessage?: string
   ftsQuietDebounceMs?: number
@@ -1949,6 +1950,13 @@ export async function writeVaultDocumentWithQuotaAsync(
   return withVaultPathLock(rootAbs, cleanRel, async () => {
     const { existsOnDisk, existingBytes } =
       await inspectExistingTargetAsync(absPath)
+    const conflict = () =>
+      new VaultError(
+        409,
+        "DOCUMENT_ALREADY_EXISTS",
+        "A document already exists at this path. Choose a different path."
+      )
+    if (options?.createOnly && existsOnDisk) throw conflict()
     const usage = await getOrScanVaultUsageAsync(rootAbs)
 
     if (!existsOnDisk && usage.documents.has(cleanRel)) {
@@ -2015,7 +2023,17 @@ export async function writeVaultDocumentWithQuotaAsync(
     try {
       await mkdir(path.dirname(absPath), { recursive: true })
       recordDirectoriesUsage(rootAbs, missingDirs)
-      await writeFile(absPath, normalized, "utf8")
+      try {
+        await writeFile(absPath, normalized, {
+          encoding: "utf8",
+          flag: options?.createOnly ? "wx" : "w",
+        })
+      } catch (err) {
+        if (options?.createOnly && (err as NodeJS.ErrnoException).code === "EEXIST") {
+          throw conflict()
+        }
+        throw err
+      }
       let mtimeMs = Date.now()
       try {
         mtimeMs = (await stat(absPath)).mtimeMs

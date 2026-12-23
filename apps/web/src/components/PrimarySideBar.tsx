@@ -136,6 +136,7 @@ export interface CollabPanelProps {
 
 export interface DatasetPanelProps {
   parsedDoc: ComicScriptDocument
+  getParsedDoc?: () => ComicScriptDocument
   activeDocPath: string | null
   issues: ValidationIssue[]
   onNotify: (title: string, description?: string) => void
@@ -2210,6 +2211,7 @@ const DATASET_PREVIEW_LIMIT = 6
 
 export const DatasetPanel = React.memo(function DatasetPanel({
   parsedDoc,
+  getParsedDoc,
   activeDocPath,
   issues,
   onNotify,
@@ -2239,11 +2241,15 @@ export const DatasetPanel = React.memo(function DatasetPanel({
   const srcLang = normalizeBcp47Lang(parsedDoc.frontmatter.src)
   const tgtLang = normalizeBcp47Lang(parsedDoc.frontmatter.tgt)
   const downloadJsonl = () => {
-    if (!activeDocPath) return
+    if (!activeDocPath || !dataset.eligible || issues.length > 0) return
+    const currentDoc = getParsedDoc?.() ?? parsedDoc
     const fullDataset =
-      dataset.pairs.length >= totalPairCount
-        ? dataset
-        : extractDatasetPairs(parsedDoc, activeDocPath, { issues })
+      currentDoc !== parsedDoc
+        ? extractDatasetPairs(currentDoc, activeDocPath)
+        : dataset.pairs.length >= totalPairCount
+          ? dataset
+          : extractDatasetPairs(parsedDoc, activeDocPath, { issues })
+    if (!fullDataset.eligible || fullDataset.issues.length > 0) return
     const lines = fullDataset.pairs.map((p) => JSON.stringify(p)).join("\n")
     const blob = new Blob([`${lines}\n`], {
       type: "application/x-ndjson;charset=utf-8",
@@ -2261,9 +2267,11 @@ export const DatasetPanel = React.memo(function DatasetPanel({
     <div className="min-w-0 p-3">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <span className="min-w-0 flex-1 break-words text-xs text-[var(--ui-muted-foreground)]">
-          {dataset.eligible
-            ? `Eligible (status: done) — ${totalPairCount} pairs ready, ${dataset.skippedCount} skipped.`
-            : "Gate locked: set frontmatter status to 'done' to enable JSONL export."}
+          {issues.length > 0
+            ? "Resolve Proof Validator flags before exporting."
+            : dataset.eligible
+              ? `Eligible (status: done) — ${totalPairCount} pairs ready, ${dataset.skippedCount} skipped.`
+              : "Gate locked: set frontmatter status to 'done' to enable JSONL export."}
         </span>
         <Button
           className="h-auto min-h-8 max-w-full whitespace-normal"

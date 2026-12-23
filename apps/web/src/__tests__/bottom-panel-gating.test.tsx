@@ -39,11 +39,11 @@ status: draft
 [n]Xin chào
 `
 
-async function renderWithGateDoc() {
+async function renderWithGateDoc(content = MARKDOWN) {
   const api = createMemoryApiClient()
   await api.createDocument({
     path: "chapters/gate.md",
-    content: MARKDOWN,
+    content,
     author: "Tester",
     snapshotMessage: "seed",
   })
@@ -106,6 +106,25 @@ describe("panel-local derivation gating", () => {
     expect(sharedSpies.extractDatasetPairs).not.toHaveBeenCalled()
     const typerPanel = screen.getByLabelText("TypeR Export Panel")
     expect(within(typerPanel).getAllByText(/\[n\]Xin chào/).length).toBeGreaterThan(0)
+  })
+
+  test("removing the translation from a done script locks dataset export until repaired", async () => {
+    await renderWithGateDoc(MARKDOWN.replace("status: draft", "status: done"))
+    fireEvent.click(screen.getByLabelText("Panel: Dataset Pairs"))
+    const download = await screen.findByRole<HTMLButtonElement>("button", {
+      name: "Download .jsonl",
+    })
+    expect(download.disabled).toBe(false)
+
+    const translation = screen.getByRole("textbox", { name: "TL for p01_001" })
+    fireEvent.input(translation, { target: { value: "" } })
+    fireEvent.blur(translation)
+    await waitFor(() => expect(download.disabled).toBe(true))
+    expect(screen.getByText("Resolve Proof Validator flags before exporting.")).toBeTruthy()
+
+    fireEvent.input(translation, { target: { value: "Xin chào" } })
+    fireEvent.blur(translation)
+    await waitFor(() => expect(download.disabled).toBe(false))
   })
 
   test("closing the active panel stops further derivation on edits", async () => {

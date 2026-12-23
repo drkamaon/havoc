@@ -382,7 +382,10 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
       .mockImplementationOnce(() => failedImport.promise)
       .mockImplementationOnce(() => okImport.promise)
 
-    const ctx = makeInspectorContext({ onCreateDocumentFromImport })
+    const ctx = makeInspectorContext({
+      onCreateDocumentFromImport,
+      suggestedChapterPath: "chapters/ch04.md",
+    })
     render(<LegacyImporterPanel ctx={ctx} />)
 
     const trigger = screen.getByRole<HTMLButtonElement>("button", {
@@ -412,7 +415,18 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
     expect(statusNode.getAttribute("tabindex")).toBe("-1")
     expect(statusNode.getAttribute("aria-live")).toBe("polite")
 
-    fireEvent.input(srcText, { target: { value: "==01\nセリフ" } })
+    expect(chapterInput.value).toBe("ch04")
+    const source = "==01\n一\n二"
+    const translation = "==01\nMột"
+    fireEvent.input(srcText, { target: { value: source } })
+    const tlText = dialog.getByLabelText<HTMLTextAreaElement>("Legacy Translation Text (optional)")
+    fireEvent.input(tlText, { target: { value: translation } })
+    const pairing = within(await dialog.findByRole("table", {
+      name: "Source and translation pairing preview",
+    }))
+    expect(dialog.getByText(/line counts differ/)).toBeTruthy()
+    expect(pairing.getByRole("row", { name: /p01_001 一 Một/ })).toBeTruthy()
+    expect(pairing.getByRole("row", { name: /p01_002 二 Missing translation/ })).toBeTruthy()
 
     // Server error path: status holds focus during pending, then chapter input gets focus and status clears.
     submitBtn.focus()
@@ -442,6 +456,9 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
       .filter((el) => (el.textContent ?? "").trim().length > 0)
     expect(activeAlerts).toHaveLength(1)
     expect(activeAlerts[0].textContent).toContain("Chapter already exists.")
+    expect(chapterInput.value).toBe("ch04")
+    expect(srcText.value).toBe(source)
+    expect(tlText.value).toBe(translation)
 
     // Success path: dialog closes and focus returns to DialogTrigger without interference.
     fireEvent.input(chapterInput, { target: { value: "ch03" } })

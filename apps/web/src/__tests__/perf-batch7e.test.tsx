@@ -197,6 +197,7 @@ describe("Batch 7E-Web-Perf-2 regressions", () => {
 
     const makeCtx = (markdown: string, activeBlockId: string | null): PluginInspectorContext => ({
       docPath: "chapters/ch01.md",
+      suggestedChapterPath: "chapters/ch02.md",
       markdown,
       parsedDoc: initialDoc,
       issues: [],
@@ -253,6 +254,13 @@ describe("Batch 7E-Web-Perf-2 regressions", () => {
       // Visible source and translation lines preserve phrasing-only BCP-47 lang spans.
       expect(preview.querySelector('span[lang="ja"]')?.textContent).toContain("セリフ番号1")
       expect(preview.querySelector('span[lang="vi"]')?.textContent).toContain("Dòng dịch 1")
+
+      const pairingTable = within(dialog).getByRole("table", {
+        name: "Source and translation pairing preview",
+      })
+      expect(pairingTable.querySelectorAll("tbody tr")).toHaveLength(40)
+      fireEvent.click(within(dialog).getByRole("button", { name: "Next pairs" }))
+      expect(pairingTable.querySelector("tbody tr")?.textContent).toContain("p01_041")
 
       // Paginating advances the line window while staying strictly <= 40 phrasing lines.
       fireEvent.click(within(dialog).getByRole("button", { name: "Next preview page" }))

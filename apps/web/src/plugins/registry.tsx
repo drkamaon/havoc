@@ -38,6 +38,7 @@ export interface PluginInspectorContext {
   onImportProfile: (name: string, json: unknown) => Promise<void>
   onApplyPrefixToActiveBlock: (prefix: string) => void
   onCreateDocumentFromImport: (path: string, content: string) => Promise<void>
+  suggestedChapterPath?: string
   notify: (title: string, description?: string) => void
 }
 

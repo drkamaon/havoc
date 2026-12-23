@@ -506,12 +506,10 @@ describe("span-indexed ComicScriptDocument & incremental patch/re-parse", () => 
         return `### ${id} \`bubble\` #skip\n> skipped src\n\nskipped tl`
       }
       if (idx === 5) {
-        // Only Obsidian comment + embed in TL -> sanitized TL becomes empty -> skipped
-        return `### ${id} \`bubble\`\n> comment-only src\n\n%% TN: only comment %% ![[p01.png]]`
+        return `### ${id} \`bubble\` #skip\n> comment-only src\n\n%% TN: only comment %% ![[p01.png]]`
       }
       if (idx === 8) {
-        // Missing TL -> skipped
-        return `### ${id} \`bubble\`\n> missing tl src`
+        return `### ${id} \`bubble\` #skip\n> missing tl src`
       }
       return `### ${id} \`bubble\`\n> ソース ${idx + 1}\n\n[n]Translation ${idx + 1} %% note %%`
     }).join("\n\n")
