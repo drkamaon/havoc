@@ -71,17 +71,25 @@ test("clear() drops both stacks", () => {
 test("unescapeScriptMarkdown: independent expected bytes", () => {
   const B = "\\"
   expect(unescapeScriptMarkdown(`### p01${B}_001 \`bubble\``)).toBe("### p01_001 `bubble`")
+  expect(unescapeScriptMarkdown(`### p01${B}_002 \`free\` #skip`)).toBe("### p01_002 `free` #skip")
+  // non-script H3 is not a block heading: its literal escapes stay
+  expect(unescapeScriptMarkdown(`### ${B}_word${B}_ example`)).toBe(`### ${B}_word${B}_ example`)
   expect(unescapeScriptMarkdown(`snake${B}_case ơi${B}~`)).toBe("snake_case ơi~")
+  // manga dialogue: Lexical-added escapes dropped when no pair forms
+  expect(unescapeScriptMarkdown(`[n]Chủ tịch ơi${B}~${B}~`)).toBe("[n]Chủ tịch ơi~~")
+  expect(unescapeScriptMarkdown(`[n]Hả${B}~${B}~${B}~!?`)).toBe("[n]Hả~~~!?")
+  expect(unescapeScriptMarkdown(`[n]vui quá ^${B}_^`)).toBe("[n]vui quá ^_^")
+  expect(unescapeScriptMarkdown(`[n]${B}_${B}_${B}_${B}_`)).toBe("[n]____")
+  expect(unescapeScriptMarkdown(`http://x.com/a${B}_b`)).toBe("http://x.com/a_b")
   const fence = `\`\`\`\nre = a${B}_b${B}~\n\`\`\``
   expect(unescapeScriptMarkdown(fence)).toBe(fence)
   const inline = `use \`a${B}_b\` here`
   expect(unescapeScriptMarkdown(inline)).toBe(inline)
-  const url = `see https://x.test/a${B}_b_c now`
-  expect(unescapeScriptMarkdown(url)).toBe(url)
   const link = `[doc](https://x.test/a${B}_b)`
   expect(unescapeScriptMarkdown(link)).toBe(link)
   const comment = `%% TN: a${B}_b %%`
   expect(unescapeScriptMarkdown(comment)).toBe(comment)
+  // escapes that guard a real pair stay
   expect(unescapeScriptMarkdown(`${B}_not italic${B}_`)).toBe(`${B}_not italic${B}_`)
   expect(unescapeScriptMarkdown(`${B}~~x${B}~~`)).toBe(`${B}~~x${B}~~`)
   expect(unescapeScriptMarkdown(`a${B}${B}_b`)).toBe(`a${B}${B}_b`)
