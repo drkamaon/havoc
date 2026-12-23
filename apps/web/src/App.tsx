@@ -66,6 +66,11 @@ import { createCursorStore, type CursorStore } from "./lib/cursorStore"
 import type { DocumentEngine } from "./lib/documentEngine"
 import { DocumentHistory } from "./lib/documentHistory"
 import {
+  LocalFileError,
+  pickLocalFileVaultPath,
+  readLocalTextFile,
+} from "./lib/localFile"
+import {
   createHttpApiClient,
   type ApiClient,
   type RevisionSummary,
@@ -457,41 +462,6 @@ function findFirstDocPath(nodes: VaultTreeNode[]): string | null {
     }
   }
   return null
-}
-
-function readLocalFileText(file: File): Promise<string> {
-  if (typeof file.text === "function") return file.text()
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result ?? ""))
-    reader.onerror = () => reject(reader.error ?? new Error("Could not read file"))
-    reader.readAsText(file)
-  })
-}
-
-/** Pick a vault path for a locally chosen file that does not collide with an existing document. */
-export function pickLocalFileVaultPath(
-  fileName: string,
-  nodes: VaultTreeNode[]
-): string {
-  const taken = new Set<string>()
-  const stack = [...nodes]
-  while (stack.length > 0) {
-    const n = stack.pop()!
-    if (n.kind === "doc") taken.add(n.path.toLowerCase())
-    if (n.children) stack.push(...n.children)
-  }
-  const base =
-    fileName
-      .replace(/^.*[\\/]/, "")
-      .replace(/\.(md|markdown|txt)$/i, "")
-      .replace(/[^\p{L}\p{N} ._-]+/gu, "-")
-      .trim() || "untitled"
-  let candidate = `chapters/${base}.md`
-  for (let n = 2; taken.has(candidate.toLowerCase()); n++) {
-    candidate = `chapters/${base}-${n}.md`
-  }
-  return candidate
 }
 
 function findMatchingDoc(nodes: VaultTreeNode[], target: string): string | null {
@@ -1255,7 +1225,7 @@ function HavocWorkbench({
       if (collabEnabled) {
         setCollabMounted(true)
       }
-      if (targetPath !== activePathRef.current) documentHistoryRef.current.clear()
+      documentHistoryRef.current.clear()
       setActiveDocPath(targetPath)
       setOpenDocPaths((prev) =>
         prev.includes(targetPath) ? prev : [...prev, targetPath]
@@ -1349,6 +1319,7 @@ function HavocWorkbench({
               parsedDoc: nextDoc,
               revisionCount: nextRevCount,
             })
+            documentHistoryRef.current.clear()
             syncDocumentState(doc.content, nextDoc)
           } else {
             const entry = openTabCacheRef.current.get(doc.path)
@@ -1458,6 +1429,7 @@ function HavocWorkbench({
           parsedDoc: nextDoc,
         })
       }
+      documentHistoryRef.current.clear()
       syncDocumentState(nextMd, nextDoc)
     },
     [syncDocumentState]
@@ -1511,7 +1483,11 @@ function HavocWorkbench({
       // A change that leaves the document byte-identical (e.g. a mode switch
       // re-serializing unchanged content) must not touch disk or dirty state.
       if (nextMarkdown === latestMarkdownRef.current) return
-      if (!meta?.skipHistory) {
+      if (modeRef.current === "rich") {
+        // Lexical owns undo/redo while Rich is active. Drop the document-level
+        // history so a later Split/Code Undo cannot resurrect text Rich undid.
+        documentHistoryRef.current.clear()
+      } else if (!meta?.skipHistory) {
         documentHistoryRef.current.record(
           latestMarkdownRef.current,
           nextMarkdown,
@@ -1927,6 +1903,7 @@ function HavocWorkbench({
         parsedDoc: restoredDoc,
         revisionCount: nextRevCount,
       })
+      documentHistoryRef.current.clear()
       syncDocumentState(restored.content, restoredDoc)
       collabRef.current.evictDoc(currentPath, { reconnect: true })
       if (scmOpenRef.current) {
@@ -2328,7 +2305,9 @@ function HavocWorkbench({
       return
     }
     const history = documentHistoryRef.current
-    const replay = command === "undo" ? history.undo() : history.redo()
+    const current = latestMarkdownRef.current
+    const replay =
+      command === "undo" ? history.undo(current) : history.redo(current)
     if (replay !== null) {
       handleMarkdownChange(replay, { skipHistory: true })
       return
@@ -2342,6 +2321,17 @@ function HavocWorkbench({
     }
   }, [handleMarkdownChange])
 
+  // allowInInput: false leaves a focused text field's native typing undo alone;
+  // block actions (skip, type, add, delete) move focus off the field, so these
+  // run the document-level history for them.
+  useShortcut("mod+z", () => runEditorCommand("undo"), {
+    allowInInput: false,
+    description: "Undo",
+  })
+  useShortcut("mod+shift+z mod+y", () => runEditorCommand("redo"), {
+    allowInInput: false,
+    description: "Redo",
+  })
   const handleCopy = React.useCallback(async () => {
     const el = document.activeElement
     let text = ""
@@ -2679,13 +2669,23 @@ function HavocWorkbench({
       }
       setRevisionCount(initialRevCount)
       applyLoadedDocument(created.path, created.content, { parsedDoc: parsed })
+      // The document already exists once createDocument resolved; a failed
+      // tree refresh must not surface as a failed create (a retry would
+      // duplicate the file).
       const [nextTree, revs] = await Promise.all([
-        api.getVaultTree(),
+        api.getVaultTree().catch(() => null),
         shouldLoadRevisions
           ? api.listRevisions(created.path).catch(() => [] as RevisionSummary[])
           : Promise.resolve<RevisionSummary[] | null>(null),
       ])
-      setTree(nextTree)
+      if (nextTree) {
+        setTree(nextTree)
+      } else {
+        notify(
+          "Explorer not refreshed",
+          `${created.path} was created; reload the Explorer to see it`
+        )
+      }
       if (
         revs !== null &&
         revReqId === revisionRequestIdRef.current &&
@@ -2710,7 +2710,7 @@ function HavocWorkbench({
       input.value = ""
       if (!file) return
       try {
-        const content = await readLocalFileText(file)
+        const content = await readLocalTextFile(file)
         await handleCreateDocumentFromImport(
           pickLocalFileVaultPath(file.name, treeRef.current),
           content,
@@ -2721,7 +2721,9 @@ function HavocWorkbench({
         )
       } catch (err) {
         notify(
-          "Could not open file",
+          err instanceof LocalFileError
+            ? "Cannot open this file"
+            : "Could not open file",
           err instanceof Error ? err.message : String(err)
         )
       }

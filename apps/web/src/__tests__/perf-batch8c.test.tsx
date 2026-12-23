@@ -45,7 +45,6 @@ import {
   reconcileExternalMarkdown,
   serializeBlocksIncremental,
   type CachedBlockEntry,
-  unescapeScriptMarkdown,
 } from "../editor/lexicalBlockSync"
 import { ObsidianEditorProvider } from "../editor/ObsidianContext"
 import {
@@ -552,8 +551,9 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
     let fullBaseline = ""
     editor.getEditorState().read(() => {
       baseline = serializeBlocksIncremental(transformers, blockCache, new Set())
-      fullBaseline = unescapeScriptMarkdown(
-        $convertToMarkdownString(transformers)
+      fullBaseline = $convertToMarkdownString(transformers).replace(
+        /p01\\_00/g,
+        "p01_00"
       )
     })
     expect(baseline).toBe(fullBaseline)
@@ -592,8 +592,9 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
         capturedDirty,
         (key) => serializedKeys.push(key)
       )
-      fullAfterEdit = unescapeScriptMarkdown(
-        $convertToMarkdownString(transformers)
+      fullAfterEdit = $convertToMarkdownString(transformers).replace(
+        /p01\\_00/g,
+        "p01_00"
       )
     })
 
@@ -638,8 +639,9 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
         dirtyStruct,
         (key) => serializedAfterStruct.push(key)
       )
-      fullStruct = unescapeScriptMarkdown(
-        $convertToMarkdownString(transformers)
+      fullStruct = $convertToMarkdownString(transformers).replace(
+        /p01\\_00/g,
+        "p01_00"
       )
     })
 

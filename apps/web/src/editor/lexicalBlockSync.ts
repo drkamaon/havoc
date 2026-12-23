@@ -261,17 +261,79 @@ function exportSingleTopLevelChild(
   )
 }
 
+const PROTECTED_SPAN_RE =
+  /(`[^`]*`|%%.*?%%|\]\([^)]*\)|https?:\/\/[^\s)]+)/
+const FENCE_LINE_RE = /^\s*(`{3,}|~{3,})/
+const WORD_CHAR_RE = /[\p{L}\p{N}]/u
+
+function unescapePlainSegment(
+  segment: string,
+  prevChar: string,
+  nextChar: string
+): string {
+  return segment.replace(
+    /(\\+)([_~])/g,
+    (match, slashes: string, ch: string, offset: number) => {
+      if (slashes.length % 2 === 0) return match
+      const before =
+        offset > 0 ? segment[offset - 1] : prevChar
+      const afterIdx = offset + match.length
+      const after = afterIdx < segment.length ? segment[afterIdx] : nextChar
+      if (ch === "_") {
+        // Only intraword underscores (`p01\_001`) were escaped by Lexical for
+        // the script's own ids/text; `\_not italic\_` stays a literal escape.
+        if (WORD_CHAR_RE.test(before) && WORD_CHAR_RE.test(after)) {
+          return `${slashes.slice(1)}_`
+        }
+        return match
+      }
+      // `~`: keep escapes that guard a `~~strikethrough~~` marker.
+      if (before === "~" || after === "~" || after === "\\") return match
+      return `${slashes.slice(1)}~`
+    }
+  )
+}
+
+function unescapeBlockHeading(line: string): string {
+  const m = /^(###\s+)(\S+)(.*)$/.exec(line)
+  if (!m) return line
+  return `${m[1]}${m[2].replace(/\\_/g, "_")}${m[3]}`
+}
+
 /**
  * Lexical's exporter escapes `_` and `~` in plain text (`p01\_001`, `ơi\~`).
- * Script files never need those escapes and block headings break with them, so
- * drop an escape when its backslash is itself unescaped (odd run length).
+ * Script files never need those escapes and block headings break with them.
+ * Only undo the escapes in plain text: fenced code, inline code, link
+ * destinations, bare URLs and `%%` comments are left byte-for-byte.
  */
 export function unescapeScriptMarkdown(markdown: string): string {
-  return markdown.replace(
-    /(\\+)([_~])/g,
-    (match, slashes: string, ch: string) =>
-      slashes.length % 2 === 1 ? `${slashes.slice(1)}${ch}` : match
-  )
+  if (!markdown.includes("\\")) return markdown
+  const lines = markdown.split("\n")
+  let fence: string | null = null
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const fenceMatch = FENCE_LINE_RE.exec(line)
+    if (fence !== null) {
+      if (fenceMatch && fenceMatch[1][0] === fence[0] && fenceMatch[1].length >= fence.length) {
+        fence = null
+      }
+      continue
+    }
+    if (fenceMatch) {
+      fence = fenceMatch[1]
+      continue
+    }
+    if (!line.includes("\\")) continue
+    const parts = unescapeBlockHeading(line).split(PROTECTED_SPAN_RE)
+    // Odd indices are protected spans (captured by the split group).
+    for (let p = 0; p < parts.length; p += 2) {
+      const prev = p > 0 ? (parts[p - 1].slice(-1) || " ") : " "
+      const next = p + 1 < parts.length ? (parts[p + 1][0] ?? " ") : " "
+      parts[p] = unescapePlainSegment(parts[p], prev, next)
+    }
+    lines[i] = parts.join("")
+  }
+  return lines.join("\n")
 }
 
 /**

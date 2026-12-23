@@ -26,9 +26,7 @@ export function isStructuralEdit(
     const removed = prev.slice(patch.index, patch.index + patch.remove)
     if (removed.includes("###") || patch.insert.includes("###")) return true
     const lineStart = prev.lastIndexOf("\n", patch.index - 1) + 1
-    if (prev.startsWith("###", lineStart)) return true
-    // Newly typed text landing at the start of a line right before a heading.
-    return false
+    return prev.startsWith("###", lineStart)
   }
   return headingSignature(prev) !== headingSignature(next)
 }
@@ -83,17 +81,28 @@ export class DocumentHistory {
     if (this.undoStack.length > MAX_ENTRIES) this.undoStack.shift()
   }
 
-  /** Returns the markdown to restore, or null when nothing to undo. */
-  undo(): string | null {
-    const entry = this.undoStack.pop()
-    if (!entry) return null
+  /** The entry Undo would revert, without consuming it. */
+  peekUndo(): HistoryEntry | null {
+    return this.undoStack[this.undoStack.length - 1] ?? null
+  }
+
+  /**
+   * Returns the markdown to restore, or null when there is nothing to undo or
+   * `current` is not the state the entry produced (the document changed
+   * outside this history, so replaying the snapshot would drop that change).
+   */
+  undo(current: string): string | null {
+    const entry = this.undoStack[this.undoStack.length - 1]
+    if (!entry || entry.after !== current) return null
+    this.undoStack.pop()
     this.redoStack.push(entry)
     return entry.before
   }
 
-  redo(): string | null {
-    const entry = this.redoStack.pop()
-    if (!entry) return null
+  redo(current: string): string | null {
+    const entry = this.redoStack[this.redoStack.length - 1]
+    if (!entry || entry.before !== current) return null
+    this.redoStack.pop()
     this.undoStack.push(entry)
     return entry.after
   }

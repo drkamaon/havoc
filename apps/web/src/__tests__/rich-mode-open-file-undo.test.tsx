@@ -161,6 +161,31 @@ describe("Bug 2: Undo/Redo reverses block mutations outside Rich mode", () => {
   })
 })
 
+describe("Undo/Redo keyboard shortcuts", () => {
+  test("Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y reverse and reapply a #skip toggle", async () => {
+    window.localStorage.clear()
+    const api = createMemoryApiClient()
+    render(<App apiClient={api} collabEnabled={false} />)
+    fireEvent.click(screen.getByLabelText("Panel: Explorer"))
+    fireEvent.click(await screen.findByText("ch01.md"))
+    await screen.findByLabelText("Script Status")
+    const skip = await screen.findByLabelText("Skip p01_001")
+    const isOn = () => screen.getByLabelText("Skip p01_001").getAttribute("aria-checked") === "true" ||
+      screen.getByLabelText("Skip p01_001").getAttribute("data-state") === "checked"
+    expect(isOn()).toBe(false)
+    fireEvent.click(skip)
+    await waitFor(() => expect(isOn()).toBe(true))
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true })
+    await waitFor(() => expect(isOn()).toBe(false))
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true, shiftKey: true })
+    await waitFor(() => expect(isOn()).toBe(true))
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true })
+    await waitFor(() => expect(isOn()).toBe(false))
+    fireEvent.keyDown(document.body, { key: "y", ctrlKey: true })
+    await waitFor(() => expect(isOn()).toBe(true))
+  })
+})
+
 describe("Bug 3: File > Open File opens a real file picker", () => {
   test("clicking Open File… triggers the hidden file input and loads the chosen file", async () => {
     window.localStorage.clear()
@@ -185,5 +210,19 @@ describe("Bug 3: File > Open File opens a real file picker", () => {
       const doc = await api.getDocument("chapters/my note.md")
       expect(doc.content).toContain("hello from disk")
     })
+  })
+
+  test("binary files are rejected with a user-facing error and nothing is created", async () => {
+    window.localStorage.clear()
+    const api = createMemoryApiClient()
+    const create = vi.spyOn(api, "createDocument")
+    render(<App apiClient={api} collabEnabled={false} />)
+    const input = screen.getByTestId("open-file-input") as HTMLInputElement
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1])], "page.png")
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [png] } })
+    })
+    expect(await screen.findByText("Cannot open this file")).toBeTruthy()
+    expect(create).not.toHaveBeenCalled()
   })
 })

@@ -13,14 +13,14 @@ test("skip toggle, type change and delete each get their own reversible entry", 
   h.record(skip, free, { now: 10 })
   h.record(free, deleted, { now: 20 })
 
-  expect(h.undo()).toBe(free)
-  expect(h.undo()).toBe(skip)
-  expect(h.undo()).toBe(BASE)
-  expect(h.undo()).toBeNull()
-  expect(h.redo()).toBe(skip)
-  expect(h.redo()).toBe(free)
-  expect(h.redo()).toBe(deleted)
-  expect(h.redo()).toBeNull()
+  expect(h.undo(deleted)).toBe(free)
+  expect(h.undo(free)).toBe(skip)
+  expect(h.undo(skip)).toBe(BASE)
+  expect(h.undo(BASE)).toBeNull()
+  expect(h.redo(BASE)).toBe(skip)
+  expect(h.redo(skip)).toBe(free)
+  expect(h.redo(free)).toBe(deleted)
+  expect(h.redo(deleted)).toBeNull()
 })
 
 test("typing coalesces but never merges into a structural entry; new edit clears redo", () => {
@@ -29,11 +29,11 @@ test("typing coalesces but never merges into a structural entry; new edit clears
   const t2 = t1.replace("[n]hi!", "[n]hi!!")
   h.record(BASE, t1, { now: 0 })
   h.record(t1, t2, { now: 100 })
-  expect(h.undo()).toBe(BASE)
-  h.redo()
+  expect(h.undo(t2)).toBe(BASE)
+  h.redo(BASE)
   const skip = t2.replace("### p01_002 `bubble`", "### p01_002 `bubble` #skip")
   h.record(t2, skip, { now: 150 })
-  expect(h.undo()).toBe(t2)
+  expect(h.undo(skip)).toBe(t2)
   h.record(t2, t2 + "x", { now: 200 })
   expect(h.canRedo).toBe(false)
 })
@@ -46,10 +46,43 @@ test("heading-line patches are structural, body patches are not", () => {
   expect(isStructuralEdit(BASE, BASE.replace("hi", "hii"), { index: bodyIdx, remove: 0, insert: "i" })).toBe(false)
 })
 
-test("unescapeScriptMarkdown drops Lexical's _ and ~ escapes but keeps literal backslashes", () => {
-  expect(unescapeScriptMarkdown("### p01\\_001 `bubble`\n[n]ơi\\~")).toBe(
-    "### p01_001 `bubble`\n[n]ơi~"
-  )
-  expect(unescapeScriptMarkdown("a\\\\\\_b")).toBe("a\\\\_b")
-  expect(unescapeScriptMarkdown("a\\\\_b")).toBe("a\\\\_b")
+
+test("undo/redo refuse to replay a snapshot when the document changed externally", () => {
+  const h = new DocumentHistory()
+  const skip = BASE.replace("### p01_002 `bubble`", "### p01_002 `bubble` #skip")
+  const peer = skip + "\n[n]peer line\n"
+  h.record(BASE, skip, { now: 0 })
+  // A remote edit lands: current no longer equals entry.after.
+  expect(h.undo(peer)).toBeNull()
+  expect(h.canUndo).toBe(true)
+  expect(h.undo(skip)).toBe(BASE)
+  expect(h.redo(peer)).toBeNull()
+  expect(h.redo(BASE)).toBe(skip)
+})
+
+test("clear() drops both stacks", () => {
+  const h = new DocumentHistory()
+  h.record(BASE, BASE + "x", { now: 0 })
+  h.clear()
+  expect(h.canUndo).toBe(false)
+  expect(h.canRedo).toBe(false)
+})
+
+test("unescapeScriptMarkdown: independent expected bytes", () => {
+  const B = "\\"
+  expect(unescapeScriptMarkdown(`### p01${B}_001 \`bubble\``)).toBe("### p01_001 `bubble`")
+  expect(unescapeScriptMarkdown(`snake${B}_case ơi${B}~`)).toBe("snake_case ơi~")
+  const fence = `\`\`\`\nre = a${B}_b${B}~\n\`\`\``
+  expect(unescapeScriptMarkdown(fence)).toBe(fence)
+  const inline = `use \`a${B}_b\` here`
+  expect(unescapeScriptMarkdown(inline)).toBe(inline)
+  const url = `see https://x.test/a${B}_b_c now`
+  expect(unescapeScriptMarkdown(url)).toBe(url)
+  const link = `[doc](https://x.test/a${B}_b)`
+  expect(unescapeScriptMarkdown(link)).toBe(link)
+  const comment = `%% TN: a${B}_b %%`
+  expect(unescapeScriptMarkdown(comment)).toBe(comment)
+  expect(unescapeScriptMarkdown(`${B}_not italic${B}_`)).toBe(`${B}_not italic${B}_`)
+  expect(unescapeScriptMarkdown(`${B}~~x${B}~~`)).toBe(`${B}~~x${B}~~`)
+  expect(unescapeScriptMarkdown(`a${B}${B}_b`)).toBe(`a${B}${B}_b`)
 })
