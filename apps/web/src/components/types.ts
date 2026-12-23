@@ -5,6 +5,8 @@ export type WorkbenchTheme = "cutting-mat" | "dark" | "light"
 export interface MarkdownChangeMeta {
   parsedDoc?: ComicScriptDocument
   patch?: TextRangePatch
+  /** Set when replaying document history so the change is not re-recorded. */
+  skipHistory?: boolean
 }
 
 export type PanelId =

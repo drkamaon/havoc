@@ -13,7 +13,7 @@ export const DEFAULT_VIEWPORT_HEIGHT = 720
 export const MAX_VIRTUAL_HISTORY_ENTRIES = 200
 
 const PAGE_HEADING_RE = /^##\s+(Page\s+\d+.*)$/
-const BLOCK_HEADING_RE = /^###\s+([A-Za-z0-9_-]+)(?:\s|$)/
+const BLOCK_HEADING_RE = /^###\s+((?:\\?_|[A-Za-z0-9-])+)(?:\s|$)/
 const CODE_FENCE_START_RE = /^([ \t]*`{3,})/
 
 export interface DocumentSection {
@@ -152,7 +152,7 @@ function extractBlockIdsFromSlice(slice: string): string[] {
       } else {
         const blockMatch = BLOCK_HEADING_RE.exec(line)
         if (blockMatch) {
-          ids.push(blockMatch[1])
+          ids.push(blockMatch[1].replace(/\\_/g, "_"))
         }
       }
     }

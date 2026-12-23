@@ -551,7 +551,10 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
     let fullBaseline = ""
     editor.getEditorState().read(() => {
       baseline = serializeBlocksIncremental(transformers, blockCache, new Set())
-      fullBaseline = $convertToMarkdownString(transformers)
+      fullBaseline = $convertToMarkdownString(transformers).replace(
+        /p01\\_00/g,
+        "p01_00"
+      )
     })
     expect(baseline).toBe(fullBaseline)
     expect(blockCache.size).toBe(10)
@@ -589,7 +592,10 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
         capturedDirty,
         (key) => serializedKeys.push(key)
       )
-      fullAfterEdit = $convertToMarkdownString(transformers)
+      fullAfterEdit = $convertToMarkdownString(transformers).replace(
+        /p01\\_00/g,
+        "p01_00"
+      )
     })
 
     // Only the 1 dirty block was re-serialized!
@@ -633,7 +639,10 @@ describe("Batch 8C — 8f1be7d6 Lexical incremental block sync & memoized decora
         dirtyStruct,
         (key) => serializedAfterStruct.push(key)
       )
-      fullStruct = $convertToMarkdownString(transformers)
+      fullStruct = $convertToMarkdownString(transformers).replace(
+        /p01\\_00/g,
+        "p01_00"
+      )
     })
 
     // Only the newly appended block (plus at most its adjacent sibling whose

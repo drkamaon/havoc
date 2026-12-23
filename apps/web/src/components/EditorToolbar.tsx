@@ -327,7 +327,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
           aria-label="File and Edit"
           className="havoc-tb-wide flex min-w-0 flex-wrap items-center gap-1 gap-y-1"
         >
-          <ToolbarButton aria-label="Open File" onClick={() => onAction("quick-open")}>
+          <ToolbarButton aria-label="Open File" onClick={() => onAction("open-file")}>
             <FolderOpenIcon className="size-3.5" aria-hidden="true" />
           </ToolbarButton>
           <ToolbarButton
@@ -668,7 +668,7 @@ export const EditorToolbar = React.memo(function EditorToolbar({
               collisionPadding={8}
               className="havoc-compact-menu-content"
             >
-              <MenuItem value="quick-open">Open File…</MenuItem>
+              <MenuItem value="open-file">Open File…</MenuItem>
               <MenuItem value="save-snapshot">Save Snapshot…</MenuItem>
               <MenuSeparator />
               <MenuItem value="undo">Undo</MenuItem>

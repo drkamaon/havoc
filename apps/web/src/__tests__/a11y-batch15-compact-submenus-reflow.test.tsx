@@ -163,11 +163,11 @@ describe("Issue #39 (9fecb8ae): Compact submenus inline popover groups below 640
       ).toBeTruthy()
     }
 
-    // All 42 actions across the 6 sections are directly reachable in the single menu.
+    // All 43 actions across the 6 sections are directly reachable in the single menu.
     const allItems = menu.querySelectorAll(
       '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]'
     )
-    expect(allItems.length).toBe(42)
+    expect(allItems.length).toBe(43)
 
     // Inline SVG radio indicators remain intact inside compact mode (PR #38).
     const splitRadio = within(menu).getByRole("menuitemradio", {
@@ -232,13 +232,13 @@ describe("Issue #39 (9fecb8ae): Compact submenus inline popover groups below 640
 
     await user.keyboard("{Home}{ArrowDown}")
     const secondItem = within(reopenedMenu).getByRole("menuitem", {
-      name: /Quick Open File/,
+      name: "Open File…",
     })
     expect(document.activeElement).toBe(secondItem)
 
     await user.keyboard("{Enter}")
     expect(onMenuAction).toHaveBeenCalledWith(
-      "quick-open",
+      "open-file",
       expect.objectContaining({ source: expect.any(String) })
     )
   })
