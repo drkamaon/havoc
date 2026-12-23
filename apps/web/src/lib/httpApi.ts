@@ -63,7 +63,7 @@ export interface VaultSearchResult {
 }
 
 export interface ApiClient {
-  getVaultTree(): Promise<VaultTreeNode[]>
+  getVaultTree(options?: { refresh?: boolean }): Promise<VaultTreeNode[]>
   searchVault(
     query: string,
     caseSensitive?: boolean,
@@ -108,11 +108,18 @@ export interface ApiClient {
   ): Promise<void>
 }
 
+export class HttpError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message)
+    this.name = "HttpError"
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init)
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }))
-    throw new Error(body.error || `HTTP ${res.status}`)
+    throw new HttpError(res.status, body.error || `HTTP ${res.status}`)
   }
   return res.json() as Promise<T>
 }
@@ -150,12 +157,13 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
   }
 
   return {
-    async getVaultTree() {
+    async getVaultTree(options) {
       const init: RequestInit | undefined =
         cachedTreeEtag && cachedTree
           ? { headers: { "If-None-Match": cachedTreeEtag } }
           : undefined
-      const res = await fetch(`${baseUrl}/api/vault/tree`, init)
+      const url = `${baseUrl}/api/vault/tree${options?.refresh ? "?refresh=1" : ""}`
+      const res = await fetch(url, init)
       if (res.status === 304 && cachedTree) {
         const nextEtag = res.headers?.get?.("etag") ?? null
         if (nextEtag) cachedTreeEtag = nextEtag

@@ -1,7 +1,4 @@
-import {
-  importLegacyScript,
-  importLegacyScriptWithMetadata,
-} from "@havoc/shared/script-format"
+import { importLegacyScriptWithMetadata } from "@havoc/shared/script-format"
 import { Button } from "@ui-sdk/react/button"
 import {
   Dialog,
@@ -21,16 +18,20 @@ import { InlineFormError } from "../components/InlineFormError"
 import { PagedTextPreview } from "../components/PagedTextPreview"
 import { useAsyncFormFocus } from "../hooks/useAsyncFormFocus"
 import { normalizeBcp47Lang } from "../lib/a11y"
+import { suggestChapterPath } from "../lib/chapterPath"
 import type { HavocWebPlugin, PluginInspectorContext } from "./registry"
+
+const PAIRS_PER_PREVIEW_PAGE = 40
 
 export const LegacyImporterPanel = React.memo(
   function LegacyImporterPanel({ ctx }: { ctx: PluginInspectorContext }) {
     const [open, setOpen] = React.useState(false)
-    const [chapter, setChapter] = React.useState("ch02")
+    const [chapterOverride, setChapter] = React.useState<string | null>(null)
     const [srcLang, setSrcLang] = React.useState("ja")
     const [tgtLang, setTgtLang] = React.useState("vi")
     const [srcText, setSrcText] = React.useState("")
     const [tlText, setTlText] = React.useState("")
+    const [pairPage, setPairPage] = React.useState(0)
     const [chapterError, setChapterError] = React.useState("")
     const [srcLangError, setSrcLangError] = React.useState("")
     const [tgtLangError, setTgtLangError] = React.useState("")
@@ -48,6 +49,8 @@ export const LegacyImporterPanel = React.memo(
     const tgtLangErrorId = React.useId()
     const sourceErrorId = React.useId()
     const importErrorId = React.useId()
+    const suggestedPath = ctx.suggestedChapterPath ?? suggestChapterPath([])
+    const chapter = chapterOverride ?? suggestedPath.slice("chapters/".length, -".md".length)
     const chapterId = chapter.trim().replace(/\.md$/i, "")
 
     const hasError = Boolean(
@@ -68,6 +71,12 @@ export const LegacyImporterPanel = React.memo(
     const deferredTgtLang = React.useDeferredValue(tgtLang)
     const deferredSrcText = React.useDeferredValue(srcText)
     const deferredTlText = React.useDeferredValue(tlText)
+    const previewPending =
+      deferredChapterId !== chapterId ||
+      deferredSrcLang !== srcLang ||
+      deferredTgtLang !== tgtLang ||
+      deferredSrcText !== srcText ||
+      deferredTlText !== tlText
 
     const previewResult = React.useMemo(() => {
       if (!deferredChapterId || !deferredSrcText.trim()) return null
@@ -88,6 +97,29 @@ export const LegacyImporterPanel = React.memo(
     ])
 
     const previewLines = previewResult?.lines ?? []
+    const pairs = React.useMemo(
+      () => previewResult?.pages.flatMap((page, index) =>
+        page.blocks.map((block) => ({ block, key: index + "/" + block.id }))
+      ) ?? [],
+      [previewResult]
+    )
+    const pairPageCount = Math.ceil(pairs.length / PAIRS_PER_PREVIEW_PAGE)
+    const unusedTags = previewResult?.unusedLanguageTags
+      .map((tag) => "{" + tag + "}")
+      .join(", ")
+    const previewError = previewResult && pairs.length === 0
+      ? unusedTags
+        ? "No lines match the selected languages. Check the language tags for " + unusedTags + "."
+        : "No source or translation lines were found in the pasted script."
+      : ""
+    const previewErrorId = React.useId()
+    const visiblePairPage = Math.min(pairPage, Math.max(0, pairPageCount - 1))
+    const firstVisiblePair = visiblePairPage * PAIRS_PER_PREVIEW_PAGE
+    const unevenPageCount = pairs.some(({ block }) => block.tl)
+      ? previewResult?.pages.filter((page) =>
+          page.blocks.some((block) => !block.src || !block.tl)
+        ).length ?? 0
+      : 0
     const previewRoles = previewResult?.lineRoles ?? []
     const previewSrcLang = normalizeBcp47Lang(deferredSrcLang)
     const previewTgtLang = normalizeBcp47Lang(deferredTgtLang)
@@ -104,7 +136,7 @@ export const LegacyImporterPanel = React.memo(
     )
 
     const handleSaveChapter = async () => {
-      if (saving) return
+      if (saving || previewPending || previewError) return
       const nextChapterError = chapterId
         ? ""
         : "Enter a chapter ID such as ch02."
@@ -142,21 +174,14 @@ export const LegacyImporterPanel = React.memo(
         firstInvalidTarget?.focus({ preventScroll: true })
         return
       }
-      const liveMarkdown = importLegacyScript({
-        chapter: chapterId,
-        srcLang,
-        tgtLang,
-        srcText,
-        tlText: tlText.trim() ? tlText : undefined,
-        imageExt: "jpg",
-      })
-      if (!liveMarkdown) return
+      if (!previewResult) return
+      setChapter(chapter)
       beginPendingFocus()
       setSaving(true)
       try {
         await ctx.onCreateDocumentFromImport(
           `chapters/${chapterId}.md`,
-          liveMarkdown
+          previewResult.markdown
         )
         setOpen(false)
       } catch (err) {
@@ -183,7 +208,11 @@ export const LegacyImporterPanel = React.memo(
           onOpenChange={(next) => {
             if (saving) return
             setOpen(next)
-            if (!next) {
+            if (next) {
+              setChapter(null)
+              setPairPage(0)
+              ctx.refreshChapterSuggestions?.()
+            } else {
               setChapterError("")
               setSrcLangError("")
               setTgtLangError("")
@@ -270,6 +299,7 @@ export const LegacyImporterPanel = React.memo(
                   lang={normalizeBcp47Lang(srcLang)}
                   onValueChange={(value) => {
                     setSrcText(value)
+                    setPairPage(0)
                     setSourceError("")
                     setImportError("")
                   }}
@@ -288,12 +318,83 @@ export const LegacyImporterPanel = React.memo(
                   lang={normalizeBcp47Lang(tgtLang)}
                   onValueChange={(value) => {
                     setTlText(value)
+                    setPairPage(0)
                     setImportError("")
                   }}
                   placeholder={"==01\n[n]Translated line"}
                 />
               </Field>
             </div>
+
+            {previewError ? <InlineFormError id={previewErrorId} message={previewError} /> : null}
+            {unusedTags && !previewError ? (
+              <p aria-live="polite" className="mt-2 text-xs text-[var(--havoc-amber)]">
+                Unmatched sections {unusedTags} will be omitted. Check the language tags to include them.
+              </p>
+            ) : null}
+            {pairs.length > 0 ? (
+              <div className="mt-3 text-xs">
+                <p aria-live="polite" className="mb-2 text-[var(--havoc-amber)]">
+                  {unevenPageCount > 0
+                    ? "Source and translation line counts differ on " + unevenPageCount +
+                      (unevenPageCount === 1 ? " page." : " pages.") +
+                      " Translations can shift. Review the pairing below."
+                    : ""}
+                </p>
+                <div
+                  role="region"
+                  aria-label="Review positional pairing"
+                  tabIndex={0}
+                  className="max-h-48 overflow-auto rounded border border-[var(--ui-border)] focus-visible:outline focus-visible:outline-[var(--ui-ring)]"
+                >
+                  <table className="w-full table-fixed border-collapse text-left">
+                    <caption className="pb-2 text-left font-semibold">
+                      Source and translation pairing preview
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col" className="w-24 p-1">Block</th>
+                        <th scope="col" className="p-1">Source</th>
+                        <th scope="col" className="p-1">Translation</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pairs.slice(firstVisiblePair, firstVisiblePair + PAIRS_PER_PREVIEW_PAGE)
+                        .map(({ block, key }) => (
+                          <tr key={key} className="border-t border-[var(--ui-border)] align-top">
+                            <th scope="row" className="break-words p-1 font-normal">{block.id}</th>
+                            <td className="break-words p-1">
+                              {block.src ? <span lang={previewSrcLang}>{block.src}</span> : "Missing source"}
+                            </td>
+                            <td className="break-words p-1">
+                              {block.tl ? <span lang={previewTgtLang}>{block.tl}</span> : "Missing translation"}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+                {pairPageCount > 1 ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <Button
+                      disabled={visiblePairPage === 0}
+                      onClick={() => setPairPage(visiblePairPage - 1)}
+                    >
+                      Previous pairs
+                    </Button>
+                    <span aria-live="polite">
+                      Pairing preview {visiblePairPage + 1} of {pairPageCount}
+                    </span>
+                    <Button
+                      disabled={visiblePairPage + 1 === pairPageCount}
+                      onClick={() => setPairPage(visiblePairPage + 1)}
+                    >
+                      Next pairs
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
 
             {previewResult ? (
               <PagedTextPreview
@@ -327,8 +428,8 @@ export const LegacyImporterPanel = React.memo(
               <Button
                 ref={submitButtonRef}
                 data-variant="solid"
-                disabled={saving}
-                aria-describedby={importError ? importErrorId : undefined}
+                disabled={saving || previewPending || Boolean(previewError)}
+                aria-describedby={previewError ? previewErrorId : importError ? importErrorId : undefined}
                 onClick={() => void handleSaveChapter()}
               >
                 Create Chapter File
@@ -340,7 +441,9 @@ export const LegacyImporterPanel = React.memo(
     )
   },
   (prev, next) =>
-    prev.ctx.onCreateDocumentFromImport === next.ctx.onCreateDocumentFromImport
+    prev.ctx.onCreateDocumentFromImport === next.ctx.onCreateDocumentFromImport &&
+    prev.ctx.suggestedChapterPath === next.ctx.suggestedChapterPath &&
+    prev.ctx.refreshChapterSuggestions === next.ctx.refreshChapterSuggestions
 )
 
 export const legacyImporterPlugin: HavocWebPlugin = {

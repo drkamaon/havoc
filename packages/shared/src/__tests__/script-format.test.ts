@@ -9,13 +9,126 @@ import {
   isComicScript,
   parseComicScript,
   parseFrontmatter,
+  patchComicScriptBlock,
   sanitizeText,
   serializeComicScript,
+  shiftValidationIssuesIncremental,
   validateComicScript,
 } from "../script-format.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
+
+const legacyLanguages = { chapter: "ch14", srcLang: "ja", tgtLang: "vi" }
+
+test.each([
+  { srcLang: "ja-JP", tgtLang: "vi-VN", sourceSection: "ja", targetSection: "vi" },
+  { srcLang: "ja", tgtLang: "vi", sourceSection: "ja-JP", targetSection: "vi-VN" },
+])("matches $srcLang and $tgtLang to {$sourceSection} and {$targetSection}", ({
+  srcLang, tgtLang, sourceSection, targetSection,
+}) => {
+  const options = {
+    ...legacyLanguages,
+    srcLang,
+    tgtLang,
+    srcText: "{" + sourceSection + "}\n一\n{" + targetSection + "}\nMột",
+  }
+  const result = importLegacyScriptWithMetadata(options)
+  expect(result.pages[0].blocks).toEqual([
+    expect.objectContaining({ src: "一", tl: "Một" }),
+  ])
+  expect(result.unusedLanguageTags).toEqual([])
+  expect(result.markdown).toBe(importLegacyScript(options))
+})
+
+test("prefers exact labels and reports ambiguous populated sections without reusing a section", () => {
+  const result = importLegacyScriptWithMetadata({
+    ...legacyLanguages,
+    srcLang: "ja-JP",
+    tgtLang: "ja",
+    srcText: "{ja}\n一\n{ja-Osaka}\n二\n{ja-Kyoto}\n三\n{en}",
+  })
+  expect(result.pages[0].blocks).toEqual([
+    expect.objectContaining({ src: "", tl: "一" }),
+  ])
+  expect(result.unusedLanguageTags).toEqual(["ja-osaka", "ja-kyoto"])
+})
+
+test("a lone named target section leaves the source empty", () => {
+  const result = importLegacyScriptWithMetadata({
+    ...legacyLanguages,
+    srcText: "{vi}\nXin chào",
+  })
+  expect(result.pages[0].blocks).toEqual([
+    expect.objectContaining({ src: "", tl: "Xin chào" }),
+  ])
+  expect(extractDatasetPairs(result.markdown.replace("status: draft", "status: done")))
+    .toMatchObject({ eligible: false, pairs: [] })
+})
+
+test("repeated page markers append both languages' lines in input order", () => {
+  const result = importLegacyScriptWithMetadata({
+    ...legacyLanguages,
+    srcText: "==01\nA\n==02\nC\n==01\nB",
+    tlText: "==01 X\n==02 Z\n==01 Y\n==01\nExtra",
+  })
+  expect(result.pages.map((page) => page.pageNumber)).toEqual([1, 2])
+  expect(result.pages[0].blocks.map(({ id, src, tl }) => [id, src, tl])).toEqual([
+    ["p01_001", "A", "X"],
+    ["p01_002", "B", "Y"],
+    ["p01_003", "", "Extra"],
+  ])
+})
+
+test.each([
+  { srcText: "A\nB", tlText: "[n]A\n[n] %% note %%", code: "MISSING_TRANSLATION" },
+  { srcText: "A", tlText: "[n]A\nExtra", code: "MISSING_SOURCE" },
+])("blocks dataset export for $code until the pair is repaired", ({ srcText, tlText, code }) => {
+  const markdown = importLegacyScript({ ...legacyLanguages, srcText, tlText })
+    .replace("status: draft", "status: done")
+  const doc = parseComicScript(markdown)
+  const issues = validateComicScript(doc)
+  expect(issues).toEqual([expect.objectContaining({ code, blockId: "p01_002" })])
+  expect(extractDatasetPairs(doc, undefined, { issues })).toMatchObject({
+    eligible: false,
+    pairs: [],
+  })
+  const fixed = patchComicScriptBlock(markdown, doc, 0, 1, (block) => ({
+    ...block,
+    src: "B",
+    tl: "[n]Extra",
+  }))!
+  expect(shiftValidationIssuesIncremental(doc, fixed.doc, issues)).toBeNull()
+  expect(extractDatasetPairs(fixed.doc)).toMatchObject({
+    eligible: true,
+    pairs: [{ tl: "[n]A" }, { tl: "[n]Extra" }],
+  })
+})
+
+test("an uneven legacy import flags untranslated source and blocks dataset export until repaired", () => {
+  const markdown = importLegacyScript({
+    chapter: "ch14",
+    srcLang: "ja",
+    tgtLang: "vi",
+    srcText: "{ja}\n一\n二\n{vi}\nMột",
+  }).replace("status: draft", "status: done")
+  const doc = parseComicScript(markdown)
+  const issues = validateComicScript(doc)
+  expect(issues).toEqual(validateComicScript(markdown))
+  expect(issues).toEqual([
+    expect.objectContaining({ code: "MISSING_TRANSLATION", blockId: "p01_002" }),
+  ])
+  expect(extractDatasetPairs(doc)).toMatchObject({ eligible: false, pairs: [], issues })
+
+  const fixed = patchComicScriptBlock(markdown, doc, 0, 1, (block) => ({
+    ...block,
+    tl: "Hai",
+  }))!
+  expect(shiftValidationIssuesIncremental(doc, fixed.doc, issues)).toBeNull()
+  expect(shiftValidationIssuesIncremental(fixed.doc, doc, [])).toBeNull()
+  expect(validateComicScript(fixed.doc)).toEqual([])
+  expect(extractDatasetPairs(fixed.doc)).toMatchObject({ eligible: true, pairCount: 2 })
+})
 
 const REFERENCE_SCRIPT = `---
 chapter: ch01
@@ -190,7 +303,12 @@ c
       tlText,
       imageExt: "jpg",
     })
-    expect(validateComicScript(converted)).toEqual([])
+    expect(validateComicScript(converted).map(({ code, blockId }) => [code, blockId]))
+      .toEqual([
+        ...["p02_004", "p08_007", "p08_008", "p11_007", "p11_008", "p15_012", "p20_009"]
+          .map((id) => ["MISSING_TRANSLATION", id]),
+        ["MISSING_SOURCE", "p22_002"],
+      ])
     const parsed = parseComicScript(converted)
     expect(parsed.pages.length).toBeGreaterThan(10)
     expect(parsed.pages[0].imageEmbed).toBe("p01.jpg")
@@ -206,7 +324,9 @@ c
       tgtLang: "vi",
       srcText: oneshot,
     })
-    expect(validateComicScript(convertedOneshot)).toEqual([])
+    expect(validateComicScript(convertedOneshot)).toEqual([
+      expect.objectContaining({ code: "MISSING_SOURCE", blockId: "p01_012" }),
+    ])
     const parsedOneshot = parseComicScript(convertedOneshot)
     expect(parsedOneshot.pages[0].blocks.length).toBeGreaterThan(5)
   })

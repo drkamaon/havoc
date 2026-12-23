@@ -22,10 +22,9 @@ export const ValidatorInspector = React.memo(function ValidatorInspector({
 
   const downloadJsonl = () => {
     const doc = ctx.getParsedDoc?.() ?? ctx.parsedDoc
-    if (!doc) return
-    const dataset = extractDatasetPairs(doc, ctx.docPath ?? undefined, {
-      issues,
-    })
+    if (!doc || !eligible || issues.length > 0) return
+    const dataset = extractDatasetPairs(doc, ctx.docPath ?? undefined)
+    if (!dataset.eligible || dataset.issues.length > 0) return
     const lines = dataset.pairs.map((p) => JSON.stringify(p)).join("\n")
     const blob = new Blob([`${lines}\n`], {
       type: "application/x-ndjson;charset=utf-8",
@@ -67,9 +66,11 @@ export const ValidatorInspector = React.memo(function ValidatorInspector({
           </span>
         </div>
         <p className="mt-2 break-words text-xs text-[var(--ui-muted-foreground)]">
-          {eligible
-            ? "Ready to export sanitized JSONL pairs."
-            : "Set frontmatter status to 'done' to unlock dataset export."}
+          {issues.length > 0
+            ? "Resolve Proof Validator flags before exporting."
+            : eligible
+              ? "Ready to export sanitized JSONL pairs."
+              : "Set frontmatter status to 'done' to unlock dataset export."}
         </p>
         <Button
           className="mt-2.5 h-auto min-h-8 w-full max-w-full whitespace-normal"

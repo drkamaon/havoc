@@ -66,11 +66,13 @@ import { createCursorStore, type CursorStore } from "./lib/cursorStore"
 import type { DocumentEngine } from "./lib/documentEngine"
 import {
   createHttpApiClient,
+  HttpError,
   type ApiClient,
   type RevisionSummary,
   type StoredTyperProfile,
   type VaultTreeNode,
 } from "./lib/httpApi"
+import { suggestChapterPath } from "./lib/chapterPath"
 import {
   clearPendingPanelFocusHandoff,
   getPanelOpener,
@@ -988,7 +990,7 @@ function HavocWorkbench({
   const [snapshotMounted, setSnapshotMounted] = React.useState(false)
   const [newDocOpen, setNewDocOpen] = React.useState(false)
   const [newDocMounted, setNewDocMounted] = React.useState(false)
-  const [newDocPath, setNewDocPath] = React.useState("chapters/ch02.md")
+  const [newDocPath, setNewDocPath] = React.useState<string | null>(null)
   const [newDocTemplate, setNewDocTemplate] = React.useState<"script" | "note">(
     "script"
   )
@@ -1368,10 +1370,30 @@ function HavocWorkbench({
     [api, applyLoadedDocument, collabEnabled, notify, syncDocumentState]
   )
 
-  const refreshTree = React.useCallback(async () => {
-    const nextTree = await api.getVaultTree()
-    setTree(nextTree)
+  const treeRefreshId = React.useRef(0)
+  const refreshTree = React.useCallback(async (refresh = false) => {
+    const requestId = ++treeRefreshId.current
+    const nextTree = await api.getVaultTree(refresh ? { refresh: true } : undefined)
+    if (requestId === treeRefreshId.current) setTree(nextTree)
   }, [api])
+
+  const refreshChapterSuggestions = React.useCallback(() => {
+    void refreshTree(true).catch(() => undefined)
+  }, [refreshTree])
+
+  const createVaultDocument = React.useCallback(
+    async (input: Parameters<ApiClient["createDocument"]>[0]) => {
+      try {
+        return await api.createDocument(input)
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 409) {
+          refreshChapterSuggestions()
+        }
+        throw err
+      }
+    },
+    [api, refreshChapterSuggestions]
+  )
 
   React.useEffect(() => {
     void refreshTree()
@@ -1522,13 +1544,14 @@ function HavocWorkbench({
 
   const handleCreateDoc = React.useCallback(
     async (path: string, template: "script" | "note") => {
+      setNewDocPath(path)
       const cleanName = path.replace(/^.*\//, "").replace(/\.md$/i, "") || "ch01"
       const content =
         template === "script"
           ? `---\nchapter: ${cleanName}\nsrc: ja\ntgt: vi\nstatus: draft\ntags:\n  - comic-tl\n---\n\n## Page 01\n\n### p01_001 \`bubble\`\n> \n\n`
           : `# ${cleanName}\n\n`
       const [created, engine] = await Promise.all([
-        api.createDocument({
+        createVaultDocument({
           path,
           content,
           author: userNameRef.current,
@@ -1578,7 +1601,7 @@ function HavocWorkbench({
       }
       notify("Created document", created.path)
     },
-    [api, applyLoadedDocument, collabEnabled, notify]
+    [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify]
   )
 
   const handleCloseDoc = React.useCallback(
@@ -1931,9 +1954,10 @@ function HavocWorkbench({
   const requestNewDoc = React.useCallback((template: "script" | "note") => {
     setNewDocMounted(true)
     setNewDocTemplate(template)
-    setNewDocPath(template === "script" ? "chapters/ch02.md" : "notes/untitled.md")
+    setNewDocPath(template === "script" ? null : "notes/untitled.md")
     setNewDocOpen(true)
-  }, [])
+    if (template === "script") refreshChapterSuggestions()
+  }, [refreshChapterSuggestions])
 
   const openSnapshotDialog = React.useCallback(() => {
     setSnapshotMounted(true)
@@ -2050,17 +2074,6 @@ function HavocWorkbench({
       cached.docPath === activeDocPath &&
       cached.structuralRevision === revision
     ) {
-      if (cached.issues.length === 0) {
-        if (cached.doc !== deferredParsedDoc) {
-          validationCacheRef.current = {
-            docPath: activeDocPath,
-            doc: deferredParsedDoc,
-            structuralRevision: revision,
-            issues: cached.issues,
-          }
-        }
-        return cached.issues
-      }
       const nextIssues = engine.shiftValidationIssuesIncremental(
         cached.doc,
         deferredParsedDoc,
@@ -2589,7 +2602,7 @@ function HavocWorkbench({
   const handleCreateDocumentFromImport = React.useCallback(
     async (path: string, content: string) => {
       const [created, engine] = await Promise.all([
-        api.createDocument({
+        createVaultDocument({
           path,
           content,
           author: userNameRef.current,
@@ -2638,7 +2651,7 @@ function HavocWorkbench({
       }
       notify("Imported legacy script", created.path)
     },
-    [api, applyLoadedDocument, collabEnabled, notify]
+    [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify]
   )
 
   const getLatestMarkdown = React.useCallback(
@@ -2656,6 +2669,10 @@ function HavocWorkbench({
     deferredParsedDoc.frontmatter.status ?? "draft"
   )
 
+  const suggestedChapterPath = React.useMemo(
+    () => suggestChapterPath(tree),
+    [tree]
+  )
   const inspectorContext = React.useMemo<PluginInspectorContext>(
     () => ({
       docPath: activeDocPath,
@@ -2674,6 +2691,8 @@ function HavocWorkbench({
       onImportProfile: handleImportProfile,
       onApplyPrefixToActiveBlock: applyPrefixToActiveBlock,
       onCreateDocumentFromImport: handleCreateDocumentFromImport,
+      suggestedChapterPath,
+      refreshChapterSuggestions,
       notify,
     }),
     [
@@ -2694,6 +2713,8 @@ function HavocWorkbench({
       issues,
       notify,
       profiles,
+      refreshChapterSuggestions,
+      suggestedChapterPath,
     ]
   )
 
@@ -2962,13 +2983,14 @@ function HavocWorkbench({
           panel="DatasetPanel"
           panelProps={{
             parsedDoc: deferredParsedDoc,
+            getParsedDoc: getLatestParsedDoc,
             activeDocPath,
             issues,
             onNotify: notify,
           }}
         />
       ) : null,
-    [datasetOpen, deferredParsedDoc, activeDocPath, issues, notify]
+    [datasetOpen, deferredParsedDoc, getLatestParsedDoc, activeDocPath, issues, notify]
   )
 
   const getPanelBody = (id: PanelId): React.ReactNode => {
@@ -3369,7 +3391,7 @@ function HavocWorkbench({
           dialog="NewDocDialog"
           dialogProps={{
             open: newDocOpen,
-            path: newDocPath,
+            path: newDocPath ?? suggestedChapterPath,
             template: newDocTemplate,
             onPathChange: setNewDocPath,
             onTemplateChange: setNewDocTemplate,

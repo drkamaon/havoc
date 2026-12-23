@@ -1307,6 +1307,54 @@ describe("havoc server hardening", () => {
     expect(total()).toBe(9)
   })
 
+  test("POST releases a new chapter path and its quota when SQLite persistence fails", async () => {
+    const { baseUrl, tmpVault, instance } = await boot({ maxVaultDocuments: 3 })
+    const chapter = "chapters/retry-create.md"
+    const create = (docPath: string) =>
+      fetch(baseUrl + "/api/documents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: docPath, content: "Chapter" }),
+      })
+    const persist = vi.spyOn(instance.db, "persistDocumentSaveAsync")
+      .mockRejectedValueOnce(new Error("Simulated persistence failure"))
+    try {
+      expect((await create(chapter)).status).toBe(500)
+      expect(existsSync(path.join(tmpVault, chapter))).toBe(false)
+      expect(instance.db.countRevisions(chapter)).toBe(0)
+
+      persist.mockRejectedValueOnce(new Error("Simulated persistence failure"))
+      expect((await create("chapters/other.md")).status).toBe(500)
+      expect((await create(chapter)).status).toBe(201)
+      expect(instance.db.countRevisions(chapter)).toBe(1)
+    } finally {
+      persist.mockRestore()
+    }
+  })
+
+  test("POST creates a chapter once and preserves its contents on conflict", async () => {
+    const { baseUrl, tmpVault, instance } = await boot()
+    const chapter = "chapters/create-once.md"
+    const create = (content: string) =>
+      fetch(baseUrl + "/api/documents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: chapter, content }),
+      })
+
+    const responses = await Promise.all([create("First"), create("Second")])
+    expect(responses.map((response) => response.status).sort()).toEqual([201, 409])
+    const created = await responses.find((response) => response.status === 201)!.json()
+    const conflict = await responses.find((response) => response.status === 409)!.json()
+    expect(conflict).toMatchObject({
+      code: "DOCUMENT_ALREADY_EXISTS",
+      error: expect.stringContaining("already exists"),
+    })
+    expect((await create("Replacement")).status).toBe(409)
+    expect(readFileSync(path.join(tmpVault, chapter), "utf8")).toBe(created.content)
+    expect(instance.db.countRevisions(chapter)).toBe(1)
+  })
+
   test("rejects missing-file collab rooms with 404 and caps cumulative Yjs doc growth", async () => {
     const { tmpVault, port, baseUrl, instance } = await boot({
       maxYjsDocBytes: 1500,

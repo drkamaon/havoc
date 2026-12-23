@@ -4,7 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest"
 import { App } from "../App"
 import { SplitScriptEditor } from "../components/SplitScriptEditor"
 import { normalizeBcp47Lang } from "../lib/a11y"
-import { createMemoryApiClient } from "../lib/api"
+import { createMemoryApiClient, HttpError } from "../lib/api"
 import { defaultPanelLayout, writePanelLayout } from "../lib/panelLayout"
 import { legacyImporterPlugin } from "../plugins/legacyImporterPlugin"
 import type { PluginInspectorContext } from "../plugins/registry"
@@ -94,12 +94,22 @@ test("omits lang when frontmatter has non-string or invalid values", () => {
 
 test("New Document rejects bad paths and shows API failures without closing", async () => {
   const api = createMemoryApiClient()
-  const create = vi.spyOn(api, "createDocument").mockRejectedValue(new Error("File already exists. Choose a different path."))
+  await api.createDocument({ path: "chapters/ch02.md", content: script })
+  await api.createDocument({ path: "chapters/ch04.md", content: script })
+  const createExternally = api.createDocument.bind(api)
+  const create = vi.spyOn(api, "createDocument").mockRejectedValue(
+    new HttpError(409, "File already exists. Choose a different path.")
+  )
+  const getTree = vi.spyOn(api, "getVaultTree")
   render(<App apiClient={api} collabEnabled={false} />)
+  fireEvent.click(screen.getByLabelText("Panel: Explorer"))
+  await screen.findByText("ch04.md")
   const open = () => fireEvent.click(screen.getByText("New Comic Script"))
   open()
   const dialog = within(await screen.findByRole("dialog", { name: "Create New Document" }))
-  const path = dialog.getByRole("textbox", { name: "Document Path" })
+  const path = dialog.getByRole<HTMLInputElement>("textbox", { name: "Document Path" })
+  expect(path.value).toBe("chapters/ch03.md")
+  expect(getTree).toHaveBeenLastCalledWith({ refresh: true })
   const submit = dialog.getByRole("button", { name: "Create File" })
 
   for (const value of ["", "chapters/../outside.md", "chapters/ch02", "chapters/ch02.txt"]) {
@@ -111,15 +121,22 @@ test("New Document rejects bad paths and shows API failures without closing", as
   }
   expect(create).not.toHaveBeenCalled()
 
-  fireEvent.input(path, { target: { value: "chapters/ch02.md" } })
+  await createExternally({ path: "chapters/ch03.md", content: script })
+  getTree.mockClear()
+  fireEvent.input(path, { target: { value: "chapters/ch03.md" } })
   fireEvent.click(submit)
   await waitFor(() =>
     expectInlineError(path, dialog.getByRole("alert"), "File already exists")
   )
+  expect(path.value).toBe("chapters/ch03.md")
+  expect(getTree).toHaveBeenCalledExactlyOnceWith({ refresh: true })
   fireEvent.click(dialog.getByRole("button", { name: "Cancel" }))
   open()
   const reopened = within(await screen.findByRole("dialog", { name: "Create New Document" }))
   expect(reopened.getByRole("alert").textContent).toBe("")
+  await waitFor(() => expect(reopened.getByRole<HTMLInputElement>("textbox", {
+    name: "Document Path",
+  }).value).toBe("chapters/ch05.md"))
 })
 
 test("snapshot save failures stay inline in the dialog and Source Control", async () => {

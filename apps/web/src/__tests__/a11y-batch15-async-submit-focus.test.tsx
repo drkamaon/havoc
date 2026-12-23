@@ -374,6 +374,29 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
     expect(document.activeElement).toBe(opener)
   })
 
+  test("Legacy Importer explains unmatched sections and blocks an empty save", async () => {
+    const onCreateDocumentFromImport = vi.fn().mockResolvedValue(undefined)
+    render(<LegacyImporterPanel ctx={makeInspectorContext({ onCreateDocumentFromImport })} />)
+    fireEvent.click(screen.getByRole("button", { name: "Open Legacy Importer" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Import Legacy Script" }))
+    const source = dialog.getByRole("textbox", { name: "Legacy Source Text" })
+    const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Create Chapter File" })
+
+    fireEvent.input(source, { target: { value: "{en}\nHello\n{fr}\nBonjour" } })
+    expect(await dialog.findByText(/No lines match.*\{en\}, \{fr\}/)).toBeTruthy()
+    expect(submit.disabled).toBe(true)
+    fireEvent.click(submit)
+    expect(onCreateDocumentFromImport).not.toHaveBeenCalled()
+
+    fireEvent.input(source, { target: { value: "{ja-JP}\n一\n{vi-VN}\nMột\n{en}\nOne" } })
+    expect(await dialog.findByText(/Unmatched sections \{en\} will be omitted/)).toBeTruthy()
+    expect(submit.disabled).toBe(false)
+    fireEvent.click(submit)
+    await waitFor(() => expect(onCreateDocumentFromImport).toHaveBeenCalledWith(
+      "chapters/ch01.md", expect.stringContaining("> 一\n\nMột")
+    ))
+  })
+
   test("4. LegacyImporterPanel holds focus on role=status while pending, focuses target field on error, and returns focus to DialogTrigger on success", async () => {
     const failedImport = createDeferred<void>()
     const okImport = createDeferred<void>()
@@ -382,7 +405,11 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
       .mockImplementationOnce(() => failedImport.promise)
       .mockImplementationOnce(() => okImport.promise)
 
-    const ctx = makeInspectorContext({ onCreateDocumentFromImport })
+    const ctx = makeInspectorContext({
+      onCreateDocumentFromImport,
+      suggestedChapterPath: "chapters/ch04.md",
+      refreshChapterSuggestions: vi.fn(),
+    })
     render(<LegacyImporterPanel ctx={ctx} />)
 
     const trigger = screen.getByRole<HTMLButtonElement>("button", {
@@ -412,7 +439,20 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
     expect(statusNode.getAttribute("tabindex")).toBe("-1")
     expect(statusNode.getAttribute("aria-live")).toBe("polite")
 
-    fireEvent.input(srcText, { target: { value: "==01\nセリフ" } })
+    expect(chapterInput.value).toBe("ch04")
+    expect(ctx.refreshChapterSuggestions).toHaveBeenCalledTimes(1)
+    const source = "==01\n一\n二\n==02\n三"
+    const translation = "==01\nMột"
+    fireEvent.input(srcText, { target: { value: source } })
+    const tlText = dialog.getByLabelText<HTMLTextAreaElement>("Legacy Translation Text (optional)")
+    const pairing = within(await dialog.findByRole("table", {
+      name: "Source and translation pairing preview",
+    }))
+    expect(dialog.queryByText(/translations can shift/i)).toBeNull()
+    fireEvent.input(tlText, { target: { value: translation } })
+    expect(dialog.getByText(/line counts differ on 2 pages/)).toBeTruthy()
+    expect(pairing.getByRole("row", { name: /p01_001 一 Một/ })).toBeTruthy()
+    expect(pairing.getByRole("row", { name: /p01_002 二 Missing translation/ })).toBeTruthy()
 
     // Server error path: status holds focus during pending, then chapter input gets focus and status clears.
     submitBtn.focus()
@@ -442,6 +482,9 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
       .filter((el) => (el.textContent ?? "").trim().length > 0)
     expect(activeAlerts).toHaveLength(1)
     expect(activeAlerts[0].textContent).toContain("Chapter already exists.")
+    expect(chapterInput.value).toBe("ch04")
+    expect(srcText.value).toBe(source)
+    expect(tlText.value).toBe(translation)
 
     // Success path: dialog closes and focus returns to DialogTrigger without interference.
     fireEvent.input(chapterInput, { target: { value: "ch03" } })

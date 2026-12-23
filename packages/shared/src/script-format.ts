@@ -68,6 +68,7 @@ export interface ComicScriptDocument {
 
 export interface ValidationIssue {
   severity: "error" | "warning"
+  code?: "MISSING_TRANSLATION" | "MISSING_SOURCE"
   line: number
   blockId?: string
   filePath?: string
@@ -917,6 +918,20 @@ export function shiftValidationIssuesIncremental(
 ): ValidationIssue[] | null {
   const deltas = collectBodyEditLineDeltas(prevDoc, nextDoc)
   if (deltas === null) return null
+  const hasChangedPairIssues = (previous: ScriptBlock[], next: ScriptBlock[]) =>
+    previous !== next &&
+    next.some((block, index) =>
+      block !== previous[index] &&
+      getPairIssue(block) !== getPairIssue(previous[index])
+    )
+  if (
+    hasChangedPairIssues(prevDoc.orphanBlocks, nextDoc.orphanBlocks) ||
+    nextDoc.pages.some((page, index) =>
+      hasChangedPairIssues(prevDoc.pages[index].blocks, page.blocks)
+    )
+  ) {
+    return null
+  }
   if (prevIssues.length === 0 || deltas.length === 0) {
     return prevIssues as ValidationIssue[]
   }
@@ -2318,34 +2333,26 @@ export function validateComicScript(
   filePath?: string
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = []
-  const hasDocBodyLines =
-    typeof input !== "string" && hasBodyLinesStore(input)
-  const fm =
-    typeof input === "string"
-      ? parseFrontmatter(input)
-      : hasDocBodyLines
-        ? {
-            hasFrontmatter: input.hasFrontmatter,
-            frontmatter: input.frontmatter,
-            error: input.frontmatterError,
-            body: "",
-            bodyStartLine: input.bodyStartLine ?? 1,
-          }
-        : parseFrontmatter(serializeComicScript(input))
+  const doc = typeof input === "string"
+    ? parseComicScript(input)
+    : hasBodyLinesStore(input)
+      ? input
+      : parseComicScript(serializeComicScript(input))
+  const { frontmatter, frontmatterError, bodyStartLine = 1 } = doc
 
-  if (!fm.hasFrontmatter) {
+  if (!doc.hasFrontmatter) {
     issues.push({
       severity: "error",
       line: 1,
       filePath,
       message: "Missing YAML frontmatter block at line 1.",
     })
-  } else if (fm.error) {
+  } else if (frontmatterError) {
     issues.push({
       severity: "error",
       line: 1,
       filePath,
-      message: fm.error,
+      message: frontmatterError,
     })
   } else {
     const required: Array<keyof ScriptFrontmatter> = [
@@ -2355,7 +2362,7 @@ export function validateComicScript(
       "status",
     ]
     for (const key of required) {
-      const value = fm.frontmatter[key]
+      const value = frontmatter[key]
       if (typeof value !== "string" || value.trim() === "") {
         issues.push({
           severity: "error",
@@ -2366,22 +2373,22 @@ export function validateComicScript(
       }
     }
     if (
-      typeof fm.frontmatter.status === "string" &&
-      fm.frontmatter.status !== "draft" &&
-      fm.frontmatter.status !== "done"
+      typeof frontmatter.status === "string" &&
+      frontmatter.status !== "draft" &&
+      frontmatter.status !== "done"
     ) {
       issues.push({
         severity: "error",
         line: 1,
         filePath,
-        message: `Invalid frontmatter status '${fm.frontmatter.status}'. Allowed values: 'draft', 'done'.`,
+        message: `Invalid frontmatter status '${frontmatter.status}'. Allowed values: 'draft', 'done'.`,
       })
     }
   }
 
   const seenIds = new Map<string, number>()
   const visitLine = (line: string, i: number) => {
-    const lineNum = fm.bodyStartLine + i
+    const lineNum = bodyStartLine + i
     if (!ANY_H3_RE.test(line)) return
 
     const match = BLOCK_HEADING_RE.exec(line)
@@ -2410,18 +2417,26 @@ export function validateComicScript(
     }
   }
 
-  if (typeof input === "string") {
-    const lines = fm.body.split("\n")
-    for (let i = 0; i < lines.length; i++) {
-      visitLine(lines[i], i)
-    }
-  } else if (!forEachDocBodyLine(input, visitLine)) {
-    const lines = fm.body.split("\n")
-    for (let i = 0; i < lines.length; i++) {
-      visitLine(lines[i], i)
-    }
-  }
+  forEachDocBodyLine(doc, visitLine)
 
+  const checkTranslations = (blocks: ScriptBlock[], pageIndex: number) => {
+    blocks.forEach((block, blockIndex) => {
+      const code = getPairIssue(block)
+      if (!code) return
+      issues.push({
+        severity: "warning",
+        code,
+        line: getBlockLine(doc, pageIndex, blockIndex),
+        blockId: block.id,
+        filePath,
+        message: code === "MISSING_SOURCE"
+          ? "Translation has no source text. Add SRC text or mark the block #skip."
+          : "Source text has no translation. Add TL text or mark the block #skip.",
+      })
+    })
+  }
+  checkTranslations(doc.orphanBlocks, -1)
+  doc.pages.forEach((page, index) => checkTranslations(page.blocks, index))
   return issues
 }
 
@@ -2489,7 +2504,7 @@ function hasSanitizedContent(text: string, mode: "src" | "tl"): boolean {
   const hasEmbed = text.includes("![[")
   const hasWikilink = mode === "tl" && text.includes("[[")
   if (!hasComment && !hasEmbed && !hasWikilink) {
-    return true
+    return mode === "src" || hasTranslationText(text)
   }
   let result = normalizeNewlines(text)
   if (hasComment) result = result.replace(/%%[\s\S]*?%%/g, "")
@@ -2498,7 +2513,20 @@ function hasSanitizedContent(text: string, mode: "src" | "tl"): boolean {
     result = result.replace(/\[\[[^\]|]+\|([^\]]+)\]\]/g, "$1")
     result = result.replace(/\[\[([^\]]+)\]\]/g, "$1")
   }
-  return result.trim() !== ""
+  return mode === "src" ? result.trim() !== "" : hasTranslationText(result)
+}
+
+function hasTranslationText(text: string): boolean {
+  const trimmed = text.trim()
+  return trimmed !== "" && !/^(?:\[[A-Za-z0-9!/?_+.~:<*-]+\]\s*)+$/.test(trimmed)
+}
+
+function getPairIssue(block: ScriptBlock): ValidationIssue["code"] {
+  if (block.skip) return
+  const hasSource = hasSanitizedContent(block.src, "src")
+  const hasTranslation = hasSanitizedContent(block.tl, "tl")
+  if (hasSource && !hasTranslation) return "MISSING_TRANSLATION"
+  if (hasTranslation && !hasSource) return "MISSING_SOURCE"
 }
 
 interface CachedDatasetBlock {
@@ -2535,7 +2563,9 @@ export function extractDatasetPairs(
       : validateComicScript(doc, filePath)
   const status = doc.frontmatter.status
 
-  if (status !== "done") {
+  if (status !== "done" || issues.some((issue) =>
+    issue.code === "MISSING_TRANSLATION" || issue.code === "MISSING_SOURCE"
+  )) {
     return {
       eligible: false,
       pairs: [],
@@ -2625,7 +2655,7 @@ export function extractDatasetPairs(
       if (pairs.length < previewLimit) {
         const src = sanitizeText(block.src, "src")
         const tl = sanitizeText(block.tl, "tl")
-        if (src === "" || tl === "") {
+        if (src === "" || !hasTranslationText(tl)) {
           skippedCount++
           listSkippedCount++
           if (useCache) {
@@ -2709,14 +2739,16 @@ interface LegacyPageSection {
 
 function parseEqualsPageSections(text: string): LegacyPageSection[] | null {
   const lines = normalizeNewlines(text).split("\n")
-  const sections: LegacyPageSection[] = []
+  const sections = new Map<number, LegacyPageSection>()
   let current: LegacyPageSection | null = null
 
   for (const rawLine of lines) {
-    const marker = /^==\s*(\d+)\s*$/.exec(rawLine.trim())
+    const marker = /^==\s*(\d+)(?:\s+(.*))?$/.exec(rawLine.trim())
     if (marker) {
-      current = { pageIndex: Number.parseInt(marker[1], 10), lines: [] }
-      sections.push(current)
+      const pageIndex = Number.parseInt(marker[1], 10)
+      current = sections.get(pageIndex) ?? { pageIndex, lines: [] }
+      sections.set(pageIndex, current)
+      if (marker[2]) current.lines.push(marker[2])
       continue
     }
     if (current) {
@@ -2727,32 +2759,33 @@ function parseEqualsPageSections(text: string): LegacyPageSection[] | null {
     }
   }
 
-  return sections.length > 0 ? sections : null
+  return sections.size > 0 ? [...sections.values()] : null
 }
 
 function parseBracedLangSections(
   text: string
-): Record<string, string[]> | null {
+): Map<string, string[]> | null {
   const lines = normalizeNewlines(text).split("\n")
-  const sections: Record<string, string[]> = {}
-  let currentLang: string | null = null
+  const sections = new Map<string, string[]>()
+  let current: string[] | undefined
 
   for (const rawLine of lines) {
     const langMatch = /^\{([a-zA-Z0-9_-]+)\}\s*$/.exec(rawLine.trim())
     if (langMatch) {
-      currentLang = langMatch[1].toLowerCase()
-      sections[currentLang] ??= []
+      const lang = langMatch[1].toLowerCase()
+      current = sections.get(lang) ?? []
+      sections.set(lang, current)
       continue
     }
-    if (currentLang) {
+    if (current) {
       const trimmed = rawLine.trim()
       if (trimmed !== "") {
-        sections[currentLang].push(trimmed)
+        current.push(trimmed)
       }
     }
   }
 
-  return Object.keys(sections).length > 0 ? sections : null
+  return sections.size > 0 ? sections : null
 }
 
 function formatBlockId(pageNum: number, seq: number): string {
@@ -2776,6 +2809,27 @@ export interface LegacyImportResult {
   markdown: string
   lines: string[]
   lineRoles: LegacyImportLineRole[]
+  pages: ScriptPage[]
+  unusedLanguageTags: string[]
+}
+
+function resolveLegacyLanguageSections(
+  sections: Map<string, string[]>,
+  sourceTag: string,
+  targetTag: string
+) {
+  const tags = [sourceTag, targetTag].map((tag) => tag.trim().toLowerCase())
+  const exactMatches = tags.map((tag) => sections.get(tag)?.length ? tag : undefined)
+  const matches = tags.map((tag, index) => {
+    if (exactMatches[index]) return exactMatches[index]
+    const base = tag.split("-")[0]
+    const candidates = [...sections].filter(([key, lines]) =>
+      lines.length > 0 && key.split("-")[0] === base && !exactMatches.includes(key)
+    )
+    return candidates.length === 1 ? candidates[0][0] : undefined
+  })
+  const [source, target] = matches
+  return source === target ? [] : matches
 }
 
 function serializeBlockWithLineRoles(block: ScriptBlock): {
@@ -2808,7 +2862,8 @@ function serializeBlockWithLineRoles(block: ScriptBlock): {
 }
 
 function serializeComicScriptWithLineRoles(
-  doc: ComicScriptDocument
+  doc: ComicScriptDocument,
+  unusedLanguageTags: string[]
 ): LegacyImportResult {
   const lines: string[] = []
   const lineRoles: LegacyImportLineRole[] = []
@@ -2874,12 +2929,14 @@ function serializeComicScriptWithLineRoles(
     markdown: lines.join("\n"),
     lines,
     lineRoles,
+    pages: doc.pages,
+    unusedLanguageTags,
   }
 }
 
 function buildLegacyImportDocument(
   options: LegacyImportOptions
-): ComicScriptDocument {
+) {
   const fm = parseFrontmatter(options.srcText)
   const srcBody = fm.hasFrontmatter ? fm.body : normalizeNewlines(options.srcText)
   const tlBody = options.tlText ? normalizeNewlines(options.tlText) : ""
@@ -2901,6 +2958,7 @@ function buildLegacyImportDocument(
     pages: [],
     orphanBlocks: [],
   }
+  const result = { doc, unusedLanguageTags: [] as string[] }
 
   if (srcPages) {
     const tlMap = new Map<number, string[]>()
@@ -2908,7 +2966,13 @@ function buildLegacyImportDocument(
       tlMap.set(tp.pageIndex, tp.lines)
     }
 
-    for (const sp of srcPages) {
+    const sourcePageNumbers = new Set(srcPages.map((page) => page.pageIndex))
+    const pages = srcPages.concat(
+      [...tlMap.keys()]
+        .filter((pageIndex) => !sourcePageNumbers.has(pageIndex))
+        .map((pageIndex) => ({ pageIndex, lines: [] }))
+    )
+    for (const sp of pages) {
       const pLabel = String(sp.pageIndex).padStart(2, "0")
       const tlLines = tlMap.get(sp.pageIndex) ?? []
       const count = Math.max(sp.lines.length, tlLines.length)
@@ -2938,17 +3002,21 @@ function buildLegacyImportDocument(
       })
     }
 
-    return doc
+    return result
   }
 
   const braced = parseBracedLangSections(srcBody)
   if (braced) {
-    const langs = Object.keys(braced)
-    const srcLines =
-      braced[options.srcLang.toLowerCase()] ?? braced[langs[0]] ?? []
-    const tlLines =
-      braced[options.tgtLang.toLowerCase()] ??
-      (langs[1] ? braced[langs[1]] : [])
+    const [source, target] = resolveLegacyLanguageSections(
+      braced,
+      options.srcLang || "ja",
+      options.tgtLang || "vi"
+    )
+    const srcLines = source ? braced.get(source) ?? [] : []
+    const tlLines = target ? braced.get(target) ?? [] : []
+    result.unusedLanguageTags = [...braced]
+      .filter(([tag, lines]) => lines.length > 0 && tag !== source && tag !== target)
+      .map(([tag]) => tag)
     const count = Math.max(srcLines.length, tlLines.length)
     const blocks: ScriptBlock[] = []
     for (let i = 0; i < count; i++) {
@@ -2967,7 +3035,7 @@ function buildLegacyImportDocument(
       blocks,
       line: 1,
     })
-    return doc
+    return result
   }
 
   const rawLines = srcBody
@@ -2997,15 +3065,16 @@ function buildLegacyImportDocument(
     blocks,
     line: 1,
   })
-  return doc
+  return result
 }
 
 export function importLegacyScriptWithMetadata(
   options: LegacyImportOptions
 ): LegacyImportResult {
-  return serializeComicScriptWithLineRoles(buildLegacyImportDocument(options))
+  const { doc, unusedLanguageTags } = buildLegacyImportDocument(options)
+  return serializeComicScriptWithLineRoles(doc, unusedLanguageTags)
 }
 
 export function importLegacyScript(options: LegacyImportOptions): string {
-  return serializeComicScript(buildLegacyImportDocument(options))
+  return serializeComicScript(buildLegacyImportDocument(options).doc)
 }

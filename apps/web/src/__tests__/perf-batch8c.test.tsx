@@ -942,10 +942,10 @@ describe("Batch 8C — eefe3cf8 Validation gating, decoupled inspectors, bounded
         return `### ${id} \`bubble\` #skip\n> skipped src\n\nskipped tl`
       }
       if (idx === 5) {
-        return `### ${id} \`bubble\`\n> comment-only src\n\n%% TN: comment %% ![[p01.png]]`
+        return `### ${id} \`bubble\` #skip\n> comment-only src\n\n%% TN: comment %% ![[p01.png]]`
       }
       if (idx === 8) {
-        return `### ${id} \`bubble\`\n> missing tl src`
+        return `### ${id} \`bubble\` #skip\n> missing tl src`
       }
       return `### ${id} \`bubble\`\n> ソース ${idx + 1}\n\n[n]Translation ${idx + 1}`
     }).join("\n\n")
