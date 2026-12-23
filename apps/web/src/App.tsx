@@ -21,6 +21,7 @@ import {
 import * as React from "react"
 import { PanelRail } from "./components/ActivityBar"
 import type { CollabBridgeHandle } from "./components/CollabBridge"
+import { createCollabPersistVerifier } from "./lib/collabPersistVerify"
 import { EditorArea, preloadSplitScriptEditor } from "./components/EditorArea"
 import {
   LoadingAnnouncementProvider,
@@ -1076,6 +1077,30 @@ function HavocWorkbench({
   const saveTimersRef = React.useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map()
   )
+  const collabVerifyRef = React.useRef<ReturnType<
+    typeof createCollabPersistVerifier
+  > | null>(null)
+  if (!collabVerifyRef.current) {
+    collabVerifyRef.current = createCollabPersistVerifier({
+      getDocumentContent: (docPath) =>
+        api.getDocument(docPath).then((doc) => doc.content),
+      isLatestContent: (docPath, expectedContent) => {
+        if (docPath === activePathRef.current) {
+          return latestMarkdownRef.current === expectedContent
+        }
+        const cached = openTabCacheRef.current.get(docPath)
+        return cached ? cached.markdown === expectedContent : false
+      },
+      onVerified: (docPath) => {
+        setDirtyPaths((prev) => {
+          if (!prev.has(docPath)) return prev
+          const next = new Set(prev)
+          next.delete(docPath)
+          return next
+        })
+      },
+    })
+  }
   const activePathRef = React.useRef<string | null>(activeDocPath)
   activePathRef.current = activeDocPath
   const latestMarkdownRef = React.useRef(markdown)
@@ -1196,10 +1221,12 @@ function HavocWorkbench({
 
   React.useEffect(() => {
     const timers = saveTimersRef.current
+    const verifier = collabVerifyRef.current
     return () => {
       toaster.dismiss()
       for (const timer of timers.values()) clearTimeout(timer)
       timers.clear()
+      verifier?.clearAll()
     }
   }, [toaster])
 
@@ -1473,6 +1500,26 @@ function HavocWorkbench({
     void loadProfiles()
   }, [refreshTree, loadProfiles])
 
+  React.useEffect(() => {
+    if (!collabEnabled || collabStatus !== "synced") return
+    const verifier = collabVerifyRef.current
+    if (!verifier) return
+    const saveTimers = saveTimersRef.current
+    for (const [docPath, timer] of saveTimers.entries()) {
+      clearTimeout(timer)
+      saveTimers.delete(docPath)
+    }
+    for (const docPath of dirtyPathsRef.current) {
+      const content =
+        docPath === activePathRef.current
+          ? latestMarkdownRef.current
+          : openTabCacheRef.current.get(docPath)?.markdown
+      if (content !== undefined) {
+        verifier.schedule(docPath, content)
+      }
+    }
+  }, [collabEnabled, collabStatus])
+
   const handleRemoteMarkdown = React.useCallback(
     (nextMd: string, docPath: string, deltaRange?: TextDeltaRange) => {
       const engine = cachedDocumentEngine
@@ -1492,6 +1539,13 @@ function HavocWorkbench({
                 )
               : engine.parseComicScript(nextMd),
           })
+          if (
+            dirtyPathsRef.current.has(docPath) &&
+            collabEnabled &&
+            collabRef.current.status === "synced"
+          ) {
+            collabVerifyRef.current?.schedule(docPath, nextMd)
+          }
         }
         return
       }
@@ -1516,8 +1570,26 @@ function HavocWorkbench({
       }
       documentHistoryRef.current.clear()
       syncDocumentState(nextMd, nextDoc)
+      if (
+        dirtyPathsRef.current.has(docPath) &&
+        collabEnabled &&
+        collabRef.current.status === "synced"
+      ) {
+        collabVerifyRef.current?.schedule(docPath, nextMd)
+      }
     },
-    [syncDocumentState]
+    [collabEnabled, syncDocumentState]
+  )
+
+  const clearCollabVerify = React.useCallback((docPath: string) => {
+    collabVerifyRef.current?.clear(docPath)
+  }, [])
+
+  const scheduleCollabPersistVerify = React.useCallback(
+    (docPath: string, expectedContent: string) => {
+      collabVerifyRef.current?.schedule(docPath, expectedContent)
+    },
+    []
   )
 
   const schedulePersist = React.useCallback(
@@ -1617,10 +1689,24 @@ function HavocWorkbench({
         collabRef.current.setRemoteMarkdown(nextMarkdown, "local-ui")
       }
       if (!collabEnabled || collabRef.current.status !== "synced") {
+        clearCollabVerify(currentPath)
         schedulePersist(currentPath, nextMarkdown)
+      } else {
+        const pendingSave = saveTimersRef.current.get(currentPath)
+        if (pendingSave) {
+          clearTimeout(pendingSave)
+          saveTimersRef.current.delete(currentPath)
+        }
+        scheduleCollabPersistVerify(currentPath, nextMarkdown)
       }
     },
-    [collabEnabled, schedulePersist, syncDocumentState]
+    [
+      clearCollabVerify,
+      collabEnabled,
+      scheduleCollabPersistVerify,
+      schedulePersist,
+      syncDocumentState,
+    ]
   )
 
   const handlePlainMarkdownChange = React.useCallback(
@@ -1693,6 +1779,13 @@ function HavocWorkbench({
 
   const handleCloseDoc = React.useCallback(
     (docPath: string) => {
+      clearCollabVerify(docPath)
+      setDirtyPaths((prev) => {
+        if (!prev.has(docPath)) return prev
+        const next = new Set(prev)
+        next.delete(docPath)
+        return next
+      })
       openTabCacheRef.current.delete(docPath)
       collabRef.current.evictDoc(docPath)
       const currentOpen = openDocPathsRef.current
@@ -1884,6 +1977,18 @@ function HavocWorkbench({
   const handleDeleteDoc = React.useCallback(
     async (docPath: string) => {
       await api.deleteDocument(docPath)
+      const pendingSave = saveTimersRef.current.get(docPath)
+      if (pendingSave) {
+        clearTimeout(pendingSave)
+        saveTimersRef.current.delete(docPath)
+      }
+      clearCollabVerify(docPath)
+      setDirtyPaths((prev) => {
+        if (!prev.has(docPath)) return prev
+        const next = new Set(prev)
+        next.delete(docPath)
+        return next
+      })
       openTabCacheRef.current.delete(docPath)
       collabRef.current.evictDoc(docPath)
       const nextDocs = openDocPathsRef.current.filter((item) => item !== docPath)
@@ -1940,16 +2045,29 @@ function HavocWorkbench({
       const prevCached = openTabCacheRef.current.get(currentPath)
       const nextRevCount =
         saved.revisionCount ?? (prevCached?.revisionCount ?? 0) + 1
-      openTabCacheRef.current.set(currentPath, {
-        markdown: content,
-        parsedDoc: parsedDocRef.current,
-        revisionCount: nextRevCount,
-      })
-      setDirtyPaths((prev) => {
-        const next = new Set(prev)
-        next.delete(currentPath)
-        return next
-      })
+      const currentContent =
+        currentPath === activePathRef.current
+          ? latestMarkdownRef.current
+          : prevCached?.markdown
+      if (currentContent === content) {
+        openTabCacheRef.current.set(currentPath, {
+          markdown: content,
+          parsedDoc: parsedDocRef.current,
+          revisionCount: nextRevCount,
+        })
+        clearCollabVerify(currentPath)
+        setDirtyPaths((prev) => {
+          if (!prev.has(currentPath)) return prev
+          const next = new Set(prev)
+          next.delete(currentPath)
+          return next
+        })
+      } else if (prevCached) {
+        openTabCacheRef.current.set(currentPath, {
+          ...prevCached,
+          revisionCount: nextRevCount,
+        })
+      }
       if (scmOpenRef.current) {
         const createdRevision = saved.revision
         if (
@@ -1994,6 +2112,18 @@ function HavocWorkbench({
         markdown: restored.content,
         parsedDoc: restoredDoc,
         revisionCount: nextRevCount,
+      })
+      const pendingSave = saveTimersRef.current.get(currentPath)
+      if (pendingSave) {
+        clearTimeout(pendingSave)
+        saveTimersRef.current.delete(currentPath)
+      }
+      clearCollabVerify(currentPath)
+      setDirtyPaths((prev) => {
+        if (!prev.has(currentPath)) return prev
+        const next = new Set(prev)
+        next.delete(currentPath)
+        return next
       })
       documentHistoryRef.current.clear()
       syncDocumentState(restored.content, restoredDoc)

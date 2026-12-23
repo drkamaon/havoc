@@ -398,6 +398,16 @@ function unescapeLine(line: string): string {
       tildeOpener(r) && tildeRuns.slice(idx + 1).some((x) => tildeCloser(x))
     const closes =
       tildeCloser(r) && tildeRuns.slice(0, idx).some((x) => tildeOpener(x))
+    if (
+      !escapedIdx.has(r.start) &&
+      !escapedIdx.has(r.start + 1) &&
+      escapedIdx.has(r.end) &&
+      PUNCT_RE.test(cand[r.start - 1]) &&
+      closes &&
+      !opens
+    ) {
+      return false
+    }
     if (opens || closes) return true
     // Any escape touching a real (unescaped) `~~` delimiter stays.
     let hasReal = false
