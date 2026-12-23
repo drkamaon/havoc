@@ -32,11 +32,13 @@ export function createCollabPersistVerifier(
   }
 
   const clearAll = () => {
-    for (const [docPath, timer] of timers.entries()) {
+    for (const timer of timers.values()) {
       clearTimeout(timer)
-      gens.set(docPath, (gens.get(docPath) ?? 0) + 1)
     }
     timers.clear()
+    for (const [docPath, gen] of gens.entries()) {
+      gens.set(docPath, gen + 1)
+    }
   }
 
   const schedule = (docPath: string, expectedContent: string, attempt = 0) => {
@@ -64,7 +66,10 @@ export function createCollabPersistVerifier(
             }
           })
           .catch(() => {
-            // Keep dirty when verification fetch fails.
+            if (gens.get(docPath) !== gen) return
+            if (attempt < maxRetries) {
+              schedule(docPath, expectedContent, attempt + 1)
+            }
           })
       }, delay)
     )

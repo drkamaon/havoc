@@ -1084,11 +1084,13 @@ function HavocWorkbench({
     collabVerifyRef.current = createCollabPersistVerifier({
       getDocumentContent: (docPath) =>
         api.getDocument(docPath).then((doc) => doc.content),
-      isLatestContent: (docPath, expectedContent) =>
-        !(
-          docPath === activePathRef.current &&
-          latestMarkdownRef.current !== expectedContent
-        ),
+      isLatestContent: (docPath, expectedContent) => {
+        if (docPath === activePathRef.current) {
+          return latestMarkdownRef.current === expectedContent
+        }
+        const cached = openTabCacheRef.current.get(docPath)
+        return cached ? cached.markdown === expectedContent : false
+      },
       onVerified: (docPath) => {
         setDirtyPaths((prev) => {
           if (!prev.has(docPath)) return prev
@@ -1498,6 +1500,21 @@ function HavocWorkbench({
     void loadProfiles()
   }, [refreshTree, loadProfiles])
 
+  React.useEffect(() => {
+    if (!collabEnabled || collabStatus !== "synced") return
+    const verifier = collabVerifyRef.current
+    if (!verifier) return
+    for (const docPath of dirtyPathsRef.current) {
+      const content =
+        docPath === activePathRef.current
+          ? latestMarkdownRef.current
+          : openTabCacheRef.current.get(docPath)?.markdown
+      if (content !== undefined) {
+        verifier.schedule(docPath, content)
+      }
+    }
+  }, [collabEnabled, collabStatus])
+
   const handleRemoteMarkdown = React.useCallback(
     (nextMd: string, docPath: string, deltaRange?: TextDeltaRange) => {
       const engine = cachedDocumentEngine
@@ -1517,6 +1534,13 @@ function HavocWorkbench({
                 )
               : engine.parseComicScript(nextMd),
           })
+          if (
+            dirtyPathsRef.current.has(docPath) &&
+            collabEnabled &&
+            collabRef.current.status === "synced"
+          ) {
+            collabVerifyRef.current?.schedule(docPath, nextMd)
+          }
         }
         return
       }
@@ -1541,8 +1565,15 @@ function HavocWorkbench({
       }
       documentHistoryRef.current.clear()
       syncDocumentState(nextMd, nextDoc)
+      if (
+        dirtyPathsRef.current.has(docPath) &&
+        collabEnabled &&
+        collabRef.current.status === "synced"
+      ) {
+        collabVerifyRef.current?.schedule(docPath, nextMd)
+      }
     },
-    [syncDocumentState]
+    [collabEnabled, syncDocumentState]
   )
 
   const clearCollabVerify = React.useCallback((docPath: string) => {
@@ -1744,6 +1775,12 @@ function HavocWorkbench({
   const handleCloseDoc = React.useCallback(
     (docPath: string) => {
       clearCollabVerify(docPath)
+      setDirtyPaths((prev) => {
+        if (!prev.has(docPath)) return prev
+        const next = new Set(prev)
+        next.delete(docPath)
+        return next
+      })
       openTabCacheRef.current.delete(docPath)
       collabRef.current.evictDoc(docPath)
       const currentOpen = openDocPathsRef.current
@@ -1936,6 +1973,12 @@ function HavocWorkbench({
     async (docPath: string) => {
       await api.deleteDocument(docPath)
       clearCollabVerify(docPath)
+      setDirtyPaths((prev) => {
+        if (!prev.has(docPath)) return prev
+        const next = new Set(prev)
+        next.delete(docPath)
+        return next
+      })
       openTabCacheRef.current.delete(docPath)
       collabRef.current.evictDoc(docPath)
       const nextDocs = openDocPathsRef.current.filter((item) => item !== docPath)
@@ -2047,6 +2090,13 @@ function HavocWorkbench({
         markdown: restored.content,
         parsedDoc: restoredDoc,
         revisionCount: nextRevCount,
+      })
+      clearCollabVerify(currentPath)
+      setDirtyPaths((prev) => {
+        if (!prev.has(currentPath)) return prev
+        const next = new Set(prev)
+        next.delete(currentPath)
+        return next
       })
       documentHistoryRef.current.clear()
       syncDocumentState(restored.content, restoredDoc)

@@ -323,16 +323,25 @@ test("punctuation-adjacent tilde runs round-trip without forming strikethrough",
   expect(reimportFormats(unescapeScriptMarkdown(struck))).toEqual(
     reimportFormats(struck)
   )
-  // Real closing `~~` after punctuation followed by literal `~` or `~~`
-  // must round-trip unchanged with strikethrough preserved.
-  for (const realStruck of ["~~a!~~~", "~~a!~~~~"]) {
-    const out = unescapeScriptMarkdown(realStruck)
-    expect(out).toBe(realStruck)
-    expect(reimportFormats(out)).toEqual(reimportFormats(realStruck))
+  // Real closing `~~` after punctuation followed by escaped literal `~` or `~~`
+  // must unescape cleanly and preserve strikethrough formatting on re-import.
+  for (const [exported, expected] of [
+    ["~~a!~~\\~", "~~a!~~~"],
+    ["~~a!~~\\~\\~", "~~a!~~~~"],
+  ] as const) {
+    const out = unescapeScriptMarkdown(exported)
+    expect(out).toBe(expected)
+    expect(reimportFormats(out)).toEqual([4, 0])
   }
   const protectedStruck = "~~a!\\~~~ !"
   expect(unescapeScriptMarkdown(protectedStruck)).toBe(protectedStruck)
   expect(reimportFormats(unescapeScriptMarkdown(protectedStruck))).toEqual(
     reimportFormats(protectedStruck)
   )
+  // Opening `~~` preceded by punctuation with no earlier opener must stay escaped.
+  for (const openerCase of ["x(~~\\~(~~", "x(!~~\\~!~~", "x(~~\\~~~"]) {
+    expect(reimportFormats(unescapeScriptMarkdown(openerCase))).toEqual(
+      reimportFormats(openerCase)
+    )
+  }
 })

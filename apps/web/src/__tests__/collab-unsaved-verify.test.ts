@@ -67,7 +67,29 @@ describe("Bug 1: collab persist verifier", () => {
     expect(onVerified).not.toHaveBeenCalled()
   })
 
-  test("stays dirty if GET fails", async () => {
+  test("retries transient GET errors with bounded backoff and clears once recovered", async () => {
+    const onVerified = vi.fn()
+    const getDocumentContent = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce("local")
+    const verifier = createCollabPersistVerifier({
+      getDocumentContent,
+      isLatestContent: () => true,
+      onVerified,
+      maxRetries: 2,
+    })
+
+    verifier.schedule("chapters/ch01.md", "local")
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(onVerified).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(getDocumentContent).toHaveBeenCalledTimes(2)
+    expect(onVerified).toHaveBeenCalledWith("chapters/ch01.md", "local")
+  })
+
+  test("stays dirty if GET keeps failing past maxRetries", async () => {
     const onVerified = vi.fn()
     const getDocumentContent = vi
       .fn()
@@ -76,11 +98,37 @@ describe("Bug 1: collab persist verifier", () => {
       getDocumentContent,
       isLatestContent: () => true,
       onVerified,
+      maxRetries: 2,
     })
 
     verifier.schedule("chapters/ch01.md", "local")
-    await vi.advanceTimersByTimeAsync(10000)
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(getDocumentContent).toHaveBeenCalledTimes(3)
+    expect(onVerified).not.toHaveBeenCalled()
+  })
+
+  test("clearAll ignores in-flight GET responses after unmount", async () => {
+    const onVerified = vi.fn()
+    let resolveInFlight!: (val: string) => void
+    const getDocumentContent = vi.fn().mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveInFlight = resolve
+        })
+    )
+    const verifier = createCollabPersistVerifier({
+      getDocumentContent,
+      isLatestContent: () => true,
+      onVerified,
+    })
+
+    verifier.schedule("chapters/ch01.md", "local")
+    await vi.advanceTimersByTimeAsync(1000)
     expect(getDocumentContent).toHaveBeenCalledTimes(1)
+
+    verifier.clearAll()
+    resolveInFlight("local")
+    await Promise.resolve()
     expect(onVerified).not.toHaveBeenCalled()
   })
 
