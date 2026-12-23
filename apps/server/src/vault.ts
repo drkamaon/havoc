@@ -2041,6 +2041,7 @@ export async function writeVaultDocumentWithQuotaAsync(
         // Fall back to wall clock if stat fails immediately after write.
       }
       let affectsTree = true
+      let retained = true
       try {
         const prevKind = db.getDocument(cleanRel)?.kind
         affectsTree = !existsOnDisk || prevKind !== meta.kind
@@ -2069,8 +2070,15 @@ export async function writeVaultDocumentWithQuotaAsync(
         })
         revision = persisted.revision
         persistedContentHash = persisted.contentHash
+      } catch (err) {
+        if (options?.createOnly) {
+          await rm(absPath, { force: true })
+          retained = false
+          deleteDocumentUsage(rootAbs, cleanRel)
+        }
+        throw err
       } finally {
-        recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
+        if (retained) recordDocumentUsage(rootAbs, cleanRel, nextBytes, affectsTree)
       }
       releaseReservation()
     } finally {

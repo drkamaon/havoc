@@ -39,6 +39,7 @@ export interface PluginInspectorContext {
   onApplyPrefixToActiveBlock: (prefix: string) => void
   onCreateDocumentFromImport: (path: string, content: string) => Promise<void>
   suggestedChapterPath?: string
+  refreshChapterSuggestions?: () => void
   notify: (title: string, description?: string) => void
 }
 

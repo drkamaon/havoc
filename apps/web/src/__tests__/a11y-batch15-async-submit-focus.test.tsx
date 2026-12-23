@@ -385,6 +385,7 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
     const ctx = makeInspectorContext({
       onCreateDocumentFromImport,
       suggestedChapterPath: "chapters/ch04.md",
+      refreshChapterSuggestions: vi.fn(),
     })
     render(<LegacyImporterPanel ctx={ctx} />)
 
@@ -416,15 +417,17 @@ describe("Issue #41 (c1fb56b9): Preserve and restore keyboard focus across async
     expect(statusNode.getAttribute("aria-live")).toBe("polite")
 
     expect(chapterInput.value).toBe("ch04")
-    const source = "==01\n一\n二"
+    expect(ctx.refreshChapterSuggestions).toHaveBeenCalledTimes(1)
+    const source = "==01\n一\n二\n==02\n三"
     const translation = "==01\nMột"
     fireEvent.input(srcText, { target: { value: source } })
     const tlText = dialog.getByLabelText<HTMLTextAreaElement>("Legacy Translation Text (optional)")
-    fireEvent.input(tlText, { target: { value: translation } })
     const pairing = within(await dialog.findByRole("table", {
       name: "Source and translation pairing preview",
     }))
-    expect(dialog.getByText(/line counts differ/)).toBeTruthy()
+    expect(dialog.queryByText(/translations can shift/i)).toBeNull()
+    fireEvent.input(tlText, { target: { value: translation } })
+    expect(dialog.getByText(/line counts differ on 2 pages/)).toBeTruthy()
     expect(pairing.getByRole("row", { name: /p01_001 一 Một/ })).toBeTruthy()
     expect(pairing.getByRole("row", { name: /p01_002 二 Missing translation/ })).toBeTruthy()
 

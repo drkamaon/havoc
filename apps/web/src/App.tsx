@@ -66,6 +66,7 @@ import { createCursorStore, type CursorStore } from "./lib/cursorStore"
 import type { DocumentEngine } from "./lib/documentEngine"
 import {
   createHttpApiClient,
+  HttpError,
   type ApiClient,
   type RevisionSummary,
   type StoredTyperProfile,
@@ -1369,10 +1370,30 @@ function HavocWorkbench({
     [api, applyLoadedDocument, collabEnabled, notify, syncDocumentState]
   )
 
-  const refreshTree = React.useCallback(async () => {
-    const nextTree = await api.getVaultTree()
-    setTree(nextTree)
+  const treeRefreshId = React.useRef(0)
+  const refreshTree = React.useCallback(async (refresh = false) => {
+    const requestId = ++treeRefreshId.current
+    const nextTree = await api.getVaultTree(refresh ? { refresh: true } : undefined)
+    if (requestId === treeRefreshId.current) setTree(nextTree)
   }, [api])
+
+  const refreshChapterSuggestions = React.useCallback(() => {
+    void refreshTree(true).catch(() => undefined)
+  }, [refreshTree])
+
+  const createVaultDocument = React.useCallback(
+    async (input: Parameters<ApiClient["createDocument"]>[0]) => {
+      try {
+        return await api.createDocument(input)
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 409) {
+          refreshChapterSuggestions()
+        }
+        throw err
+      }
+    },
+    [api, refreshChapterSuggestions]
+  )
 
   React.useEffect(() => {
     void refreshTree()
@@ -1523,13 +1544,14 @@ function HavocWorkbench({
 
   const handleCreateDoc = React.useCallback(
     async (path: string, template: "script" | "note") => {
+      setNewDocPath(path)
       const cleanName = path.replace(/^.*\//, "").replace(/\.md$/i, "") || "ch01"
       const content =
         template === "script"
           ? `---\nchapter: ${cleanName}\nsrc: ja\ntgt: vi\nstatus: draft\ntags:\n  - comic-tl\n---\n\n## Page 01\n\n### p01_001 \`bubble\`\n> \n\n`
           : `# ${cleanName}\n\n`
       const [created, engine] = await Promise.all([
-        api.createDocument({
+        createVaultDocument({
           path,
           content,
           author: userNameRef.current,
@@ -1579,7 +1601,7 @@ function HavocWorkbench({
       }
       notify("Created document", created.path)
     },
-    [api, applyLoadedDocument, collabEnabled, notify]
+    [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify]
   )
 
   const handleCloseDoc = React.useCallback(
@@ -1934,7 +1956,8 @@ function HavocWorkbench({
     setNewDocTemplate(template)
     setNewDocPath(template === "script" ? null : "notes/untitled.md")
     setNewDocOpen(true)
-  }, [])
+    if (template === "script") refreshChapterSuggestions()
+  }, [refreshChapterSuggestions])
 
   const openSnapshotDialog = React.useCallback(() => {
     setSnapshotMounted(true)
@@ -2579,7 +2602,7 @@ function HavocWorkbench({
   const handleCreateDocumentFromImport = React.useCallback(
     async (path: string, content: string) => {
       const [created, engine] = await Promise.all([
-        api.createDocument({
+        createVaultDocument({
           path,
           content,
           author: userNameRef.current,
@@ -2628,7 +2651,7 @@ function HavocWorkbench({
       }
       notify("Imported legacy script", created.path)
     },
-    [api, applyLoadedDocument, collabEnabled, notify]
+    [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify]
   )
 
   const getLatestMarkdown = React.useCallback(
@@ -2669,6 +2692,7 @@ function HavocWorkbench({
       onApplyPrefixToActiveBlock: applyPrefixToActiveBlock,
       onCreateDocumentFromImport: handleCreateDocumentFromImport,
       suggestedChapterPath,
+      refreshChapterSuggestions,
       notify,
     }),
     [
@@ -2689,6 +2713,7 @@ function HavocWorkbench({
       issues,
       notify,
       profiles,
+      refreshChapterSuggestions,
       suggestedChapterPath,
     ]
   )

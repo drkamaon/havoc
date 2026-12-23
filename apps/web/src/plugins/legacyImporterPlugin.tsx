@@ -106,9 +106,11 @@ export const LegacyImporterPanel = React.memo(
     const pairPageCount = Math.ceil(pairs.length / PAIRS_PER_PREVIEW_PAGE)
     const visiblePairPage = Math.min(pairPage, Math.max(0, pairPageCount - 1))
     const firstVisiblePair = visiblePairPage * PAIRS_PER_PREVIEW_PAGE
-    const firstUnevenPage = previewResult?.pages.find((page) =>
-      page.blocks.some((block) => !block.src || !block.tl)
-    )
+    const unevenPageCount = pairs.some(({ block }) => block.tl)
+      ? previewResult?.pages.filter((page) =>
+          page.blocks.some((block) => !block.src || !block.tl)
+        ).length ?? 0
+      : 0
     const previewRoles = previewResult?.lineRoles ?? []
     const previewSrcLang = normalizeBcp47Lang(deferredSrcLang)
     const previewTgtLang = normalizeBcp47Lang(deferredTgtLang)
@@ -200,6 +202,7 @@ export const LegacyImporterPanel = React.memo(
             if (next) {
               setChapter(null)
               setPairPage(0)
+              ctx.refreshChapterSuggestions?.()
             } else {
               setChapterError("")
               setSrcLangError("")
@@ -317,11 +320,10 @@ export const LegacyImporterPanel = React.memo(
             {pairs.length > 0 ? (
               <div className="mt-3 text-xs">
                 <p aria-live="polite" className="mb-2 text-[var(--havoc-amber)]">
-                  {firstUnevenPage
-                    ? firstUnevenPage.heading + " has " +
-                      firstUnevenPage.blocks.filter((block) => block.src).length + " source and " +
-                      firstUnevenPage.blocks.filter((block) => block.tl).length + " translation lines. " +
-                      "Where line counts differ, translations can shift. Review the pairing below."
+                  {unevenPageCount > 0
+                    ? "Source and translation line counts differ on " + unevenPageCount +
+                      (unevenPageCount === 1 ? " page." : " pages.") +
+                      " Translations can shift. Review the pairing below."
                     : ""}
                 </p>
                 <div
@@ -425,7 +427,8 @@ export const LegacyImporterPanel = React.memo(
   },
   (prev, next) =>
     prev.ctx.onCreateDocumentFromImport === next.ctx.onCreateDocumentFromImport &&
-    prev.ctx.suggestedChapterPath === next.ctx.suggestedChapterPath
+    prev.ctx.suggestedChapterPath === next.ctx.suggestedChapterPath &&
+    prev.ctx.refreshChapterSuggestions === next.ctx.refreshChapterSuggestions
 )
 
 export const legacyImporterPlugin: HavocWebPlugin = {

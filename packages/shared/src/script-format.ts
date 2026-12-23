@@ -68,7 +68,7 @@ export interface ComicScriptDocument {
 
 export interface ValidationIssue {
   severity: "error" | "warning"
-  code?: "MISSING_TRANSLATION"
+  code?: "MISSING_TRANSLATION" | "MISSING_SOURCE"
   line: number
   blockId?: string
   filePath?: string
@@ -918,16 +918,16 @@ export function shiftValidationIssuesIncremental(
 ): ValidationIssue[] | null {
   const deltas = collectBodyEditLineDeltas(prevDoc, nextDoc)
   if (deltas === null) return null
-  const hasChangedTranslationCoverage = (previous: ScriptBlock[], next: ScriptBlock[]) =>
+  const hasChangedPairIssues = (previous: ScriptBlock[], next: ScriptBlock[]) =>
     previous !== next &&
     next.some((block, index) =>
       block !== previous[index] &&
-      needsTranslation(block) !== needsTranslation(previous[index])
+      getPairIssue(block) !== getPairIssue(previous[index])
     )
   if (
-    hasChangedTranslationCoverage(prevDoc.orphanBlocks, nextDoc.orphanBlocks) ||
+    hasChangedPairIssues(prevDoc.orphanBlocks, nextDoc.orphanBlocks) ||
     nextDoc.pages.some((page, index) =>
-      hasChangedTranslationCoverage(prevDoc.pages[index].blocks, page.blocks)
+      hasChangedPairIssues(prevDoc.pages[index].blocks, page.blocks)
     )
   ) {
     return null
@@ -2421,14 +2421,17 @@ export function validateComicScript(
 
   const checkTranslations = (blocks: ScriptBlock[], pageIndex: number) => {
     blocks.forEach((block, blockIndex) => {
-      if (!needsTranslation(block)) return
+      const code = getPairIssue(block)
+      if (!code) return
       issues.push({
         severity: "warning",
-        code: "MISSING_TRANSLATION",
+        code,
         line: getBlockLine(doc, pageIndex, blockIndex),
         blockId: block.id,
         filePath,
-        message: "Source text has no translation. Add TL text or mark the block #skip.",
+        message: code === "MISSING_SOURCE"
+          ? "Translation has no source text. Add SRC text or mark the block #skip."
+          : "Source text has no translation. Add TL text or mark the block #skip.",
       })
     })
   }
@@ -2501,7 +2504,7 @@ function hasSanitizedContent(text: string, mode: "src" | "tl"): boolean {
   const hasEmbed = text.includes("![[")
   const hasWikilink = mode === "tl" && text.includes("[[")
   if (!hasComment && !hasEmbed && !hasWikilink) {
-    return true
+    return mode === "src" || hasTranslationText(text)
   }
   let result = normalizeNewlines(text)
   if (hasComment) result = result.replace(/%%[\s\S]*?%%/g, "")
@@ -2510,13 +2513,20 @@ function hasSanitizedContent(text: string, mode: "src" | "tl"): boolean {
     result = result.replace(/\[\[[^\]|]+\|([^\]]+)\]\]/g, "$1")
     result = result.replace(/\[\[([^\]]+)\]\]/g, "$1")
   }
-  return result.trim() !== ""
+  return mode === "src" ? result.trim() !== "" : hasTranslationText(result)
 }
 
-function needsTranslation(block: ScriptBlock): boolean {
-  return !block.skip &&
-    hasSanitizedContent(block.src, "src") &&
-    !hasSanitizedContent(block.tl, "tl")
+function hasTranslationText(text: string): boolean {
+  const trimmed = text.trim()
+  return trimmed !== "" && !/^(?:\[[A-Za-z0-9!/?_+.~:<*-]+\]\s*)+$/.test(trimmed)
+}
+
+function getPairIssue(block: ScriptBlock): ValidationIssue["code"] {
+  if (block.skip) return
+  const hasSource = hasSanitizedContent(block.src, "src")
+  const hasTranslation = hasSanitizedContent(block.tl, "tl")
+  if (hasSource && !hasTranslation) return "MISSING_TRANSLATION"
+  if (hasTranslation && !hasSource) return "MISSING_SOURCE"
 }
 
 interface CachedDatasetBlock {
@@ -2553,7 +2563,9 @@ export function extractDatasetPairs(
       : validateComicScript(doc, filePath)
   const status = doc.frontmatter.status
 
-  if (status !== "done" || issues.some((issue) => issue.code === "MISSING_TRANSLATION")) {
+  if (status !== "done" || issues.some((issue) =>
+    issue.code === "MISSING_TRANSLATION" || issue.code === "MISSING_SOURCE"
+  )) {
     return {
       eligible: false,
       pairs: [],
@@ -2643,7 +2655,7 @@ export function extractDatasetPairs(
       if (pairs.length < previewLimit) {
         const src = sanitizeText(block.src, "src")
         const tl = sanitizeText(block.tl, "tl")
-        if (src === "" || tl === "") {
+        if (src === "" || !hasTranslationText(tl)) {
           skippedCount++
           listSkippedCount++
           if (useCache) {
@@ -2727,14 +2739,16 @@ interface LegacyPageSection {
 
 function parseEqualsPageSections(text: string): LegacyPageSection[] | null {
   const lines = normalizeNewlines(text).split("\n")
-  const sections: LegacyPageSection[] = []
+  const sections = new Map<number, LegacyPageSection>()
   let current: LegacyPageSection | null = null
 
   for (const rawLine of lines) {
-    const marker = /^==\s*(\d+)\s*$/.exec(rawLine.trim())
+    const marker = /^==\s*(\d+)(?:\s+(.*))?$/.exec(rawLine.trim())
     if (marker) {
-      current = { pageIndex: Number.parseInt(marker[1], 10), lines: [] }
-      sections.push(current)
+      const pageIndex = Number.parseInt(marker[1], 10)
+      current = sections.get(pageIndex) ?? { pageIndex, lines: [] }
+      sections.set(pageIndex, current)
+      if (marker[2]) current.lines.push(marker[2])
       continue
     }
     if (current) {
@@ -2745,32 +2759,33 @@ function parseEqualsPageSections(text: string): LegacyPageSection[] | null {
     }
   }
 
-  return sections.length > 0 ? sections : null
+  return sections.size > 0 ? [...sections.values()] : null
 }
 
 function parseBracedLangSections(
   text: string
-): Record<string, string[]> | null {
+): Map<string, string[]> | null {
   const lines = normalizeNewlines(text).split("\n")
-  const sections: Record<string, string[]> = {}
-  let currentLang: string | null = null
+  const sections = new Map<string, string[]>()
+  let current: string[] | undefined
 
   for (const rawLine of lines) {
     const langMatch = /^\{([a-zA-Z0-9_-]+)\}\s*$/.exec(rawLine.trim())
     if (langMatch) {
-      currentLang = langMatch[1].toLowerCase()
-      sections[currentLang] ??= []
+      const lang = langMatch[1].toLowerCase()
+      current = sections.get(lang) ?? []
+      sections.set(lang, current)
       continue
     }
-    if (currentLang) {
+    if (current) {
       const trimmed = rawLine.trim()
       if (trimmed !== "") {
-        sections[currentLang].push(trimmed)
+        current.push(trimmed)
       }
     }
   }
 
-  return Object.keys(sections).length > 0 ? sections : null
+  return sections.size > 0 ? sections : null
 }
 
 function formatBlockId(pageNum: number, seq: number): string {
@@ -2969,12 +2984,8 @@ function buildLegacyImportDocument(
 
   const braced = parseBracedLangSections(srcBody)
   if (braced) {
-    const langs = Object.keys(braced)
-    const srcLines =
-      braced[options.srcLang.toLowerCase()] ?? braced[langs[0]] ?? []
-    const tlLines =
-      braced[options.tgtLang.toLowerCase()] ??
-      (langs[1] ? braced[langs[1]] : [])
+    const srcLines = braced.get((options.srcLang || "ja").trim().toLowerCase()) ?? []
+    const tlLines = braced.get((options.tgtLang || "vi").trim().toLowerCase()) ?? []
     const count = Math.max(srcLines.length, tlLines.length)
     const blocks: ScriptBlock[] = []
     for (let i = 0; i < count; i++) {
