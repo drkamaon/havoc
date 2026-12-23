@@ -455,6 +455,68 @@ function sortTyperProfiles(
   )
 }
 
+function isSelectableTextInput(
+  element: EventTarget | null
+): element is HTMLInputElement | HTMLTextAreaElement {
+  return (
+    element instanceof HTMLTextAreaElement ||
+    (element instanceof HTMLInputElement &&
+      element.selectionStart !== null)
+  )
+}
+
+type TextInputSelection = {
+  element: HTMLInputElement | HTMLTextAreaElement
+  start: number
+  end: number
+  direction: "forward" | "backward" | "none"
+}
+
+function getPageSelectionText(field?: TextInputSelection["element"]): string {
+  const selection = window.getSelection()
+  // Chromium exposes native field text in toString() while the DOM range
+  // stays collapsed at the field's wrapper.
+  if (
+    !selection?.anchorNode ||
+    selection.isCollapsed ||
+    field?.contains(selection.anchorNode)
+  ) {
+    return ""
+  }
+  return selection.toString()
+}
+
+function readTextInputSelection(
+  element: TextInputSelection["element"]
+): TextInputSelection {
+  return {
+    element,
+    start: element.selectionStart ?? 0,
+    end: element.selectionEnd ?? 0,
+    direction: element.selectionDirection ?? "none",
+  }
+}
+
+function restoreTextInputSelection({
+  element,
+  start,
+  end,
+  direction,
+}: TextInputSelection) {
+  if (
+    !element.isConnected ||
+    element.ownerDocument !== document ||
+    !isSelectableTextInput(element) ||
+    element.disabled
+  ) {
+    return false
+  }
+  element.focus({ preventScroll: true })
+  if (document.activeElement !== element) return false
+  element.setSelectionRange(start, end, direction)
+  return true
+}
+
 function findFirstDocPath(nodes: VaultTreeNode[]): string | null {
   for (const n of nodes) {
     if (n.kind === "doc") return n.path
@@ -1385,9 +1447,10 @@ function HavocWorkbench({
     const requestId = ++treeRefreshId.current
     const nextTree = await api.getVaultTree(refresh ? { refresh: true } : undefined)
     if (requestId === treeRefreshId.current) setTree(nextTree)
+    return nextTree
   }, [api])
 
-  const refreshChapterSuggestions = React.useCallback(() => {
+  const refreshVaultInBackground = React.useCallback(() => {
     void refreshTree(true).catch(() => undefined)
   }, [refreshTree])
 
@@ -1397,12 +1460,12 @@ function HavocWorkbench({
         return await api.createDocument(input)
       } catch (err) {
         if (err instanceof HttpError && err.status === 409) {
-          refreshChapterSuggestions()
+          refreshVaultInBackground()
         }
         throw err
       }
     },
-    [api, refreshChapterSuggestions]
+    [api, refreshVaultInBackground]
   )
 
   React.useEffect(() => {
@@ -1606,13 +1669,12 @@ function HavocWorkbench({
       }
       setRevisionCount(initialRevCount)
       applyLoadedDocument(created.path, created.content, { parsedDoc: parsed })
-      const [nextTree, revs] = await Promise.all([
-        api.getVaultTree(),
+      const [, revs] = await Promise.all([
+        refreshTree(),
         shouldLoadRevisions
           ? api.listRevisions(created.path).catch(() => [] as RevisionSummary[])
           : Promise.resolve<RevisionSummary[] | null>(null),
       ])
-      setTree(nextTree)
       if (
         revs !== null &&
         revReqId === revisionRequestIdRef.current &&
@@ -1626,7 +1688,7 @@ function HavocWorkbench({
       }
       notify("Created document", created.path)
     },
-    [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify]
+    [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify, refreshTree]
   )
 
   const handleCloseDoc = React.useCallback(
@@ -1827,14 +1889,12 @@ function HavocWorkbench({
       const nextDocs = openDocPathsRef.current.filter((item) => item !== docPath)
       setOpenDocPaths(nextDocs)
       if (activePathRef.current === docPath && nextDocs[0]) {
-        const [nextTree] = await Promise.all([
-          api.getVaultTree(),
+        await Promise.all([
+          refreshTree(),
           openDocument(nextDocs[0], { recordHistory: false }),
         ])
-        setTree(nextTree)
       } else {
-        const nextTree = await api.getVaultTree()
-        setTree(nextTree)
+        const nextTree = await refreshTree()
         if (activePathRef.current === docPath) {
           const next = findFirstDocPath(nextTree)
           if (next) {
@@ -1855,7 +1915,15 @@ function HavocWorkbench({
       }
       notify("Deleted document", docPath)
     },
-    [api, cursorStore, notify, openDocument, setActiveBlockId, syncDocumentState]
+    [
+      api,
+      cursorStore,
+      notify,
+      openDocument,
+      refreshTree,
+      setActiveBlockId,
+      syncDocumentState,
+    ]
   )
 
   const handleCommitSnapshot = React.useCallback(
@@ -1868,6 +1936,7 @@ function HavocWorkbench({
         author: userNameRef.current,
         snapshotMessage: message,
       })
+      refreshVaultInBackground()
       const prevCached = openTabCacheRef.current.get(currentPath)
       const nextRevCount =
         saved.revisionCount ?? (prevCached?.revisionCount ?? 0) + 1
@@ -1906,7 +1975,7 @@ function HavocWorkbench({
       }
       notify("Saved snapshot", message)
     },
-    [api, loadRevisions, notify]
+    [api, loadRevisions, notify, refreshVaultInBackground]
   )
 
   const handleRestoreRevision = React.useCallback(
@@ -1982,8 +2051,8 @@ function HavocWorkbench({
     setNewDocTemplate(template)
     setNewDocPath(template === "script" ? null : "notes/untitled.md")
     setNewDocOpen(true)
-    if (template === "script") refreshChapterSuggestions()
-  }, [refreshChapterSuggestions])
+    if (template === "script") refreshVaultInBackground()
+  }, [refreshVaultInBackground])
 
   const openSnapshotDialog = React.useCallback(() => {
     setSnapshotMounted(true)
@@ -1998,7 +2067,8 @@ function HavocWorkbench({
   const openCommandPalette = React.useCallback(() => {
     setCommandMounted(true)
     setCommandOpen(true)
-  }, [])
+    refreshVaultInBackground()
+  }, [refreshVaultInBackground])
   const openSettings = React.useCallback(() => {
     setSettingsMounted(true)
     setSettingsOpen(true)
@@ -2345,13 +2415,63 @@ function HavocWorkbench({
     allowInInput: false,
     description: "Redo",
   })
-  const handleCopy = React.useCallback(async () => {
-    const el = document.activeElement
-    let text = ""
-    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-      text = el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)
+  const lastEditorSelection = React.useRef<TextInputSelection | null>(null)
+  const textInputFocus = React.useRef<{
+    element: TextInputSelection["element"] | null
+    generation: number
+  }>({ element: null, generation: 0 })
+
+  React.useLayoutEffect(() => {
+    const rememberSelection = (element: EventTarget | null) => {
+      if (isSelectableTextInput(element) && element.closest("#main-editor")) {
+        lastEditorSelection.current = readTextInputSelection(element)
+      }
     }
-    if (!text) text = window.getSelection()?.toString() ?? ""
+    const onFocusIn = ({ target }: FocusEvent) => {
+      if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
+        return
+      }
+      if (textInputFocus.current.element !== target) {
+        textInputFocus.current.element = target
+        textInputFocus.current.generation++
+      }
+      if (target.closest("#main-editor")) rememberSelection(target)
+      else lastEditorSelection.current = null
+    }
+    const onFocusOut = (event: FocusEvent) => rememberSelection(event.target)
+    const onSelectionChange = () => {
+      const active = document.activeElement
+      if (isSelectableTextInput(active)) rememberSelection(active)
+      else if (getPageSelectionText(lastEditorSelection.current?.element)) {
+        lastEditorSelection.current = null
+      }
+    }
+
+    document.addEventListener("focusin", onFocusIn)
+    document.addEventListener("focusout", onFocusOut)
+    document.addEventListener("selectionchange", onSelectionChange)
+    return () => {
+      document.removeEventListener("focusin", onFocusIn)
+      document.removeEventListener("focusout", onFocusOut)
+      document.removeEventListener("selectionchange", onSelectionChange)
+      lastEditorSelection.current = null
+      textInputFocus.current.element = null
+    }
+  }, [activeDocPath])
+
+  const getClipboardSelection = React.useCallback(() => {
+    const active = document.activeElement
+    if (isSelectableTextInput(active)) return readTextInputSelection(active)
+    const selection = lastEditorSelection.current
+    return selection?.element.closest("#main-editor") ? selection : null
+  }, [])
+
+  const handleCopy = React.useCallback(async () => {
+    const selection = getClipboardSelection()
+    let text = getPageSelectionText(selection?.element)
+    if (!text && selection && restoreTextInputSelection(selection)) {
+      text = selection.element.value.slice(selection.start, selection.end)
+    }
     if (!text) {
       notify("Nothing selected", "Select text in the editor to copy")
       return
@@ -2362,14 +2482,28 @@ function HavocWorkbench({
     } catch {
       notify("Clipboard unavailable", "Use your browser copy shortcut")
     }
-  }, [notify])
+  }, [getClipboardSelection, notify])
 
   const handlePaste = React.useCallback(async () => {
+    const path = activePathRef.current
+    const mode = modeRef.current
+    const openRequestId = openRequestIdRef.current
+    const focusGeneration = textInputFocus.current.generation
+    const selection = getClipboardSelection()
     let text = ""
     try {
       text = (await navigator.clipboard?.readText()) ?? ""
     } catch {
       text = ""
+    }
+    if (
+      path !== activePathRef.current ||
+      mode !== modeRef.current ||
+      openRequestId !== openRequestIdRef.current ||
+      focusGeneration !== textInputFocus.current.generation ||
+      (selection && !selection.element.isConnected)
+    ) {
+      return
     }
     if (!text) {
       notify("Clipboard unavailable", "Use your browser paste shortcut")
@@ -2379,16 +2513,22 @@ function HavocWorkbench({
       richHandleRef.current.insertText(text)
       return
     }
-    const el = document.activeElement
-    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-      const start = el.selectionStart ?? el.value.length
-      const end = el.selectionEnd ?? start
-      el.setRangeText(text, start, end, "end")
-      el.dispatchEvent(new Event("input", { bubbles: true }))
+    if (
+      selection &&
+      !selection.element.readOnly &&
+      restoreTextInputSelection(selection)
+    ) {
+      const { element, start, end } = selection
+      // Use the browser edit when available so it records a native undo entry.
+      if (document.execCommand?.("insertText", false, text)) return
+      element.setRangeText(text, start, end, "end")
+      element.dispatchEvent(
+        new InputEvent("input", { bubbles: true, inputType: "insertText", data: text })
+      )
       return
     }
     notify("No paste target", "Focus the editor, then paste again")
-  }, [notify])
+  }, [getClipboardSelection, notify])
 
   const handleMenuAction = React.useCallback(
     (action: string) => {
@@ -2686,14 +2826,12 @@ function HavocWorkbench({
       // tree refresh must not surface as a failed create (a retry would
       // duplicate the file).
       const [nextTree, revs] = await Promise.all([
-        api.getVaultTree().catch(() => null),
+        refreshTree().catch(() => null),
         shouldLoadRevisions
           ? api.listRevisions(created.path).catch(() => [] as RevisionSummary[])
           : Promise.resolve<RevisionSummary[] | null>(null),
       ])
-      if (nextTree) {
-        setTree(nextTree)
-      } else {
+      if (!nextTree) {
         notify(
           "Explorer not refreshed",
           `${created.path} was created; reload the Explorer to see it`
@@ -2712,7 +2850,7 @@ function HavocWorkbench({
       }
       notify(opts?.notifyTitle ?? "Imported legacy script", created.path)
     },
-    [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify]
+    [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify, refreshTree]
   )
 
   const handleLocalFileSelected = React.useCallback(
@@ -2782,7 +2920,7 @@ function HavocWorkbench({
       onApplyPrefixToActiveBlock: applyPrefixToActiveBlock,
       onCreateDocumentFromImport: handleCreateDocumentFromImport,
       suggestedChapterPath,
-      refreshChapterSuggestions,
+      refreshChapterSuggestions: refreshVaultInBackground,
       notify,
     }),
     [
@@ -2803,7 +2941,7 @@ function HavocWorkbench({
       issues,
       notify,
       profiles,
-      refreshChapterSuggestions,
+      refreshVaultInBackground,
       suggestedChapterPath,
     ]
   )
@@ -3198,12 +3336,11 @@ function HavocWorkbench({
   const handleUploadAsset = React.useCallback(
     async (file: File) => {
       const uploaded = await api.uploadAsset(file)
-      const nextTree = await api.getVaultTree()
-      setTree(nextTree)
+      await refreshTree()
       notify("Uploaded asset", uploaded.path)
       return uploaded
     },
-    [api, notify]
+    [api, notify, refreshTree]
   )
   const handleOpenWikilink = React.useCallback(
     (target: string) => {

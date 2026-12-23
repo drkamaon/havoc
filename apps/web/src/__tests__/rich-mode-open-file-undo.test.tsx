@@ -103,6 +103,41 @@ describe("Bug 1: Rich mode must not damage scripts", () => {
     expect(onChange).not.toHaveBeenCalled()
   })
 
+  test("StrictMode Rich mount leaves manga chapter punctuation and tight headings untouched", async () => {
+    const onChange = vi.fn()
+    const chapter = [
+      "---",
+      "chapter: ch01",
+      "---",
+      "",
+      "## Page 01",
+      "### p01_001 `bubble`",
+      "> 原文",
+      "",
+      "Đ*t, ơi~~",
+      "### p01_002 `bubble`",
+      "> 原文",
+      "",
+      "Hả~~~!?",
+    ].join("\n")
+    render(
+      <React.StrictMode>
+        <LexicalObsidianEditor
+          docKey="chapters/ch01.md"
+          markdown={chapter}
+          onChange={onChange}
+          onOpenWikilink={vi.fn()}
+          resolveAssetUrl={(ref) => `/assets/${ref}`}
+        />
+      </React.StrictMode>
+    )
+    await waitFor(() => expect(document.body.textContent).toContain("p01_002"))
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600))
+    })
+    expect(onChange).toHaveBeenCalledTimes(0)
+  })
+
   test("Rich -> Split round trip leaves the document on disk untouched", async () => {
     window.localStorage.clear()
     const api = createMemoryApiClient()

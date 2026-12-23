@@ -40,6 +40,7 @@ import {
 } from "@ui-sdk/react/toolbar"
 import {
   $createParagraphNode,
+  $getNodeByKey,
   $getRoot,
   $getSelection,
   $isElementNode,
@@ -47,6 +48,7 @@ import {
   CLEAR_HISTORY_COMMAND,
   COMMAND_PRIORITY_HIGH,
   FORMAT_TEXT_COMMAND,
+  HISTORY_MERGE_TAG,
   REDO_COMMAND,
   SKIP_SCROLL_INTO_VIEW_TAG,
   UNDO_COMMAND,
@@ -77,6 +79,7 @@ import {
   type FrameScheduler,
 } from "../lib/useVirtualizedScrollWindow"
 import {
+  exportSingleTopLevelChild,
   findDirtyTopLevelKeys,
   normalizeSyncBody,
   reconcileExternalMarkdown,
@@ -845,16 +848,18 @@ function IncrementalChangePlugin({
   dirtyKeysRef,
   onLocalChange,
   onExternalSyncChange,
+  transformers,
 }: {
   dirtyKeysRef: React.MutableRefObject<Set<NodeKey>>
   onLocalChange: (editorState: EditorState) => void
   onExternalSyncChange: () => void
+  transformers: ReturnType<typeof getObsidianTransformers>
 }) {
   const [editor] = useLexicalComposerContext()
 
   React.useEffect(() => {
     return editor.registerUpdateListener(
-      ({ editorState, dirtyElements, dirtyLeaves, tags }) => {
+      ({ editorState, prevEditorState, dirtyElements, dirtyLeaves, tags }) => {
         if (tags.has("external-markdown-sync")) {
           onExternalSyncChange()
           return
@@ -863,16 +868,41 @@ function IncrementalChangePlugin({
         if (dirtyElements.size === 0 && dirtyLeaves.size === 0) {
           return
         }
-        editorState.read(() => {
-          const dirtyTopKeys = findDirtyTopLevelKeys(dirtyElements, dirtyLeaves)
-          for (const key of dirtyTopKeys) {
-            dirtyKeysRef.current.add(key)
+        const dirtyTopKeys = editorState.read(() =>
+          findDirtyTopLevelKeys(dirtyElements, dirtyLeaves)
+        )
+        if (tags.has(HISTORY_MERGE_TAG)) {
+          const previousKeys = prevEditorState.read(() =>
+            $getRoot().getChildrenKeys()
+          )
+          const currentKeys = editorState.read(() => $getRoot().getChildrenKeys())
+          if (
+            previousKeys.length === currentKeys.length &&
+            previousKeys.every((key, index) => key === currentKeys[index])
+          ) {
+            // StrictMode re-registers list transforms and marks existing text
+            // dirty even when the exported Markdown has not changed.
+            const exportDirtyBlocks = () =>
+              Array.from(dirtyTopKeys, (key) => {
+                const child = $getNodeByKey(key)
+                return child && exportSingleTopLevelChild(child, transformers)
+              })
+            const previousBlocks = prevEditorState.read(exportDirtyBlocks)
+            const currentBlocks = editorState.read(exportDirtyBlocks)
+            if (
+              previousBlocks.every((block, index) => block === currentBlocks[index])
+            ) {
+              return
+            }
           }
-        })
+        }
+        for (const key of dirtyTopKeys) {
+          dirtyKeysRef.current.add(key)
+        }
         onLocalChange(editorState)
       }
     )
-  }, [editor, dirtyKeysRef, onLocalChange, onExternalSyncChange])
+  }, [editor, dirtyKeysRef, onLocalChange, onExternalSyncChange, transformers])
 
   return null
 }
@@ -2226,6 +2256,7 @@ export function LexicalObsidianEditor({
                 <LinkPlugin />
                 <MarkdownShortcutPlugin transformers={transformers} />
                 <IncrementalChangePlugin
+                  transformers={transformers}
                   dirtyKeysRef={dirtyKeysRef}
                   onLocalChange={handleLocalChange}
                   onExternalSyncChange={cancelPendingSync}

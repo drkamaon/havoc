@@ -274,7 +274,7 @@ export function findDirtyTopLevelKeys(
   return dirtyTop
 }
 
-function exportSingleTopLevelChild(
+export function exportSingleTopLevelChild(
   child: LexicalNode,
   transformers: Transformer[]
 ): string | null {
