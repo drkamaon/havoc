@@ -24,10 +24,19 @@ import {
 export interface CachedBlockEntry {
   markdown: string
   isEmptyParagraph: boolean
+  /** Original source text between this block and the next seeded block. */
+  sepAfter?: string
+  /** Key of the node `sepAfter` was recorded against; stale when it differs. */
+  sepNextKey?: NodeKey
 }
 
 export interface SplitMarkdownBlocksResult {
   blocks: string[]
+  /**
+   * `separators[i]` is the verbatim source text between `blocks[i]` and
+   * `blocks[i + 1]` (`"\n"` for tight blocks, `"\n\n"` for one blank line).
+   */
+  separators: string[]
   hasUnclosedFence: boolean
 }
 
@@ -89,17 +98,30 @@ export function splitTopLevelMarkdownBlocks(
 ): SplitMarkdownBlocksResult {
   const normalized = normalizeNewlines(markdown)
   if (normalized.length === 0) {
-    return { blocks: [], hasUnclosedFence: false }
+    return { blocks: [], separators: [], hasUnclosedFence: false }
   }
 
   const lines = normalized.split("\n")
   const blocks: string[] = []
   let currentLines: string[] = []
   let currentKind: BlockKind | null = null
+  let currentStart = 0
+  const starts: number[] = []
+  const ends: number[] = []
+
+  const pushBlock = (text: string, start: number, end: number) => {
+    blocks.push(text)
+    starts.push(start)
+    ends.push(end)
+  }
 
   const flushCurrent = () => {
     if (currentLines.length > 0) {
-      blocks.push(currentLines.join("\n"))
+      pushBlock(
+        currentLines.join("\n"),
+        currentStart,
+        currentStart + currentLines.length - 1
+      )
       currentLines = []
       currentKind = null
     }
@@ -124,7 +146,7 @@ export function splitTopLevelMarkdownBlocks(
       const afterFence = line.slice((codeMatch.index ?? 0) + fence.length)
       const singleLineEndRe = new RegExp("`{" + fenceLen + ",}$")
       if (singleLineEndRe.test(afterFence)) {
-        blocks.push(line)
+        pushBlock(line, i, i)
         continue
       }
       const multilineEndRe = new RegExp("^[ \\t]*`{" + fenceLen + ",}$")
@@ -136,9 +158,9 @@ export function splitTopLevelMarkdownBlocks(
         }
       }
       if (endIdx === -1) {
-        return { blocks: [], hasUnclosedFence: true }
+        return { blocks: [], separators: [], hasUnclosedFence: true }
       }
-      blocks.push(lines.slice(i, endIdx + 1).join("\n"))
+      pushBlock(lines.slice(i, endIdx + 1).join("\n"), i, endIdx)
       i = endIdx
       continue
     }
@@ -146,7 +168,7 @@ export function splitTopLevelMarkdownBlocks(
     // Heading is always a standalone 1-line top-level block.
     if (HEADING_RE.test(line)) {
       flushCurrent()
-      blocks.push(line)
+      pushBlock(line, i, i)
       continue
     }
 
@@ -158,6 +180,7 @@ export function splitTopLevelMarkdownBlocks(
         flushCurrent()
         currentKind = "quote"
         currentLines = [line]
+        currentStart = i
       }
       continue
     }
@@ -170,6 +193,7 @@ export function splitTopLevelMarkdownBlocks(
         flushCurrent()
         currentKind = "check"
         currentLines = [line]
+        currentStart = i
       }
       continue
     }
@@ -181,6 +205,7 @@ export function splitTopLevelMarkdownBlocks(
         flushCurrent()
         currentKind = "ul"
         currentLines = [line]
+        currentStart = i
       }
       continue
     }
@@ -192,6 +217,7 @@ export function splitTopLevelMarkdownBlocks(
         flushCurrent()
         currentKind = "ol"
         currentLines = [line]
+        currentStart = i
       }
       continue
     }
@@ -203,11 +229,16 @@ export function splitTopLevelMarkdownBlocks(
     } else {
       currentKind = "paragraph"
       currentLines = [line]
+        currentStart = i
     }
   }
 
   flushCurrent()
-  return { blocks, hasUnclosedFence: false }
+  const separators: string[] = []
+  for (let b = 0; b + 1 < blocks.length; b++) {
+    separators.push(["", ...lines.slice(ends[b] + 1, starts[b + 1]), ""].join("\n"))
+  }
+  return { blocks, separators, hasUnclosedFence: false }
 }
 
 /**
@@ -273,20 +304,21 @@ function isWordChar(ch: string | undefined): boolean {
 }
 
 /**
- * Drops the `\_` / `\~` escapes Lexical adds to plain text, except where the
+ * Drops the `\_` / `\~` / `\*` escapes Lexical adds to plain text, except where the
  * unescaped characters would pair up into `_emphasis_` or `~~strike~~`.
  */
 function unescapePlainSegment(
   segment: string,
   prevChar: string,
-  nextChar: string
+  nextChar: string,
+  atLineStart = false
 ): string {
   // Pass 1: build the fully-unescaped candidate (with one char of context on
   // each side) and remember where each removable escape landed.
   const pieces: Array<string | { slashes: string; ch: string; idx: number }> = []
   let cand = prevChar
   let last = 0
-  const re = /(\\+)([_~])/g
+  const re = /(\\+)([_~*])/g
   let m: RegExpExecArray | null
   while ((m = re.exec(segment)) !== null) {
     const slashes = m[1]
@@ -311,12 +343,19 @@ function unescapePlainSegment(
 
   const underscoreIdx: number[] = []
   const tildeRuns: Array<{ start: number; end: number }> = []
+  const starRuns: Array<{ start: number; end: number }> = []
   for (let i = 0; i < cand.length; i++) {
     if (cand[i] === "_") underscoreIdx.push(i)
     else if (cand[i] === "~") {
       let j = i
       while (cand[j + 1] === "~") j++
-      if (j > i) tildeRuns.push({ start: i, end: j })
+      // GFM strikethrough delimiters are exactly `~~`; longer runs never pair.
+      if (j === i + 1) tildeRuns.push({ start: i, end: j })
+      i = j
+    } else if (cand[i] === "*") {
+      let j = i
+      while (cand[j + 1] === "*") j++
+      starRuns.push({ start: i, end: j })
       i = j
     }
   }
@@ -334,19 +373,37 @@ function unescapePlainSegment(
     (usOpener(k) && underscoreIdx.some((j) => j > k && usCloser(j))) ||
     (usCloser(k) && underscoreIdx.some((i) => i < k && usOpener(i)))
 
-  const runOpener = (r: { start: number; end: number }) =>
+  const runOpener = (r: { start: number; end: number }, ch = "~") =>
     r.end + 1 < cand.length &&
     !SPACE_RE.test(cand[r.end + 1]) &&
-    cand[r.end + 1] !== "~"
-  const runCloser = (r: { start: number; end: number }) =>
-    r.start > 0 && !SPACE_RE.test(cand[r.start - 1]) && cand[r.start - 1] !== "~"
+    cand[r.end + 1] !== ch
+  const runCloser = (r: { start: number; end: number }, ch = "~") =>
+    r.start > 0 && !SPACE_RE.test(cand[r.start - 1]) && cand[r.start - 1] !== ch
   const keepTilde = (k: number) => {
     const idx = tildeRuns.findIndex((r) => k >= r.start && k <= r.end)
     if (idx === -1) return false
     const r = tildeRuns[idx]
     return (
-      (runOpener(r) && tildeRuns.slice(idx + 1).some(runCloser)) ||
-      (runCloser(r) && tildeRuns.slice(0, idx).some(runOpener))
+      (runOpener(r) && tildeRuns.slice(idx + 1).some((x) => runCloser(x))) ||
+      (runCloser(r) && tildeRuns.slice(0, idx).some((x) => runOpener(x)))
+    )
+  }
+
+  const keepStar = (k: number) => {
+    const idx = starRuns.findIndex((r) => k >= r.start && k <= r.end)
+    if (idx === -1) return false
+    const r = starRuns[idx]
+    // A leading `* item` would become a list marker.
+    if (
+      atLineStart &&
+      cand.slice(1, r.start).trim() === "" &&
+      (r.end + 1 >= cand.length || SPACE_RE.test(cand[r.end + 1]))
+    ) {
+      return true
+    }
+    return (
+      (runOpener(r, "*") && starRuns.slice(idx + 1).some((x) => runCloser(x, "*"))) ||
+      (runCloser(r, "*") && starRuns.slice(0, idx).some((x) => runOpener(x, "*")))
     )
   }
 
@@ -354,7 +411,11 @@ function unescapePlainSegment(
     .map((piece) => {
       if (typeof piece === "string") return piece
       const keep =
-        piece.ch === "_" ? keepUnderscore(piece.idx) : keepTilde(piece.idx)
+        piece.ch === "_"
+          ? keepUnderscore(piece.idx)
+          : piece.ch === "*"
+            ? keepStar(piece.idx)
+            : keepTilde(piece.idx)
       return keep
         ? `${piece.slashes}${piece.ch}`
         : `${piece.slashes.slice(1)}${piece.ch}`
@@ -407,7 +468,7 @@ export function unescapeScriptMarkdown(markdown: string): string {
     for (let p = 0; p < parts.length; p += 2) {
       const prev = p > 0 ? parts[p - 1].slice(-1) || " " : " "
       const next = p + 1 < parts.length ? (parts[p + 1][0] ?? " ") : " "
-      parts[p] = unescapePlainSegment(parts[p], prev, next)
+      parts[p] = unescapePlainSegment(parts[p], prev, next, p === 0)
     }
     lines[i] = parts.join("")
   }
@@ -425,14 +486,38 @@ export function unescapeScriptMarkdown(markdown: string): string {
 export function seedBlockCacheFromSource(
   blockCache: Map<NodeKey, CachedBlockEntry>,
   nodes: LexicalNode[],
-  sourceBlocks: string[]
+  sourceBlocks: string[],
+  separators?: string[]
 ): void {
   if (nodes.length !== sourceBlocks.length) return
   for (let i = 0; i < nodes.length; i++) {
-    blockCache.set(nodes[i].getKey(), {
+    const entry: CachedBlockEntry = {
       markdown: sourceBlocks[i],
       isEmptyParagraph: isEmptyParagraphNode(nodes[i]),
-    })
+    }
+    const sep = separators?.[i]
+    if (sep !== undefined && i + 1 < nodes.length) {
+      entry.sepAfter = sep
+      entry.sepNextKey = nodes[i + 1].getKey()
+    }
+    blockCache.set(nodes[i].getKey(), entry)
+  }
+}
+
+/** Re-links original separators across the boundary of a reconciled range. */
+function relinkSeparators(
+  blockCache: Map<NodeKey, CachedBlockEntry>,
+  children: LexicalNode[],
+  separators: string[],
+  from: number,
+  to: number
+): void {
+  for (let i = Math.max(0, from); i <= to && i + 1 < children.length; i++) {
+    const entry = blockCache.get(children[i].getKey())
+    const sep = separators[i]
+    if (!entry || sep === undefined) continue
+    entry.sepAfter = sep
+    entry.sepNextKey = children[i + 1].getKey()
   }
 }
 
@@ -453,6 +538,7 @@ export function serializeBlocksIncremental(
   const activeKeys = new Set<NodeKey>()
   const output: string[] = []
   let prevWasEmpty = false
+  let prevEntry: CachedBlockEntry | undefined
 
   for (let i = 0; i < children.length; i++) {
     const child = children[i]
@@ -466,18 +552,31 @@ export function serializeBlocksIncremental(
       if (exported === null) {
         blockCache.delete(key)
         prevWasEmpty = isEmpty
+        prevEntry = undefined
         continue
       }
+      const old = blockCache.get(key)
       entry = { markdown: exported, isEmptyParagraph: isEmpty }
+      if (old?.sepAfter !== undefined) {
+        entry.sepAfter = old.sepAfter
+        entry.sepNextKey = old.sepNextKey
+      }
       blockCache.set(key, entry)
       onSerializeBlock?.(key)
     }
 
-    output.push(
-      i > 0 && !entry.isEmptyParagraph && !prevWasEmpty
-        ? `\n${entry.markdown}`
-        : entry.markdown
-    )
+    let piece = entry.markdown
+    if (i > 0 && !entry.isEmptyParagraph && !prevWasEmpty) {
+      // Reuse the original separator only between two blocks that were
+      // adjacent in the source; blocks inserted by the user get `\n\n`.
+      const orig =
+        prevEntry?.sepAfter !== undefined && prevEntry.sepNextKey === key
+          ? prevEntry.sepAfter
+          : "\n\n"
+      piece = `${orig.slice(1)}${piece}`
+    }
+    output.push(piece)
+    prevEntry = entry
     prevWasEmpty = entry.isEmptyParagraph
   }
 
@@ -567,7 +666,12 @@ export function reconcileExternalMarkdown(
     $convertFromMarkdownString(nextBody, transformers)
     const split = splitTopLevelMarkdownBlocks(nextNorm)
     if (!split.hasUnclosedFence) {
-      seedBlockCacheFromSource(blockCache, $getRoot().getChildren(), split.blocks)
+      seedBlockCacheFromSource(
+        blockCache,
+        $getRoot().getChildren(),
+        split.blocks,
+        split.separators
+      )
     }
     return "full"
   }
@@ -668,7 +772,19 @@ export function reconcileExternalMarkdown(
   }
 
   root.splice(prefix, prevChangeEnd - prefix, replacementNodes)
-  seedBlockCacheFromSource(blockCache, replacementNodes, nextChangedBlocks)
+  seedBlockCacheFromSource(
+    blockCache,
+    replacementNodes,
+    nextChangedBlocks,
+    nextSplit.separators.slice(prefix, nextChangeEnd - 1)
+  )
+  relinkSeparators(
+    blockCache,
+    root.getChildren(),
+    nextSplit.separators,
+    prefix - 1,
+    nextChangeEnd - 1
+  )
 
   if (savedRange) {
     restoreRangeSelection(savedRange)
