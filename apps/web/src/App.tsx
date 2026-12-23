@@ -1504,6 +1504,11 @@ function HavocWorkbench({
     if (!collabEnabled || collabStatus !== "synced") return
     const verifier = collabVerifyRef.current
     if (!verifier) return
+    const saveTimers = saveTimersRef.current
+    for (const [docPath, timer] of saveTimers.entries()) {
+      clearTimeout(timer)
+      saveTimers.delete(docPath)
+    }
     for (const docPath of dirtyPathsRef.current) {
       const content =
         docPath === activePathRef.current
@@ -1972,6 +1977,11 @@ function HavocWorkbench({
   const handleDeleteDoc = React.useCallback(
     async (docPath: string) => {
       await api.deleteDocument(docPath)
+      const pendingSave = saveTimersRef.current.get(docPath)
+      if (pendingSave) {
+        clearTimeout(pendingSave)
+        saveTimersRef.current.delete(docPath)
+      }
       clearCollabVerify(docPath)
       setDirtyPaths((prev) => {
         if (!prev.has(docPath)) return prev
@@ -2035,17 +2045,29 @@ function HavocWorkbench({
       const prevCached = openTabCacheRef.current.get(currentPath)
       const nextRevCount =
         saved.revisionCount ?? (prevCached?.revisionCount ?? 0) + 1
-      openTabCacheRef.current.set(currentPath, {
-        markdown: content,
-        parsedDoc: parsedDocRef.current,
-        revisionCount: nextRevCount,
-      })
-      clearCollabVerify(currentPath)
-      setDirtyPaths((prev) => {
-        const next = new Set(prev)
-        next.delete(currentPath)
-        return next
-      })
+      const currentContent =
+        currentPath === activePathRef.current
+          ? latestMarkdownRef.current
+          : prevCached?.markdown
+      if (currentContent === content) {
+        openTabCacheRef.current.set(currentPath, {
+          markdown: content,
+          parsedDoc: parsedDocRef.current,
+          revisionCount: nextRevCount,
+        })
+        clearCollabVerify(currentPath)
+        setDirtyPaths((prev) => {
+          if (!prev.has(currentPath)) return prev
+          const next = new Set(prev)
+          next.delete(currentPath)
+          return next
+        })
+      } else if (prevCached) {
+        openTabCacheRef.current.set(currentPath, {
+          ...prevCached,
+          revisionCount: nextRevCount,
+        })
+      }
       if (scmOpenRef.current) {
         const createdRevision = saved.revision
         if (
@@ -2091,6 +2113,11 @@ function HavocWorkbench({
         parsedDoc: restoredDoc,
         revisionCount: nextRevCount,
       })
+      const pendingSave = saveTimersRef.current.get(currentPath)
+      if (pendingSave) {
+        clearTimeout(pendingSave)
+        saveTimersRef.current.delete(currentPath)
+      }
       clearCollabVerify(currentPath)
       setDirtyPaths((prev) => {
         if (!prev.has(currentPath)) return prev

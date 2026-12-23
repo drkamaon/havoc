@@ -401,6 +401,7 @@ function unescapeLine(line: string): string {
     if (
       !escapedIdx.has(r.start) &&
       !escapedIdx.has(r.start + 1) &&
+      escapedIdx.has(r.end) &&
       PUNCT_RE.test(cand[r.start - 1]) &&
       closes &&
       !opens

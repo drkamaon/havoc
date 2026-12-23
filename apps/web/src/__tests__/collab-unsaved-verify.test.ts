@@ -132,6 +132,21 @@ describe("Bug 1: collab persist verifier", () => {
     expect(onVerified).not.toHaveBeenCalled()
   })
 
+  test("background tab verification rejects stale cached content", async () => {
+    const onVerified = vi.fn()
+    const cache = new Map<string, string>([["chapters/ch02.md", "v1"]])
+    const verifier = createCollabPersistVerifier({
+      getDocumentContent: vi.fn().mockResolvedValue("v1"),
+      isLatestContent: (docPath, expected) => cache.get(docPath) === expected,
+      onVerified,
+    })
+
+    verifier.schedule("chapters/ch02.md", "v1")
+    cache.set("chapters/ch02.md", "v2")
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(onVerified).not.toHaveBeenCalled()
+  })
+
   test("newer local edit during check keeps dirty until newer content matches", async () => {
     const onVerified = vi.fn()
     let latest = "edit 1"
