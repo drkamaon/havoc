@@ -1,11 +1,16 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { beforeEach, expect, test, vi } from "vitest"
+import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { App } from "../App"
 import { createMemoryApiClient, type VaultTreeNode } from "../lib/api"
 
 beforeEach(() => {
   window.localStorage.clear()
+})
+
+afterEach(() => {
+  window.getSelection()?.removeAllRanges()
+  vi.restoreAllMocks()
 })
 
 async function openChapter(api = createMemoryApiClient()) {
@@ -81,6 +86,99 @@ test("Edit > Paste shows the no-target toast when Code was never focused", async
 
   await editMenu(user, "Paste")
   expect(await screen.findByText("No paste target")).toBeTruthy()
+})
+
+test("Edit > Paste cancels when Quick Open takes focus during a clipboard read", async () => {
+  const user = userEvent.setup()
+  let resolveRead!: (text: string) => void
+  const read = vi.spyOn(navigator.clipboard, "readText").mockReturnValueOnce(
+    new Promise((resolve) => { resolveRead = resolve })
+  )
+  await openChapter()
+  fireEvent.click(screen.getByText("Code"))
+  const source = await screen.findByLabelText<HTMLTextAreaElement>("Obsidian Markdown Source")
+  const original = source.value
+  source.focus()
+  source.setSelectionRange(2, 5)
+  await editMenu(user, "Paste")
+  expect(read).toHaveBeenCalledTimes(1)
+
+  await user.click(screen.getByLabelText("Open Command Palette"))
+  const query = await screen.findByRole<HTMLInputElement>("combobox", {
+    name: "Command Palette Input",
+  })
+  await waitFor(() => expect(document.activeElement).toBe(query))
+  await act(async () => resolveRead("pasted"))
+
+  expect(query.value).toBe("")
+  expect(source.value).toBe(original)
+  expect(document.activeElement).toBe(query)
+})
+
+test("Edit > Paste uses the selection captured when a delayed read began", async () => {
+  const user = userEvent.setup()
+  let resolveRead!: (text: string) => void
+  vi.spyOn(navigator.clipboard, "readText").mockReturnValueOnce(
+    new Promise((resolve) => { resolveRead = resolve })
+  )
+  await openChapter()
+  fireEvent.click(screen.getByText("Code"))
+  const source = await screen.findByLabelText<HTMLTextAreaElement>("Obsidian Markdown Source")
+  const original = source.value
+  source.focus()
+  source.setSelectionRange(2, 5)
+  await editMenu(user, "Paste")
+
+  source.focus()
+  source.setSelectionRange(7, 10)
+  await act(async () => resolveRead("pasted"))
+
+  expect(source.value).toBe(original.slice(0, 2) + "pasted" + original.slice(5))
+})
+
+test("focusing Vault Search clears the Split input as an Edit > Paste target", async () => {
+  const user = userEvent.setup()
+  await navigator.clipboard.writeText("07")
+  await openChapter()
+  const chapter = screen.getByLabelText<HTMLInputElement>("Chapter ID")
+  chapter.focus()
+  chapter.setSelectionRange(2, 4)
+  await user.click(screen.getByLabelText("Panel: Search"))
+  const query = await screen.findByLabelText<HTMLInputElement>("Search Vault")
+  await user.click(query)
+
+  await editMenu(user, "Paste")
+  expect(await screen.findByText("No paste target")).toBeTruthy()
+  expect(chapter.value).toBe("ch01")
+  expect(query.value).toBe("")
+})
+
+test("Edit > Copy preserves a page text selection ahead of a remembered input", async () => {
+  const user = userEvent.setup()
+  await openChapter()
+  const chapter = screen.getByLabelText<HTMLInputElement>("Chapter ID")
+  chapter.focus()
+  chapter.setSelectionRange(0, 4)
+  chapter.blur()
+  await user.click(screen.getByText("Edit"))
+  const copy = await screen.findByRole("menuitem", { name: "Copy" })
+  const page = screen.getByRole("heading", { name: /^Page 01/, level: 2 })
+  const range = document.createRange()
+  range.setStart(page.firstChild!, 0)
+  range.setEnd(page.firstChild!, "Page 01".length)
+  const pageSelection = window.getSelection()!
+  pageSelection.removeAllRanges()
+  pageSelection.addRange(range)
+  expect(pageSelection.toString()).toBe("Page 01")
+
+  fireEvent.click(copy)
+  expect(await navigator.clipboard.readText()).toBe("Page 01")
+  expect(document.activeElement).not.toBe(chapter)
+
+  pageSelection.removeAllRanges()
+  await editMenu(user, "Paste")
+  expect(await screen.findByText("No paste target")).toBeTruthy()
+  expect(chapter.value).toBe("ch01")
 })
 
 async function commitSnapshot(message: string) {

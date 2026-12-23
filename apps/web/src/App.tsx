@@ -465,6 +465,44 @@ function isSelectableTextInput(
   )
 }
 
+type TextInputSelection = {
+  element: HTMLInputElement | HTMLTextAreaElement
+  start: number
+  end: number
+  direction: "forward" | "backward" | "none"
+}
+
+function readTextInputSelection(
+  element: TextInputSelection["element"]
+): TextInputSelection {
+  return {
+    element,
+    start: element.selectionStart ?? 0,
+    end: element.selectionEnd ?? 0,
+    direction: element.selectionDirection ?? "none",
+  }
+}
+
+function restoreTextInputSelection({
+  element,
+  start,
+  end,
+  direction,
+}: TextInputSelection) {
+  if (
+    !element.isConnected ||
+    element.ownerDocument !== document ||
+    !isSelectableTextInput(element) ||
+    element.disabled
+  ) {
+    return false
+  }
+  element.focus({ preventScroll: true })
+  if (document.activeElement !== element) return false
+  element.setSelectionRange(start, end, direction)
+  return true
+}
+
 function findFirstDocPath(nodes: VaultTreeNode[]): string | null {
   for (const n of nodes) {
     if (n.kind === "doc") return n.path
@@ -2363,70 +2401,65 @@ function HavocWorkbench({
     allowInInput: false,
     description: "Redo",
   })
-  const lastEditorSelection = React.useRef<{
-    element: HTMLInputElement | HTMLTextAreaElement
-    start: number
-    end: number
-    direction: "forward" | "backward" | "none"
-  } | null>(null)
+  const lastEditorSelection = React.useRef<TextInputSelection | null>(null)
+  const textInputFocus = React.useRef<{
+    element: TextInputSelection["element"] | null
+    generation: number
+  }>({ element: null, generation: 0 })
 
   React.useLayoutEffect(() => {
     const rememberSelection = (element: EventTarget | null) => {
-      if (
-        !isSelectableTextInput(element) ||
-        !element.closest("#main-editor")
-      ) {
-        return
-      }
-      lastEditorSelection.current = {
-        element,
-        start: element.selectionStart ?? 0,
-        end: element.selectionEnd ?? 0,
-        direction: element.selectionDirection ?? "none",
+      if (isSelectableTextInput(element) && element.closest("#main-editor")) {
+        lastEditorSelection.current = readTextInputSelection(element)
       }
     }
-    const onFocus = (event: FocusEvent) => rememberSelection(event.target)
-    const onSelectionChange = () => rememberSelection(document.activeElement)
+    const onFocusIn = ({ target }: FocusEvent) => {
+      if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
+        return
+      }
+      if (textInputFocus.current.element !== target) {
+        textInputFocus.current.element = target
+        textInputFocus.current.generation++
+      }
+      if (target.closest("#main-editor")) rememberSelection(target)
+      else lastEditorSelection.current = null
+    }
+    const onFocusOut = (event: FocusEvent) => rememberSelection(event.target)
+    const onSelectionChange = () => {
+      const active = document.activeElement
+      if (isSelectableTextInput(active)) rememberSelection(active)
+      else if (window.getSelection()?.toString()) lastEditorSelection.current = null
+    }
 
-    document.addEventListener("focusin", onFocus)
-    document.addEventListener("focusout", onFocus)
+    document.addEventListener("focusin", onFocusIn)
+    document.addEventListener("focusout", onFocusOut)
     document.addEventListener("selectionchange", onSelectionChange)
     return () => {
-      document.removeEventListener("focusin", onFocus)
-      document.removeEventListener("focusout", onFocus)
+      document.removeEventListener("focusin", onFocusIn)
+      document.removeEventListener("focusout", onFocusOut)
       document.removeEventListener("selectionchange", onSelectionChange)
       lastEditorSelection.current = null
+      textInputFocus.current.element = null
     }
   }, [activeDocPath])
 
-  const getClipboardInput = React.useCallback(() => {
+  const getClipboardSelection = React.useCallback(() => {
     const active = document.activeElement
-    if (isSelectableTextInput(active)) return active
+    if (isSelectableTextInput(active)) return readTextInputSelection(active)
     const selection = lastEditorSelection.current
-    if (!selection) return null
-    const { element, start, end, direction } = selection
-    if (
-      !element.isConnected ||
-      element.ownerDocument !== document ||
-      !isSelectableTextInput(element) ||
-      !element.closest("#main-editor") ||
-      element.disabled
-    ) {
-      return null
-    }
-    element.focus({ preventScroll: true })
-    if (document.activeElement !== element) return null
-    element.setSelectionRange(start, end, direction)
-    return element
+    return selection?.element.closest("#main-editor") ? selection : null
   }, [])
 
   const handleCopy = React.useCallback(async () => {
-    const el = getClipboardInput()
-    let text = ""
-    if (el) {
-      text = el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)
+    let text = window.getSelection()?.toString() ?? ""
+    if (text) {
+      lastEditorSelection.current = null
+    } else {
+      const selection = getClipboardSelection()
+      if (selection && restoreTextInputSelection(selection)) {
+        text = selection.element.value.slice(selection.start, selection.end)
+      }
     }
-    if (!text) text = window.getSelection()?.toString() ?? ""
     if (!text) {
       notify("Nothing selected", "Select text in the editor to copy")
       return
@@ -2437,18 +2470,29 @@ function HavocWorkbench({
     } catch {
       notify("Clipboard unavailable", "Use your browser copy shortcut")
     }
-  }, [getClipboardInput, notify])
+  }, [getClipboardSelection, notify])
 
   const handlePaste = React.useCallback(async () => {
     const path = activePathRef.current
     const mode = modeRef.current
+    const openRequestId = openRequestIdRef.current
+    const focusGeneration = textInputFocus.current.generation
+    const selection = getClipboardSelection()
     let text = ""
     try {
       text = (await navigator.clipboard?.readText()) ?? ""
     } catch {
       text = ""
     }
-    if (path !== activePathRef.current || mode !== modeRef.current) return
+    if (
+      path !== activePathRef.current ||
+      mode !== modeRef.current ||
+      openRequestId !== openRequestIdRef.current ||
+      focusGeneration !== textInputFocus.current.generation ||
+      (selection && !selection.element.isConnected)
+    ) {
+      return
+    }
     if (!text) {
       notify("Clipboard unavailable", "Use your browser paste shortcut")
       return
@@ -2457,20 +2501,22 @@ function HavocWorkbench({
       richHandleRef.current.insertText(text)
       return
     }
-    const el = getClipboardInput()
-    if (el && !el.readOnly && !el.disabled) {
+    if (
+      selection &&
+      !selection.element.readOnly &&
+      restoreTextInputSelection(selection)
+    ) {
+      const { element, start, end } = selection
       // Use the browser edit when available so it records a native undo entry.
       if (document.execCommand?.("insertText", false, text)) return
-      const start = el.selectionStart ?? el.value.length
-      const end = el.selectionEnd ?? start
-      el.setRangeText(text, start, end, "end")
-      el.dispatchEvent(
+      element.setRangeText(text, start, end, "end")
+      element.dispatchEvent(
         new InputEvent("input", { bubbles: true, inputType: "insertText", data: text })
       )
       return
     }
     notify("No paste target", "Focus the editor, then paste again")
-  }, [getClipboardInput, notify])
+  }, [getClipboardSelection, notify])
 
   const handleMenuAction = React.useCallback(
     (action: string) => {
