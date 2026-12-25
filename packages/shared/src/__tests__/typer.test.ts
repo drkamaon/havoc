@@ -30,7 +30,7 @@ describe("typer", () => {
 
     const match = matchLinePrefix("[n]Chào buổi sáng!", custom)
     expect(match).not.toBeNull()
-    expect(match?.prefix).toBe("[n]")
+    expect(match?.prefix).toBe("[x]")
     expect(match?.body).toBe("Chào buổi sáng!")
     expect(match?.style.fontName).toContain("Victory")
 

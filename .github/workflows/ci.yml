@@ -1,18 +1,22 @@
 name: CI
+
 on:
   push:
     branches: [main, drkamaon/havoc-github-checks]
   pull_request:
+
 permissions:
   contents: read
+
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
 jobs:
   build:
     name: build + typecheck
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,18 +28,23 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run typecheck
+
+  # Each package's tests run in their own job, in parallel with the build.
+  # The server tests also run on Windows (the app is used there). The web
+  # tests are the slowest suite, so they are split into two shards.
   test:
-    name: test ${{ matrix.pkg }} (${{ matrix.os }})
+    name: test ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { pkg: shared, os: ubuntu-latest }
-          - { pkg: server, os: ubuntu-latest }
-          - { pkg: server, os: windows-latest }
-          - { pkg: web, os: ubuntu-latest }
+          - { name: shared, os: ubuntu-latest, pkg: shared, args: "" }
+          - { name: server (linux), os: ubuntu-latest, pkg: server, args: "" }
+          - { name: server (windows), os: windows-latest, pkg: server, args: "" }
+          - { name: web 1/2, os: ubuntu-latest, pkg: web, args: "-- --shard=1/2" }
+          - { name: web 2/2, os: ubuntu-latest, pkg: web, args: "-- --shard=2/2" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,5 +54,6 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # The server and web tests import @havoc/shared from its build output.
       - run: npm --workspace @havoc/shared run build
-      - run: npm --workspace @havoc/${{ matrix.pkg }} run test
+      - run: npm --workspace @havoc/${{ matrix.pkg }} run test ${{ matrix.args }}
