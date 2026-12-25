@@ -467,11 +467,14 @@ function useLocalDraft(
 ): [string, (next: string) => void] {
   const [draft, setDraft] = React.useState(value)
   const draftRef = React.useRef(value)
+  const prevValueRef = React.useRef(value)
   const pendingLocalRef = React.useRef(false)
   const revisionRef = React.useRef(revision)
 
   React.useEffect(() => {
-    const force = revisionRef.current !== revision
+    const valueChanged = prevValueRef.current !== value
+    prevValueRef.current = value
+    const force = revisionRef.current !== revision && valueChanged
     revisionRef.current = revision
     if (value === draftRef.current) {
       pendingLocalRef.current = false

@@ -6851,17 +6851,20 @@ describe("havoc server hardening", () => {
     )
     expect(await withTimeout(peer3Closed, 4000)).toBe(1009)
 
-    // Spoofing peer1's clientID 1001 closes offender with 1008.
+    // Spoofing peer1's clientID 1001 is ignored without closing the socket and preserves peer1's state.
     const peerSpoof = await connectPeer()
-    const spoofClosed = new Promise<number>((resolve) =>
-      peerSpoof.ws.on("close", (code) => resolve(code))
-    )
+    let spoofClosed = false
+    peerSpoof.ws.on("close", () => {
+      spoofClosed = true
+    })
     peerSpoof.ws.send(
       encodeAwarenessFrame([
         { clientID: 1001, clock: 99, state: { user: "Mallory" } },
       ])
     )
-    expect(await withTimeout(spoofClosed, 4000)).toBe(1008)
+    await new Promise((r) => setTimeout(r, 120))
+    expect(spoofClosed).toBe(false)
+    expect(peerSpoof.ws.readyState).toBe(WebSocket.OPEN)
 
     // Removing clientID 1001 frees both ownership and byte quota.
     peer1.ws.send(

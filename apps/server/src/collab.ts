@@ -2970,7 +2970,12 @@ export class CollabHub {
     try {
       const dec = decoding.createDecoder(update)
       const count = decoding.readVarUint(dec)
-      if (count > this.maxAwarenessClientsPerConn) {
+      const maxRawEntries = Math.max(
+        this.maxAwarenessClientsPerConn * 4,
+        room.conns.size * this.maxAwarenessClientsPerConn,
+        64
+      )
+      if (count > maxRawEntries) {
         return {
           ok: false,
           closeCode: 1008,
@@ -3037,6 +3042,13 @@ export class CollabHub {
     })
     if (allowedEntries.length === 0) {
       return { ok: true }
+    }
+    if (allowedEntries.length > this.maxAwarenessClientsPerConn) {
+      return {
+        ok: false,
+        closeCode: 1008,
+        reason: "Too many awareness clients",
+      }
     }
     let filteredUpdate = update
     if (allowedEntries.length !== entries.length) {
@@ -3947,12 +3959,27 @@ export class CollabHub {
             }
 
             if (markdownChanged && markdown.length > 0) {
-              // Persist the Yjs snapshot before writing Markdown so a hard kill
+              // Persist the Yjs delta/snapshot before writing Markdown so a hard kill
               // or restart can never load a stale snapshot alongside newer disk text.
-              await this.flushRoomSnapshotAsync(room, {
-                allowDuringClose: room.persistAllowClose,
-                mode: "compact",
-              })
+              try {
+                await this.flushRoomSnapshotAsync(room, {
+                  allowDuringClose: room.persistAllowClose,
+                  mode: room.persistTeardown ? "compact" : "delta",
+                })
+              } catch (err) {
+                console.error(
+                  `[collab] Failed to flush Yjs snapshot before persisting ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
+                )
+              }
+              if (
+                room.destroyed ||
+                room.discarded ||
+                this.isDiscarding(room.docPath) ||
+                room.doc !== docAtStart ||
+                room.workerEpoch !== epochAtStart
+              ) {
+                continue
+              }
               const now = Date.now()
               const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
               const persisted = await writeVaultDocumentWithQuotaAsync(
