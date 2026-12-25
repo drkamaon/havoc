@@ -1770,18 +1770,20 @@ describe("havoc server hardening", () => {
     await new Promise((r) => setTimeout(r, 60))
     expect(peerObserver.awareness.getStates().has(303)).toBe(false)
 
-    // (c) Forging peer A's clientID (101) closes offending socket with 1008 and preserves Alice's state.
+    // (c) Forging peer A's clientID (101) is ignored without closing the socket and preserves Alice's state.
     const peerSpoof = await connectWithAwareness()
-    const spoofClosed = new Promise<number>((resolve) =>
-      peerSpoof.ws.on("close", (code) => resolve(code))
-    )
+    let spoofClosed = false
+    peerSpoof.ws.on("close", () => {
+      spoofClosed = true
+    })
     peerSpoof.ws.send(
       encodeRawAwarenessMessage([
         { clientID: 101, clock: 99, state: { user: "Mallory" } },
       ])
     )
-    expect(await withTimeout(spoofClosed, 4000)).toBe(1008)
-    await new Promise((r) => setTimeout(r, 60))
+    await new Promise((r) => setTimeout(r, 120))
+    expect(spoofClosed).toBe(false)
+    expect(peerSpoof.ws.readyState).toBe(WebSocket.OPEN)
     expect(peerObserver.awareness.getStates().get(101)).toEqual({
       user: "Alice",
       pad: "x".repeat(120),
@@ -5429,7 +5431,9 @@ describe("havoc server hardening", () => {
     const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
     const appendDeltaSpy = vi.spyOn(instance.db, "appendYjsSnapshotUpdates")
     try {
-      // Multiple active autosaves persist markdown to disk without flushing snapshots/deltas each time.
+      // Active autosaves flush incremental Yjs deltas before writing markdown to disk
+      // so a hard kill/restart never loads a stale snapshot alongside newer disk text,
+      // while full snapshot compaction remains deferred.
       client.getText("markdown").insert(5, "edit-1\n")
       await vi.waitFor(() =>
         expect(room.doc.getText("markdown").toString()).toBe("seed\nedit-1\n")
@@ -5437,7 +5441,7 @@ describe("havoc server hardening", () => {
       await instance.collab["persistRoomAsync"](room)
       expect(readFileSync(absPath, "utf8")).toBe("seed\nedit-1\n")
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
-      expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
+      expect(appendDeltaSpy).toHaveBeenCalledTimes(1)
 
       client.getText("markdown").insert(12, "edit-2\n")
       await vi.waitFor(() =>
@@ -5448,13 +5452,10 @@ describe("havoc server hardening", () => {
       await instance.collab["persistRoomAsync"](room)
       expect(readFileSync(absPath, "utf8")).toBe("seed\nedit-1\nedit-2\n")
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
-      expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
+      expect(appendDeltaSpy).toHaveBeenCalledTimes(2)
 
-      // Waiting past yjsSnapshotQuietMs flushes incremental deltas once without full re-encode.
-      await vi.waitFor(() => expect(appendDeltaSpy).toHaveBeenCalledTimes(1), {
-        timeout: 1500,
-        interval: 25,
-      })
+      // Waiting past yjsSnapshotQuietMs does not trigger full re-encode compaction.
+      await new Promise((r) => setTimeout(r, 150))
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
 
       // External REST update into open room also defers delta flush rather than writing synchronously.
@@ -6849,17 +6850,20 @@ describe("havoc server hardening", () => {
     )
     expect(await withTimeout(peer3Closed, 4000)).toBe(1009)
 
-    // Spoofing peer1's clientID 1001 closes offender with 1008.
+    // Spoofing peer1's clientID 1001 is ignored without closing the socket and preserves peer1's state.
     const peerSpoof = await connectPeer()
-    const spoofClosed = new Promise<number>((resolve) =>
-      peerSpoof.ws.on("close", (code) => resolve(code))
-    )
+    let spoofClosed = false
+    peerSpoof.ws.on("close", () => {
+      spoofClosed = true
+    })
     peerSpoof.ws.send(
       encodeAwarenessFrame([
         { clientID: 1001, clock: 99, state: { user: "Mallory" } },
       ])
     )
-    expect(await withTimeout(spoofClosed, 4000)).toBe(1008)
+    await new Promise((r) => setTimeout(r, 120))
+    expect(spoofClosed).toBe(false)
+    expect(peerSpoof.ws.readyState).toBe(WebSocket.OPEN)
 
     // Removing clientID 1001 frees both ownership and byte quota.
     peer1.ws.send(

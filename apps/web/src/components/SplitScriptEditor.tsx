@@ -467,18 +467,22 @@ function useLocalDraft(
 ): [string, (next: string) => void] {
   const [draft, setDraft] = React.useState(value)
   const draftRef = React.useRef(value)
+  const prevValueRef = React.useRef(value)
   const pendingLocalRef = React.useRef(false)
   const revisionRef = React.useRef(revision)
 
   React.useEffect(() => {
-    const force = revisionRef.current !== revision
+    const valueChanged = prevValueRef.current !== value
+    const force = revisionRef.current !== revision && valueChanged
     revisionRef.current = revision
     if (value === draftRef.current) {
       pendingLocalRef.current = false
+      prevValueRef.current = value
       return
     }
     if (pendingLocalRef.current && !force) return
     pendingLocalRef.current = false
+    prevValueRef.current = value
     draftRef.current = value
     setDraft(value)
   }, [revision, value])
@@ -2161,9 +2165,13 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       }
       orphanListRef.current?.syncScroll()
       pageListRef.current?.syncScroll()
+      setRevision((value) => value + 1)
       return
     }
-    if (pendingDraftsRef.current.size === 0) return
+    if (pendingDraftsRef.current.size === 0) {
+      setRevision((value) => value + 1)
+      return
+    }
     commitBlockEdit(null)
   }, [commitBlockEdit, doc.frontmatter.chapter, markdown, scrollController])
 

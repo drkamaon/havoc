@@ -2962,6 +2962,7 @@ export class CollabHub {
       clientID: number
       clock: number
       stateBytes: number
+      stateStr: string
       isNull: boolean
     }
     const entries: ParsedEntry[] = []
@@ -2969,7 +2970,12 @@ export class CollabHub {
     try {
       const dec = decoding.createDecoder(update)
       const count = decoding.readVarUint(dec)
-      if (count > this.maxAwarenessClientsPerConn) {
+      const maxRawEntries = Math.max(
+        this.maxAwarenessClientsPerConn * 4,
+        room.conns.size * this.maxAwarenessClientsPerConn,
+        64
+      )
+      if (count > maxRawEntries) {
         return {
           ok: false,
           closeCode: 1008,
@@ -3010,6 +3016,7 @@ export class CollabHub {
           clientID,
           clock,
           stateBytes,
+          stateStr,
           isNull: parsed === null,
         })
       }
@@ -3029,15 +3036,30 @@ export class CollabHub {
       }
     }
 
-    for (const entry of entries) {
+    const allowedEntries = entries.filter((entry) => {
       const owner = room.awarenessOwners.get(entry.clientID)
-      if (owner !== undefined && owner !== ws) {
-        return {
-          ok: false,
-          closeCode: 1008,
-          reason: "Awareness client ID owned by another connection",
-        }
+      return owner === undefined || owner === ws
+    })
+    if (allowedEntries.length === 0) {
+      return { ok: true }
+    }
+    if (allowedEntries.length > this.maxAwarenessClientsPerConn) {
+      return {
+        ok: false,
+        closeCode: 1008,
+        reason: "Too many awareness clients",
       }
+    }
+    let filteredUpdate = update
+    if (allowedEntries.length !== entries.length) {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, allowedEntries.length)
+      for (const entry of allowedEntries) {
+        encoding.writeVarUint(enc, entry.clientID)
+        encoding.writeVarUint(enc, entry.clock)
+        encoding.writeVarString(enc, entry.stateStr)
+      }
+      filteredUpdate = encoding.toUint8Array(enc)
     }
 
     const ownedClients = room.conns.get(ws)
@@ -3046,7 +3068,7 @@ export class CollabHub {
     const frameOwned = new Map<number, boolean>()
     const frameBytes = new Map<number, number>()
 
-    for (const entry of entries) {
+    for (const entry of allowedEntries) {
       const wasOwned =
         frameOwned.get(entry.clientID) ??
         (ownedClients?.has(entry.clientID) ?? false)
@@ -3091,7 +3113,7 @@ export class CollabHub {
     const simulatedLive = new Map<number, boolean>()
     const acceptedStateBytes = new Map<number, number | null>()
 
-    for (const entry of entries) {
+    for (const entry of allowedEntries) {
       const currClock =
         simulatedClocks.get(entry.clientID) ??
         (room.awareness.meta.get(entry.clientID)?.clock ?? 0)
@@ -3110,7 +3132,7 @@ export class CollabHub {
       }
     }
 
-    awarenessProtocol.applyAwarenessUpdate(room.awareness, update, ws)
+    awarenessProtocol.applyAwarenessUpdate(room.awareness, filteredUpdate, ws)
 
     const liveStatesAfter = room.awareness.getStates()
     for (const [clientID, acceptedBytes] of acceptedStateBytes) {
@@ -3937,6 +3959,27 @@ export class CollabHub {
             }
 
             if (markdownChanged && markdown.length > 0) {
+              // Persist the Yjs delta/snapshot before writing Markdown so a hard kill
+              // or restart can never load a stale snapshot alongside newer disk text.
+              try {
+                await this.flushRoomSnapshotAsync(room, {
+                  allowDuringClose: room.persistAllowClose,
+                  mode: room.persistTeardown ? "compact" : "delta",
+                })
+              } catch (err) {
+                console.error(
+                  `[collab] Failed to flush Yjs snapshot before persisting ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
+                )
+              }
+              if (
+                room.destroyed ||
+                room.discarded ||
+                this.isDiscarding(room.docPath) ||
+                room.doc !== docAtStart ||
+                room.workerEpoch !== epochAtStart
+              ) {
+                continue
+              }
               const now = Date.now()
               const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
               const persisted = await writeVaultDocumentWithQuotaAsync(

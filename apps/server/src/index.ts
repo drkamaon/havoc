@@ -107,4 +107,28 @@ if (isEntrypoint) {
   console.log(
     `Havoc server listening on http://${instance.config.host}:${instance.config.port} (vault: ${instance.config.vaultDir})`
   )
+  let shuttingDown = false
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    console.log(`Received ${signal}, shutting down gracefully...`)
+    const forceExitTimer = setTimeout(() => {
+      console.error("Forced exit after shutdown timeout")
+      process.exit(1)
+    }, 5000)
+    forceExitTimer.unref()
+    void instance.close().then(
+      () => {
+        clearTimeout(forceExitTimer)
+        process.exit(0)
+      },
+      (err) => {
+        clearTimeout(forceExitTimer)
+        console.error("Failed to shut down gracefully:", err)
+        process.exit(1)
+      }
+    )
+  }
+  process.on("SIGINT", shutdown)
+  process.on("SIGTERM", shutdown)
 }
