@@ -700,5 +700,29 @@ describe("Batch 1B: lossless split writes", () => {
     expect(
       patchComicScriptBlock(lengthChangedStale, doc, 0, 0, (b) => ({ ...b, tl: "New" }))
     ).toBeNull()
+
+    const appendedLineStale = input.replace("Old TL\n", "Old TL\nExtra appended line\n")
+    expect(
+      patchComicScriptBlock(appendedLineStale, doc, 0, 0, (b) => ({ ...b, tl: "New" }))
+    ).toBeNull()
+  })
+
+  test("patchComicScriptBlock preserves CRLF when patching a heading-only block", () => {
+    const prefix = ["---", "source: ch1", "status: draft", "---", "", "## Page 01", ""].join("\r\n")
+    const headingOnly = "### p01-b01 `bubble`"
+    const suffix = ["", "", "## Notes", "Keep notes.", ""].join("\r\n")
+    const input = prefix + headingOnly + suffix
+
+    const doc = parseComicScript(input)
+    const patched = patchComicScriptBlock(input, doc, 0, 0, (b) => ({
+      ...b,
+      src: "Hello",
+      tl: "Xin chao",
+    }))
+
+    expect(patched).not.toBeNull()
+    expect(patched!.markdown).toBe(
+      prefix + ["### p01-b01 `bubble`", "> Hello", "", "Xin chao"].join("\r\n") + suffix
+    )
   })
 })

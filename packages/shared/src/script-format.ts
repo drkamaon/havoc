@@ -1815,8 +1815,35 @@ export function patchComicScriptBlock(
       markdown.charCodeAt(span.end + 1) === 10)
   if (!endCharOk) return null
 
+  if (span.end < markdown.length) {
+    let scan = span.end
+    if (markdown.charCodeAt(scan) === 13) scan++
+    if (scan < markdown.length && markdown.charCodeAt(scan) === 10) scan++
+    let nextNonBlank: string | null = null
+    while (scan < markdown.length) {
+      let lineEnd = markdown.indexOf("\n", scan)
+      if (lineEnd === -1) lineEnd = markdown.length
+      const rawLine =
+        lineEnd > scan && markdown.charCodeAt(lineEnd - 1) === 13
+          ? markdown.slice(scan, lineEnd - 1)
+          : markdown.slice(scan, lineEnd)
+      if (rawLine.trim() !== "") {
+        nextNonBlank = rawLine
+        break
+      }
+      scan = lineEnd < markdown.length ? lineEnd + 1 : markdown.length
+    }
+    if (
+      nextNonBlank !== null &&
+      !ANY_H2_RE.test(nextNonBlank) &&
+      !ANY_H3_RE.test(nextNonBlank)
+    ) {
+      return null
+    }
+  }
+
   const currentRaw = markdown.slice(span.start, span.end)
-  const hasCrlf = currentRaw.includes("\r")
+  const hasCrlf = markdown.includes("\r\n")
   const normalizedRaw = hasCrlf ? currentRaw.replace(/\r\n/g, "\n") : currentRaw
   if (normalizedRaw.includes("\r")) return null
 
