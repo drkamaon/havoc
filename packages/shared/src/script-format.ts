@@ -684,7 +684,14 @@ export function serializeComicScript(doc: ComicScriptDocument): string {
   const sections: string[] = []
 
   if (doc.hasFrontmatter || Object.keys(doc.frontmatter).length > 0) {
-    sections.push(serializeFrontmatter(doc.frontmatter))
+    if (doc.frontmatterError) {
+      const isUnclosed = doc.frontmatterSpan === undefined
+      if (!isUnclosed) {
+        sections.push(`---\n${doc.rawFrontmatter}\n---`)
+      }
+    } else {
+      sections.push(serializeFrontmatter(doc.frontmatter))
+    }
   }
 
   if (doc.preamble.trim() !== "") {
@@ -1800,12 +1807,60 @@ export function patchComicScriptBlock(
     return null
   }
   if (span.start > 0 && markdown.charCodeAt(span.start - 1) !== 10) return null
-  if (span.end < markdown.length && markdown.charCodeAt(span.end) !== 10) {
-    return null
+  const endCharOk =
+    span.end === markdown.length ||
+    markdown.charCodeAt(span.end) === 10 ||
+    (markdown.charCodeAt(span.end) === 13 &&
+      span.end + 1 < markdown.length &&
+      markdown.charCodeAt(span.end + 1) === 10)
+  if (!endCharOk) return null
+
+  if (span.end < markdown.length) {
+    let scan = span.end
+    if (markdown.charCodeAt(scan) === 13) scan++
+    if (scan < markdown.length && markdown.charCodeAt(scan) === 10) scan++
+    let nextNonBlank: string | null = null
+    while (scan < markdown.length) {
+      let lineEnd = markdown.indexOf("\n", scan)
+      if (lineEnd === -1) lineEnd = markdown.length
+      const rawLine =
+        lineEnd > scan && markdown.charCodeAt(lineEnd - 1) === 13
+          ? markdown.slice(scan, lineEnd - 1)
+          : markdown.slice(scan, lineEnd)
+      if (rawLine.trim() !== "") {
+        nextNonBlank = rawLine
+        break
+      }
+      scan = lineEnd < markdown.length ? lineEnd + 1 : markdown.length
+    }
+    if (
+      nextNonBlank !== null &&
+      !ANY_H2_RE.test(nextNonBlank) &&
+      !BLOCK_HEADING_RE.test(nextNonBlank)
+    ) {
+      return null
+    }
   }
 
-  const currentSerialized = serializeBlock(targetBlock)
-  if (markdown.slice(span.start, span.end) !== currentSerialized) {
+  const currentRaw = markdown.slice(span.start, span.end)
+  const hasCrlf = markdown.includes("\r\n")
+  const normalizedRaw = hasCrlf ? currentRaw.replace(/\r\n/g, "\n") : currentRaw
+  if (normalizedRaw.includes("\r")) return null
+
+  const oldLines = normalizedRaw.split("\n")
+  const headingMatch = BLOCK_HEADING_RE.exec(oldLines[0] ?? "")
+  if (!headingMatch) return null
+  const rawId = cleanBlockId(headingMatch[1])
+  const rawType = headingMatch[2] as "bubble" | "free" | undefined
+  const rawSkip = Boolean(headingMatch[3])
+  const parsedRaw = parseBlockLines(oldLines.slice(1))
+  if (
+    rawId !== targetBlock.id ||
+    rawType !== targetBlock.type ||
+    rawSkip !== targetBlock.skip ||
+    parsedRaw.src !== targetBlock.src ||
+    parsedRaw.tl !== targetBlock.tl
+  ) {
     return null
   }
 
@@ -1830,12 +1885,14 @@ export function patchComicScriptBlock(
     tl: normalizedTl,
   }
   const serializedNextBlock = serializeBlock(nextBlockCandidate)
+  const serializedNextRaw = hasCrlf
+    ? serializedNextBlock.replace(/\n/g, "\r\n")
+    : serializedNextBlock
   const start = span.start
   const end = span.end
   const remove = end - start
-  const delta = serializedNextBlock.length - remove
+  const delta = serializedNextRaw.length - remove
 
-  const oldLines = currentSerialized.split("\n")
   const newLines = serializedNextBlock.split("\n")
   const lineDelta = newLines.length - oldLines.length
 
@@ -1862,7 +1919,7 @@ export function patchComicScriptBlock(
   const nextBlock: ScriptBlock = {
     ...nextBlockCandidate,
     line: targetBlockLine,
-    span: { start, end: start + serializedNextBlock.length },
+    span: { start, end: start + serializedNextRaw.length },
   }
 
   const nextPageSpan = page.span
@@ -1899,10 +1956,7 @@ export function patchComicScriptBlock(
     if (orphanChanged) nextOrphanBlocks = shifted
   }
 
-  const innerDiff = computeSurrogateSafeDiff(
-    currentSerialized,
-    serializedNextBlock
-  )
+  const innerDiff = computeSurrogateSafeDiff(currentRaw, serializedNextRaw)
   const patch: TextRangePatch = innerDiff
     ? {
         index: start + innerDiff.index,
@@ -1916,7 +1970,7 @@ export function patchComicScriptBlock(
       }
 
   const nextMarkdown =
-    markdown.slice(0, start) + serializedNextBlock + markdown.slice(end)
+    markdown.slice(0, start) + serializedNextRaw + markdown.slice(end)
   const headingChanged = oldLines[0] !== newLines[0]
   let oldBodyHasStructural = false
   for (let k = 1; k < oldLines.length; k++) {

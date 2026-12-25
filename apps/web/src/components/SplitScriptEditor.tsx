@@ -2612,15 +2612,19 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
 
   const updateFrontmatter = React.useCallback(
     (key: string, value: string) => {
+      if (docRef.current.frontmatterError) return
       setFrontmatterTouched(true)
-      commitDoc((base) => ({
-        ...base,
-        hasFrontmatter: true,
-        frontmatter: {
-          ...base.frontmatter,
-          [key]: value,
-        },
-      }))
+      commitDoc((base) => {
+        if (base.frontmatterError) return base
+        return {
+          ...base,
+          hasFrontmatter: true,
+          frontmatter: {
+            ...base.frontmatter,
+            [key]: value,
+          },
+        }
+      })
     },
     [commitDoc]
   )
