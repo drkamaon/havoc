@@ -107,6 +107,15 @@ describe("Batch 1C: external disk edit merge guard (round 1 fixes)", () => {
     expect(readFileSync(absPath, "utf8")).toBe("hello w\n")
   })
 
+  it("threeWayMergeLines handles multi-hunk edits with insertions and deletions without duplication", () => {
+    const base = "line 1\nline 2\nline 3\nline 4\nline 5\n"
+    const local = "inserted top\nline 1\nline 2\nline 3\nline 4\nline 5\n"
+    const external = "line 1\nline 2\nline 4\nline 5 (ext)\n"
+
+    const merged = threeWayMergeLines(base, local, external)
+    expect(merged).toBe("inserted top\nline 1\nline 2\nline 4\nline 5 (ext)\n")
+  })
+
   it("refuses to overwrite invalid UTF-8 files and returns invalidEncoding", async () => {
     const docPath = "notes/binary-utf16.md"
     const absPath = path.join(vaultDir, docPath)

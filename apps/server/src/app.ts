@@ -548,6 +548,8 @@ export function createApp(deps: {
           author: body.author ?? "user",
           snapshotMessage: body.snapshotMessage ?? "Created document",
           createOnly: true,
+          onDiskHashWritten: (hash, content) =>
+            collab.recordDiskWrite(targetPath, hash, content),
         }
       )
       await collab.pushExternalContent(saved.path, saved.content)
@@ -612,6 +614,8 @@ export function createApp(deps: {
         {
           author: body.author ?? "user",
           snapshotMessage: body.snapshotMessage,
+          onDiskHashWritten: (hash, content) =>
+            collab.recordDiskWrite(targetPath, hash, content),
         }
       )
       await collab.pushExternalContent(saved.path, saved.content)
@@ -808,6 +812,8 @@ export function createApp(deps: {
         {
           author: body?.author ?? "user",
           snapshotMessage: restoreMessage,
+          onDiskHashWritten: (hash, content) =>
+            collab.recordDiskWrite(revDocPath, hash, content),
         }
       )
       await collab.pushExternalContent(saved.path, saved.content)

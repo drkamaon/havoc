@@ -83,84 +83,147 @@ export function threeWayMergeLines(
 
   type EditHunk = { start: number; end: number; replacement: string[] }
 
-  const computeHunks = (src: string[], dst: string[]): EditHunk[] => {
+  const computeLcsHunks = (src: string[], dst: string[]): EditHunk[] => {
+    const n = src.length
+    const m = dst.length
+    // Trim common prefix and suffix first for speed and minimal DP size.
     let prefix = 0
-    const maxPrefix = Math.min(src.length, dst.length)
-    while (prefix < maxPrefix && src[prefix] === dst[prefix]) {
+    while (prefix < n && prefix < m && src[prefix] === dst[prefix]) {
       prefix++
     }
-    let srcEnd = src.length
-    let dstEnd = dst.length
-    while (
-      srcEnd > prefix &&
-      dstEnd > prefix &&
-      src[srcEnd - 1] === dst[dstEnd - 1]
-    ) {
+    let srcEnd = n
+    let dstEnd = m
+    while (srcEnd > prefix && dstEnd > prefix && src[srcEnd - 1] === dst[dstEnd - 1]) {
       srcEnd--
       dstEnd--
     }
-    if (prefix === srcEnd && prefix === dstEnd) return []
-    return [
-      {
-        start: prefix,
-        end: srcEnd,
-        replacement: dst.slice(prefix, dstEnd),
-      },
-    ]
+    const a = src.slice(prefix, srcEnd)
+    const b = dst.slice(prefix, dstEnd)
+    if (a.length === 0 && b.length === 0) return []
+    if (a.length === 0 || b.length === 0 || a.length * b.length > 250_000) {
+      return [{ start: prefix, end: srcEnd, replacement: b }]
+    }
+
+    const dp: Int32Array[] = Array.from(
+      { length: a.length + 1 },
+      () => new Int32Array(b.length + 1)
+    )
+    for (let i = a.length - 1; i >= 0; i--) {
+      for (let j = b.length - 1; j >= 0; j--) {
+        if (a[i] === b[j]) {
+          dp[i]![j] = dp[i + 1]![j + 1]! + 1
+        } else {
+          dp[i]![j] = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!)
+        }
+      }
+    }
+
+    const hunks: EditHunk[] = []
+    let i = 0
+    let j = 0
+    let curStart = -1
+    let curEnd = -1
+    let curRep: string[] = []
+    const flush = () => {
+      if (curStart !== -1) {
+        hunks.push({ start: prefix + curStart, end: prefix + curEnd, replacement: curRep })
+        curStart = -1
+        curEnd = -1
+        curRep = []
+      }
+    }
+
+    while (i < a.length || j < b.length) {
+      if (i < a.length && j < b.length && a[i] === b[j]) {
+        flush()
+        i++
+        j++
+      } else if (i < a.length && (j === b.length || dp[i + 1]![j]! >= dp[i]![j + 1]!)) {
+        if (curStart === -1) {
+          curStart = i
+          curEnd = i
+        }
+        curEnd = i + 1
+        i++
+      } else {
+        if (curStart === -1) {
+          curStart = i
+          curEnd = i
+        }
+        curRep.push(b[j]!)
+        j++
+      }
+    }
+    flush()
+    return hunks
   }
 
-  const localHunks = computeHunks(baseLines, localLines)
-  const extHunks = computeHunks(baseLines, extLines)
+  const localHunks = computeLcsHunks(baseLines, localLines)
+  const extHunks = computeLcsHunks(baseLines, extLines)
 
   if (localHunks.length === 0) return external
   if (extHunks.length === 0) return local
 
-  const lh = localHunks[0]!
-  const eh = extHunks[0]!
+  // Merge sorted hunk lists from both sides.
+  const out: string[] = []
+  let basePos = 0
+  let li = 0
+  let ei = 0
 
-  // Non-overlapping single-region edits: apply both cleanly in base order.
-  if (lh.end <= eh.start) {
-    return [
-      ...baseLines.slice(0, lh.start),
-      ...lh.replacement,
-      ...baseLines.slice(lh.end, eh.start),
+  while (li < localHunks.length || ei < extHunks.length) {
+    const lh = localHunks[li]
+    const eh = extHunks[ei]
+    if (!lh) {
+      out.push(...baseLines.slice(basePos, eh!.start), ...eh!.replacement)
+      basePos = eh!.end
+      ei++
+      continue
+    }
+    if (!eh) {
+      out.push(...baseLines.slice(basePos, lh.start), ...lh.replacement)
+      basePos = lh.end
+      li++
+      continue
+    }
+    if (lh.end <= eh.start) {
+      out.push(...baseLines.slice(basePos, lh.start), ...lh.replacement)
+      basePos = lh.end
+      li++
+      continue
+    }
+    if (eh.end <= lh.start) {
+      out.push(...baseLines.slice(basePos, eh.start), ...eh.replacement)
+      basePos = eh.end
+      ei++
+      continue
+    }
+
+    // Overlapping hunks: keep both sides' changed lines unless identical.
+    const start = Math.min(lh.start, eh.start)
+    const end = Math.max(lh.end, eh.end)
+    out.push(...baseLines.slice(basePos, start))
+    const extMerged = [
+      ...baseLines.slice(start, eh.start),
       ...eh.replacement,
-      ...baseLines.slice(eh.end),
-    ].join("\n")
-  }
-  if (eh.end <= lh.start) {
-    return [
-      ...baseLines.slice(0, eh.start),
-      ...eh.replacement,
-      ...baseLines.slice(eh.end, lh.start),
+      ...baseLines.slice(eh.end, end),
+    ]
+    const localMerged = [
+      ...baseLines.slice(start, lh.start),
       ...lh.replacement,
-      ...baseLines.slice(lh.end),
-    ].join("\n")
+      ...baseLines.slice(lh.end, end),
+    ]
+    if (extMerged.join("\n") === localMerged.join("\n")) {
+      out.push(...extMerged)
+    } else {
+      out.push(...extMerged, ...localMerged)
+    }
+    basePos = end
+    li++
+    ei++
   }
 
-  // Overlapping edits: preserve common prefix/suffix around the overlap and
-  // keep both sides' changed lines so nothing is silently lost.
-  const start = Math.min(lh.start, eh.start)
-  const end = Math.max(lh.end, eh.end)
-  const extMerged = [
-    ...baseLines.slice(start, eh.start),
-    ...eh.replacement,
-    ...baseLines.slice(eh.end, end),
-  ]
-  const localMerged = [
-    ...baseLines.slice(start, lh.start),
-    ...lh.replacement,
-    ...baseLines.slice(lh.end, end),
-  ]
-  const mid =
-    extMerged.join("\n") === localMerged.join("\n")
-      ? extMerged
-      : [...extMerged, ...localMerged]
-  return [
-    ...baseLines.slice(0, start),
-    ...mid,
-    ...baseLines.slice(end),
-  ].join("\n")
+  out.push(...baseLines.slice(basePos))
+  return out.join("\n")
 }
 
 /**
@@ -4711,9 +4774,12 @@ export class CollabHub {
       const yText = room.doc.getText("markdown")
       const diff = computeMinimalTextDiff(yText.toString(), normalized)
       if (!diff.changed) {
+        const syncedHash = sha256Hex(normalized)
         room.textBytes = nextTextBytes
         room.textBytesDirty = false
-        room.lastPersistedMarkdownHash = sha256Hex(normalized)
+        room.lastPersistedMarkdownHash = syncedHash
+        room.lastDiskHash = syncedHash
+        room.lastDiskContent = normalized
         room.lastPersistedDocSeq = room.docSeq
         room.lastPersistedTextBytes = nextTextBytes
         return
@@ -4734,9 +4800,12 @@ export class CollabHub {
             yText.insert(diff.prefix, diff.insertText)
           }
         }, "server-sync")
+        const syncedHash = sha256Hex(normalized)
         room.textBytes = nextTextBytes
         room.textBytesDirty = false
-        room.lastPersistedMarkdownHash = sha256Hex(normalized)
+        room.lastPersistedMarkdownHash = syncedHash
+        room.lastDiskHash = syncedHash
+        room.lastDiskContent = normalized
         room.lastPersistedDocSeq = room.docSeq
         room.lastPersistedTextBytes = nextTextBytes
         return
@@ -4864,6 +4933,18 @@ export class CollabHub {
         `[collab] Failed to push external content for ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
       )
     }
+  }
+
+  /**
+   * Records a write performed by Havoc itself while holding the vault path lock
+   * so autosave never treats Havoc's own API PUT or revision restore as an
+   * external disk edit.
+   */
+  recordDiskWrite(docPath: string, hash: string, content: string): void {
+    const room = this.rooms.get(docPath)
+    if (!room || room.destroyed || room.discarded) return
+    room.lastDiskHash = hash
+    room.lastDiskContent = content
   }
 
   async pushExternalContent(docPath: string, markdown: string): Promise<void> {
