@@ -82,3 +82,80 @@ test("a page image upload finishing after a tab switch leaves the other script a
   const source = await screen.findByLabelText<HTMLTextAreaElement>("Obsidian Markdown Source")
   expect(source.value).toBe(script("Second translation"))
 })
+
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+async function prepareRestore() {
+  const api = createMemoryApiClient()
+  await api.createDocument({ path: first, content: script("Earlier translation") })
+  await api.saveDocument(first, { content: script("First translation") })
+  await api.createDocument({ path: second, content: script("Second translation") })
+  await api.createDocument({ path: "chapters/third.md", content: script("Third translation") })
+  const gate = deferred()
+  const restore = api.restoreRevision.bind(api)
+  const request = vi.spyOn(api, "restoreRevision").mockImplementation(async (...args) => {
+    await gate.promise
+    return restore(...args)
+  })
+  await openDocuments(api, true)
+  fireEvent.click(await screen.findByRole("button", { name: /^Diff/i }))
+  fireEvent.click(await screen.findByRole("button", { name: /Restore Revision/i }))
+  fireEvent.click(await screen.findByRole("button", { name: /Confirm Restore/i }))
+  expect(request).toHaveBeenCalled()
+  return { api, gate }
+}
+
+test("a pending restore preserves text typed after switching away and back", async () => {
+  const { api, gate } = await prepareRestore()
+  switchTab(second)
+  switchTab(first)
+  fireEvent.click(screen.getByText("Code"))
+  const source = await screen.findByLabelText("Obsidian Markdown Source")
+  const edited = script("New translation")
+  fireEvent.input(source, { target: { value: edited } })
+  fireEvent.blur(source)
+  await act(async () => { gate.resolve() })
+  expect((source as HTMLTextAreaElement).value).toBe(edited)
+  await waitFor(async () => expect((await api.getDocument(first)).content).toBe(edited))
+})
+
+test("a reload started before restore cannot replace restored text", async () => {
+  const { api, gate } = await prepareRestore()
+  const readGate = deferred()
+  const read = api.getDocument.bind(api)
+  const request = vi.spyOn(api, "getDocument").mockImplementation(async (path) => {
+    const snapshot = await read(path)
+    if (path === first) await readGate.promise
+    return snapshot
+  })
+  switchTab(second)
+  switchTab(first)
+  expect(request).toHaveBeenCalledWith(first)
+  await act(async () => { gate.resolve() })
+  expect(screen.getByDisplayValue("Earlier translation")).toBeTruthy()
+  await act(async () => { readGate.resolve() })
+  expect(screen.getByDisplayValue("Earlier translation")).toBeTruthy()
+})
+
+test("a restore completing in the same batch as a newly opened file stays in its original file", async () => {
+  const { api, gate } = await prepareRestore()
+  const readGate = deferred()
+  const read = api.getDocument.bind(api)
+  vi.spyOn(api, "getDocument").mockImplementation(async (path) => {
+    if (path === "chapters/third.md") await readGate.promise
+    return read(path)
+  })
+  fireEvent.click(screen.getByText("third.md"))
+  await act(async () => {
+    readGate.resolve()
+    await Promise.resolve()
+    gate.resolve()
+  })
+  expect(await screen.findByDisplayValue("Third translation")).toBeTruthy()
+  switchTab(first)
+  expect(await screen.findByDisplayValue("Earlier translation")).toBeTruthy()
+})
