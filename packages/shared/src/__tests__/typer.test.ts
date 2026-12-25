@@ -16,7 +16,7 @@ import {
 } from "../typer.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
+const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../test-fixtures/demo")
 
 describe("typer", () => {
   test("parses v3 custom, v3 default, and legacy TypeR exports", () => {

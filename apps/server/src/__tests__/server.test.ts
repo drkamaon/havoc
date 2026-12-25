@@ -97,7 +97,7 @@ vi.mock("y-protocols/awareness", async (importOriginal) => {
 })
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
+const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../test-fixtures/demo")
 
 type RawResponse = {
   status: number

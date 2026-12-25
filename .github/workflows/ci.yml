@@ -8,8 +8,6 @@ permissions:
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
-env:
-  CI: "true"
 jobs:
   build:
     name: build + typecheck
@@ -48,7 +46,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm --workspace @havoc/shared run build
-      - name: DIAG fake fixtures
-        shell: bash
-        run: mkdir -p .spec/demo/images && head -c 2000 /dev/urandom > .spec/demo/images/99767156_p5.jpg && head -c 2000 /dev/urandom > .spec/demo/images/atest.png
       - run: npm --workspace @havoc/${{ matrix.pkg }} run test
