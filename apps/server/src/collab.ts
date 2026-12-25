@@ -48,194 +48,12 @@ import {
   resolveVaultPathAsync,
   VaultError,
   writeVaultDocumentWithQuotaAsync,
+  getVaultWriteSeq,
+  ExternalEditGuardError,
   type VaultQuotaLimits,
 } from "./vault.js"
 
 export { applyMinimalYTextDiff }
-
-/**
- * Performs a 3-way line merge using `base` (the last text read from or written
- * to disk) as the common ancestor. Non-overlapping edits to separate regions
- * and deletions are applied cleanly without duplicating lines. When both sides
- * modify the same region differently, both external and local lines are kept.
- */
-export function threeWayMergeLines(
-  base: string | null,
-  localMarkdown: string,
-  externalMarkdown: string
-): string {
-  const local = normalizeNewlines(localMarkdown)
-  const external = normalizeNewlines(externalMarkdown)
-  if (local === external) return local
-  if (base === null) {
-    // No common base known; avoid silently dropping either non-empty version.
-    if (external.length === 0) return local
-    if (local.length === 0) return external
-    return `${external}\n${local}`
-  }
-  const normalizedBase = normalizeNewlines(base)
-  if (external === normalizedBase) return local
-  if (local === normalizedBase) return external
-
-  const baseLines = normalizedBase.split("\n")
-  const localLines = local.split("\n")
-  const extLines = external.split("\n")
-
-  type EditHunk = { start: number; end: number; replacement: string[] }
-
-  const computeLcsHunks = (src: string[], dst: string[]): EditHunk[] => {
-    const n = src.length
-    const m = dst.length
-    // Trim common prefix and suffix first for speed and minimal DP size.
-    let prefix = 0
-    while (prefix < n && prefix < m && src[prefix] === dst[prefix]) {
-      prefix++
-    }
-    let srcEnd = n
-    let dstEnd = m
-    while (srcEnd > prefix && dstEnd > prefix && src[srcEnd - 1] === dst[dstEnd - 1]) {
-      srcEnd--
-      dstEnd--
-    }
-    const a = src.slice(prefix, srcEnd)
-    const b = dst.slice(prefix, dstEnd)
-    if (a.length === 0 && b.length === 0) return []
-    if (a.length === 0 || b.length === 0 || a.length * b.length > 250_000) {
-      return [{ start: prefix, end: srcEnd, replacement: b }]
-    }
-
-    const dp: Int32Array[] = Array.from(
-      { length: a.length + 1 },
-      () => new Int32Array(b.length + 1)
-    )
-    for (let i = a.length - 1; i >= 0; i--) {
-      for (let j = b.length - 1; j >= 0; j--) {
-        if (a[i] === b[j]) {
-          dp[i]![j] = dp[i + 1]![j + 1]! + 1
-        } else {
-          dp[i]![j] = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!)
-        }
-      }
-    }
-
-    const hunks: EditHunk[] = []
-    let i = 0
-    let j = 0
-    let curStart = -1
-    let curEnd = -1
-    let curRep: string[] = []
-    const flush = () => {
-      if (curStart !== -1) {
-        hunks.push({ start: prefix + curStart, end: prefix + curEnd, replacement: curRep })
-        curStart = -1
-        curEnd = -1
-        curRep = []
-      }
-    }
-
-    while (i < a.length || j < b.length) {
-      if (i < a.length && j < b.length && a[i] === b[j]) {
-        flush()
-        i++
-        j++
-      } else if (i < a.length && (j === b.length || dp[i + 1]![j]! >= dp[i]![j + 1]!)) {
-        if (curStart === -1) {
-          curStart = i
-          curEnd = i
-        }
-        curEnd = i + 1
-        i++
-      } else {
-        if (curStart === -1) {
-          curStart = i
-          curEnd = i
-        }
-        curRep.push(b[j]!)
-        j++
-      }
-    }
-    flush()
-    return hunks
-  }
-
-  const localHunks = computeLcsHunks(baseLines, localLines)
-  const extHunks = computeLcsHunks(baseLines, extLines)
-
-  if (localHunks.length === 0) return external
-  if (extHunks.length === 0) return local
-
-  // Merge sorted hunk lists from both sides.
-  const out: string[] = []
-  let basePos = 0
-  let li = 0
-  let ei = 0
-
-  while (li < localHunks.length || ei < extHunks.length) {
-    const lh = localHunks[li]
-    const eh = extHunks[ei]
-    if (!lh) {
-      out.push(...baseLines.slice(basePos, eh!.start), ...eh!.replacement)
-      basePos = eh!.end
-      ei++
-      continue
-    }
-    if (!eh) {
-      out.push(...baseLines.slice(basePos, lh.start), ...lh.replacement)
-      basePos = lh.end
-      li++
-      continue
-    }
-    if (lh.end <= eh.start) {
-      out.push(...baseLines.slice(basePos, lh.start), ...lh.replacement)
-      basePos = lh.end
-      li++
-      continue
-    }
-    if (eh.end <= lh.start) {
-      out.push(...baseLines.slice(basePos, eh.start), ...eh.replacement)
-      basePos = eh.end
-      ei++
-      continue
-    }
-
-    // Overlapping hunks: keep both sides' changed lines unless identical.
-    const start = Math.min(lh.start, eh.start)
-    const end = Math.max(lh.end, eh.end)
-    out.push(...baseLines.slice(basePos, start))
-    const extMerged = [
-      ...baseLines.slice(start, eh.start),
-      ...eh.replacement,
-      ...baseLines.slice(eh.end, end),
-    ]
-    const localMerged = [
-      ...baseLines.slice(start, lh.start),
-      ...lh.replacement,
-      ...baseLines.slice(lh.end, end),
-    ]
-    if (extMerged.join("\n") === localMerged.join("\n")) {
-      out.push(...extMerged)
-    } else {
-      out.push(...extMerged, ...localMerged)
-    }
-    basePos = end
-    li++
-    ei++
-  }
-
-  out.push(...baseLines.slice(basePos))
-  return out.join("\n")
-}
-
-/**
- * Legacy 2-way wrapper retained for compatibility; delegates to
- * `threeWayMergeLines` with `base = null`.
- */
-export function mergeExternalDiskContent(
-  localMarkdown: string,
-  externalMarkdown: string
-): string {
-  return threeWayMergeLines(null, localMarkdown, externalMarkdown)
-}
 
 const MESSAGE_SYNC = 0
 const MESSAGE_AWARENESS = 1
@@ -415,8 +233,6 @@ interface RoomState {
   pendingUpdateBytes: number
   lastEncodedRefreshAt: number
   lastPersistedMarkdownHash: string | null
-  lastDiskHash: string | null
-  lastDiskContent: string | null
   lastPersistedDocSeq: number | null
   lastPersistedTextBytes: number | null
   lastPersistedStateVector: Uint8Array | null
@@ -524,6 +340,7 @@ export class CollabHub {
   private readonly yjsCompactDeltaBytes: number
   private readonly yjsCompactDeltaCount: number
   private yjsFullSnapshotEncodeCountValue = 0
+  private externalGuardRetryMs = new WeakMap<RoomState, number>()
   private persistRoomMainThreadHashCountValue = 0
   private persistRoomSkippedUnchangedCountValue = 0
   private collabWorker: Worker | null = null
@@ -1894,8 +1711,6 @@ export class CollabHub {
     textBytes: number
     encodedStateBytes: number
     lastPersistedMarkdownHash: string | null
-    lastDiskHash?: string | null
-    lastDiskContent?: string | null
     lastPersistedStateVector: Uint8Array | null
     workerEpoch: number
     workerAckedSeq: number | null
@@ -1944,8 +1759,6 @@ export class CollabHub {
       pendingUpdateBytes: 0,
       lastEncodedRefreshAt: 0,
       lastPersistedMarkdownHash: params.lastPersistedMarkdownHash,
-      lastDiskHash: params.lastDiskHash ?? null,
-      lastDiskContent: params.lastDiskContent ?? null,
       lastPersistedDocSeq:
         params.lastPersistedMarkdownHash !== null ? 0 : null,
       lastPersistedTextBytes:
@@ -2177,9 +1990,7 @@ export class CollabHub {
       needsCompaction,
       textBytes: initialTextBytes,
       encodedStateBytes: resolvedInitialEncodedBytes,
-      lastPersistedMarkdownHash: diskSynced ? sha256Hex(normalizeNewlines(initialMarkdown)) : null,
-      lastDiskHash: diskSynced ? sha256Hex(normalizeNewlines(initialMarkdown)) : null,
-      lastDiskContent: diskSynced ? normalizeNewlines(initialMarkdown) : null,
+      lastPersistedMarkdownHash: diskSynced ? sha256Hex(initialMarkdown) : null,
       lastPersistedStateVector:
         snapshotPersisted && uncompactedDeltaCount === 0 && hasPersistedBase
           ? Y.encodeStateVector(doc)
@@ -4127,6 +3938,10 @@ export class CollabHub {
             this.persistRoomSkippedUnchangedCountValue++
           } else {
             const markdown = room.doc.getText("markdown").toString()
+            const writeSeqAtCapture = getVaultWriteSeq(
+              this.vaultDir,
+              room.docPath
+            )
             const nextTextBytes = Buffer.byteLength(markdown, "utf8")
 
             // Refresh before awaiting disk I/O so newer edits cannot be overwritten.
@@ -4172,180 +3987,62 @@ export class CollabHub {
               ) {
                 continue
               }
-              const isStale = () =>
-                room.destroyed ||
-                room.discarded ||
-                this.isDiscarding(room.docPath) ||
-                room.doc !== docAtStart ||
-                room.workerEpoch !== epochAtStart
-
               const now = Date.now()
               const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
-              const normalizedMarkdown = normalizeNewlines(markdown)
-              const normalizedMarkdownHash =
-                markdownHash !== undefined && normalizedMarkdown === markdown
-                  ? markdownHash
-                  : sha256Hex(normalizedMarkdown)
-
-              const MAX_EXTERNAL_CONFLICT_RETRIES = 3
-              let attempt = 0
-              let writeContent = normalizedMarkdown
-              let writeHash = normalizedMarkdownHash
-              let writeSeq = seqAtStart
-              let writeBytes = Buffer.byteLength(writeContent, "utf8")
-              let expectedDiskHash = room.lastDiskHash
-              let wroteToDisk = false
-
-              while (attempt <= MAX_EXTERNAL_CONFLICT_RETRIES) {
-                if (isStale()) break
-                const persisted = await writeVaultDocumentWithQuotaAsync(
-                  this.vaultDir,
-                  this.db,
-                  room.docPath,
-                  writeContent,
-                  this.vaultQuotas,
-                  {
-                    author: "collab",
-                    snapshotMessage:
-                      attempt > 0
-                        ? "Merged external disk edit"
-                        : shouldSnapshot
-                          ? "Auto-checkpoint"
-                          : undefined,
-                    ftsQuietDebounceMs: room.persistTeardown
-                      ? undefined
-                      : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
-                    contentHash: writeHash,
-                    returnContentHash: false,
-                    expectedDiskHash,
-                    onDiskHashWritten: (writtenHash, writtenContent) => {
-                      if (
-                        !room.destroyed &&
-                        room.doc === docAtStart &&
-                        room.workerEpoch === epochAtStart
-                      ) {
-                        room.lastDiskHash = writtenHash
-                        room.lastDiskContent = writtenContent
-                      }
+              const persisted = await writeVaultDocumentWithQuotaAsync(
+                this.vaultDir,
+                this.db,
+                room.docPath,
+                markdown,
+                this.vaultQuotas,
+                {
+                  author: "collab",
+                  snapshotMessage: shouldSnapshot
+                    ? "Auto-checkpoint"
+                    : undefined,
+                  ftsQuietDebounceMs: room.persistTeardown
+                    ? undefined
+                    : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
+                  contentHash: markdownHash,
+                  returnContentHash: markdownHash === undefined,
+                  externalGuard: {
+                    expectedWriteSeq: writeSeqAtCapture,
+                    // Any failure (locked database, revision size limit) keeps
+                    // the file untouched and retries later.
+                    saveCopy: async (diskContent) => {
+                      this.db.createRevision({
+                        docPath: room.docPath,
+                        message: "External disk edit",
+                        author: "disk",
+                        content: diskContent,
+                        includeContent: false,
+                      })
                     },
-                  }
-                )
-                if (isStale()) break
-
-                if (persisted.invalidEncoding) {
-                  console.error(
-                    `[collab] Refusing to overwrite non-UTF-8 file ${room.docPath}; keeping user edits in Yjs snapshot.`
-                  )
-                  break
+                  },
                 }
-
-                if (!persisted.externalConflict) {
-                  wroteToDisk = true
-                  if (
-                    !isStale() &&
-                    (room.lastPersistedDocSeq === null ||
-                      writeSeq >= room.lastPersistedDocSeq)
-                  ) {
-                    const resolvedHash = persisted.contentHash ?? writeHash
-                    room.lastPersistedMarkdownHash = resolvedHash
-                    room.lastDiskHash = resolvedHash
-                    room.lastDiskContent = writeContent
-                    room.lastPersistedDocSeq = writeSeq
-                    room.lastPersistedTextBytes = writeBytes
-                  }
-                  if (shouldSnapshot) {
-                    room.lastAutoRevisionAt = now
-                  }
-                  break
-                }
-
-                const { diskContent, diskHash } = persisted.externalConflict
-                // Preserve the external disk version as a revision in history.
-                try {
-                  this.db.createRevision({
-                    docPath: room.docPath,
-                    message: "External disk edit",
-                    author: "disk",
-                    content: diskContent,
-                    contentHash: diskHash,
-                    force: true,
-                    includeContent: false,
-                  })
-                } catch (err) {
-                  console.error(
-                    `[collab] Could not save External disk edit revision for ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
-                  )
-                }
-
-                // Re-read live room text synchronously with NO await before transact.
-                const liveMarkdown = normalizeNewlines(
-                  room.doc.getText("markdown").toString()
-                )
-                const merged = threeWayMergeLines(
-                  room.lastDiskContent,
-                  liveMarkdown,
-                  diskContent
-                )
-                const mergedBytes = Buffer.byteLength(merged, "utf8")
-
-                // Enforce maxYjsDocBytes before mutating the room.
-                if (mergedBytes > this.maxYjsDocBytes) {
-                  console.error(
-                    `[collab] Merged content for ${room.docPath} (${mergedBytes} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes}); leaving room unmerged.`
-                  )
-                  break
-                }
-                const probeDoc = createMarkdownOnlyDoc()
-                probeDoc.transact(() => {
-                  if (merged.length > 0) {
-                    probeDoc.getText("markdown").insert(0, merged)
-                  }
-                }, "probe")
-                const probeBytes = Y.encodeStateAsUpdate(probeDoc).byteLength
-                probeDoc.destroy()
-                if (probeBytes > this.maxYjsDocBytes) {
-                  console.error(
-                    `[collab] Merged Yjs state for ${room.docPath} (${probeBytes} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes}); leaving room unmerged.`
-                  )
-                  break
-                }
-
-                if (merged !== liveMarkdown) {
-                  room.doc.transact(() => {
-                    applyMinimalYTextDiff(room.doc.getText("markdown"), merged)
-                  }, "external-merge")
-                  room.textBytes = mergedBytes
-                  room.textBytesDirty = false
-                }
-                // Capture mergedSeq right after transact, before any awaited flush.
-                writeSeq = room.docSeq
-                writeContent = merged
-                writeBytes = mergedBytes
-                writeHash = sha256Hex(merged)
-                expectedDiskHash = diskHash
-                room.lastDiskHash = diskHash
-                room.lastDiskContent = diskContent
-
-                try {
-                  await this.flushRoomSnapshotAsync(room, {
-                    allowDuringClose: room.persistAllowClose,
-                    mode: room.persistTeardown ? "compact" : "delta",
-                  })
-                } catch (err) {
-                  console.error(
-                    `[collab] Failed to flush Yjs snapshot after external merge for ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
-                  )
-                }
-                if (isStale()) break
-
-                attempt++
-                if (attempt <= MAX_EXTERNAL_CONFLICT_RETRIES && attempt > 1) {
-                  await new Promise((resolve) => setTimeout(resolve, 25))
-                }
-              }
-
-              if (!wroteToDisk && !isStale() && attempt > MAX_EXTERNAL_CONFLICT_RETRIES) {
+              )
+              if (persisted.superseded) {
+                // An API save or restore landed after this text was captured.
                 this.schedulePersist(room)
+                continue
+              }
+              this.externalGuardRetryMs.delete(room)
+              if (
+                room.doc === docAtStart &&
+                room.workerEpoch === epochAtStart &&
+                (room.lastPersistedDocSeq === null ||
+                  seqAtStart >= room.lastPersistedDocSeq)
+              ) {
+                const resolvedHash =
+                  persisted.contentHash ?? markdownHash ?? null
+                if (resolvedHash !== null) {
+                  room.lastPersistedMarkdownHash = resolvedHash
+                }
+                room.lastPersistedDocSeq = seqAtStart
+                room.lastPersistedTextBytes = nextTextBytes
+              }
+              if (shouldSnapshot) {
+                room.lastAutoRevisionAt = now
               }
             } else if (!markdownChanged) {
               if (
@@ -4369,7 +4066,26 @@ export class CollabHub {
             })
           }
         } catch (err) {
-          if (err instanceof VaultError && err.code === "VAULT_QUOTA_EXCEEDED") {
+          if (err instanceof ExternalEditGuardError) {
+            const delay = Math.min(
+              (this.externalGuardRetryMs.get(room) ?? 500) * 2,
+              60_000
+            )
+            this.externalGuardRetryMs.set(room, delay)
+            console.error(
+              `[collab] Left ${room.docPath} untouched: ${err.message}: ${err.cause instanceof Error ? err.cause.message : String(err.cause ?? "")}. Retrying in ${delay}ms`
+            )
+            if (!room.persistTeardown) {
+              if (room.saveTimer) clearTimeout(room.saveTimer)
+              room.saveTimer = setTimeout(() => {
+                room.saveTimer = null
+                void this.persistRoomAsync(room)
+              }, delay)
+            }
+          } else if (
+            err instanceof VaultError &&
+            err.code === "VAULT_QUOTA_EXCEEDED"
+          ) {
             console.error(
               `[collab] Refused to persist room ${room.docPath}: ${err.message} (${err.code})`
             )
@@ -4774,12 +4490,9 @@ export class CollabHub {
       const yText = room.doc.getText("markdown")
       const diff = computeMinimalTextDiff(yText.toString(), normalized)
       if (!diff.changed) {
-        const syncedHash = sha256Hex(normalized)
         room.textBytes = nextTextBytes
         room.textBytesDirty = false
-        room.lastPersistedMarkdownHash = syncedHash
-        room.lastDiskHash = syncedHash
-        room.lastDiskContent = normalized
+        room.lastPersistedMarkdownHash = sha256Hex(normalized)
         room.lastPersistedDocSeq = room.docSeq
         room.lastPersistedTextBytes = nextTextBytes
         return
@@ -4800,12 +4513,9 @@ export class CollabHub {
             yText.insert(diff.prefix, diff.insertText)
           }
         }, "server-sync")
-        const syncedHash = sha256Hex(normalized)
         room.textBytes = nextTextBytes
         room.textBytesDirty = false
-        room.lastPersistedMarkdownHash = syncedHash
-        room.lastDiskHash = syncedHash
-        room.lastDiskContent = normalized
+        room.lastPersistedMarkdownHash = sha256Hex(normalized)
         room.lastPersistedDocSeq = room.docSeq
         room.lastPersistedTextBytes = nextTextBytes
         return
@@ -4933,18 +4643,6 @@ export class CollabHub {
         `[collab] Failed to push external content for ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
       )
     }
-  }
-
-  /**
-   * Records a write performed by Havoc itself while holding the vault path lock
-   * so autosave never treats Havoc's own API PUT or revision restore as an
-   * external disk edit.
-   */
-  recordDiskWrite(docPath: string, hash: string, content: string): void {
-    const room = this.rooms.get(docPath)
-    if (!room || room.destroyed || room.discarded) return
-    room.lastDiskHash = hash
-    room.lastDiskContent = content
   }
 
   async pushExternalContent(docPath: string, markdown: string): Promise<void> {

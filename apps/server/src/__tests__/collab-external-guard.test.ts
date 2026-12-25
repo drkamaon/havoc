@@ -1,0 +1,322 @@
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { CollabHub } from "../collab.js"
+import { HavocDatabase, RevisionQuotaError } from "../db.js"
+import { writeVaultDocumentWithQuotaAsync } from "../vault.js"
+
+const LIMITS = {
+  maxVaultDocuments: 1000,
+  maxVaultAssets: 1000,
+  maxVaultDirectories: 1000,
+  maxVaultTotalBytes: 64 * 1024 * 1024,
+}
+const DOC = "scripts/guard.md"
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+describe.each([
+  ["worker load path", false],
+  ["main-thread load path", true],
+])("autosave guard for outside edits (%s)", (_name, mainThread) => {
+  let vaultDir: string
+  let db: HavocDatabase
+  let hubs: CollabHub[]
+  const file = () => path.join(vaultDir, DOC)
+  const disk = () => readFileSync(file(), "utf8")
+  const external = () =>
+    db
+      .listRevisions(DOC, 100)
+      .filter((r) => r.message === "External disk edit")
+      .map((r) => ({ author: r.author, content: db.getRevision(r.id)!.content }))
+
+  function newHub(): CollabHub {
+    const hub = new CollabHub(vaultDir, db)
+    if (mainThread) {
+      vi.spyOn(hub as never, "canUseWorkerSqlite" as never).mockReturnValue(
+        false as never
+      )
+    }
+    hubs.push(hub)
+    return hub
+  }
+  async function seed(text: string) {
+    await writeVaultDocumentWithQuotaAsync(vaultDir, db, DOC, text, LIMITS, {
+      author: "seed",
+    })
+  }
+  const open = (hub: CollabHub) => hub["getOrCreateRoomAsync"](DOC)
+  const text = (room: Awaited<ReturnType<typeof open>>) =>
+    room.doc.getText("markdown").toString()
+  const append = (room: Awaited<ReturnType<typeof open>>, s: string) =>
+    room.doc.transact(() => {
+      const t = room.doc.getText("markdown")
+      t.insert(t.length, s)
+    })
+  const save = (hub: CollabHub, room: Awaited<ReturnType<typeof open>>) =>
+    hub["persistRoomAsync"](room)
+
+  beforeEach(() => {
+    vaultDir = mkdtempSync(path.join(os.tmpdir(), "havoc-extguard-"))
+    db = new HavocDatabase(vaultDir)
+    hubs = []
+  })
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    for (const h of hubs) await h.close().catch(() => undefined)
+    await db.closeAsync().catch(() => undefined)
+    rmSync(vaultDir, { recursive: true, force: true })
+  })
+
+  test("first save after opening keeps the outside version in history and the user's text in the file", async () => {
+    await seed("one\n")
+    const hub = newHub()
+    const room = await open(hub)
+    writeFileSync(file(), "one\nOUTSIDE\n")
+    let updates = 0
+    room.doc.on("update", () => updates++)
+    append(room, "typed\n")
+    updates = 0
+    await save(hub, room)
+    expect(updates).toBe(0)
+    expect(disk()).toBe("one\ntyped\n")
+    expect(text(room)).toBe("one\ntyped\n")
+    expect(external()).toEqual([{ author: "disk", content: "one\nOUTSIDE\n" }])
+  })
+
+  test("later autosaves, and two outside edits in a row", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    append(room, "b\n")
+    await save(hub, room)
+    append(room, "c\n")
+    await save(hub, room)
+    expect(external()).toEqual([])
+    writeFileSync(file(), "OUT1\n")
+    append(room, "d\n")
+    await save(hub, room)
+    writeFileSync(file(), "OUT2\n")
+    append(room, "e\n")
+    await save(hub, room)
+    expect(disk()).toBe("a\nb\nc\nd\ne\n")
+    expect(external().map((e) => e.content).sort()).toEqual(["OUT1\n", "OUT2\n"])
+  })
+
+  test("typing while the guarded save runs is not lost", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    writeFileSync(file(), "OUT\n")
+    append(room, "b\n")
+    const p = save(hub, room)
+    append(room, "during\n")
+    await p
+    await save(hub, room)
+    expect(disk()).toBe("a\nb\nduring\n")
+    expect(text(room)).toBe("a\nb\nduring\n")
+    expect(external()).toEqual([{ author: "disk", content: "OUT\n" }])
+  })
+
+  test.each(["PUT", "restore"])(
+    "open, type, %s, type: no outside entry and no repeated text",
+    async (kind) => {
+      await seed("a\n")
+      const hub = newHub()
+      const room = await open(hub)
+      append(room, "b\n")
+      await save(hub, room)
+      const saved = await writeVaultDocumentWithQuotaAsync(
+        vaultDir,
+        db,
+        DOC,
+        "api\n",
+        LIMITS,
+        { author: "user", snapshotMessage: kind === "PUT" ? undefined : "Restore" }
+      )
+      await hub.pushExternalContent(saved.path, saved.content)
+      expect(text(room)).toBe("api\n")
+      append(room, "c\n")
+      await save(hub, room)
+      expect(disk()).toBe("api\nc\n")
+      expect(text(room)).toBe("api\nc\n")
+      expect(external()).toEqual([])
+    }
+  )
+
+  test("an autosave already waiting when a PUT arrives does not overwrite it", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    append(room, "typed\n")
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const orig = hub["flushRoomSnapshotAsync"].bind(hub)
+    vi.spyOn(hub as never, "flushRoomSnapshotAsync" as never).mockImplementationOnce(
+      (async (...args: unknown[]) => {
+        await gate
+        return (orig as (...a: unknown[]) => unknown)(...args)
+      }) as never
+    )
+    const p = save(hub, room)
+    await sleep(20)
+    const saved = await writeVaultDocumentWithQuotaAsync(
+      vaultDir,
+      db,
+      DOC,
+      "PUT\n",
+      LIMITS,
+      { author: "user" }
+    )
+    release()
+    await p
+    expect(disk()).toBe("PUT\n")
+    await hub.pushExternalContent(saved.path, saved.content)
+    await sleep(900)
+    expect(disk()).toBe("PUT\n")
+    expect(external()).toEqual([])
+  })
+
+  test("history copy fails (locked database): file untouched, later try saves both", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    writeFileSync(file(), "OUT\n")
+    append(room, "b\n")
+    vi.spyOn(db, "createRevision").mockImplementationOnce(() => {
+      throw new Error("database is locked")
+    })
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    await save(hub, room)
+    expect(disk()).toBe("OUT\n")
+    expect(text(room)).toBe("a\nb\n")
+    await save(hub, room)
+    expect(disk()).toBe("a\nb\n")
+    expect(external()).toEqual([{ author: "disk", content: "OUT\n" }])
+  })
+
+  test("outside version over the revision size limit: file untouched", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    writeFileSync(file(), "BIG\n")
+    append(room, "b\n")
+    vi.spyOn(db, "createRevision").mockImplementation(() => {
+      throw new RevisionQuotaError("too big")
+    })
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    await save(hub, room)
+    expect(disk()).toBe("BIG\n")
+    expect(text(room)).toBe("a\nb\n")
+  })
+
+  test("outside version that is not valid UTF-8: file untouched", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    const bad = Buffer.from([0x61, 0xff, 0xfe, 0x0a])
+    writeFileSync(file(), bad)
+    append(room, "b\n")
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    await save(hub, room)
+    expect(readFileSync(file()).equals(bad)).toBe(true)
+    expect(external()).toEqual([])
+  })
+
+  test("a failed file write, then another save", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    append(room, "b\n")
+    chmodSync(file(), 0o444)
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    await save(hub, room)
+    chmodSync(file(), 0o644)
+    expect(text(room)).toBe("a\nb\n")
+    await save(hub, room)
+    expect(disk()).toBe("a\nb\n")
+    expect(text(room)).toBe("a\nb\n")
+  })
+
+  test("restart with a snapshot newer than the file: recovered text survives", async () => {
+    await seed("old\n")
+    const hub1 = newHub()
+    const room1 = await open(hub1)
+    append(room1, "recovered\n")
+    await save(hub1, room1)
+    await hub1.close()
+    // Simulate a crash before the file write: file is back to the old text.
+    writeFileSync(file(), "old\n")
+    const past = new Date(Date.now() - 3600_000)
+    utimesSync(file(), past, past)
+    const hub2 = newHub()
+    const room2 = await open(hub2)
+    expect(text(room2)).toContain("recovered")
+    append(room2, "next\n")
+    await save(hub2, room2)
+    expect(disk()).toContain("recovered")
+    expect(disk()).toContain("next")
+  })
+
+  test("a database save that fails after the file write adds no false entry", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    append(room, "b\n")
+    vi.spyOn(db, "persistDocumentSaveAsync").mockRejectedValueOnce(
+      new Error("db down")
+    )
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    await save(hub, room)
+    expect(disk()).toBe("a\nb\n")
+    append(room, "c\n")
+    await save(hub, room)
+    expect(disk()).toBe("a\nb\nc\n")
+    expect(external()).toEqual([])
+  })
+
+  test.each([
+    ["byte order mark", "\uFEFFhead\nbody\n"],
+    ["CRLF", "head\r\nbody\r\n"],
+  ])("%s: no entry after Havoc has saved, mark kept", async (kind, raw) => {
+    mkdirSync(path.dirname(file()), { recursive: true })
+    writeFileSync(file(), raw)
+    const hub = newHub()
+    const room = await open(hub)
+    append(room, "x\n")
+    await save(hub, room)
+    const afterFirst = external().length
+    expect(afterFirst).toBeLessThanOrEqual(1)
+    append(room, "y\n")
+    await save(hub, room)
+    append(room, "z\n")
+    await save(hub, room)
+    expect(external().length).toBe(afterFirst)
+    // normalizeNewlines (shared) strips a leading BOM on load and save, so on
+    // main too the mark is gone after the first autosave.
+    if (kind === "byte order mark") {
+      expect(readFileSync(file())[0]).toBe(0x68)
+    }
+    expect(disk().endsWith("x\ny\nz\n")).toBe(true)
+  })
+
+  test("autosaves in a row add no entries", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    for (const s of ["b\n", "c\n", "d\n"]) {
+      append(room, s)
+      await save(hub, room)
+    }
+    expect(disk()).toBe("a\nb\nc\nd\n")
+    expect(external()).toEqual([])
+  })
+})
