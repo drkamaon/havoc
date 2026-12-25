@@ -12,7 +12,12 @@ import path from "node:path"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { CollabHub } from "../collab.js"
 import { HavocDatabase, RevisionQuotaError } from "../db.js"
-import { writeVaultDocumentWithQuotaAsync } from "../vault.js"
+import {
+  buildVaultTreeAsync,
+  readVaultDocumentAsync,
+  resetVaultWriteRecordsForRestart,
+  writeVaultDocumentWithQuotaAsync,
+} from "../vault.js"
 
 const LIMITS = {
   maxVaultDocuments: 1000,
@@ -245,24 +250,82 @@ describe.each([
     expect(text(room)).toBe("a\nb\n")
   })
 
-  test("restart with a snapshot newer than the file: recovered text survives", async () => {
+  async function restart(): Promise<CollabHub> {
+    for (const h of hubs) await h.close().catch(() => undefined)
+    hubs = []
+    await db.closeAsync()
+    resetVaultWriteRecordsForRestart()
+    db = new HavocDatabase(vaultDir)
+    return newHub()
+  }
+
+  test("save, restart normally, edit again: no false entry", async () => {
+    await seed("a\n")
+    const hub1 = newHub()
+    const room1 = await open(hub1)
+    append(room1, "b\n")
+    await save(hub1, room1)
+    const hub2 = await restart()
+    const room2 = await open(hub2)
+    append(room2, "c\n")
+    await save(hub2, room2)
+    expect(disk()).toBe("a\nb\nc\n")
+    expect(external()).toEqual([])
+  })
+
+  test("save, stop, change the file outside, start, edit: outside version kept", async () => {
+    await seed("a\n")
+    const hub1 = newHub()
+    const room1 = await open(hub1)
+    append(room1, "b\n")
+    await save(hub1, room1)
+    await hub1.close()
+    writeFileSync(file(), "OUTSIDE\n")
+    const hub2 = await restart()
+    const room2 = await open(hub2)
+    append(room2, "c\n")
+    await save(hub2, room2)
+    expect(disk()).toContain("c\n")
+    expect(external()).toEqual([{ author: "disk", content: "OUTSIDE\n" }])
+  })
+
+  test("outside edit that Havoc indexes or reads before a restart is still kept", async () => {
+    await seed("a\n")
+    const hub1 = newHub()
+    const room1 = await open(hub1)
+    append(room1, "b\n")
+    await save(hub1, room1)
+    await hub1.close()
+    writeFileSync(file(), "OUTSIDE\n")
+    const later = new Date(Date.now() + 5000)
+    utimesSync(file(), later, later)
+    await buildVaultTreeAsync(vaultDir, db)
+    await readVaultDocumentAsync(vaultDir, DOC)
+    db.upsertSearchContent(DOC, later.getTime(), "OUTSIDE\n")
+    await db.flushSearchIndexAsync()
+    const hub2 = await restart()
+    const room2 = await open(hub2)
+    append(room2, "c\n")
+    await save(hub2, room2)
+    expect(external().map((e) => e.content)).toContain("OUTSIDE\n")
+  })
+
+  test("snapshot newer than the file (server died before the file write): recovered text survives", async () => {
     await seed("old\n")
     const hub1 = newHub()
     const room1 = await open(hub1)
     append(room1, "recovered\n")
-    await save(hub1, room1)
-    await hub1.close()
-    // Simulate a crash before the file write: file is back to the old text.
-    writeFileSync(file(), "old\n")
-    const past = new Date(Date.now() - 3600_000)
-    utimesSync(file(), past, past)
-    const hub2 = newHub()
+    await hub1["flushRoomSnapshotAsync"](room1, { mode: "compact" })
+    // Die before the file write: skip the final persist, keep the old file.
+    vi.spyOn(hub1 as any, "persistRoomAsync").mockResolvedValue(undefined)
+    expect(disk()).toBe("old\n")
+    const hub2 = await restart()
     const room2 = await open(hub2)
-    expect(text(room2)).toContain("recovered")
+    expect(text(room2)).toBe("old\nrecovered\n")
     append(room2, "next\n")
     await save(hub2, room2)
-    expect(disk()).toContain("recovered")
-    expect(disk()).toContain("next")
+    expect(disk()).toBe("old\nrecovered\nnext\n")
+    expect(external()).toEqual([])
   })
 
   test("a database save that fails after the file write adds no false entry", async () => {

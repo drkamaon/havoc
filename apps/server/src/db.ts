@@ -291,6 +291,8 @@ export interface PersistDocumentSaveInput {
   content: string
   ftsQuietDebounceMs?: number
   returnContentHash?: boolean
+  /** Store the hash of `content` as the last content Havoc wrote to the file. */
+  recordDiskHash?: boolean
   revision?: PersistDocumentSaveRevisionInput
 }
 
@@ -915,6 +917,13 @@ export class HavocDatabase {
     needsFtsBackfill: boolean,
     allowLazyCreateFts: boolean
   ): void {
+    // Only Havoc's own document saves write this table (never indexing).
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS document_disk_hash (
+        path TEXT PRIMARY KEY,
+        hash TEXT NOT NULL
+      )`
+    )
     const maxVerRow = this.db
       .prepare(
         `SELECT COALESCE(MAX(content_version), 0) AS max_ver FROM document_search_content`
@@ -3257,6 +3266,14 @@ export class HavocDatabase {
       | undefined
   }
 
+  /** Hash of the last content Havoc itself wrote to the file, if known. */
+  getDiskWriteHash(docPath: string): string | undefined {
+    const row = this.stmt(
+      `SELECT hash FROM document_disk_hash WHERE path = ?`
+    ).get(docPath) as { hash: string } | undefined
+    return row?.hash
+  }
+
   deleteDocument(docPath: string): void {
     this.fencePersistPathSync(docPath)
     const deferFtsDelete = this.canUseFtsWorker()
@@ -3264,6 +3281,7 @@ export class HavocDatabase {
     this.db.exec("BEGIN IMMEDIATE")
     try {
       this.stmt(`DELETE FROM documents WHERE path = ?`).run(docPath)
+      this.stmt(`DELETE FROM document_disk_hash WHERE path = ?`).run(docPath)
       this.stmt(`DELETE FROM yjs_snapshots WHERE doc_path = ?`).run(docPath)
       this.stmt(`DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`).run(docPath)
       this.stmt(`DELETE FROM revisions WHERE doc_path = ?`).run(docPath)
@@ -3418,17 +3436,23 @@ export class HavocDatabase {
     if (input.revision) {
       const revContent = input.revision.content ?? input.content
       revHash = input.revision.contentHash ?? sha256(revContent)
-      if (input.returnContentHash) {
+      if (input.returnContentHash || input.recordDiskHash) {
         docContentHash =
           revContent === input.content ? revHash : sha256(input.content)
       }
-    } else if (input.returnContentHash) {
+    } else if (input.returnContentHash || input.recordDiskHash) {
       docContentHash = sha256(input.content)
     }
 
     this.db.exec("BEGIN IMMEDIATE")
     try {
       this.upsertDocumentRow(input.document, now)
+      if (input.recordDiskHash && docContentHash !== undefined) {
+        this.stmt(
+          `INSERT INTO document_disk_hash (path, hash) VALUES (?, ?)
+           ON CONFLICT(path) DO UPDATE SET hash = excluded.hash`
+        ).run(input.document.path, docContentHash)
+      }
       this.upsertSearchContentSql(
         {
           path: input.document.path,
@@ -3529,6 +3553,7 @@ export class HavocDatabase {
       mtimeMs: input.mtimeMs,
       content: input.content,
       ...(input.returnContentHash ? { returnContentHash: true } : {}),
+      ...(input.recordDiskHash ? { recordDiskHash: true } : {}),
       ...(input.revision
         ? {
             revision: {

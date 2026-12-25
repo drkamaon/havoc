@@ -47,6 +47,7 @@ export interface PersistWorkerSaveRequest {
   mtimeMs: number
   content: string
   returnContentHash?: boolean
+  recordDiskHash?: boolean
   revision?: PersistWorkerRevisionPayload
 }
 
@@ -318,7 +319,8 @@ if (!isMainThread && parentPort) {
     msg: PersistWorkerSaveRequest,
     revHash: string | null,
     contentBytes: number,
-    mtimeMs: number
+    mtimeMs: number,
+    diskHash: string | undefined
   ): {
     revision: PersistWorkerRevisionSummary | null
     revisionQuotaExceeded: boolean
@@ -329,6 +331,12 @@ if (!isMainThread && parentPort) {
 
     conn.exec("BEGIN IMMEDIATE")
     try {
+      if (diskHash !== undefined) {
+        stmt(
+          `INSERT INTO document_disk_hash (path, hash) VALUES (?, ?)
+           ON CONFLICT(path) DO UPDATE SET hash = excluded.hash`
+        ).run(msg.document.path, diskHash)
+      }
       stmt(
         `INSERT INTO documents (path, title, kind, frontmatter_json, updated_at, last_author)
          VALUES (?, ?, ?, ?, ?, ?)
@@ -537,11 +545,11 @@ if (!isMainThread && parentPort) {
     if (msg.revision) {
       const revContent = msg.revision.content ?? msg.content
       revHash = msg.revision.contentHash ?? sha256Hex(revContent)
-      if (msg.returnContentHash) {
+      if (msg.returnContentHash || msg.recordDiskHash) {
         docContentHash =
           revContent === msg.content ? revHash : sha256Hex(msg.content)
       }
-    } else if (msg.returnContentHash) {
+    } else if (msg.returnContentHash || msg.recordDiskHash) {
       docContentHash = sha256Hex(msg.content)
     }
 
@@ -577,7 +585,13 @@ if (!isMainThread && parentPort) {
           outcome = { kind: "fenced" }
         } else {
           try {
-            const res = runSaveTransaction(msg, revHash, contentBytes, mtimeMs)
+            const res = runSaveTransaction(
+              msg,
+              revHash,
+              contentBytes,
+              mtimeMs,
+              msg.recordDiskHash ? docContentHash : undefined
+            )
             outcome = {
               kind: "ok",
               revision: res.revision,

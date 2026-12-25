@@ -336,6 +336,12 @@ function clearVaultWriteRecord(rootAbs: string, cleanRel: string): void {
   }
 }
 
+/** Simulates a server restart: forgets what this process wrote. */
+export function resetVaultWriteRecordsForRestart(): void {
+  vaultWriteRecords.clear()
+  vaultWriteRecordChars = 0
+}
+
 /** Changes whenever Havoc writes (or deletes) the document file. */
 export function getVaultWriteSeq(vaultDir: string, relPath: string): number {
   const key = normalizePathLockKey(canonicalVaultRoot(vaultDir), relPath)
@@ -1420,6 +1426,7 @@ export function writeVaultDocument(
       },
       mtimeMs,
       content: normalized,
+      recordDiskHash: true,
       revision: options?.snapshotMessage
         ? {
             message: options.snapshotMessage,
@@ -1533,6 +1540,7 @@ export async function writeVaultDocumentAsync(
         },
         mtimeMs,
         content: normalized,
+        recordDiskHash: true,
         ftsQuietDebounceMs: options?.ftsQuietDebounceMs,
         returnContentHash: options?.returnContentHash,
         revision: options?.snapshotMessage
@@ -2103,7 +2111,8 @@ export async function writeVaultDocumentWithQuotaAsync(
           absPath,
           writeKey,
           normalized,
-          options.externalGuard.saveCopy
+          options.externalGuard.saveCopy,
+          () => db.getDiskWriteHash(cleanRel)
         )
       }
       try {
@@ -2139,6 +2148,7 @@ export async function writeVaultDocumentWithQuotaAsync(
           },
           mtimeMs,
           content: normalized,
+          recordDiskHash: true,
           ftsQuietDebounceMs: options?.ftsQuietDebounceMs,
           returnContentHash: options?.returnContentHash,
           revision: options?.snapshotMessage
@@ -2191,7 +2201,8 @@ async function preserveExternalVersion(
   absPath: string,
   writeKey: string,
   next: string,
-  saveCopy: (diskContent: string) => Promise<void>
+  saveCopy: (diskContent: string) => Promise<void>,
+  storedHash: () => string | undefined
 ): Promise<void> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
   let saved: string | null = null
@@ -2213,10 +2224,16 @@ async function preserveExternalVersion(
       )
     }
     const diskText = normalizeNewlines(decoded)
+    const record = vaultWriteRecords.get(writeKey)
+    if (diskText === next || diskText === record?.text || decoded === saved) {
+      return
+    }
+    // No record in memory (restart): fall back to the hash saved with
+    // Havoc's last document save. Hashed once per document at most.
     if (
-      diskText === next ||
-      diskText === vaultWriteRecords.get(writeKey)?.text ||
-      decoded === saved
+      !record &&
+      attempt === 0 &&
+      createHash("sha256").update(diskText).digest("hex") === storedHash()
     ) {
       return
     }
