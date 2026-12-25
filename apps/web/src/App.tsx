@@ -1688,7 +1688,7 @@ function HavocWorkbench({
       } else {
         collabRef.current.setRemoteMarkdown(nextMarkdown, "local-ui")
       }
-      if (!collabEnabled) {
+      if (!collabEnabled || collabRef.current.status !== "synced") {
         clearCollabVerify(currentPath)
         schedulePersist(currentPath, nextMarkdown)
       } else {
@@ -1697,11 +1697,7 @@ function HavocWorkbench({
           clearTimeout(pendingSave)
           saveTimersRef.current.delete(currentPath)
         }
-        if (collabRef.current.status === "synced") {
-          scheduleCollabPersistVerify(currentPath, nextMarkdown)
-        } else {
-          clearCollabVerify(currentPath)
-        }
+        scheduleCollabPersistVerify(currentPath, nextMarkdown)
       }
     },
     [

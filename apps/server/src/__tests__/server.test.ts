@@ -5431,7 +5431,9 @@ describe("havoc server hardening", () => {
     const saveSnapSpy = vi.spyOn(instance.db, "saveYjsSnapshot")
     const appendDeltaSpy = vi.spyOn(instance.db, "appendYjsSnapshotUpdates")
     try {
-      // Multiple active autosaves persist markdown to disk without flushing snapshots/deltas each time.
+      // Active autosaves flush incremental Yjs deltas before writing markdown to disk
+      // so a hard kill/restart never loads a stale snapshot alongside newer disk text,
+      // while full snapshot compaction remains deferred.
       client.getText("markdown").insert(5, "edit-1\n")
       await vi.waitFor(() =>
         expect(room.doc.getText("markdown").toString()).toBe("seed\nedit-1\n")
@@ -5439,7 +5441,7 @@ describe("havoc server hardening", () => {
       await instance.collab["persistRoomAsync"](room)
       expect(readFileSync(absPath, "utf8")).toBe("seed\nedit-1\n")
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
-      expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
+      expect(appendDeltaSpy).toHaveBeenCalledTimes(1)
 
       client.getText("markdown").insert(12, "edit-2\n")
       await vi.waitFor(() =>
@@ -5450,13 +5452,10 @@ describe("havoc server hardening", () => {
       await instance.collab["persistRoomAsync"](room)
       expect(readFileSync(absPath, "utf8")).toBe("seed\nedit-1\nedit-2\n")
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
-      expect(appendDeltaSpy).toHaveBeenCalledTimes(0)
+      expect(appendDeltaSpy).toHaveBeenCalledTimes(2)
 
-      // Waiting past yjsSnapshotQuietMs flushes incremental deltas once without full re-encode.
-      await vi.waitFor(() => expect(appendDeltaSpy).toHaveBeenCalledTimes(1), {
-        timeout: 1500,
-        interval: 25,
-      })
+      // Waiting past yjsSnapshotQuietMs does not trigger full re-encode compaction.
+      await new Promise((r) => setTimeout(r, 150))
       expect(saveSnapSpy).toHaveBeenCalledTimes(0)
 
       // External REST update into open room also defers delta flush rather than writing synchronously.
