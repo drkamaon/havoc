@@ -23,6 +23,7 @@ const LIMITS = {
 const DOC = "scripts/guard.md"
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
 describe.each([
   ["worker load path", false],
   ["main-thread load path", true],
@@ -41,9 +42,7 @@ describe.each([
   function newHub(): CollabHub {
     const hub = new CollabHub(vaultDir, db)
     if (mainThread) {
-      vi.spyOn(hub as never, "canUseWorkerSqlite" as never).mockReturnValue(
-        false as never
-      )
+      vi.spyOn(hub as any, "canUseWorkerSqlite").mockReturnValue(false)
     }
     hubs.push(hub)
     return hub
@@ -160,11 +159,11 @@ describe.each([
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
     const orig = hub["flushRoomSnapshotAsync"].bind(hub)
-    vi.spyOn(hub as never, "flushRoomSnapshotAsync" as never).mockImplementationOnce(
+    vi.spyOn(hub as any, "flushRoomSnapshotAsync").mockImplementationOnce(
       (async (...args: unknown[]) => {
         await gate
         return (orig as (...a: unknown[]) => unknown)(...args)
-      }) as never
+      }) as any
     )
     const p = save(hub, room)
     await sleep(20)
