@@ -254,6 +254,7 @@ export const EditorArea = React.memo(function EditorArea({
   const editor = activeDocPath ? (
     mode === "split" ? (
       <SplitScriptEditorHost
+        docKey={activeDocPath}
         markdown={markdown}
         parsedDoc={parsedDoc}
         onChange={onChangeMarkdown}

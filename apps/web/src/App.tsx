@@ -2125,15 +2125,17 @@ function HavocWorkbench({
         next.delete(currentPath)
         return next
       })
-      documentHistoryRef.current.clear()
-      syncDocumentState(restored.content, restoredDoc)
+      const isActive = activePathRef.current === currentPath
+      if (isActive) {
+        documentHistoryRef.current.clear()
+        syncDocumentState(restored.content, restoredDoc)
+      }
       collabRef.current.evictDoc(currentPath, { reconnect: true })
-      if (scmOpenRef.current) {
+      if (isActive && scmOpenRef.current) {
         const createdRevision = restored.revision
         if (
           createdRevision &&
-          revisionsDocPathRef.current === currentPath &&
-          activePathRef.current === currentPath
+          revisionsDocPathRef.current === currentPath
         ) {
           revisionRequestIdRef.current++
           setRevisions((prev) =>
@@ -2146,7 +2148,7 @@ function HavocWorkbench({
         } else {
           await loadRevisions(currentPath)
         }
-      } else {
+      } else if (isActive) {
         revisionsDocPathRef.current = null
         setRevisions([])
         setRevisionCount(nextRevCount)
