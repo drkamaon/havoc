@@ -112,9 +112,18 @@ if (isEntrypoint) {
     if (shuttingDown) return
     shuttingDown = true
     console.log(`Received ${signal}, shutting down gracefully...`)
+    const forceExitTimer = setTimeout(() => {
+      console.error("Forced exit after shutdown timeout")
+      process.exit(1)
+    }, 5000)
+    forceExitTimer.unref()
     void instance.close().then(
-      () => process.exit(0),
+      () => {
+        clearTimeout(forceExitTimer)
+        process.exit(0)
+      },
       (err) => {
+        clearTimeout(forceExitTimer)
         console.error("Failed to shut down gracefully:", err)
         process.exit(1)
       }

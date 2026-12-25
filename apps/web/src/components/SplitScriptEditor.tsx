@@ -2169,7 +2169,6 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       return
     }
     commitBlockEdit(null)
-    setRevision((value) => value + 1)
   }, [commitBlockEdit, doc.frontmatter.chapter, markdown, scrollController])
 
   const prevPageIdxRef = React.useRef(clampedPageIdx)
