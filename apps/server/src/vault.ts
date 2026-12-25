@@ -1398,6 +1398,7 @@ export interface WriteVaultDocumentOptions {
   contentHash?: string
   returnContentHash?: boolean
   expectedDiskHash?: string | null
+  onDiskHashWritten?: (hash: string, content: string) => void
 }
 
 async function inspectExistingTargetAsync(
@@ -1936,6 +1937,7 @@ export async function writeVaultDocumentWithQuotaAsync(
   revision?: RevisionSummaryRow | null
   contentHash?: string
   externalConflict?: { diskContent: string; diskHash: string }
+  invalidEncoding?: boolean
 }> {
   assertValidAuthor(options?.author)
   assertValidRevisionMessage(options?.snapshotMessage)
@@ -1959,19 +1961,6 @@ export async function writeVaultDocumentWithQuotaAsync(
         "A document already exists at this path. Choose a different path."
       )
     if (options?.createOnly && existsOnDisk) throw conflict()
-    if (options?.expectedDiskHash != null && existsOnDisk) {
-      const diskContent = normalizeNewlines(await readFile(absPath, "utf8"))
-      const diskHash = createHash("sha256").update(diskContent).digest("hex")
-      if (diskHash !== options.expectedDiskHash) {
-        return {
-          path: cleanRel,
-          content: diskContent,
-          kind: meta.kind,
-          contentHash: diskHash,
-          externalConflict: { diskContent, diskHash },
-        }
-      }
-    }
     const usage = await getOrScanVaultUsageAsync(rootAbs)
 
     if (!existsOnDisk && usage.documents.has(cleanRel)) {
@@ -2038,6 +2027,33 @@ export async function writeVaultDocumentWithQuotaAsync(
     try {
       await mkdir(path.dirname(absPath), { recursive: true })
       recordDirectoriesUsage(rootAbs, missingDirs)
+      if (options?.expectedDiskHash != null && existsOnDisk) {
+        const rawBytes = await readFile(absPath)
+        let decoded: string
+        try {
+          decoded = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes)
+        } catch {
+          releaseReservation()
+          return {
+            path: cleanRel,
+            content: "",
+            kind: meta.kind,
+            invalidEncoding: true,
+          }
+        }
+        const diskContent = normalizeNewlines(decoded)
+        const diskHash = createHash("sha256").update(diskContent).digest("hex")
+        if (diskHash !== options.expectedDiskHash) {
+          releaseReservation()
+          return {
+            path: cleanRel,
+            content: diskContent,
+            kind: meta.kind,
+            contentHash: diskHash,
+            externalConflict: { diskContent, diskHash },
+          }
+        }
+      }
       try {
         await writeFile(absPath, normalized, {
           encoding: "utf8",
@@ -2048,6 +2064,12 @@ export async function writeVaultDocumentWithQuotaAsync(
           throw conflict()
         }
         throw err
+      }
+      if (options?.onDiskHashWritten) {
+        const writtenHash =
+          precomputedHash ??
+          createHash("sha256").update(normalized).digest("hex")
+        options.onDiskHashWritten(writtenHash, normalized)
       }
       let mtimeMs = Date.now()
       try {
