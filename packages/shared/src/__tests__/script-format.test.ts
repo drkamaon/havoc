@@ -705,6 +705,11 @@ describe("Batch 1B: lossless split writes", () => {
     expect(
       patchComicScriptBlock(appendedLineStale, doc, 0, 0, (b) => ({ ...b, tl: "New" }))
     ).toBeNull()
+
+    const appendedLooseH3Stale = input.replace("Old TL\n", "Old TL\n### two words\n")
+    expect(
+      patchComicScriptBlock(appendedLooseH3Stale, doc, 0, 0, (b) => ({ ...b, tl: "New" }))
+    ).toBeNull()
   })
 
   test("patchComicScriptBlock preserves CRLF when patching a heading-only block", () => {

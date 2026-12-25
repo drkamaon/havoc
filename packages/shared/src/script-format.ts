@@ -1836,7 +1836,7 @@ export function patchComicScriptBlock(
     if (
       nextNonBlank !== null &&
       !ANY_H2_RE.test(nextNonBlank) &&
-      !ANY_H3_RE.test(nextNonBlank)
+      !BLOCK_HEADING_RE.test(nextNonBlank)
     ) {
       return null
     }
