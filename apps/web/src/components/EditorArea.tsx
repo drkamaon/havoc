@@ -173,6 +173,7 @@ export const EditorArea = React.memo(function EditorArea({
   onOpenWikilink,
   resolveAssetUrl,
   onUploadAsset,
+  isDocumentActive,
   onFocusBlock,
   onNewScript,
   onOpenCommandPalette,
@@ -206,6 +207,7 @@ export const EditorArea = React.memo(function EditorArea({
   onOpenWikilink: (target: string) => void
   resolveAssetUrl: (ref: string) => string
   onUploadAsset: (file: File) => Promise<{ path: string; name: string }>
+  isDocumentActive?: (path: string) => boolean
   onFocusBlock: (blockId: string | null) => void
   onNewScript: () => void
   onOpenCommandPalette: () => void
@@ -261,6 +263,7 @@ export const EditorArea = React.memo(function EditorArea({
         activeProfile={activeProfile}
         resolveAssetUrl={resolveAssetUrl}
         onUploadAsset={onUploadAsset}
+        isDocumentActive={isDocumentActive}
         activeBlockId={activeBlockId}
         activeBlockStore={activeBlockStore}
         blockById={blockById}

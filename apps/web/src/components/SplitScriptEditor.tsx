@@ -1774,6 +1774,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   activeProfile,
   resolveAssetUrl,
   onUploadAsset,
+  isDocumentActive,
   activeBlockId,
   activeBlockStore,
   blockById,
@@ -1792,6 +1793,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   activeProfile: TyperProfile | null
   resolveAssetUrl: (ref: string) => string
   onUploadAsset: (file: File) => Promise<{ path: string; name: string }>
+  isDocumentActive?: (path: string) => boolean
   activeBlockId?: string | null
   activeBlockStore?: ActiveBlockStore
   blockById?: BlockByIdLookup
@@ -2652,7 +2654,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       if (!file) return
       const target = uploadTargetRef.current
       const uploaded = await onUploadAsset(file)
-      if (target?.aborted) return
+      if (target?.aborted || (docKey && isDocumentActive && !isDocumentActive(docKey))) return
       commitDoc((base) => ({
         ...base,
         pages: base.pages.map((page, idx) =>
@@ -2660,7 +2662,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
         ),
       }))
     },
-    [commitDoc, onUploadAsset]
+    [commitDoc, docKey, isDocumentActive, onUploadAsset]
   )
 
   const prefixItems = React.useMemo(() => {
