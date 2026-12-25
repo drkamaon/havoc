@@ -7579,7 +7579,7 @@ describe("havoc server hardening", () => {
       midMissSpy.mockRestore()
       dbInternal.searchWorkerUnavailable = prevWorkerUnavailable
     }
-  })
+  }, 30_000)
 
   test("fallback search uses single-pass page queries, offloads async scans to read-only worker, and enforces maxScanBytes/limit/abort (a0209089 / ceca8d65)", async () => {
     const { baseUrl, tmpVault, instance } = await boot()

@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -56,4 +56,7 @@ jobs:
       - run: npm ci
       # The server and web tests import @havoc/shared from its build output.
       - run: npm --workspace @havoc/shared run build
+      # Some server tests run the compiled output in apps/server/dist.
+      - if: matrix.pkg == 'server'
+        run: npm --workspace @havoc/server run build
       - run: npm --workspace @havoc/${{ matrix.pkg }} run test ${{ matrix.args }}
