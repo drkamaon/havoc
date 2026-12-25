@@ -565,8 +565,33 @@ describe("Batch 1B: lossless split writes", () => {
     expect(out.startsWith("---\nsource: ch1")).toBe(true)
   })
 
-  test("patchComicScriptBlock leaves invalid frontmatter, prose, ## Notes, and extra blank lines byte-for-byte untouched", () => {
+  test("preserves closed invalid YAML even when the error message contains 'Unterminated'", () => {
     const input = [
+      "---",
+      'source: "Unterminated quote',
+      "credits: Alice, Bob",
+      "status: draft",
+      "---",
+      "",
+      "## Page 01",
+      "",
+      "### p01-b01 `bubble`",
+      "> Hello",
+      "",
+      "Hi",
+      "",
+    ].join("\n")
+
+    const doc = parseComicScript(input)
+    expect(doc.frontmatterError).toBeTruthy()
+    expect(doc.frontmatterSpan).toBeDefined()
+    const out = serializeComicScript(doc)
+    expect(out.startsWith('---\nsource: "Unterminated quote\ncredits: Alice, Bob\nstatus: draft\n---')).toBe(true)
+    expect(out).not.toContain("---\n{}\n---")
+  })
+
+  test("patchComicScriptBlock leaves invalid frontmatter, prose, ## Notes, and extra blank lines byte-for-byte untouched", () => {
+    const prefix = [
       "---",
       "source: raw, unquoted: bad",
       "credits: Alice, Bob",
@@ -577,17 +602,28 @@ describe("Batch 1B: lossless split writes", () => {
       "Stray prose under the page heading.",
       "",
       "",
+    ].join("\n")
+    const targetBlock = [
       "### p01-b01 `bubble`",
       "> Hello",
       "",
       "",
       "Old TL",
+    ].join("\n")
+    const suffix = [
+      "",
+      "",
+      "### p01-b02 `bubble`",
+      "> Second line",
+      "",
+      "Second TL",
       "",
       "",
       "## Notes",
       "Keep this translator note intact.",
       "",
     ].join("\n")
+    const input = prefix + targetBlock + suffix
 
     const doc = parseComicScript(input)
     expect(doc.frontmatterError).toBeTruthy()
@@ -597,13 +633,72 @@ describe("Batch 1B: lossless split writes", () => {
     }))
 
     expect(patched).not.toBeNull()
-    expect(patched!.markdown).toContain("source: raw, unquoted: bad")
-    expect(patched!.markdown).toContain("credits: Alice, Bob")
-    expect(patched!.markdown).toContain("status: draft")
-    expect(patched!.markdown).toContain("Stray prose under the page heading.")
-    expect(patched!.markdown).toContain("## Notes\nKeep this translator note intact.")
-    expect(patched!.markdown).toContain("\n\n\n### p01-b01 `bubble`")
-    expect(patched!.markdown).toContain("New TL")
-    expect(patched!.markdown).not.toContain("Old TL")
+    const expectedBlock = "### p01-b01 `bubble`\n> Hello\n\nNew TL"
+    expect(patched!.markdown).toBe(prefix + expectedBlock + suffix)
+
+    // Verify subsequent block can still be patched cleanly using shifted offset
+    const patchedSecond = patchComicScriptBlock(
+      patched!.markdown,
+      patched!.doc,
+      0,
+      1,
+      (block) => ({ ...block, tl: "Second TL updated" })
+    )
+    expect(patchedSecond).not.toBeNull()
+    expect(patchedSecond!.markdown).toBe(
+      prefix +
+        expectedBlock +
+        suffix.replace("Second TL", "Second TL updated")
+    )
+  })
+
+  test("patchComicScriptBlock supports CRLF documents losslessly", () => {
+    const prefix = [
+      "---",
+      "source: ch1",
+      "status: draft",
+      "---",
+      "",
+      "## Page 01",
+      "Prose line.",
+      "",
+    ].join("\r\n")
+    const targetBlock = ["### p01-b01 `bubble`", "> Hello", "", "Old"].join("\r\n")
+    const suffix = ["", "", "## Notes", "Keep CRLF notes.", ""].join("\r\n")
+    const input = prefix + targetBlock + suffix
+
+    const doc = parseComicScript(input)
+    const patched = patchComicScriptBlock(input, doc, 0, 0, (block) => ({
+      ...block,
+      tl: "New",
+    }))
+
+    expect(patched).not.toBeNull()
+    expect(patched!.markdown).toBe(
+      prefix + ["### p01-b01 `bubble`", "> Hello", "", "New"].join("\r\n") + suffix
+    )
+  })
+
+  test("patchComicScriptBlock returns null for stale body spans (length-changed and same-length)", () => {
+    const input = [
+      "## Page 01",
+      "",
+      "### p01-b01 `bubble`",
+      "> Hello",
+      "",
+      "Old TL",
+      "",
+    ].join("\n")
+
+    const doc = parseComicScript(input)
+    const sameLengthStale = input.replace("> Hello", "> World")
+    expect(
+      patchComicScriptBlock(sameLengthStale, doc, 0, 0, (b) => ({ ...b, tl: "New" }))
+    ).toBeNull()
+
+    const lengthChangedStale = input.replace("> Hello", "> Hello there friend")
+    expect(
+      patchComicScriptBlock(lengthChangedStale, doc, 0, 0, (b) => ({ ...b, tl: "New" }))
+    ).toBeNull()
   })
 })

@@ -2277,8 +2277,8 @@ function HavocWorkbench({
       const doc = parsedDocRef.current
       if (doc.frontmatterError) {
         notify(
-          "Cannot change status while YAML frontmatter is invalid or unclosed. Fix the frontmatter in Code view first.",
-          "warning"
+          "Cannot change status",
+          "YAML frontmatter is invalid or unclosed. Fix the frontmatter in Code view first."
         )
         return
       }
