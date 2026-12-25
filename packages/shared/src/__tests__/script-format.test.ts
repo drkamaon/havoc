@@ -514,3 +514,96 @@ c
     }
   })
 })
+
+describe("Batch 1B: lossless split writes", () => {
+  test("preserves invalid YAML frontmatter verbatim in serializeComicScript", () => {
+    const input = [
+      "---",
+      "source: raw, unquoted: bad",
+      "credits: Alice, Bob",
+      "status: draft",
+      "---",
+      "",
+      "## Page 01",
+      "",
+      "### p01-b01 `bubble`",
+      "> Hello",
+      "",
+      "Hi",
+      "",
+    ].join("\n")
+
+    const doc = parseComicScript(input)
+    expect(doc.frontmatterError).toBeTruthy()
+    const out = serializeComicScript(doc)
+    expect(out).toContain("source: raw, unquoted: bad")
+    expect(out).toContain("credits: Alice, Bob")
+    expect(out).toContain("status: draft")
+    expect(out).not.toContain("---\n{}\n---")
+  })
+
+  test("does not prepend {} frontmatter for unclosed frontmatter", () => {
+    const input = [
+      "---",
+      "source: ch1",
+      "credits: Alice",
+      "status: draft",
+      "",
+      "## Page 01",
+      "",
+      "### p01-b01 `bubble`",
+      "> Hello",
+      "",
+      "Hi",
+      "",
+    ].join("\n")
+
+    const doc = parseComicScript(input)
+    expect(doc.frontmatterError).toMatch(/Unterminated/i)
+    const out = serializeComicScript(doc)
+    expect(out).not.toContain("---\n{}\n---")
+    expect(out.startsWith("---\nsource: ch1")).toBe(true)
+  })
+
+  test("patchComicScriptBlock leaves invalid frontmatter, prose, ## Notes, and extra blank lines byte-for-byte untouched", () => {
+    const input = [
+      "---",
+      "source: raw, unquoted: bad",
+      "credits: Alice, Bob",
+      "status: draft",
+      "---",
+      "",
+      "## Page 01",
+      "Stray prose under the page heading.",
+      "",
+      "",
+      "### p01-b01 `bubble`",
+      "> Hello",
+      "",
+      "",
+      "Old TL",
+      "",
+      "",
+      "## Notes",
+      "Keep this translator note intact.",
+      "",
+    ].join("\n")
+
+    const doc = parseComicScript(input)
+    expect(doc.frontmatterError).toBeTruthy()
+    const patched = patchComicScriptBlock(input, doc, 0, 0, (block) => ({
+      ...block,
+      tl: "New TL",
+    }))
+
+    expect(patched).not.toBeNull()
+    expect(patched!.markdown).toContain("source: raw, unquoted: bad")
+    expect(patched!.markdown).toContain("credits: Alice, Bob")
+    expect(patched!.markdown).toContain("status: draft")
+    expect(patched!.markdown).toContain("Stray prose under the page heading.")
+    expect(patched!.markdown).toContain("## Notes\nKeep this translator note intact.")
+    expect(patched!.markdown).toContain("\n\n\n### p01-b01 `bubble`")
+    expect(patched!.markdown).toContain("New TL")
+    expect(patched!.markdown).not.toContain("Old TL")
+  })
+})

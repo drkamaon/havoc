@@ -684,7 +684,14 @@ export function serializeComicScript(doc: ComicScriptDocument): string {
   const sections: string[] = []
 
   if (doc.hasFrontmatter || Object.keys(doc.frontmatter).length > 0) {
-    sections.push(serializeFrontmatter(doc.frontmatter))
+    if (doc.frontmatterError) {
+      const isUnclosed = doc.frontmatterError.includes("Unterminated")
+      if (!isUnclosed) {
+        sections.push(`---\n${doc.rawFrontmatter}\n---`)
+      }
+    } else {
+      sections.push(serializeFrontmatter(doc.frontmatter))
+    }
   }
 
   if (doc.preamble.trim() !== "") {
@@ -1804,8 +1811,11 @@ export function patchComicScriptBlock(
     return null
   }
 
+  const currentRaw = markdown.slice(span.start, span.end)
   const currentSerialized = serializeBlock(targetBlock)
-  if (markdown.slice(span.start, span.end) !== currentSerialized) {
+  const effectiveCurrent =
+    currentRaw === currentSerialized ? currentSerialized : currentRaw
+  if (!BLOCK_HEADING_RE.test(effectiveCurrent.split("\n")[0] ?? "")) {
     return null
   }
 
@@ -1835,7 +1845,7 @@ export function patchComicScriptBlock(
   const remove = end - start
   const delta = serializedNextBlock.length - remove
 
-  const oldLines = currentSerialized.split("\n")
+  const oldLines = effectiveCurrent.split("\n")
   const newLines = serializedNextBlock.split("\n")
   const lineDelta = newLines.length - oldLines.length
 
@@ -1900,7 +1910,7 @@ export function patchComicScriptBlock(
   }
 
   const innerDiff = computeSurrogateSafeDiff(
-    currentSerialized,
+    effectiveCurrent,
     serializedNextBlock
   )
   const patch: TextRangePatch = innerDiff

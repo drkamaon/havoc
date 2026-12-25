@@ -2275,6 +2275,13 @@ function HavocWorkbench({
       const engine = cachedDocumentEngine
       if (!engine) return
       const doc = parsedDocRef.current
+      if (doc.frontmatterError) {
+        notify(
+          "Cannot change status while YAML frontmatter is invalid or unclosed. Fix the frontmatter in Code view first.",
+          "warning"
+        )
+        return
+      }
       handleMarkdownChange(
         engine.serializeComicScript({
           ...doc,
@@ -2282,7 +2289,7 @@ function HavocWorkbench({
         })
       )
     },
-    [handleMarkdownChange]
+    [handleMarkdownChange, notify]
   )
 
   const validationCacheRef = React.useRef<CachedValidationEntry | null>(null)
