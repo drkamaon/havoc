@@ -2161,10 +2161,15 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
       }
       orphanListRef.current?.syncScroll()
       pageListRef.current?.syncScroll()
+      setRevision((value) => value + 1)
       return
     }
-    if (pendingDraftsRef.current.size === 0) return
+    if (pendingDraftsRef.current.size === 0) {
+      setRevision((value) => value + 1)
+      return
+    }
     commitBlockEdit(null)
+    setRevision((value) => value + 1)
   }, [commitBlockEdit, doc.frontmatter.chapter, markdown, scrollController])
 
   const prevPageIdxRef = React.useRef(clampedPageIdx)

@@ -1770,18 +1770,20 @@ describe("havoc server hardening", () => {
     await new Promise((r) => setTimeout(r, 60))
     expect(peerObserver.awareness.getStates().has(303)).toBe(false)
 
-    // (c) Forging peer A's clientID (101) closes offending socket with 1008 and preserves Alice's state.
+    // (c) Forging peer A's clientID (101) is ignored without closing the socket and preserves Alice's state.
     const peerSpoof = await connectWithAwareness()
-    const spoofClosed = new Promise<number>((resolve) =>
-      peerSpoof.ws.on("close", (code) => resolve(code))
-    )
+    let spoofClosed = false
+    peerSpoof.ws.on("close", () => {
+      spoofClosed = true
+    })
     peerSpoof.ws.send(
       encodeRawAwarenessMessage([
         { clientID: 101, clock: 99, state: { user: "Mallory" } },
       ])
     )
-    expect(await withTimeout(spoofClosed, 4000)).toBe(1008)
-    await new Promise((r) => setTimeout(r, 60))
+    await new Promise((r) => setTimeout(r, 120))
+    expect(spoofClosed).toBe(false)
+    expect(peerSpoof.ws.readyState).toBe(WebSocket.OPEN)
     expect(peerObserver.awareness.getStates().get(101)).toEqual({
       user: "Alice",
       pad: "x".repeat(120),
