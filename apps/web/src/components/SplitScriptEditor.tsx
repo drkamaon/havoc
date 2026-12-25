@@ -1767,6 +1767,7 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
 })
 
 export const SplitScriptEditor = React.memo(function SplitScriptEditor({
+  docKey,
   markdown,
   parsedDoc,
   onChange,
@@ -1784,6 +1785,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   zoom: zoomProp,
   onZoomChange,
 }: {
+  docKey?: string
   markdown: string
   parsedDoc?: ComicScriptDocument
   onChange: (nextMarkdown: string, meta?: MarkdownChangeMeta) => void
@@ -2637,11 +2639,20 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     [commitDoc]
   )
 
+  const uploadTargetRef = React.useRef<AbortSignal | null>(null)
+  React.useLayoutEffect(() => {
+    const target = new AbortController()
+    uploadTargetRef.current = target.signal
+    return () => target.abort()
+  }, [docKey])
+
   const handleAttachPageImage = React.useCallback(
     async (files: File[], pageIdx: number) => {
       const file = files[0]
       if (!file) return
+      const target = uploadTargetRef.current
       const uploaded = await onUploadAsset(file)
+      if (target?.aborted) return
       commitDoc((base) => ({
         ...base,
         pages: base.pages.map((page, idx) =>
