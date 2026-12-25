@@ -1397,6 +1397,7 @@ export interface WriteVaultDocumentOptions {
   ftsQuietDebounceMs?: number
   contentHash?: string
   returnContentHash?: boolean
+  expectedDiskHash?: string | null
 }
 
 async function inspectExistingTargetAsync(
@@ -1934,6 +1935,7 @@ export async function writeVaultDocumentWithQuotaAsync(
   kind: "script" | "note"
   revision?: RevisionSummaryRow | null
   contentHash?: string
+  externalConflict?: { diskContent: string; diskHash: string }
 }> {
   assertValidAuthor(options?.author)
   assertValidRevisionMessage(options?.snapshotMessage)
@@ -1957,6 +1959,19 @@ export async function writeVaultDocumentWithQuotaAsync(
         "A document already exists at this path. Choose a different path."
       )
     if (options?.createOnly && existsOnDisk) throw conflict()
+    if (options?.expectedDiskHash != null && existsOnDisk) {
+      const diskContent = normalizeNewlines(await readFile(absPath, "utf8"))
+      const diskHash = createHash("sha256").update(diskContent).digest("hex")
+      if (diskHash !== options.expectedDiskHash) {
+        return {
+          path: cleanRel,
+          content: diskContent,
+          kind: meta.kind,
+          contentHash: diskHash,
+          externalConflict: { diskContent, diskHash },
+        }
+      }
+    }
     const usage = await getOrScanVaultUsageAsync(rootAbs)
 
     if (!existsOnDisk && usage.documents.has(cleanRel)) {

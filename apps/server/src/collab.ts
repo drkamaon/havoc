@@ -53,6 +53,49 @@ import {
 
 export { applyMinimalYTextDiff }
 
+/**
+ * Merges an external disk edit with the open room's local Markdown text so
+ * neither side is silently lost. Preserves common prefix/suffix lines and
+ * retains both external and local differing middle sections.
+ */
+export function mergeExternalDiskContent(
+  localMarkdown: string,
+  externalMarkdown: string
+): string {
+  if (localMarkdown === externalMarkdown) return localMarkdown
+  if (externalMarkdown.length === 0) return localMarkdown
+  if (localMarkdown.length === 0) return externalMarkdown
+  if (externalMarkdown.includes(localMarkdown)) return externalMarkdown
+  if (localMarkdown.includes(externalMarkdown)) return localMarkdown
+
+  const localLines = localMarkdown.split("\n")
+  const extLines = externalMarkdown.split("\n")
+
+  let prefix = 0
+  const maxPrefix = Math.min(localLines.length, extLines.length)
+  while (prefix < maxPrefix && localLines[prefix] === extLines[prefix]) {
+    prefix++
+  }
+
+  let localSuffix = localLines.length
+  let extSuffix = extLines.length
+  while (
+    localSuffix > prefix &&
+    extSuffix > prefix &&
+    localLines[localSuffix - 1] === extLines[extSuffix - 1]
+  ) {
+    localSuffix--
+    extSuffix--
+  }
+
+  const head = localLines.slice(0, prefix)
+  const extMid = extLines.slice(prefix, extSuffix)
+  const localMid = localLines.slice(prefix, localSuffix)
+  const tail = localLines.slice(localSuffix)
+
+  return [...head, ...extMid, ...localMid, ...tail].join("\n")
+}
+
 const MESSAGE_SYNC = 0
 const MESSAGE_AWARENESS = 1
 
@@ -3982,7 +4025,7 @@ export class CollabHub {
               }
               const now = Date.now()
               const shouldSnapshot = now - room.lastAutoRevisionAt > 60_000
-              const persisted = await writeVaultDocumentWithQuotaAsync(
+              let persisted = await writeVaultDocumentWithQuotaAsync(
                 this.vaultDir,
                 this.db,
                 room.docPath,
@@ -3998,9 +4041,76 @@ export class CollabHub {
                     : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
                   contentHash: markdownHash,
                   returnContentHash: markdownHash === undefined,
+                  expectedDiskHash: room.lastPersistedMarkdownHash,
                 }
               )
-              if (
+              if (persisted.externalConflict) {
+                const { diskContent, diskHash } = persisted.externalConflict
+                // Preserve the external disk version as a revision in history.
+                this.db.createRevision({
+                  docPath: room.docPath,
+                  message: "External disk edit",
+                  author: "disk",
+                  content: diskContent,
+                  contentHash: diskHash,
+                  force: true,
+                  includeContent: false,
+                })
+                const merged = mergeExternalDiskContent(markdown, diskContent)
+                const mergedBytes = Buffer.byteLength(merged, "utf8")
+                if (merged !== markdown && !room.destroyed && room.doc === docAtStart) {
+                  room.doc.transact(() => {
+                    applyMinimalYTextDiff(room.doc.getText("markdown"), merged)
+                  }, "external-merge")
+                  room.textBytes = mergedBytes
+                  room.textBytesDirty = false
+                }
+                room.lastPersistedMarkdownHash = diskHash
+                try {
+                  await this.flushRoomSnapshotAsync(room, {
+                    allowDuringClose: room.persistAllowClose,
+                    mode: room.persistTeardown ? "compact" : "delta",
+                  })
+                } catch (err) {
+                  console.error(
+                    `[collab] Failed to flush Yjs snapshot after external merge for ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
+                  )
+                }
+                const mergedSeq = room.docSeq
+                const mergedHash = sha256Hex(merged)
+                persisted = await writeVaultDocumentWithQuotaAsync(
+                  this.vaultDir,
+                  this.db,
+                  room.docPath,
+                  merged,
+                  this.vaultQuotas,
+                  {
+                    author: "collab",
+                    snapshotMessage: "Merged external disk edit",
+                    ftsQuietDebounceMs: room.persistTeardown
+                      ? undefined
+                      : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
+                    contentHash: mergedHash,
+                    returnContentHash: false,
+                    expectedDiskHash: diskHash,
+                  }
+                )
+                if (
+                  room.doc === docAtStart &&
+                  room.workerEpoch === epochAtStart &&
+                  (room.lastPersistedDocSeq === null ||
+                    mergedSeq >= room.lastPersistedDocSeq)
+                ) {
+                  const resolvedHash =
+                    persisted.contentHash ?? mergedHash
+                  room.lastPersistedMarkdownHash = resolvedHash
+                  room.lastPersistedDocSeq = mergedSeq
+                  room.lastPersistedTextBytes = mergedBytes
+                }
+                if (shouldSnapshot) {
+                  room.lastAutoRevisionAt = now
+                }
+              } else if (
                 room.doc === docAtStart &&
                 room.workerEpoch === epochAtStart &&
                 (room.lastPersistedDocSeq === null ||
@@ -4014,7 +4124,7 @@ export class CollabHub {
                 room.lastPersistedDocSeq = seqAtStart
                 room.lastPersistedTextBytes = nextTextBytes
               }
-              if (shouldSnapshot) {
+              if (shouldSnapshot && !persisted.externalConflict) {
                 room.lastAutoRevisionAt = now
               }
             } else if (!markdownChanged) {
