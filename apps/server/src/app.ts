@@ -482,6 +482,13 @@ export function createApp(deps: {
     try {
       const clean = requireMarkdownPath(rawPath)
       const resolved = await statVaultDocumentAsync(config.vaultDir, clean)
+      if (c.req.query("fields") === "sha256") {
+        // Always read the same normalized disk text as the full GET. Metadata
+        // alone cannot distinguish equal-size edits in the same clock tick.
+        const { content } = await readResolvedVaultDocumentAsync(resolved)
+        c.header("Cache-Control", "no-store")
+        return c.json({ sha256: createHash("sha256").update(content).digest("hex") })
+      }
       const row = db.getDocument(resolved.relPath)
       const revisionCount = db.countRevisions(resolved.relPath)
       const etag = computeDocumentMetadataEtag(

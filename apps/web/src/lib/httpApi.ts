@@ -70,6 +70,7 @@ export interface ApiClient {
     signal?: AbortSignal
   ): Promise<VaultSearchResult[]>
   getDocument(docPath: string): Promise<DocumentPayload>
+  getDocumentProof?(docPath: string): Promise<{ sha256: string } | { content: string }>
   createDocument(input: {
     path: string
     content: string
@@ -191,6 +192,12 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
         signal ? { signal } : undefined
       )
       return data.results
+    },
+    getDocumentProof(docPath) {
+      return fetchJson<{ sha256: string } | { content: string }>(
+        `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}&fields=sha256`,
+        { cache: "no-store" }
+      )
     },
     async getDocument(docPath) {
       const cached = getCachedDocument(docPath)

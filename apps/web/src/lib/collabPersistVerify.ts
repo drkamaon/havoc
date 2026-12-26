@@ -1,4 +1,5 @@
 export interface CollabPersistVerifierOptions {
+  getDocumentProof?: (docPath: string) => Promise<{ sha256: string } | { content: string }>
   getDocumentContent: (docPath: string) => Promise<string>
   isLatestContent: (docPath: string, expectedContent: string) => boolean
   onVerified: (docPath: string, content: string) => void
@@ -11,6 +12,35 @@ export interface CollabPersistVerifier {
   schedule: (docPath: string, expectedContent: string, attempt?: number) => void
   clear: (docPath: string) => void
   clearAll: () => void
+}
+
+async function matchesDisk(
+  options: CollabPersistVerifierOptions,
+  path: string,
+  expected: string
+): Promise<boolean> {
+  // UTF-8 encoders replace lone surrogates, so digest equality would lose
+  // distinctions that the original string comparison preserves.
+  const subtle = globalThis.crypto?.subtle
+  if (options.getDocumentProof && subtle && !/[\uD800-\uDFFF]/u.test(expected)) {
+    let digest: ArrayBuffer | undefined
+    try {
+      digest = await subtle.digest("SHA-256", new TextEncoder().encode(expected))
+    } catch {
+      // Some WebViews expose Web Crypto without supporting SHA-256.
+    }
+    if (digest) {
+      const proof = await options.getDocumentProof(path)
+      // Older servers ignore the projection and return the full document.
+      if ("content" in proof) return proof.content === expected
+      if (/^[0-9a-f]{64}$/.test(proof.sha256)) {
+        return proof.sha256 === Array.from(new Uint8Array(digest), (byte) =>
+          byte.toString(16).padStart(2, "0")
+        ).join("")
+      }
+    }
+  }
+  return (await options.getDocumentContent(path)) === expected
 }
 
 export function createCollabPersistVerifier(
@@ -52,12 +82,11 @@ export function createCollabPersistVerifier(
       docPath,
       setTimeout(() => {
         timers.delete(docPath)
-        options
-          .getDocumentContent(docPath)
-          .then((diskContent) => {
+        matchesDisk(options, docPath, expectedContent)
+          .then((matches) => {
             if (gens.get(docPath) !== gen) return
             if (!options.isLatestContent(docPath, expectedContent)) return
-            if (diskContent === expectedContent) {
+            if (matches) {
               options.onVerified(docPath, expectedContent)
               return
             }
