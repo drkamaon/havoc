@@ -1102,7 +1102,7 @@ function HavocWorkbench({
     })
   }
   const activePathRef = React.useRef<string | null>(activeDocPath)
-  const pendingRestoresRef = React.useRef(new Map<string, { draft?: string }>())
+  const pendingRestoresRef = React.useRef(new Map<string, { edited: boolean; draft?: string }>())
   const restoreVersionsRef = React.useRef(new Map<string, number>())
   const latestMarkdownRef = React.useRef(markdown)
   const documentHistoryRef = React.useRef(new DocumentHistory())
@@ -1354,6 +1354,13 @@ function HavocWorkbench({
         restoreVersion === restoreVersionsRef.current.get(docPath) &&
         pendingRestoresRef.current.get(docPath)?.draft === undefined
       const shouldLoadRevisions = scmOpenRef.current
+      const pendingDraft = pendingRestoresRef.current.get(docPath)?.draft
+      if (pendingDraft !== undefined && !openTabCacheRef.current.has(docPath) && cachedDocumentEngine) {
+        openTabCacheRef.current.set(docPath, {
+          markdown: pendingDraft,
+          parsedDoc: cachedDocumentEngine.parseComicScript(pendingDraft),
+        })
+      }
       const cached = openTabCacheRef.current.get(docPath)
       if (cached !== undefined) {
         const revReqId = ++revisionRequestIdRef.current
@@ -1529,7 +1536,6 @@ function HavocWorkbench({
 
   const handleRemoteMarkdown = React.useCallback(
     (nextMd: string, docPath: string, deltaRange?: TextDeltaRange) => {
-      if (pendingRestoresRef.current.get(docPath)?.draft !== undefined) return
       const engine = cachedDocumentEngine
       if (!engine) return
       if (docPath !== activePathRef.current) {
@@ -1693,9 +1699,13 @@ function HavocWorkbench({
       })
       const pendingRestore = pendingRestoresRef.current.get(currentPath)
       if (pendingRestore) {
-        pendingRestore.draft = nextMarkdown
-        clearCollabVerify(currentPath)
-        return
+        pendingRestore.edited = true
+        pendingRestore.draft = undefined
+        if (!collabEnabled || collabRef.current.status !== "synced") {
+          pendingRestore.draft = nextMarkdown
+          clearCollabVerify(currentPath)
+          return
+        }
       }
       if (meta?.patch) {
         collabRef.current.applyTextPatch(meta.patch, "local-ui", nextMarkdown)
@@ -2116,7 +2126,7 @@ function HavocWorkbench({
     async (revisionId: number) => {
       const currentPath = activePathRef.current
       if (!currentPath || pendingRestoresRef.current.has(currentPath)) return
-      const pendingRestore: { draft?: string } = {}
+      const pendingRestore: { edited: boolean; draft?: string } = { edited: false }
       pendingRestoresRef.current.set(currentPath, pendingRestore)
       const [restored, engine] = await Promise.all([
         api.restoreRevision(revisionId, currentPath, userNameRef.current),
@@ -2135,7 +2145,7 @@ function HavocWorkbench({
       const prevCached = openTabCacheRef.current.get(currentPath)
       const nextRevCount =
         restored.revisionCount ?? (prevCached?.revisionCount ?? 0) + 1
-      if (pendingRestore.draft !== undefined) {
+      if (pendingRestore.edited) {
         if (prevCached) prevCached.revisionCount = nextRevCount
         if (activePathRef.current === currentPath && scmOpenRef.current) {
           await loadRevisions(currentPath)
