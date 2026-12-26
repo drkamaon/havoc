@@ -251,10 +251,6 @@ export function findDirtyTopLevelKeys(
 ): Set<NodeKey> {
   const root = $getRoot()
   const rootKey = root.getKey()
-  // Lexical history swaps the editor state and marks only the root dirty.
-  if (dirtyElements.size === 1 && dirtyElements.has(rootKey) && dirtyLeaves.size === 0) {
-    return new Set(root.getChildrenKeys())
-  }
   const dirtyTop = new Set<NodeKey>()
 
   const markTopLevel = (key: NodeKey) => {

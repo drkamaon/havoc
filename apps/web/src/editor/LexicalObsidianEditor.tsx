@@ -48,6 +48,7 @@ import {
   CLEAR_HISTORY_COMMAND,
   COMMAND_PRIORITY_HIGH,
   FORMAT_TEXT_COMMAND,
+  HISTORIC_TAG,
   HISTORY_MERGE_TAG,
   REDO_COMMAND,
   SKIP_SCROLL_INTO_VIEW_TAG,
@@ -866,6 +867,25 @@ function IncrementalChangePlugin({
         }
         // Match `OnChangePlugin ignoreSelectionChange`: ignore selection-only updates.
         if (dirtyElements.size === 0 && dirtyLeaves.size === 0) {
+          return
+        }
+        if (tags.has(HISTORIC_TAG)) {
+          // Lexical history can mark unrelated formatted blocks dirty and omit
+          // the edited block. Keep exact source for equivalent exports.
+          const previous = prevEditorState.read(() =>
+            new Map($getRoot().getChildren().map((child) =>
+              [child.getKey(), exportSingleTopLevelChild(child, transformers)] as const
+            ))
+          )
+          editorState.read(() => {
+            for (const child of $getRoot().getChildren()) {
+              const key = child.getKey()
+              if (previous.get(key) !== exportSingleTopLevelChild(child, transformers)) {
+                dirtyKeysRef.current.add(key)
+              }
+            }
+          })
+          onLocalChange(editorState)
           return
         }
         const dirtyTopKeys = editorState.read(() =>
