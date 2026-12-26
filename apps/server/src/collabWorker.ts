@@ -55,6 +55,8 @@ export interface MinimalTextDiff {
   estimatedDeltaBytes: number
 }
 
+const DIFF_COMPARE_CHUNK = 4096
+
 export function computeMinimalTextDiff(
   prevText: string,
   nextText: string
@@ -74,7 +76,15 @@ export function computeMinimalTextDiff(
   const nextLen = nextText.length
   const minLen = Math.min(prevLen, nextLen)
 
+  // Comparing chunks first avoids per-char UTF-16 scans on large documents.
   let prefix = 0
+  while (
+    prefix + DIFF_COMPARE_CHUNK <= minLen &&
+    prevText.slice(prefix, prefix + DIFF_COMPARE_CHUNK) ===
+      nextText.slice(prefix, prefix + DIFF_COMPARE_CHUNK)
+  ) {
+    prefix += DIFF_COMPARE_CHUNK
+  }
   while (
     prefix < minLen &&
     prevText.charCodeAt(prefix) === nextText.charCodeAt(prefix)
@@ -91,6 +101,13 @@ export function computeMinimalTextDiff(
 
   let suffix = 0
   const maxSuffix = minLen - prefix
+  while (
+    suffix + DIFF_COMPARE_CHUNK <= maxSuffix &&
+    prevText.slice(prevLen - suffix - DIFF_COMPARE_CHUNK, prevLen - suffix) ===
+      nextText.slice(nextLen - suffix - DIFF_COMPARE_CHUNK, nextLen - suffix)
+  ) {
+    suffix += DIFF_COMPARE_CHUNK
+  }
   while (
     suffix < maxSuffix &&
     prevText.charCodeAt(prevLen - 1 - suffix) ===
