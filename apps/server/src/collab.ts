@@ -48,6 +48,8 @@ import {
   resolveVaultPathAsync,
   VaultError,
   writeVaultDocumentWithQuotaAsync,
+  getVaultWriteSeq,
+  ExternalEditGuardError,
   type VaultQuotaLimits,
 } from "./vault.js"
 
@@ -338,6 +340,7 @@ export class CollabHub {
   private readonly yjsCompactDeltaBytes: number
   private readonly yjsCompactDeltaCount: number
   private yjsFullSnapshotEncodeCountValue = 0
+  private externalGuardRetryMs = new WeakMap<RoomState, number>()
   private persistRoomMainThreadHashCountValue = 0
   private persistRoomSkippedUnchangedCountValue = 0
   private collabWorker: Worker | null = null
@@ -3935,6 +3938,10 @@ export class CollabHub {
             this.persistRoomSkippedUnchangedCountValue++
           } else {
             const markdown = room.doc.getText("markdown").toString()
+            const writeSeqAtCapture = getVaultWriteSeq(
+              this.vaultDir,
+              room.docPath
+            )
             const nextTextBytes = Buffer.byteLength(markdown, "utf8")
 
             // Refresh before awaiting disk I/O so newer edits cannot be overwritten.
@@ -3998,8 +4005,28 @@ export class CollabHub {
                     : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
                   contentHash: markdownHash,
                   returnContentHash: markdownHash === undefined,
+                  externalGuard: {
+                    expectedWriteSeq: writeSeqAtCapture,
+                    // Any failure (locked database, revision size limit) keeps
+                    // the file untouched and retries later.
+                    saveCopy: async (diskContent) => {
+                      this.db.createRevision({
+                        docPath: room.docPath,
+                        message: "External disk edit",
+                        author: "disk",
+                        content: diskContent,
+                        includeContent: false,
+                      })
+                    },
+                  },
                 }
               )
+              if (persisted.superseded) {
+                // An API save or restore landed after this text was captured.
+                this.schedulePersist(room)
+                continue
+              }
+              this.externalGuardRetryMs.delete(room)
               if (
                 room.doc === docAtStart &&
                 room.workerEpoch === epochAtStart &&
@@ -4039,7 +4066,26 @@ export class CollabHub {
             })
           }
         } catch (err) {
-          if (err instanceof VaultError && err.code === "VAULT_QUOTA_EXCEEDED") {
+          if (err instanceof ExternalEditGuardError) {
+            const delay = Math.min(
+              (this.externalGuardRetryMs.get(room) ?? 500) * 2,
+              60_000
+            )
+            this.externalGuardRetryMs.set(room, delay)
+            console.error(
+              `[collab] Left ${room.docPath} untouched: ${err.message}: ${err.cause instanceof Error ? err.cause.message : String(err.cause ?? "")}. Retrying in ${delay}ms`
+            )
+            if (!room.persistTeardown) {
+              if (room.saveTimer) clearTimeout(room.saveTimer)
+              room.saveTimer = setTimeout(() => {
+                room.saveTimer = null
+                void this.persistRoomAsync(room)
+              }, delay)
+            }
+          } else if (
+            err instanceof VaultError &&
+            err.code === "VAULT_QUOTA_EXCEEDED"
+          ) {
             console.error(
               `[collab] Refused to persist room ${room.docPath}: ${err.message} (${err.code})`
             )
