@@ -109,7 +109,7 @@ const SEARCH_SCAN_PAGE_SIZE = 32
 const SEARCH_SCAN_UNICODE_PAGE_SIZE = 16
 const SEARCH_SCAN_SLICE_BUDGET_MS = 4
 export const MAX_PENDING_FTS_PATHS = 32
-export const CURRENT_SCHEMA_VERSION = 1
+export const CURRENT_SCHEMA_VERSION = 2
 
 export class ValidationError extends Error {
   readonly status = 400
@@ -672,7 +672,16 @@ export class HavocDatabase {
       try {
         const lockedVersion = this.readSchemaVersion()
         if (lockedVersion < CURRENT_SCHEMA_VERSION) {
-          needsFtsBackfill = this.applySchemaMigrationsLocked()
+          if (lockedVersion < 1) {
+            needsFtsBackfill = this.applySchemaMigrationsLocked()
+          }
+          if (lockedVersion < 2) {
+            // Keep the startup MAX query off pages containing document bodies.
+            this.db.exec(`
+              CREATE INDEX IF NOT EXISTS idx_search_content_version
+              ON document_search_content(content_version)
+            `)
+          }
           this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
         }
         this.db.exec("COMMIT")
@@ -691,7 +700,7 @@ export class HavocDatabase {
 
     this.initializeRuntimeState(
       needsFtsBackfill,
-      initialVersion === CURRENT_SCHEMA_VERSION
+      initialVersion >= 1 && initialVersion <= CURRENT_SCHEMA_VERSION
     )
   }
 
