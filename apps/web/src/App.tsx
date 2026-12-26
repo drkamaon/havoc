@@ -1102,7 +1102,8 @@ function HavocWorkbench({
     })
   }
   const activePathRef = React.useRef<string | null>(activeDocPath)
-  activePathRef.current = activeDocPath
+  const pendingRestoresRef = React.useRef(new Map<string, { edited: boolean; draft?: string }>())
+  const restoreVersionsRef = React.useRef(new Map<string, number>())
   const latestMarkdownRef = React.useRef(markdown)
   const documentHistoryRef = React.useRef(new DocumentHistory())
   latestMarkdownRef.current = markdown
@@ -1317,6 +1318,7 @@ function HavocWorkbench({
         setCollabMounted(true)
       }
       documentHistoryRef.current.clear()
+      activePathRef.current = targetPath
       setActiveDocPath(targetPath)
       setOpenDocPaths((prev) =>
         prev.includes(targetPath) ? prev : [...prev, targetPath]
@@ -1346,7 +1348,19 @@ function HavocWorkbench({
       }
     ) => {
       const requestId = ++openRequestIdRef.current
+      const restoreVersion = restoreVersionsRef.current.get(docPath)
+      const isCurrentRead = () =>
+        requestId === openRequestIdRef.current &&
+        restoreVersion === restoreVersionsRef.current.get(docPath) &&
+        pendingRestoresRef.current.get(docPath)?.draft === undefined
       const shouldLoadRevisions = scmOpenRef.current
+      const pendingDraft = pendingRestoresRef.current.get(docPath)?.draft
+      if (pendingDraft !== undefined && !openTabCacheRef.current.has(docPath) && cachedDocumentEngine) {
+        openTabCacheRef.current.set(docPath, {
+          markdown: pendingDraft,
+          parsedDoc: cachedDocumentEngine.parseComicScript(pendingDraft),
+        })
+      }
       const cached = openTabCacheRef.current.get(docPath)
       if (cached !== undefined) {
         const revReqId = ++revisionRequestIdRef.current
@@ -1388,7 +1402,7 @@ function HavocWorkbench({
             ? api.listRevisions(docPath).catch(() => [] as RevisionSummary[])
             : Promise.resolve<RevisionSummary[] | null>(null),
         ])
-        if (requestId !== openRequestIdRef.current) return
+        if (!isCurrentRead()) return
         if (revs !== null && revReqId === revisionRequestIdRef.current) {
           revisionsDocPathRef.current = docPath
           setRevisions(revs)
@@ -1403,7 +1417,7 @@ function HavocWorkbench({
               : (doc.revisionCount ?? cached.revisionCount)
           if (doc.content !== latestMarkdownRef.current) {
             const engine = cachedDocumentEngine ?? (await loadDocumentEngine())
-            if (requestId !== openRequestIdRef.current) return
+            if (!isCurrentRead()) return
             const nextDoc = engine.parseComicScript(doc.content)
             openTabCacheRef.current.set(doc.path, {
               markdown: doc.content,
@@ -1436,7 +1450,7 @@ function HavocWorkbench({
           collabEnabled ? loadCollabBridge() : Promise.resolve(null),
         ])
         void loadWorkbenchDialogs()
-        if (requestId !== openRequestIdRef.current) return
+        if (!isCurrentRead()) return
         const nextDoc = engine.parseComicScript(doc.content)
         const nextRevCount =
           revs !== null ? revs.length : (doc.revisionCount ?? 0)
@@ -1683,6 +1697,16 @@ function HavocWorkbench({
         next.add(currentPath)
         return next
       })
+      const pendingRestore = pendingRestoresRef.current.get(currentPath)
+      if (pendingRestore) {
+        pendingRestore.edited = true
+        pendingRestore.draft = undefined
+        if (!collabEnabled || collabRef.current.status !== "synced") {
+          pendingRestore.draft = nextMarkdown
+          clearCollabVerify(currentPath)
+          return
+        }
+      }
       if (meta?.patch) {
         collabRef.current.applyTextPatch(meta.patch, "local-ui", nextMarkdown)
       } else {
@@ -1800,6 +1824,7 @@ function HavocWorkbench({
           openRequestIdRef.current++
           revisionRequestIdRef.current++
           revisionsDocPathRef.current = null
+          activePathRef.current = null
           setActiveDocPath(null)
           syncDocumentState("", EMPTY_PARSED_DOC)
           setActiveBlockId(null)
@@ -2008,6 +2033,7 @@ function HavocWorkbench({
             openRequestIdRef.current++
             revisionRequestIdRef.current++
             revisionsDocPathRef.current = null
+            activePathRef.current = null
             setActiveDocPath(null)
             setActiveBlockId(null)
             cursorStore.set(1, 1)
@@ -2099,15 +2125,36 @@ function HavocWorkbench({
   const handleRestoreRevision = React.useCallback(
     async (revisionId: number) => {
       const currentPath = activePathRef.current
-      if (!currentPath) return
+      if (!currentPath || pendingRestoresRef.current.has(currentPath)) return
+      const pendingRestore: { edited: boolean; draft?: string } = { edited: false }
+      pendingRestoresRef.current.set(currentPath, pendingRestore)
       const [restored, engine] = await Promise.all([
         api.restoreRevision(revisionId, currentPath, userNameRef.current),
         loadDocumentEngine(),
-      ])
+      ]).finally(() => {
+        pendingRestoresRef.current.delete(currentPath)
+        if (pendingRestore.draft !== undefined) {
+          schedulePersist(currentPath, pendingRestore.draft)
+        }
+      })
+      restoreVersionsRef.current.set(
+        currentPath,
+        (restoreVersionsRef.current.get(currentPath) ?? 0) + 1
+      )
       const restoredDoc = engine.parseComicScript(restored.content)
       const prevCached = openTabCacheRef.current.get(currentPath)
       const nextRevCount =
         restored.revisionCount ?? (prevCached?.revisionCount ?? 0) + 1
+      if (pendingRestore.edited) {
+        if (prevCached) prevCached.revisionCount = nextRevCount
+        if (activePathRef.current === currentPath && scmOpenRef.current) {
+          await loadRevisions(currentPath)
+        } else if (activePathRef.current === currentPath) {
+          setRevisionCount(nextRevCount)
+        }
+        notify("Restored revision", "Your newer edits were kept.")
+        return
+      }
       openTabCacheRef.current.set(currentPath, {
         markdown: restored.content,
         parsedDoc: restoredDoc,
@@ -2125,15 +2172,17 @@ function HavocWorkbench({
         next.delete(currentPath)
         return next
       })
-      documentHistoryRef.current.clear()
-      syncDocumentState(restored.content, restoredDoc)
+      const isActive = activePathRef.current === currentPath
+      if (isActive) {
+        documentHistoryRef.current.clear()
+        syncDocumentState(restored.content, restoredDoc)
+      }
       collabRef.current.evictDoc(currentPath, { reconnect: true })
-      if (scmOpenRef.current) {
+      if (isActive && scmOpenRef.current) {
         const createdRevision = restored.revision
         if (
           createdRevision &&
-          revisionsDocPathRef.current === currentPath &&
-          activePathRef.current === currentPath
+          revisionsDocPathRef.current === currentPath
         ) {
           revisionRequestIdRef.current++
           setRevisions((prev) =>
@@ -2146,14 +2195,14 @@ function HavocWorkbench({
         } else {
           await loadRevisions(currentPath)
         }
-      } else {
+      } else if (isActive) {
         revisionsDocPathRef.current = null
         setRevisions([])
         setRevisionCount(nextRevCount)
       }
       notify("Restored revision", `#${revisionId}`)
     },
-    [api, loadRevisions, notify, syncDocumentState]
+    [api, loadRevisions, notify, schedulePersist, syncDocumentState]
   )
 
   const handleGoBack = React.useCallback(() => {
@@ -3479,6 +3528,10 @@ function HavocWorkbench({
     },
     [api, notify, refreshTree]
   )
+  const isDocumentActive = React.useCallback(
+    (path: string) => activePathRef.current === path,
+    []
+  )
   const handleOpenWikilink = React.useCallback(
     (target: string) => {
       const match = findMatchingDoc(treeRef.current, target)
@@ -3713,6 +3766,7 @@ function HavocWorkbench({
                 onOpenWikilink={handleOpenWikilink}
                 resolveAssetUrl={resolveAssetUrl}
                 onUploadAsset={handleUploadAsset}
+                isDocumentActive={isDocumentActive}
                 onFocusBlock={handleFocusBlock}
                 onNewScript={handleNewScriptDoc}
                 onOpenCommandPalette={openCommandPalette}

@@ -1767,12 +1767,14 @@ const VirtualizedBlockList = React.memo(function VirtualizedBlockList({
 })
 
 export const SplitScriptEditor = React.memo(function SplitScriptEditor({
+  docKey,
   markdown,
   parsedDoc,
   onChange,
   activeProfile,
   resolveAssetUrl,
   onUploadAsset,
+  isDocumentActive,
   activeBlockId,
   activeBlockStore,
   blockById,
@@ -1784,12 +1786,14 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
   zoom: zoomProp,
   onZoomChange,
 }: {
+  docKey?: string
   markdown: string
   parsedDoc?: ComicScriptDocument
   onChange: (nextMarkdown: string, meta?: MarkdownChangeMeta) => void
   activeProfile: TyperProfile | null
   resolveAssetUrl: (ref: string) => string
   onUploadAsset: (file: File) => Promise<{ path: string; name: string }>
+  isDocumentActive?: (path: string) => boolean
   activeBlockId?: string | null
   activeBlockStore?: ActiveBlockStore
   blockById?: BlockByIdLookup
@@ -2637,11 +2641,20 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
     [commitDoc]
   )
 
+  const uploadTargetRef = React.useRef<AbortSignal | null>(null)
+  React.useLayoutEffect(() => {
+    const target = new AbortController()
+    uploadTargetRef.current = target.signal
+    return () => target.abort()
+  }, [docKey])
+
   const handleAttachPageImage = React.useCallback(
     async (files: File[], pageIdx: number) => {
       const file = files[0]
       if (!file) return
+      const target = uploadTargetRef.current
       const uploaded = await onUploadAsset(file)
+      if (target?.aborted || (docKey && isDocumentActive && !isDocumentActive(docKey))) return
       commitDoc((base) => ({
         ...base,
         pages: base.pages.map((page, idx) =>
@@ -2649,7 +2662,7 @@ export const SplitScriptEditor = React.memo(function SplitScriptEditor({
         ),
       }))
     },
-    [commitDoc, onUploadAsset]
+    [commitDoc, docKey, isDocumentActive, onUploadAsset]
   )
 
   const prefixItems = React.useMemo(() => {
