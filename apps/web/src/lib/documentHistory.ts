@@ -140,10 +140,44 @@ export function isStructuralEdit(
 
 function headingSignature(text: string): string {
   const out: string[] = []
-  for (const line of text.split("\n")) {
-    if (line.startsWith("###")) out.push(line)
+  let pos = 0
+  while (pos < text.length) {
+    const idx = text.indexOf("###", pos)
+    if (idx === -1) break
+    if (idx === 0 || text.charCodeAt(idx - 1) === 10) {
+      const nl = text.indexOf("\n", idx + 3)
+      if (nl === -1) {
+        out.push(text.slice(idx))
+        break
+      }
+      out.push(text.slice(idx, nl))
+      pos = nl + 1
+    } else {
+      pos = idx + 3
+    }
   }
   return out.join("\n")
+}
+
+function isStructuralDelta(
+  prev: string,
+  next: string,
+  edit: TextDelta
+): boolean {
+  const prevLineStart = prev.lastIndexOf("\n", edit.index - 1) + 1
+  const prevEndIdx = edit.index + edit.removed.length
+  const prevNextNl = prev.indexOf("\n", prevEndIdx)
+  const prevLineEnd = prevNextNl === -1 ? prev.length : prevNextNl
+
+  const nextLineStart = next.lastIndexOf("\n", edit.index - 1) + 1
+  const nextEndIdx = edit.index + edit.inserted.length
+  const nextNextNl = next.indexOf("\n", nextEndIdx)
+  const nextLineEnd = nextNextNl === -1 ? next.length : nextNextNl
+
+  return (
+    headingSignature(prev.slice(prevLineStart, prevLineEnd)) !==
+    headingSignature(next.slice(nextLineStart, nextLineEnd))
+  )
 }
 
 export class DocumentHistory {
@@ -176,8 +210,10 @@ export class DocumentHistory {
   ): void {
     if (before === after) return
     const now = opts.now ?? Date.now()
-    const structural = isStructuralEdit(before, after, opts.patch)
     const edit = diffText(before, after)
+    const structural = opts.patch
+      ? isStructuralEdit(before, after, opts.patch)
+      : isStructuralDelta(before, after, edit)
     const top = this.undoStack[this.undoStack.length - 1]
     const linked = !top || this.undoText === before
     const gap = linked ? null : diffText(this.undoText, before)
