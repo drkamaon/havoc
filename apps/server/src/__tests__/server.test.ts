@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import {
   existsSync,
   mkdirSync,
@@ -348,6 +349,15 @@ describe("havoc server", () => {
       `${baseUrl}/api/documents?path=${encodeURIComponent("chapters/ch01.md")}`
     ).then((r) => r.json())
     expect(docRes.content).toContain("chapter: ch01")
+
+    const proof = await fetch(
+      `${baseUrl}/api/documents?path=chapters/ch01.md&fields=sha256`,
+      { headers: { "If-None-Match": "*" } }
+    )
+    expect(proof.headers.get("cache-control")).toBe("no-store")
+    expect(await proof.json()).toEqual({
+      sha256: createHash("sha256").update(docRes.content).digest("hex"),
+    })
 
     const putRes = await fetch(
       `${baseUrl}/api/documents?path=${encodeURIComponent("chapters/ch01.md")}`,
