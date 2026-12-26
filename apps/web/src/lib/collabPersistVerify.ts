@@ -31,12 +31,16 @@ async function matchesDisk(
     }
     if (digest) {
       const proof = await options.getDocumentProof(path)
-      // Older servers ignore the projection and return the full document.
-      if ("content" in proof) return proof.content === expected
-      if (/^[0-9a-f]{64}$/.test(proof.sha256)) {
-        return proof.sha256 === Array.from(new Uint8Array(digest), (byte) =>
-          byte.toString(16).padStart(2, "0")
-        ).join("")
+      if (proof && typeof proof === "object") {
+        // Older servers ignore the projection and return the full document.
+        if ("content" in proof && typeof proof.content === "string") {
+          return proof.content === expected
+        }
+        if ("sha256" in proof && typeof proof.sha256 === "string" && /^[0-9a-f]{64}$/.test(proof.sha256)) {
+          return proof.sha256 === Array.from(new Uint8Array(digest), (byte) =>
+            byte.toString(16).padStart(2, "0")
+          ).join("")
+        }
       }
     }
   }

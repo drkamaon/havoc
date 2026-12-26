@@ -1082,7 +1082,9 @@ function HavocWorkbench({
   > | null>(null)
   if (!collabVerifyRef.current) {
     collabVerifyRef.current = createCollabPersistVerifier({
-      getDocumentProof: api.getDocumentProof,
+      getDocumentProof: api.getDocumentProof
+        ? (docPath) => api.getDocumentProof!(docPath)
+        : undefined,
       getDocumentContent: (docPath) =>
         api.getDocument(docPath).then((doc) => doc.content),
       isLatestContent: (docPath, expectedContent) => {
