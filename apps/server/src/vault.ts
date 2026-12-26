@@ -683,7 +683,7 @@ function hasDotSegmentRelativeTo(root: string, target: string): boolean {
 
 function canonicalizeIfExists(target: string): string | null {
   try {
-    return realpathSync(target)
+    return realpathSync.native(target)
   } catch {
     return null
   }

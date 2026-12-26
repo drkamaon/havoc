@@ -17,7 +17,7 @@ import {
 } from "../script-format.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
+const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../test-fixtures/demo")
 
 const legacyLanguages = { chapter: "ch14", srcLang: "ja", tgtLang: "vi" }
 
@@ -288,11 +288,11 @@ c
 
   test("imports legacy ==01 paired scripts and {ja}/{vi} oneshots", () => {
     const srcText = readFileSync(
-      path.join(SPEC_DEMO_DIR, "script/multiple chapters/exhibit 1/text.txt"),
+      path.join(SPEC_DEMO_DIR, "script/multi-chapter/exhibit-1/text.txt"),
       "utf8"
     )
     const tlText = readFileSync(
-      path.join(SPEC_DEMO_DIR, "script/multiple chapters/exhibit 1/text2.txt"),
+      path.join(SPEC_DEMO_DIR, "script/multi-chapter/exhibit-1/text2.txt"),
       "utf8"
     )
     const converted = importLegacyScript({
@@ -315,7 +315,7 @@ c
     expect(parsed.pages[0].blocks[0].tl).toContain("Kei")
 
     const oneshot = readFileSync(
-      path.join(SPEC_DEMO_DIR, "script/oneshots/new/172.txt"),
+      path.join(SPEC_DEMO_DIR, "script/oneshots/172.txt"),
       "utf8"
     )
     const convertedOneshot = importLegacyScript({
