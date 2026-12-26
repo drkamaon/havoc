@@ -917,13 +917,6 @@ export class HavocDatabase {
     needsFtsBackfill: boolean,
     allowLazyCreateFts: boolean
   ): void {
-    // Only Havoc's own document saves write this table (never indexing).
-    this.db.exec(
-      `CREATE TABLE IF NOT EXISTS document_disk_hash (
-        path TEXT PRIMARY KEY,
-        hash TEXT NOT NULL
-      )`
-    )
     const maxVerRow = this.db
       .prepare(
         `SELECT COALESCE(MAX(content_version), 0) AS max_ver FROM document_search_content`
@@ -3268,11 +3261,17 @@ export class HavocDatabase {
 
   /** Hash of the last content Havoc itself wrote to the file, if known. */
   getDiskWriteHash(docPath: string): string | undefined {
-    const row = this.stmt(
-      `SELECT hash FROM document_disk_hash WHERE path = ?`
-    ).get(docPath) as { hash: string } | undefined
-    return row?.hash
+    try {
+      const row = this.stmt(
+        `SELECT hash FROM document_disk_hash WHERE path = ?`
+      ).get(docPath) as { hash: string } | undefined
+      return row?.hash
+    } catch {
+      return undefined // table not created yet: no save recorded a hash
+    }
   }
+
+  private diskHashTableReady = false
 
   deleteDocument(docPath: string): void {
     this.fencePersistPathSync(docPath)
@@ -3281,7 +3280,9 @@ export class HavocDatabase {
     this.db.exec("BEGIN IMMEDIATE")
     try {
       this.stmt(`DELETE FROM documents WHERE path = ?`).run(docPath)
-      this.stmt(`DELETE FROM document_disk_hash WHERE path = ?`).run(docPath)
+      if (this.diskHashTableReady || this.getDiskWriteHash(docPath) !== undefined) {
+        this.stmt(`DELETE FROM document_disk_hash WHERE path = ?`).run(docPath)
+      }
       this.stmt(`DELETE FROM yjs_snapshots WHERE doc_path = ?`).run(docPath)
       this.stmt(`DELETE FROM yjs_snapshot_updates WHERE doc_path = ?`).run(docPath)
       this.stmt(`DELETE FROM revisions WHERE doc_path = ?`).run(docPath)
@@ -3444,6 +3445,14 @@ export class HavocDatabase {
       docContentHash = sha256(input.content)
     }
 
+    if (input.recordDiskHash && !this.diskHashTableReady) {
+      // Created lazily (first save, outside the transaction) so reopening a
+      // v1 database runs no DDL.
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS document_disk_hash (path TEXT PRIMARY KEY, hash TEXT NOT NULL)`
+      )
+      this.diskHashTableReady = true
+    }
     this.db.exec("BEGIN IMMEDIATE")
     try {
       this.upsertDocumentRow(input.document, now)

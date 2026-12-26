@@ -315,6 +315,7 @@ if (!isMainThread && parentPort) {
     isShutdownRequested() ||
     Atomics.load(controlView, PERSIST_CONTROL_CANCEL_GEN_IDX) !== cancelGen
 
+  let diskHashTableReady = false
   const runSaveTransaction = (
     msg: PersistWorkerSaveRequest,
     revHash: string | null,
@@ -329,6 +330,13 @@ if (!isMainThread && parentPort) {
     let revision: PersistWorkerRevisionSummary | null = null
     let revisionQuotaExceeded = false
 
+    if (diskHash !== undefined && !diskHashTableReady) {
+      // Lazy and outside the transaction: reopening a v1 database runs no DDL.
+      conn.exec(
+        `CREATE TABLE IF NOT EXISTS document_disk_hash (path TEXT PRIMARY KEY, hash TEXT NOT NULL)`
+      )
+      diskHashTableReady = true
+    }
     conn.exec("BEGIN IMMEDIATE")
     try {
       if (diskHash !== undefined) {
