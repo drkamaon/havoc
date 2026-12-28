@@ -62,7 +62,7 @@ test("an older matching response cannot clear a newer edit", async () => {
   expect(v.onVerified).toHaveBeenCalledTimes(1)
 })
 
-test.each(["insecure", "unsupported", "surrogate", "malformed"])(
+test.each(["insecure", "unsupported", "surrogate", "malformed", "null"])(
   "full text fallback for %s",
   async (reason) => {
     const v = setup()
@@ -71,11 +71,14 @@ test.each(["insecure", "unsupported", "surrogate", "malformed"])(
       vi.stubGlobal("crypto", { subtle: { digest: vi.fn().mockRejectedValue(new Error()) } })
     }
     if (reason === "malformed") v.getDocumentProof.mockResolvedValue({})
+    if (reason === "null") v.getDocumentProof.mockResolvedValue(null)
     const expected = reason === "surrogate" ? "\ud800" : text
     v.getDocumentContent.mockResolvedValue(expected)
     v.schedule(path, expected)
     await vi.waitFor(() => expect(v.onVerified).toHaveBeenCalledWith(path, expected))
     expect(v.getDocumentContent).toHaveBeenCalledOnce()
-    expect(v.getDocumentProof).toHaveBeenCalledTimes(reason === "malformed" ? 1 : 0)
+    expect(v.getDocumentProof).toHaveBeenCalledTimes(
+      reason === "malformed" || reason === "null" ? 1 : 0
+    )
   }
 )
