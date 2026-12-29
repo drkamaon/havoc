@@ -436,27 +436,84 @@ describe.each([
     expect(disk().length).toBe(256)
   })
 
-  test("pushExternalContent clears unsavedLivePaths for closed rooms so reopen loads new disk text", async () => {
+  test("real refused teardown keeps unsavedLivePaths set; recovery flushes live text and closed-room PUT clears it", async () => {
     await seed("a\n")
     const hub = newHub()
     const room = await open(hub)
     append(room, "unsaved\n")
-    // Simulate refused teardown leaving unsavedLivePaths marked.
-    hub["unsavedLivePaths"].add(DOC)
+    // Invalid UTF-8 on disk causes a real refused teardown.
+    const bad = Buffer.from([0xff, 0xfe, 0xfd])
+    writeFileSync(file(), bad)
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
     await hub.closeRoom(DOC)
-    // Closed-room PUT/restore writes new disk content and calls pushExternalContent.
-    await writeVaultDocumentWithQuotaAsync(
+    expect(hub["unsavedLivePaths"].has(DOC)).toBe(true)
+    expect(readFileSync(file()).equals(bad)).toBe(true)
+
+    // (a) Disk recovers: reopen keeps live snapshot text and flushes it to disk.
+    writeFileSync(file(), "a\n")
+    const reopenedA = await open(hub)
+    expect(text(reopenedA)).toBe("a\nunsaved\n")
+    await save(hub, reopenedA)
+    expect(disk()).toBe("a\nunsaved\n")
+    expect(hub["unsavedLivePaths"].has(DOC)).toBe(false)
+
+    // (b) Another real refused teardown, then closed-room PUT clears unsavedLivePaths.
+    append(reopenedA, "stale\n")
+    writeFileSync(file(), bad)
+    await hub.closeRoom(DOC)
+    expect(hub["unsavedLivePaths"].has(DOC)).toBe(true)
+
+    writeFileSync(file(), "NEW_PUT_CONTENT\n")
+    await hub.pushExternalContent(DOC, "NEW_PUT_CONTENT\n")
+    expect(hub["unsavedLivePaths"].has(DOC)).toBe(false)
+    const reopenedB = await open(hub)
+    expect(text(reopenedB)).toBe("NEW_PUT_CONTENT\n")
+  })
+
+  test("tight-quota maxRevisionsPerDoc=1 preserves outside edit across PUT notification and immediate edit", async () => {
+    await db.closeAsync()
+    db = new HavocDatabase(vaultDir, { maxRevisionsPerDoc: 1 })
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    room.lastAutoRevisionAt = 0
+
+    // Outside edit on disk, then HTTP-style guarded PUT preserves it.
+    writeFileSync(file(), "OUTSIDE_EDIT\n")
+    const res = await writeVaultDocumentWithQuotaAsync(
       vaultDir,
       db,
       DOC,
-      "NEW_PUT_CONTENT\n",
+      "PUT_TEXT\n",
       LIMITS,
-      { author: "user" }
+      {
+        author: "user",
+        snapshotMessage: "Manual save",
+        externalGuard: {
+          skipSnapshotOnExternalEdit: true,
+          saveCopy: async (diskContent) => {
+            db.createRevision({
+              docPath: DOC,
+              message: "External disk edit",
+              author: "disk",
+              content: diskContent,
+              includeContent: false,
+            })
+          },
+        },
+      }
     )
-    await hub.pushExternalContent(DOC, "NEW_PUT_CONTENT\n")
-    expect(hub["unsavedLivePaths"].has(DOC)).toBe(false)
-    const reopened = await open(hub)
-    expect(text(reopened)).toBe("NEW_PUT_CONTENT\n")
+    expect(res.externalEditPreserved).toBe(true)
+    await hub.pushExternalContent(DOC, "PUT_TEXT\n")
+    hub.notifyExternalEditPreserved(DOC)
+
+    // Immediate room edit must not fire Auto-checkpoint or evict the sole outside copy.
+    append(room, "after\n")
+    await save(hub, room)
+    expect(external()).toEqual([{ author: "disk", content: "OUTSIDE_EDIT\n" }])
+    expect(
+      db.listRevisions(DOC, 10).filter((r) => r.message === "Auto-checkpoint")
+    ).toEqual([])
   })
 
   test("notifyExternalEditPreserved resets room.lastAutoRevisionAt so next edit does not fire Auto-checkpoint", async () => {
