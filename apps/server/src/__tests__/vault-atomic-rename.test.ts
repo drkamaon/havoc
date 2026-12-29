@@ -68,7 +68,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       return handle
     },
     stat: async (...args: Parameters<typeof actual.stat>) => {
-      const st = await actual.stat(...args)
       const p = String(args[0])
       if (
         renameHook.forceMismatchOnPostWriteStat &&
@@ -76,9 +75,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         path.resolve(p) === path.resolve(renameHook.targetAbs)
       ) {
         renameHook.forceMismatchOnPostWriteStat = false
-        return { ...st, ino: Number(st.ino) + 999999 }
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" })
       }
-      return st
+      return await actual.stat(...args)
     },
   }
 })
