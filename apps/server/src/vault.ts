@@ -2123,6 +2123,7 @@ export async function writeVaultDocumentWithQuotaAsync(
       let wroteFile = false
       for (let guardAttempt = 0; guardAttempt < 3; guardAttempt++) {
         let missingTarget = false
+        let verifiedStat: Stats | undefined
         if (options?.externalGuard) {
           const guardResult = await preserveExternalVersion(
             absPath,
@@ -2135,6 +2136,55 @@ export async function writeVaultDocumentWithQuotaAsync(
           externalEditPreserved =
             externalEditPreserved || guardResult.preserved
           missingTarget = guardResult.missing
+          verifiedStat = guardResult.verifiedStat
+        }
+        if (options?.externalGuard && !options?.createOnly && !missingTarget) {
+          let writeHandle
+          let retryGuard = false
+          try {
+            writeHandle = await open(absPath, "r+")
+            const openSt = await writeHandle.stat()
+            if (
+              verifiedStat &&
+              (openSt.ino !== verifiedStat.ino ||
+                openSt.dev !== verifiedStat.dev ||
+                openSt.size !== verifiedStat.size ||
+                openSt.mtimeMs !== verifiedStat.mtimeMs ||
+                openSt.ctimeMs !== verifiedStat.ctimeMs)
+            ) {
+              retryGuard = true
+            } else {
+              const buf = Buffer.from(normalized, "utf8")
+              await writeHandle.truncate(0)
+              let written = 0
+              while (written < buf.length) {
+                const { bytesWritten } = await writeHandle.write(
+                  buf,
+                  written,
+                  buf.length - written,
+                  written
+                )
+                written += bytesWritten
+              }
+              wroteFile = true
+              break
+            }
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code
+            if (code === "ENOENT") {
+              retryGuard = true
+            } else {
+              throw err
+            }
+          } finally {
+            await writeHandle?.close()
+          }
+          if (retryGuard) {
+            if (guardAttempt < 2) continue
+            throw new ExternalEditGuardError(
+              "File kept changing before saving"
+            )
+          }
         }
         const writeFlag =
           options?.createOnly || (options?.externalGuard && missingTarget)
@@ -2256,18 +2306,20 @@ async function preserveExternalVersion(
   saveCopy: (diskContent: string) => Promise<void>,
   storedHash: () => string | undefined,
   maxFileBytes?: number
-): Promise<{ preserved: boolean; missing: boolean }> {
+): Promise<{ preserved: boolean; missing: boolean; verifiedStat?: Stats }> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
   let saved: string | null = null
   let preserved = false
   for (let attempt = 0; attempt < 3; attempt++) {
     let raw: Buffer
+    let verifiedStat: Stats | undefined
     if (maxFileBytes !== undefined) {
       let handle
       let replaced = false
       try {
         handle = await open(absPath, "r")
         const st = await handle.stat()
+        verifiedStat = st
         if (st.size > maxFileBytes) {
           throw new ExternalEditGuardError(
             `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
@@ -2316,6 +2368,7 @@ async function preserveExternalVersion(
       if (replaced) continue
     } else {
       try {
+        verifiedStat = await stat(absPath)
         raw = await readFile(absPath)
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") {
@@ -2336,7 +2389,7 @@ async function preserveExternalVersion(
     const diskText = normalizeNewlines(decoded)
     const lastText = vaultWriteRecords.get(writeKey)
     if (diskText === next || diskText === lastText || decoded === saved) {
-      return { preserved, missing: false }
+      return { preserved, missing: false, verifiedStat }
     }
     // No record in memory (restart): fall back to the hash saved with
     // Havoc's last document save. Hashed once per document at most.
@@ -2345,7 +2398,7 @@ async function preserveExternalVersion(
       attempt === 0 &&
       createHash("sha256").update(diskText).digest("hex") === storedHash()
     ) {
-      return { preserved, missing: false }
+      return { preserved, missing: false, verifiedStat }
     }
     try {
       await saveCopy(decoded)
