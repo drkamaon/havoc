@@ -1967,6 +1967,9 @@ export class CollabHub {
     }
 
     const initialMarkdown = yText.toString()
+    if (diskSynced && !this.unsavedLivePaths.has(docPath)) {
+      this.db.setDiskWriteHashIfUnset(docPath, sha256Hex(initialMarkdown))
+    }
     const initialTextBytes = Buffer.byteLength(initialMarkdown, "utf8")
     const resolvedInitialEncodedBytes =
       initialEncodedBytes ?? Y.encodeStateAsUpdate(doc).byteLength
@@ -2222,6 +2225,10 @@ export class CollabHub {
       doc.destroy()
       this.postWorkerEvictRoom(docPath, epoch)
       throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
+    }
+
+    if (!hasUnsavedLiveText && workerResult.stateHash) {
+      this.db.setDiskWriteHashIfUnset(docPath, workerResult.stateHash)
     }
 
     return this.createRoomState({
@@ -4684,9 +4691,18 @@ export class CollabHub {
     }
   }
 
+  hasActiveRoom(docPath: string): boolean {
+    const room = this.rooms.get(docPath)
+    return Boolean(room && !room.destroyed && !room.discarded)
+  }
+
   notifyExternalEditPreserved(docPath: string): void {
     const room = this.rooms.get(docPath)
-    if (!room || room.destroyed || room.discarded || room.conns.size === 0) {
+    if (!room || room.destroyed || room.discarded) {
+      return
+    }
+    room.lastAutoRevisionAt = Date.now()
+    if (room.conns.size === 0) {
       return
     }
     const payload = JSON.stringify({
@@ -4705,6 +4721,7 @@ export class CollabHub {
   }
 
   async pushExternalContent(docPath: string, markdown: string): Promise<void> {
+    this.unsavedLivePaths.delete(docPath)
     const room = this.rooms.get(docPath)
     if (!room || room.destroyed || room.discarded) {
       // Lazy disk reconciliation: avoid allocating a temporary Y.Doc or writing

@@ -2241,14 +2241,26 @@ async function preserveExternalVersion(
             `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
           )
         }
-        const buf = Buffer.allocUnsafe(st.size + 1)
-        const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
-        if (bytesRead > maxFileBytes) {
-          throw new ExternalEditGuardError(
-            `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
+        const buf = Buffer.allocUnsafe(Math.min(st.size + 1, maxFileBytes + 1))
+        const chunks: Buffer[] = []
+        let totalRead = 0
+        while (true) {
+          const { bytesRead } = await handle.read(
+            buf,
+            0,
+            buf.length,
+            totalRead
           )
+          if (bytesRead === 0) break
+          totalRead += bytesRead
+          if (totalRead > maxFileBytes) {
+            throw new ExternalEditGuardError(
+              `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
+            )
+          }
+          chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
         }
-        raw = buf.subarray(0, bytesRead)
+        raw = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead)
       } catch (err) {
         if (err instanceof ExternalEditGuardError) throw err
         if ((err as NodeJS.ErrnoException).code === "ENOENT") return preserved

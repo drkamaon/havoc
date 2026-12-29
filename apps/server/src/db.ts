@@ -3280,7 +3280,7 @@ export class HavocDatabase {
     }
   }
 
-  setDiskWriteHash(docPath: string, hash: string): void {
+  setDiskWriteHashIfUnset(docPath: string, hash: string): void {
     if (!this.diskHashTableReady) {
       this.db.exec(
         `CREATE TABLE IF NOT EXISTS document_disk_hash (
@@ -3291,8 +3291,7 @@ export class HavocDatabase {
       this.diskHashTableReady = true
     }
     this.stmt(
-      `INSERT INTO document_disk_hash (path, hash) VALUES (?, ?)
-       ON CONFLICT(path) DO UPDATE SET hash = excluded.hash`
+      `INSERT OR IGNORE INTO document_disk_hash (path, hash) VALUES (?, ?)`
     ).run(docPath, hash)
   }
 

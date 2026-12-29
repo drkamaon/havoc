@@ -503,8 +503,8 @@ export function createApp(deps: {
         return c.body(null, 304)
       }
       const doc = await readResolvedVaultDocumentAsync(resolved)
-      if (!db.getDiskWriteHash(resolved.relPath)) {
-        db.setDiskWriteHash(
+      if (resolved.relPath && !collab.hasActiveRoom(resolved.relPath)) {
+        db.setDiskWriteHashIfUnset(
           resolved.relPath,
           createHash("sha256").update(doc.content).digest("hex")
         )

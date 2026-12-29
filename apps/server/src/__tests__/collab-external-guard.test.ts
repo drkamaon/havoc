@@ -435,4 +435,61 @@ describe.each([
     ).rejects.toThrow(/exceeds 64 bytes/i)
     expect(disk().length).toBe(256)
   })
+
+  test("pushExternalContent clears unsavedLivePaths for closed rooms so reopen loads new disk text", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    append(room, "unsaved\n")
+    // Simulate refused teardown leaving unsavedLivePaths marked.
+    hub["unsavedLivePaths"].add(DOC)
+    await hub.closeRoom(DOC)
+    // Closed-room PUT/restore writes new disk content and calls pushExternalContent.
+    await writeVaultDocumentWithQuotaAsync(
+      vaultDir,
+      db,
+      DOC,
+      "NEW_PUT_CONTENT\n",
+      LIMITS,
+      { author: "user" }
+    )
+    await hub.pushExternalContent(DOC, "NEW_PUT_CONTENT\n")
+    expect(hub["unsavedLivePaths"].has(DOC)).toBe(false)
+    const reopened = await open(hub)
+    expect(text(reopened)).toBe("NEW_PUT_CONTENT\n")
+  })
+
+  test("notifyExternalEditPreserved resets room.lastAutoRevisionAt so next edit does not fire Auto-checkpoint", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    room.lastAutoRevisionAt = 0
+    hub.notifyExternalEditPreserved(DOC)
+    expect(room.lastAutoRevisionAt).toBeGreaterThan(0)
+    const resetAt = room.lastAutoRevisionAt
+    append(room, "b\n")
+    await save(hub, room)
+    expect(room.lastAutoRevisionAt).toBe(resetAt)
+    const autoCheckpoints = db
+      .listRevisions(DOC, 100)
+      .filter((r) => r.message === "Auto-checkpoint")
+    expect(autoCheckpoints).toEqual([])
+  })
+
+  test("raw file opened in collab room without prior GET records baseline hash and adds no false entry", async () => {
+    mkdirSync(path.dirname(file()), { recursive: true })
+    writeFileSync(file(), "raw initial\n")
+    const hub = newHub()
+    const room = await open(hub)
+    append(room, "edited\n")
+    await save(hub, room)
+    expect(disk()).toBe("raw initial\nedited\n")
+    expect(external()).toEqual([])
+  })
+
+  test("setDiskWriteHashIfUnset never overwrites an existing hash", () => {
+    db.setDiskWriteHashIfUnset(DOC, "first-hash")
+    db.setDiskWriteHashIfUnset(DOC, "second-hash")
+    expect(db.getDiskWriteHash(DOC)).toBe("first-hash")
+  })
 })
