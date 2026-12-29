@@ -2153,9 +2153,15 @@ export async function writeVaultDocumentWithQuotaAsync(
             if (options?.createOnly) {
               throw conflict()
             }
-            if (options?.externalGuard && missingTarget && guardAttempt < 2) {
-              // File was recreated after ENOENT; re-run preserveExternalVersion.
-              continue
+            if (options?.externalGuard && missingTarget) {
+              if (guardAttempt < 2) {
+                // File was recreated after ENOENT; re-run preserveExternalVersion.
+                continue
+              }
+              throw new ExternalEditGuardError(
+                "File kept being recreated before saving",
+                err
+              )
             }
           }
           throw err
@@ -2291,7 +2297,10 @@ async function preserveExternalVersion(
         if (
           !currentSt ||
           currentSt.ino !== st.ino ||
-          currentSt.dev !== st.dev
+          currentSt.dev !== st.dev ||
+          currentSt.size !== st.size ||
+          currentSt.mtimeMs !== st.mtimeMs ||
+          currentSt.ctimeMs !== st.ctimeMs
         ) {
           replaced = true
         }

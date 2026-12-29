@@ -579,4 +579,23 @@ describe.each([
     const reopened = await open(hub)
     expect(text(reopened)).toBe("RECREATED_CONTENT\n")
   })
+
+  test("failed withRoomDiscarded retains unsavedLivePaths for recovery", async () => {
+    await seed("a\n")
+    const hub = newHub()
+    const room = await open(hub)
+    append(room, "unsaved\n")
+    const bad = Buffer.from([0xff, 0xfe, 0xfd])
+    writeFileSync(file(), bad)
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    await hub.closeRoom(DOC)
+    expect(hub["unsavedLivePaths"].has(DOC)).toBe(true)
+
+    await expect(
+      hub.withRoomDiscarded(DOC, async () => {
+        throw new Error("delete failed")
+      })
+    ).rejects.toThrow("delete failed")
+    expect(hub["unsavedLivePaths"].has(DOC)).toBe(true)
+  })
 })

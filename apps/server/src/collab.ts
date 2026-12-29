@@ -753,11 +753,18 @@ export class CollabHub {
     docPath: string,
     fn: () => Promise<T>
   ): Promise<T> {
-    this.unsavedLivePaths.delete(docPath)
+    const hadUnsavedLive = this.unsavedLivePaths.has(docPath)
     this.acquireDiscardGuard(docPath)
     try {
       await this.closeRoom(docPath, { discard: true })
-      return await fn()
+      const result = await fn()
+      this.unsavedLivePaths.delete(docPath)
+      return result
+    } catch (err) {
+      if (hadUnsavedLive) {
+        this.unsavedLivePaths.add(docPath)
+      }
+      throw err
     } finally {
       this.releaseDiscardGuard(docPath)
     }
