@@ -29,7 +29,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       if (
         flags === "r+" &&
         renameHook.targetAbs &&
-        path.resolve(p) === path.resolve(renameHook.targetAbs) &&
+        path.basename(p) === path.basename(renameHook.targetAbs) &&
         renameHook.remainingReplacements > 0
       ) {
         const origWrite = handle.write.bind(handle)
@@ -72,7 +72,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       if (
         renameHook.forceMismatchOnPostWriteStat &&
         renameHook.targetAbs &&
-        path.resolve(p) === path.resolve(renameHook.targetAbs)
+        path.basename(p) === path.basename(renameHook.targetAbs)
       ) {
         renameHook.forceMismatchOnPostWriteStat = false
         throw Object.assign(new Error("ENOENT"), { code: "ENOENT" })
