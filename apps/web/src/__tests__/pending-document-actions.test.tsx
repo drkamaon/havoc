@@ -225,3 +225,74 @@ test("a restore completing in the same batch as a newly opened file stays in its
   switchTab(first)
   expect(await screen.findByDisplayValue("Earlier translation")).toBeTruthy()
 })
+
+test("read-only 403 EPERM save failure shows banner and version-guarded Retry clears it", async () => {
+  const api = createMemoryApiClient()
+  await api.createDocument({ path: first, content: script("First translation") })
+  await api.createDocument({ path: second, content: script("Second translation") })
+  const originalSave = api.saveDocument.bind(api)
+  let failOnce = true
+  vi.spyOn(api, "saveDocument").mockImplementation(async (path, payload) => {
+    if (failOnce) {
+      failOnce = false
+      const err = new Error("EPERM: operation not permitted") as Error & { status?: number; code?: string }
+      err.status = 403
+      err.code = "EPERM"
+      throw err
+    }
+    return originalSave(path, payload)
+  })
+  await openDocuments(api)
+  const input = await screen.findByDisplayValue("First translation")
+  fireEvent.input(input, { target: { value: "Readonly attempt" } })
+  fireEvent.blur(input)
+  const banner = await screen.findByTestId("save-error-banner", {}, { timeout: 3000 })
+  expect(banner.textContent).toMatch(/read-only/i)
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+  await waitFor(() => expect(screen.queryByTestId("save-error-banner")).toBeNull())
+  expect((await api.getDocument(first)).content).toBe(script("Readonly attempt"))
+})
+
+test("online event automatically retries failed offline save", async () => {
+  const api = createMemoryApiClient()
+  await api.createDocument({ path: first, content: script("First translation") })
+  await api.createDocument({ path: second, content: script("Second translation") })
+  const originalSave = api.saveDocument.bind(api)
+  let offline = true
+  vi.spyOn(api, "saveDocument").mockImplementation(async (path, payload) => {
+    if (offline) throw new Error("Network offline")
+    return originalSave(path, payload)
+  })
+  await openDocuments(api)
+  const input = await screen.findByDisplayValue("First translation")
+  fireEvent.input(input, { target: { value: "Offline edit" } })
+  fireEvent.blur(input)
+  await screen.findByTestId("save-error-banner", {}, { timeout: 3000 })
+  offline = false
+  await act(async () => {
+    window.dispatchEvent(new Event("online"))
+  })
+  await waitFor(() => expect(screen.queryByTestId("save-error-banner")).toBeNull())
+  expect((await api.getDocument(first)).content).toBe(script("Offline edit"))
+})
+
+test("a late failed PUT after tab switch does not show an error on the new tab", async () => {
+  const api = createMemoryApiClient()
+  await api.createDocument({ path: first, content: script("First translation") })
+  await api.createDocument({ path: second, content: script("Second translation") })
+  let rejectSave!: (err: Error) => void
+  vi.spyOn(api, "saveDocument").mockImplementation(
+    () => new Promise((_, reject) => { rejectSave = reject })
+  )
+  await openDocuments(api)
+  const input = await screen.findByDisplayValue("First translation")
+  fireEvent.input(input, { target: { value: "Delayed failure" } })
+  fireEvent.blur(input)
+  await waitFor(() => expect(rejectSave).toBeDefined(), { timeout: 3000 })
+  switchTab(second)
+  await screen.findByDisplayValue("Second translation")
+  await act(async () => {
+    rejectSave(new Error("Network error"))
+  })
+  expect(screen.queryByTestId("save-error-banner")).toBeNull()
+})

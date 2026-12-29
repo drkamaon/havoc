@@ -4730,23 +4730,25 @@ export class CollabHub {
     }
   }
 
-  async pushExternalContent(docPath: string, markdown: string): Promise<void> {
+  async pushExternalContent(
+    docPath: string,
+    markdown: string
+  ): Promise<{ ok: boolean; reason?: string; error?: string }> {
     this.unsavedLivePaths.delete(docPath)
     const room = this.rooms.get(docPath)
     if (!room || room.destroyed || room.discarded) {
       // Lazy disk reconciliation: avoid allocating a temporary Y.Doc or writing
       // SQLite when no collaborative room is open. The next getOrCreateRoomAsync()
       // reconciles against disk mtime/content.
-      return
+      return { ok: true }
     }
 
     const normalized = normalizeNewlines(markdown)
     const nextTextBytes = Buffer.byteLength(normalized, "utf8")
     if (nextTextBytes > this.maxYjsDocBytes) {
-      console.error(
-        `[collab] Refused external content for ${docPath}: content (${nextTextBytes} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes})`
-      )
-      return
+      const error = `content (${nextTextBytes} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes})`
+      console.error(`[collab] Refused external content for ${docPath}: ${error}`)
+      return { ok: false, reason: "doc-too-large", error }
     }
 
     // Fast path when no per-room async queue work is active and minimal diff fits comfortably under cap.
@@ -4760,7 +4762,7 @@ export class CollabHub {
           room.lastPersistedMarkdownHash = sha256Hex(normalized)
           room.lastPersistedDocSeq = room.docSeq
           room.lastPersistedTextBytes = nextTextBytes
-          return
+          return { ok: true }
         }
 
         const estimatedEncoded =
@@ -4783,13 +4785,14 @@ export class CollabHub {
           room.lastPersistedMarkdownHash = sha256Hex(normalized)
           room.lastPersistedDocSeq = room.docSeq
           room.lastPersistedTextBytes = nextTextBytes
-          return
+          return { ok: true }
         }
       } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
         console.error(
-          `[collab] Failed to push external content for ${docPath}: ${err instanceof Error ? err.message : String(err)}`
+          `[collab] Failed to push external content for ${docPath}: ${message}`
         )
-        return
+        return { ok: false, reason: "error", error: message }
       }
     }
 
@@ -4802,6 +4805,7 @@ export class CollabHub {
         reject,
       })
     })
+    return { ok: true }
   }
 
   private onConnection(

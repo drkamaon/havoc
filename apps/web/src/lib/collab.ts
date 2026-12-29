@@ -500,16 +500,14 @@ export function useCollabSession(options: {
       if (!synced) return
       currentSession.synced = true
       setStatus("synced")
-      let text = lastSyncedTextRef.current
-      if (text.length !== yText.length) {
-        text = yText.toString()
-        lastSyncedTextRef.current = text
-      }
+      const prevText = lastSyncedTextRef.current
+      const text = yText.toString()
+      lastSyncedTextRef.current = text
       entry.lastKnownText = text
       entry.lastSyncedStateVector = Y.decodeStateVector(
         Y.encodeStateVector(yDoc)
       )
-      if (text.length > 0) {
+      if (text.length > 0 || (prevText.length > 0 && text.length === 0)) {
         onRemoteRef.current(text, docPath)
       }
     }

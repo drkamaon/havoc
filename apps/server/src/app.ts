@@ -577,7 +577,21 @@ export function createApp(deps: {
           createOnly: true,
         }
       )
-      await collab.pushExternalContent(saved.path, saved.content)
+      const syncResult = await collab.pushExternalContent(saved.path, saved.content)
+      if (!syncResult.ok) {
+        return c.json(
+          {
+            error:
+              syncResult.error ??
+              "Failed to propagate restored document to collaborative room",
+            code:
+              syncResult.reason === "doc-too-large"
+                ? "DOCUMENT_TOO_LARGE"
+                : "COLLAB_SYNC_FAILED",
+          },
+          syncResult.reason === "doc-too-large" ? 413 : 500
+        )
+      }
       return c.json({ ...saved, revisionCount: db.countRevisions(saved.path) }, 201)
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -654,7 +668,21 @@ export function createApp(deps: {
           },
         }
       )
-      await collab.pushExternalContent(saved.path, saved.content)
+      const syncResult = await collab.pushExternalContent(saved.path, saved.content)
+      if (!syncResult.ok) {
+        return c.json(
+          {
+            error:
+              syncResult.error ??
+              "Failed to propagate restored document to collaborative room",
+            code:
+              syncResult.reason === "doc-too-large"
+                ? "DOCUMENT_TOO_LARGE"
+                : "COLLAB_SYNC_FAILED",
+          },
+          syncResult.reason === "doc-too-large" ? 413 : 500
+        )
+      }
       if (saved.externalEditPreserved) {
         collab.notifyExternalEditPreserved(saved.path)
       }
@@ -868,7 +896,21 @@ export function createApp(deps: {
           },
         }
       )
-      await collab.pushExternalContent(saved.path, saved.content)
+      const syncResult = await collab.pushExternalContent(saved.path, saved.content)
+      if (!syncResult.ok) {
+        return c.json(
+          {
+            error:
+              syncResult.error ??
+              "Failed to propagate restored document to collaborative room",
+            code:
+              syncResult.reason === "doc-too-large"
+                ? "DOCUMENT_TOO_LARGE"
+                : "COLLAB_SYNC_FAILED",
+          },
+          syncResult.reason === "doc-too-large" ? 413 : 500
+        )
+      }
       if (saved.externalEditPreserved) {
         collab.notifyExternalEditPreserved(saved.path)
       }
