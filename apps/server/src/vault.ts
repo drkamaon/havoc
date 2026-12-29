@@ -2166,8 +2166,18 @@ export async function writeVaultDocumentWithQuotaAsync(
                 )
                 written += bytesWritten
               }
-              wroteFile = true
-              break
+              const pathSt = await stat(absPath).catch(() => null)
+              if (
+                !pathSt ||
+                pathSt.ino !== openSt.ino ||
+                pathSt.dev !== openSt.dev
+              ) {
+                // Write targeted a detached/unlinked inode after atomic rename.
+                retryGuard = true
+              } else {
+                wroteFile = true
+                break
+              }
             }
           } catch (err) {
             const code = (err as NodeJS.ErrnoException).code
@@ -2209,8 +2219,7 @@ export async function writeVaultDocumentWithQuotaAsync(
                 continue
               }
               throw new ExternalEditGuardError(
-                "File kept being recreated before saving",
-                err
+                "File kept being recreated before saving"
               )
             }
           }
