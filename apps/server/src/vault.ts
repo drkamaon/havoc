@@ -2313,70 +2313,62 @@ async function preserveExternalVersion(
   for (let attempt = 0; attempt < 3; attempt++) {
     let raw: Buffer
     let verifiedStat: Stats | undefined
-    if (maxFileBytes !== undefined) {
-      let handle
-      let replaced = false
-      try {
-        handle = await open(absPath, "r")
-        const st = await handle.stat()
-        verifiedStat = st
-        if (st.size > maxFileBytes) {
+    let handle
+    let replaced = false
+    try {
+      handle = await open(absPath, "r")
+      const st = await handle.stat()
+      verifiedStat = st
+      if (maxFileBytes !== undefined && st.size > maxFileBytes) {
+        throw new ExternalEditGuardError(
+          `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
+        )
+      }
+      const chunkCap =
+        maxFileBytes !== undefined
+          ? Math.min(st.size + 1, maxFileBytes + 1)
+          : Math.max(st.size + 1, 64 * 1024)
+      const buf = Buffer.allocUnsafe(chunkCap)
+      const chunks: Buffer[] = []
+      let totalRead = 0
+      while (true) {
+        const { bytesRead } = await handle.read(
+          buf,
+          0,
+          buf.length,
+          totalRead
+        )
+        if (bytesRead === 0) break
+        totalRead += bytesRead
+        if (maxFileBytes !== undefined && totalRead > maxFileBytes) {
           throw new ExternalEditGuardError(
             `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
           )
         }
-        const buf = Buffer.allocUnsafe(Math.min(st.size + 1, maxFileBytes + 1))
-        const chunks: Buffer[] = []
-        let totalRead = 0
-        while (true) {
-          const { bytesRead } = await handle.read(
-            buf,
-            0,
-            buf.length,
-            totalRead
-          )
-          if (bytesRead === 0) break
-          totalRead += bytesRead
-          if (totalRead > maxFileBytes) {
-            throw new ExternalEditGuardError(
-              `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
-            )
-          }
-          chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
-        }
-        raw = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead)
-        const currentSt = await stat(absPath).catch(() => null)
-        if (
-          !currentSt ||
-          currentSt.ino !== st.ino ||
-          currentSt.dev !== st.dev ||
-          currentSt.size !== st.size ||
-          currentSt.mtimeMs !== st.mtimeMs ||
-          currentSt.ctimeMs !== st.ctimeMs
-        ) {
-          replaced = true
-        }
-      } catch (err) {
-        if (err instanceof ExternalEditGuardError) throw err
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          return { preserved, missing: true }
-        }
-        throw new ExternalEditGuardError("Could not read file before saving", err)
-      } finally {
-        await handle?.close()
+        chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
       }
-      if (replaced) continue
-    } else {
-      try {
-        verifiedStat = await stat(absPath)
-        raw = await readFile(absPath)
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          return { preserved, missing: true }
-        }
-        throw new ExternalEditGuardError("Could not read file before saving", err)
+      raw = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead)
+      const currentSt = await stat(absPath).catch(() => null)
+      if (
+        !currentSt ||
+        currentSt.ino !== st.ino ||
+        currentSt.dev !== st.dev ||
+        currentSt.size !== st.size ||
+        currentSt.mtimeMs !== st.mtimeMs ||
+        currentSt.ctimeMs !== st.ctimeMs
+      ) {
+        replaced = true
       }
+    } catch (err) {
+      if (err instanceof ExternalEditGuardError) throw err
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { preserved, missing: true }
+      }
+      throw new ExternalEditGuardError("Could not read file before saving", err)
+    } finally {
+      await handle?.close()
     }
+    if (replaced) continue
     let decoded: string
     try {
       decoded = decoder.decode(raw)

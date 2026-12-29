@@ -1,111 +1,73 @@
 // @vitest-environment jsdom
-import * as React from "react"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
-import { afterEach, describe, expect, it, vi } from "vitest"
-import { ExternalEditConflictBanner } from "../components/ExternalEditConflictBanner"
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { App } from "../App"
+import { createMemoryApiClient } from "../lib/api"
+import { PANEL_STORAGE_KEY } from "../lib/panelLayout"
+
+beforeEach(() => {
+  window.localStorage.clear()
+  window.localStorage.setItem(
+    PANEL_STORAGE_KEY,
+    JSON.stringify({
+      version: 1,
+      left: { activeId: "explorer", pinned: true },
+      right: { activeId: "scm", pinned: true },
+      order: {
+        left: ["explorer", "search", "extensions"],
+        right: ["scm", "validator", "typer", "outline", "collab", "dataset"],
+      },
+    })
+  )
+})
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
+  window.localStorage.clear()
 })
 
-function ConflictBannerHarness({
-  onOpenHistory,
-}: {
-  onOpenHistory: (docPath: string) => void
-}) {
-  const [activeDocPath, setActiveDocPath] = React.useState("scripts/a.md")
-  const [conflictPaths, setConflictPaths] = React.useState<ReadonlySet<string>>(
-    () => new Set()
-  )
-
-  const markConflict = (docPath: string) => {
-    setConflictPaths((prev) => {
-      const next = new Set(prev)
-      next.add(docPath)
-      return next
+describe("App external edit conflict banner integration", () => {
+  test("renders ExternalEditConflictBanner on real App saveDocument returning externalEditPreserved: true, refreshes revisions, and dismisses cleanly", async () => {
+    const api = createMemoryApiClient()
+    const origSave = api.saveDocument.bind(api)
+    vi.spyOn(api, "saveDocument").mockImplementation(async (docPath, input) => {
+      const saved = await origSave(docPath, input)
+      return {
+        ...saved,
+        externalEditPreserved: true,
+      }
     })
-  }
-  const dismissConflict = (docPath: string) => {
-    setConflictPaths((prev) => {
-      const next = new Set(prev)
-      next.delete(docPath)
-      return next
+    const listRevSpy = vi.spyOn(api, "listRevisions")
+
+    render(<App apiClient={api} collabEnabled={false} />)
+    fireEvent.click(await screen.findByText("ch01.md"))
+
+    await waitFor(() => {
+      expect(screen.getByText("Revisions (1)")).toBeTruthy()
     })
-  }
 
-  return (
-    <div>
-      <button type="button" onClick={() => setActiveDocPath("scripts/a.md")}>
-        Tab A
-      </button>
-      <button type="button" onClick={() => setActiveDocPath("scripts/b.md")}>
-        Tab B
-      </button>
-      <button type="button" onClick={() => markConflict("scripts/a.md")}>
-        Collab Conflict A
-      </button>
-      <button type="button" onClick={() => markConflict("scripts/b.md")}>
-        HTTP Conflict B
-      </button>
-      {conflictPaths.has(activeDocPath) ? (
-        <ExternalEditConflictBanner
-          docPath={activeDocPath}
-          onOpenHistory={() => onOpenHistory(activeDocPath)}
-          onDismiss={() => dismissConflict(activeDocPath)}
-        />
-      ) : null}
-    </div>
-  )
-}
+    const commitInput = screen.getByPlaceholderText("Finished Page 01 translation")
+    fireEvent.input(commitInput, { target: { value: "Conflict save" } })
+    fireEvent.click(screen.getByRole("button", { name: /Commit Snapshot/i }))
 
-describe("ExternalEditConflictBanner integration lifecycle", () => {
-  it("scopes banner per document path across tab switches, opens history, dismisses, and re-triggers", () => {
-    const onOpenHistory = vi.fn()
-    render(<ConflictBannerHarness onOpenHistory={onOpenHistory} />)
+    const banner = await screen.findByTestId("external-edit-conflict-banner")
+    expect(banner.textContent).toContain("modified outside Havoc")
+    expect(banner.textContent).toContain("Your open edits were kept")
 
-    expect(screen.queryByRole("alert")).toBeNull()
+    const callsBefore = listRevSpy.mock.calls.length
+    fireEvent.click(screen.getByRole("button", { name: /open revision history/i }))
+    await waitFor(() => {
+      expect(listRevSpy.mock.calls.length).toBeGreaterThan(callsBefore)
+    })
 
-    // Collab conflict on doc A renders banner.
-    fireEvent.click(screen.getByRole("button", { name: "Collab Conflict A" }))
-    expect(screen.getByRole("alert").getAttribute("data-doc-path")).toBe(
-      "scripts/a.md"
-    )
-
-    // Switching to tab B hides doc A's banner.
-    fireEvent.click(screen.getByRole("button", { name: "Tab B" }))
-    expect(screen.queryByRole("alert")).toBeNull()
-
-    // HTTP conflict on doc B renders doc B's banner.
-    fireEvent.click(screen.getByRole("button", { name: "HTTP Conflict B" }))
-    expect(screen.getByRole("alert").getAttribute("data-doc-path")).toBe(
-      "scripts/b.md"
-    )
-
-    // Open Revision History receives doc B.
-    fireEvent.click(
-      screen.getByRole("button", { name: /open revision history/i })
-    )
-    expect(onOpenHistory).toHaveBeenCalledWith("scripts/b.md")
-
-    // Dismiss hides doc B's banner, but doc A's banner is still present on Tab A.
-    fireEvent.click(
-      screen.getByRole("button", { name: /dismiss external edit warning/i })
-    )
-    expect(screen.queryByRole("alert")).toBeNull()
-
-    fireEvent.click(screen.getByRole("button", { name: "Tab A" }))
-    expect(screen.getByRole("alert").getAttribute("data-doc-path")).toBe(
-      "scripts/a.md"
-    )
-
-    // Dismiss doc A and verify a subsequent conflict re-triggers it.
-    fireEvent.click(
-      screen.getByRole("button", { name: /dismiss external edit warning/i })
-    )
-    expect(screen.queryByRole("alert")).toBeNull()
-    fireEvent.click(screen.getByRole("button", { name: "Collab Conflict A" }))
-    expect(screen.getByRole("alert").getAttribute("data-doc-path")).toBe(
-      "scripts/a.md"
-    )
+    fireEvent.click(screen.getByRole("button", { name: /dismiss external edit warning/i }))
+    expect(screen.queryByTestId("external-edit-conflict-banner")).toBeNull()
   })
 })
