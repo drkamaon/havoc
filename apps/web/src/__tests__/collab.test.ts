@@ -56,6 +56,40 @@ test("an empty initial sync leaves the loaded text alone", () => {
   expect(onRemoteMarkdown).not.toHaveBeenCalled()
 })
 
+test("onSync propagates same-length edits and clears from peers", () => {
+  const onRemoteMarkdown = vi.fn()
+  const { result } = renderHook(() => useCollabSession({
+    enabled: true, docPath: "same-len.md", userName: "A", onRemoteMarkdown,
+  }))
+  const { yDoc, provider } = result.current
+  const peer = new Y.Doc()
+  peer.getText("markdown").insert(0, "abc")
+  Y.applyUpdate(yDoc!, Y.encodeStateAsUpdate(peer))
+  emitSync(provider, true)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith("abc", "same-len.md")
+
+  // Same-length replacement while disconnected must still propagate on sync.
+  emitSync(provider, false)
+  const peerText = peer.getText("markdown")
+  peerText.delete(0, peerText.length)
+  peerText.insert(0, "xyz")
+  Y.applyUpdate(yDoc!, Y.encodeStateAsUpdate(peer))
+  emitSync(provider, true)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith("xyz", "same-len.md")
+
+  // Clear while disconnected must propagate empty string on sync.
+  emitSync(provider, false)
+  peerText.delete(0, peerText.length)
+  Y.applyUpdate(yDoc!, Y.encodeStateAsUpdate(peer))
+  emitSync(provider, true)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith("", "same-len.md", {
+    start: 0,
+    oldEnd: 3,
+    newEnd: 0,
+  })
+  peer.destroy()
+})
+
 test("typing transmits only changed text and preserves concurrent edits elsewhere", () => {
   const remote = vi.fn()
   const { result, unmount } = renderHook(() => useCollabSession({
