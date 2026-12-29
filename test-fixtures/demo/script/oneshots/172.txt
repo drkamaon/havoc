@@ -1,0 +1,26 @@
+{ja}
+Source oneshot 1
+Source oneshot 2
+Source oneshot 3
+Source oneshot 4
+Source oneshot 5
+Source oneshot 6
+Source oneshot 7
+Source oneshot 8
+Source oneshot 9
+Source oneshot 10
+Source oneshot 11
+
+{vi}
+Oneshot line 1
+Oneshot line 2
+Oneshot line 3
+Oneshot line 4
+Oneshot line 5
+Oneshot line 6
+Oneshot line 7
+Oneshot line 8
+Oneshot line 9
+Oneshot line 10
+Oneshot line 11
+Oneshot line 12

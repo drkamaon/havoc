@@ -1243,15 +1243,33 @@ export function clampSectionWindowRange(
   return { start, end }
 }
 
+const DIFF_COMPARE_CHUNK = 4096
+
 export function computeBodyDiffRange(
   prevBody: string,
   nextBody: string
 ): BodyDiffRange {
   const prevLen = prevBody.length
   const nextLen = nextBody.length
+  if (prevBody === nextBody) {
+    return {
+      changeStart: prevLen,
+      oldChangeEnd: prevLen,
+      newChangeEnd: nextLen,
+      delta: 0,
+    }
+  }
   const minLen = Math.min(prevLen, nextLen)
 
+  // Comparing chunks first avoids per-char UTF-16 scans on large documents.
   let prefix = 0
+  while (
+    prefix + DIFF_COMPARE_CHUNK <= minLen &&
+    prevBody.slice(prefix, prefix + DIFF_COMPARE_CHUNK) ===
+      nextBody.slice(prefix, prefix + DIFF_COMPARE_CHUNK)
+  ) {
+    prefix += DIFF_COMPARE_CHUNK
+  }
   while (
     prefix < minLen &&
     prevBody.charCodeAt(prefix) === nextBody.charCodeAt(prefix)
@@ -1260,8 +1278,16 @@ export function computeBodyDiffRange(
   }
 
   let suffix = 0
+  const maxSuffix = minLen - prefix
   while (
-    suffix < minLen - prefix &&
+    suffix + DIFF_COMPARE_CHUNK <= maxSuffix &&
+    prevBody.slice(prevLen - suffix - DIFF_COMPARE_CHUNK, prevLen - suffix) ===
+      nextBody.slice(nextLen - suffix - DIFF_COMPARE_CHUNK, nextLen - suffix)
+  ) {
+    suffix += DIFF_COMPARE_CHUNK
+  }
+  while (
+    suffix < maxSuffix &&
     prevBody.charCodeAt(prevLen - 1 - suffix) ===
       nextBody.charCodeAt(nextLen - 1 - suffix)
   ) {

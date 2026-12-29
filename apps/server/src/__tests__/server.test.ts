@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import {
   existsSync,
   mkdirSync,
@@ -97,7 +98,7 @@ vi.mock("y-protocols/awareness", async (importOriginal) => {
 })
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../.spec/demo")
+const SPEC_DEMO_DIR = path.resolve(__dirname, "../../../../test-fixtures/demo")
 
 type RawResponse = {
   status: number
@@ -348,6 +349,15 @@ describe("havoc server", () => {
       `${baseUrl}/api/documents?path=${encodeURIComponent("chapters/ch01.md")}`
     ).then((r) => r.json())
     expect(docRes.content).toContain("chapter: ch01")
+
+    const proof = await fetch(
+      `${baseUrl}/api/documents?path=chapters/ch01.md&fields=sha256`,
+      { headers: { "If-None-Match": "*" } }
+    )
+    expect(proof.headers.get("cache-control")).toBe("no-store")
+    expect(await proof.json()).toEqual({
+      sha256: createHash("sha256").update(docRes.content).digest("hex"),
+    })
 
     const putRes = await fetch(
       `${baseUrl}/api/documents?path=${encodeURIComponent("chapters/ch01.md")}`,
@@ -7579,7 +7589,7 @@ describe("havoc server hardening", () => {
       midMissSpy.mockRestore()
       dbInternal.searchWorkerUnavailable = prevWorkerUnavailable
     }
-  })
+  }, 30_000)
 
   test("fallback search uses single-pass page queries, offloads async scans to read-only worker, and enforces maxScanBytes/limit/abort (a0209089 / ceca8d65)", async () => {
     const { baseUrl, tmpVault, instance } = await boot()

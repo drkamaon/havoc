@@ -496,6 +496,8 @@ export function useCollabSession(options: {
 
     const onTextChange = (event: Y.YTextEvent, transaction: Y.Transaction) => {
       if (transaction.origin === "local-ui") return
+      const clearedSyncedText =
+        currentSession.synced && lastSyncedTextRef.current.length > 0 && yText.length === 0
       const applied = applyYTextDelta(lastSyncedTextRef.current, event.delta)
       if (applied && applied.text.length === yText.length) {
         lastSyncedTextRef.current = applied.text
@@ -505,7 +507,7 @@ export function useCollabSession(options: {
             Y.encodeStateVector(yDoc)
           )
         }
-        if (applied.text.length > 0) {
+        if (applied.text.length > 0 || clearedSyncedText) {
           onRemoteRef.current(applied.text, docPath, applied.deltaRange)
         }
         return
@@ -518,7 +520,7 @@ export function useCollabSession(options: {
           Y.encodeStateVector(yDoc)
         )
       }
-      if (text.length > 0) {
+      if (text.length > 0 || clearedSyncedText) {
         onRemoteRef.current(text, docPath)
       }
     }

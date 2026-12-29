@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build + typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+
+  # Each package's tests run in their own job, in parallel with the build.
+  # The server tests also run on Windows (the app is used there). The web
+  # tests are the slowest suite, so they are split into two shards.
+  test:
+    name: test ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: shared, os: ubuntu-latest, pkg: shared, args: "" }
+          - { name: server (linux), os: ubuntu-latest, pkg: server, args: "" }
+          - { name: server (windows), os: windows-latest, pkg: server, args: "" }
+          - { name: web 1/2, os: ubuntu-latest, pkg: web, args: "-- --shard=1/2" }
+          - { name: web 2/2, os: ubuntu-latest, pkg: web, args: "-- --shard=2/2" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # The server and web tests import @havoc/shared from its build output.
+      - run: npm --workspace @havoc/shared run build
+      # Some server tests run the compiled output in apps/server/dist.
+      - if: matrix.pkg == 'server'
+        run: npm --workspace @havoc/server run build
+      - run: npm --workspace @havoc/${{ matrix.pkg }} run test ${{ matrix.args }}

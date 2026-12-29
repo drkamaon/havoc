@@ -39,17 +39,17 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     const memDb = new HavocDatabase(":memory:")
     cleanups.push(() => memDb.closeAsync())
     expect(readUserVersion(memDb.db)).toBe(CURRENT_SCHEMA_VERSION)
-    expect(CURRENT_SCHEMA_VERSION).toBe(1)
+    expect(CURRENT_SCHEMA_VERSION).toBe(2)
     expect(memDb.hasFts5Trigram).toBe(true)
 
     const vaultDir = makeTempVault("havoc-perf117-fresh-")
     const diskDb = new HavocDatabase(vaultDir)
     cleanups.push(() => diskDb.closeAsync())
-    expect(readUserVersion(diskDb.db)).toBe(1)
+    expect(readUserVersion(diskDb.db)).toBe(CURRENT_SCHEMA_VERSION)
     expect(diskDb.hasFts5Trigram).toBe(true)
   })
 
-  test("legacy PRAGMA user_version = 0 database with NULL revision bytes/lines and NULL yjs_snapshots bytes runs backfills and advances user_version to 1", async () => {
+  test("legacy PRAGMA user_version = 0 database with NULL revision bytes/lines and NULL yjs_snapshots bytes runs backfills and advances user_version to 2", async () => {
     const vaultDir = makeTempVault("havoc-perf117-legacy-")
     mkdirSync(path.join(vaultDir, ".havoc"), { recursive: true })
     const dbPath = path.join(vaultDir, ".havoc", "havoc.db")
@@ -99,7 +99,7 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     const db = new HavocDatabase(vaultDir)
     cleanups.push(() => db.closeAsync())
 
-    expect(readUserVersion(db.db)).toBe(1)
+    expect(readUserVersion(db.db)).toBe(CURRENT_SCHEMA_VERSION)
     expect(db.hasFts5Trigram).toBe(true)
 
     const expectedRevBytes = computeRevisionEntryBytes({
@@ -125,7 +125,7 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     expect(revIndexes).toContain("idx_revisions_fifo_bytes")
   })
 
-  test("reopening an up-to-date PRAGMA user_version = 1 database skips all DDL, PRAGMA table_info, and revision/yjs backfill scans", async () => {
+  test.each([1, CURRENT_SCHEMA_VERSION])("opening schema %i skips legacy backfills and creates only missing indexes", async (version) => {
     const vaultDir = makeTempVault("havoc-perf117-reopen-")
     const initial = new HavocDatabase(vaultDir)
     initial.createRevision({
@@ -142,7 +142,10 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     const dbPath = path.join(vaultDir, ".havoc", "havoc.db")
     const rawDb = new DatabaseSync(dbPath)
     try {
-      expect(readUserVersion(rawDb)).toBe(1)
+      if (version === 1) {
+        rawDb.exec("DROP INDEX idx_search_content_version; PRAGMA user_version = 1")
+      }
+      expect(readUserVersion(rawDb)).toBe(version)
       rawDb
         .prepare(
           `INSERT INTO revisions (doc_path, message, author, content, content_hash, created_at, bytes, lines)
@@ -160,12 +163,12 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
         CREATE TRIGGER trg_forbid_revisions_backfill
           BEFORE UPDATE ON revisions
           BEGIN
-            SELECT RAISE(ABORT, 'unexpected revisions backfill update on user_version=1');
+            SELECT RAISE(ABORT, 'unexpected revisions backfill update on reopen');
           END;
         CREATE TRIGGER trg_forbid_yjs_backfill
           BEFORE UPDATE ON yjs_snapshots
           BEGIN
-            SELECT RAISE(ABORT, 'unexpected yjs_snapshots backfill update on user_version=1');
+            SELECT RAISE(ABORT, 'unexpected yjs_snapshots backfill update on reopen');
           END;
       `)
     } finally {
@@ -195,7 +198,7 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     cleanups.push(() => reopened.closeAsync())
     vi.restoreAllMocks()
 
-    expect(readUserVersion(reopened.db)).toBe(1)
+    expect(readUserVersion(reopened.db)).toBe(CURRENT_SCHEMA_VERSION)
     expect(reopened.hasFts5Trigram).toBe(true)
 
     // Sentinel rows must be completely untouched.
@@ -209,13 +212,20 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
       .get("notes/sentinel.md") as { bytes: number }
     expect(sentinelSnap).toEqual({ bytes: 0 })
 
-    // No DDL, no PRAGMA table_info, no BEGIN IMMEDIATE, and no backfill queries ran.
+    const plan = reopened.db.prepare(
+      "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(content_version), 0) FROM document_search_content"
+    ).all()
+    expect(plan).toContainEqual(expect.objectContaining({
+      detail: expect.stringContaining("COVERING INDEX idx_search_content_version"),
+    }))
+
+    // Only the upgrade may take a write lock and create an index.
     const allSql = [...executedSql, ...preparedSql]
     expect(allSql.some((s) => /CREATE\s+(VIRTUAL\s+)?TABLE/i.test(s))).toBe(false)
-    expect(allSql.some((s) => /CREATE\s+INDEX/i.test(s))).toBe(false)
+    expect(allSql.some((s) => /CREATE\s+INDEX/i.test(s))).toBe(version === 1)
     expect(allSql.some((s) => /ALTER\s+TABLE/i.test(s))).toBe(false)
     expect(allSql.some((s) => /PRAGMA\s+table_info/i.test(s))).toBe(false)
-    expect(allSql.some((s) => /BEGIN\s+IMMEDIATE/i.test(s))).toBe(false)
+    expect(allSql.some((s) => /BEGIN\s+IMMEDIATE/i.test(s))).toBe(version === 1)
     expect(allSql.some((s) => /UPDATE\s+revisions/i.test(s))).toBe(false)
     expect(allSql.some((s) => /UPDATE\s+yjs_snapshots/i.test(s))).toBe(false)
     expect(
@@ -223,7 +233,7 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     ).toBe(false)
   })
 
-  test("reopening a PRAGMA user_version = 1 database initializes ftsVersionSeq, hasFts5Trigram (including unavailable FTS5 fallback), and pending FTS orphan cleanup", async () => {
+  test("reopening a PRAGMA user_version = 2 database initializes ftsVersionSeq, hasFts5Trigram (including unavailable FTS5 fallback), and pending FTS orphan cleanup", async () => {
     const vaultDir = makeTempVault("havoc-perf117-runtime-")
     const initial = new HavocDatabase(vaultDir)
     initial.upsertSearchContent("notes/doc-a.md", 1000, "Perf117RuntimeAlphaToken", {
@@ -236,12 +246,12 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     const rawDb = new DatabaseSync(dbPath)
     let seededOrphanCount = 0
     try {
-      expect(readUserVersion(rawDb)).toBe(1)
+      expect(readUserVersion(rawDb)).toBe(CURRENT_SCHEMA_VERSION)
       // Bump stored content_version high so we can verify ftsVersionSeq initializes from it.
       rawDb
         .prepare(`UPDATE document_search_content SET content_version = 42 WHERE path = ?`)
         .run("notes/doc-a.md")
-      // Seed orphaned FTS5 rows to verify pendingFtsOrphanCleanup boots on user_version = 1.
+      // Seed orphaned FTS5 rows to verify pendingFtsOrphanCleanup boots on user_version = 2.
       const docRow = rawDb
         .prepare(`SELECT rowid FROM document_search_content WHERE path = ?`)
         .get("notes/doc-a.md") as { rowid: number }
@@ -310,7 +320,7 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     ).toEqual(["notes/doc-b.md"])
     await noFtsDb.closeAsync()
 
-    // 3. Reopening a user_version = 1 DB created without document_search_fts lazily creates it
+    // 3. Reopening a user_version = 2 DB created without document_search_fts lazily creates it
     //    and indexes existing search content without scanning revisions/yjs_snapshots.
     const rawDrop = new DatabaseSync(dbPath)
     try {
@@ -447,11 +457,11 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
       checkDb.close()
     }
 
-    // Second open retries cleanly from user_version = 0, completes all backfills, and commits version 1.
+    // Second open retries cleanly from user_version = 0, completes all backfills, and commits version 2.
     const retried = new HavocDatabase(vaultDir)
     cleanups.push(() => retried.closeAsync())
 
-    expect(readUserVersion(retried.db)).toBe(1)
+    expect(readUserVersion(retried.db)).toBe(CURRENT_SCHEMA_VERSION)
     expect(retried.hasFts5Trigram).toBe(true)
 
     const expectedBytes = computeRevisionEntryBytes({
@@ -471,7 +481,7 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     expect(snapRow).toEqual({ bytes: legacyState.byteLength })
   })
 
-  test("v0 -> v1 migration succeeds gracefully via SAVEPOINT when FTS5 is unavailable, and later boot with FTS5 lazily enables it", async () => {
+  test("v0 -> v2 migration succeeds gracefully via SAVEPOINT when FTS5 is unavailable, and later boot with FTS5 lazily enables it", async () => {
     const vaultDir = makeTempVault("havoc-perf117-no-fts5-v0-")
     const origExec = DatabaseSync.prototype.exec
     vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
@@ -488,7 +498,7 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     cleanups.push(() => initial.closeAsync())
     vi.restoreAllMocks()
 
-    expect(readUserVersion(initial.db)).toBe(1)
+    expect(readUserVersion(initial.db)).toBe(CURRENT_SCHEMA_VERSION)
     expect(initial.hasFts5Trigram).toBe(false)
     initial.upsertSearchContent("notes/no-fts.md", 1000, "Perf117LaterFtsToken")
     expect(initial.querySearchIndex("Perf117LaterFtsToken").map((r) => r.path)).toEqual([
@@ -499,7 +509,7 @@ describe("Issue #117 — PRAGMA user_version migration gating", () => {
     // Reopen on a runtime WITH FTS5 support: lazily creates document_search_fts and backfills it.
     const reopened = new HavocDatabase(vaultDir)
     cleanups.push(() => reopened.closeAsync())
-    expect(readUserVersion(reopened.db)).toBe(1)
+    expect(readUserVersion(reopened.db)).toBe(CURRENT_SCHEMA_VERSION)
     expect(reopened.hasFts5Trigram).toBe(true)
     await reopened.flushSearchIndexAsync()
     expect(

@@ -1,4 +1,4 @@
-import { renderHook } from "@testing-library/react"
+import { act, renderHook } from "@testing-library/react"
 import { expect, test, vi } from "vitest"
 import * as Y from "yjs"
 import { useCollabSession } from "../lib/collab"
@@ -6,11 +6,55 @@ import { useCollabSession } from "../lib/collab"
 vi.mock("y-websocket", () => ({
   WebsocketProvider: class {
     awareness = { setLocalStateField() {}, getStates: () => new Map(), on() {}, off() {} }
-    on() {}
-    off() {}
+    syncListeners = new Set<(synced: boolean) => void>()
+    on(event: string, callback: (synced: boolean) => void) {
+      if (event === "sync") this.syncListeners.add(callback)
+    }
+    off(event: string, callback: (synced: boolean) => void) {
+      if (event === "sync") this.syncListeners.delete(callback)
+    }
+    emitSync(synced: boolean) {
+      for (const callback of this.syncListeners) callback(synced)
+    }
     destroy() {}
   },
 }))
+
+function emitSync(provider: unknown, synced: boolean) {
+  act(() => (provider as { emitSync(value: boolean): void }).emitSync(synced))
+}
+
+test("a peer clear is delivered after sync and stays cleared on the next local edit", () => {
+  let visible = "Original"
+  const { result } = renderHook(() => useCollabSession({
+    enabled: true, docPath: "notes.md", userName: "A",
+    onRemoteMarkdown: (text) => { visible = text },
+  }))
+  const peer = new Y.Doc()
+  const text = peer.getText("markdown")
+  text.insert(0, visible)
+  const { yDoc, provider, applyTextPatch } = result.current
+  Y.applyUpdate(yDoc!, Y.encodeStateAsUpdate(peer))
+  emitSync(provider, true)
+  emitSync(provider, false)
+  text.delete(0, text.length)
+  Y.applyUpdate(yDoc!, Y.encodeStateAsUpdate(peer))
+  emitSync(provider, true)
+
+  applyTextPatch({ index: visible.length, remove: 0, insert: "New" }, "local-ui", visible + "New")
+  Y.applyUpdate(peer, Y.encodeStateAsUpdate(yDoc!))
+  expect(peer.getText("markdown").toString()).toBe("New")
+  peer.destroy()
+})
+
+test("an empty initial sync leaves the loaded text alone", () => {
+  const onRemoteMarkdown = vi.fn()
+  const { result } = renderHook(() => useCollabSession({
+    enabled: true, docPath: "notes.md", userName: "A", onRemoteMarkdown,
+  }))
+  emitSync(result.current.provider, true)
+  expect(onRemoteMarkdown).not.toHaveBeenCalled()
+})
 
 test("typing transmits only changed text and preserves concurrent edits elsewhere", () => {
   const remote = vi.fn()
