@@ -1818,6 +1818,7 @@ function HavocWorkbench({
   const handleCloseDoc = React.useCallback(
     (docPath: string) => {
       clearCollabVerify(docPath)
+      dismissExternalEditConflict(docPath)
       setDirtyPaths((prev) => {
         if (!prev.has(docPath)) return prev
         const next = new Set(prev)
@@ -2021,6 +2022,7 @@ function HavocWorkbench({
         saveTimersRef.current.delete(docPath)
       }
       clearCollabVerify(docPath)
+      dismissExternalEditConflict(docPath)
       setDirtyPaths((prev) => {
         if (!prev.has(docPath)) return prev
         const next = new Set(prev)

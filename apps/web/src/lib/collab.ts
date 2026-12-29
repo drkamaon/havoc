@@ -448,6 +448,22 @@ export function useCollabSession(options: {
       }
     }
 
+    if (Array.isArray(providerInternals.messageHandlers)) {
+      providerInternals.messageHandlers[4] = (
+        _encoder,
+        decoder
+      ) => {
+        try {
+          const preservedPath = decoding.readVarString(decoder)
+          if (preservedPath) {
+            onExternalEditPreservedRef.current?.(preservedPath)
+          }
+        } catch {
+          // Ignore malformed custom control frames.
+        }
+      }
+    }
+
     const currentUserName = userNameRef.current
     const color = pickPeerColor(currentUserName)
     lastLocalAwarenessRef.current = {
@@ -468,30 +484,8 @@ export function useCollabSession(options: {
     const onStatus = (event: { status: string }) => {
       if (event.status === "connected") {
         setStatus(provider.synced ? "synced" : "connected")
-        const ws = (provider as unknown as { ws?: WebSocket | null }).ws
-        if (ws && typeof ws.addEventListener === "function") {
-          ws.addEventListener("message", onControlMessage)
-        }
       } else {
         setStatus("connecting")
-      }
-    }
-
-    const onControlMessage = (event: MessageEvent) => {
-      if (typeof event.data !== "string") return
-      try {
-        const parsed = JSON.parse(event.data) as {
-          type?: string
-          path?: string
-        }
-        if (
-          parsed.type === "external-edit-preserved" &&
-          typeof parsed.path === "string"
-        ) {
-          onExternalEditPreservedRef.current?.(parsed.path)
-        }
-      } catch {
-        // Ignore non-JSON text frames.
       }
     }
 

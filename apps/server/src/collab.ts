@@ -753,6 +753,7 @@ export class CollabHub {
     docPath: string,
     fn: () => Promise<T>
   ): Promise<T> {
+    this.unsavedLivePaths.delete(docPath)
     this.acquireDiscardGuard(docPath)
     try {
       await this.closeRoom(docPath, { discard: true })
@@ -4234,6 +4235,7 @@ export class CollabHub {
         this.rooms.delete(docPath)
       }
       if (discard) {
+        this.unsavedLivePaths.delete(docPath)
         room.discarded = true
         room.persistPending = false
         room.compactionPending = false
@@ -4706,10 +4708,10 @@ export class CollabHub {
     if (room.conns.size === 0) {
       return
     }
-    const payload = JSON.stringify({
-      type: "external-edit-preserved",
-      path: docPath,
-    })
+    const encoder = encoding.createEncoder()
+    encoding.writeVarUint(encoder, 4)
+    encoding.writeVarString(encoder, docPath)
+    const payload = encoding.toUint8Array(encoder)
     for (const ws of room.conns.keys()) {
       try {
         if (ws.readyState === WebSocket.OPEN) {
@@ -5055,6 +5057,7 @@ export class CollabHub {
 
   async close(): Promise<void> {
     this.closed = true
+    this.unsavedLivePaths.clear()
     for (const docPath of Array.from(this.openingHydrateCancels.keys())) {
       this.cancelOpeningHydrations(docPath)
     }

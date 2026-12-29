@@ -35,6 +35,7 @@ import {
   assertVaultDocumentExistsAsync,
   buildVaultTreeWithMetaAsync,
   deleteVaultDocumentLockedAsync,
+  ExternalEditGuardError,
   findAssetPathAsync,
   readResolvedVaultDocumentAsync,
   readVaultDocumentAsync,
@@ -88,13 +89,26 @@ const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
 const MAX_SEARCH_QUERY_CHARS = 256
 
 function sanitizeNodeError(err: unknown): {
-  status: 400 | 403 | 404 | 409 | 500 | 507
+  status: 400 | 403 | 404 | 409 | 413 | 422 | 500 | 507
   code: string
   message: string
 } {
+  if (err instanceof ExternalEditGuardError) {
+    if (err.cause !== undefined) {
+      const inner = sanitizeNodeError(err.cause)
+      if (inner.status !== 500) return inner
+    }
+    if (/exceeds .* bytes/i.test(err.message)) {
+      return { status: 413, code: "EXTERNAL_EDIT_TOO_LARGE", message: err.message }
+    }
+    if (/not valid UTF-8/i.test(err.message)) {
+      return { status: 422, code: "EXTERNAL_EDIT_INVALID_UTF8", message: err.message }
+    }
+    return { status: 409, code: "EXTERNAL_EDIT_GUARD_REFUSED", message: err.message }
+  }
   if (err instanceof VaultError) {
     return {
-      status: err.status as 400 | 403 | 404 | 409 | 500 | 507,
+      status: err.status as 400 | 403 | 404 | 409 | 413 | 422 | 500 | 507,
       code: err.code,
       message: err.message,
     }

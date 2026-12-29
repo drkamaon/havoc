@@ -305,8 +305,8 @@ function normalizePathLockKey(rootAbs: string, cleanRel: string): string {
 /**
  * Last content Havoc itself wrote to each document file. Only the write
  * function below updates it (inside the path lock), so autosave can tell
- * outside edits apart from Havoc's own writes. Bounded; an evicted entry just
- * makes the next autosave treat the file as an outside version.
+ * outside edits apart from Havoc's own writes. Bounded; an evicted entry falls
+ * back to the persisted hash in `document_disk_hash`.
  */
 const MAX_WRITE_RECORD_CHARS = 32 * 1024 * 1024
 const vaultWriteRecords = new Map<string, string>()
