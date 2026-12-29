@@ -492,4 +492,13 @@ describe.each([
     db.setDiskWriteHashIfUnset(DOC, "second-hash")
     expect(db.getDiskWriteHash(DOC)).toBe("first-hash")
   })
+
+  test("hasActiveRoom returns true while room is in openingRooms", () => {
+    const hub = newHub()
+    expect(hub.hasActiveRoom(DOC)).toBe(false)
+    hub["openingRooms"].set(DOC, Promise.resolve({} as any))
+    expect(hub.hasActiveRoom(DOC)).toBe(true)
+    hub["openingRooms"].delete(DOC)
+    expect(hub.hasActiveRoom(DOC)).toBe(false)
+  })
 })

@@ -2120,26 +2120,51 @@ export async function writeVaultDocumentWithQuotaAsync(
     try {
       await mkdir(path.dirname(absPath), { recursive: true })
       recordDirectoriesUsage(rootAbs, missingDirs)
-      if (options?.externalGuard) {
-        externalEditPreserved = await preserveExternalVersion(
-          absPath,
-          writeKey,
-          normalized,
-          options.externalGuard.saveCopy,
-          () => db.getDiskWriteHash(cleanRel),
-          options.externalGuard.maxFileBytes
-        )
-      }
-      try {
-        await writeFile(absPath, normalized, {
-          encoding: "utf8",
-          flag: options?.createOnly ? "wx" : "w",
-        })
-      } catch (err) {
-        if (options?.createOnly && (err as NodeJS.ErrnoException).code === "EEXIST") {
-          throw conflict()
+      let wroteFile = false
+      for (let guardAttempt = 0; guardAttempt < 3; guardAttempt++) {
+        let missingTarget = false
+        if (options?.externalGuard) {
+          const guardResult = await preserveExternalVersion(
+            absPath,
+            writeKey,
+            normalized,
+            options.externalGuard.saveCopy,
+            () => db.getDiskWriteHash(cleanRel),
+            options.externalGuard.maxFileBytes
+          )
+          externalEditPreserved =
+            externalEditPreserved || guardResult.preserved
+          missingTarget = guardResult.missing
         }
-        throw err
+        const writeFlag =
+          options?.createOnly || (options?.externalGuard && missingTarget)
+            ? "wx"
+            : "w"
+        try {
+          await writeFile(absPath, normalized, {
+            encoding: "utf8",
+            flag: writeFlag,
+          })
+          wroteFile = true
+          break
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code
+          if (code === "EEXIST") {
+            if (options?.createOnly) {
+              throw conflict()
+            }
+            if (options?.externalGuard && missingTarget && guardAttempt < 2) {
+              // File was recreated after ENOENT; re-run preserveExternalVersion.
+              continue
+            }
+          }
+          throw err
+        }
+      }
+      if (!wroteFile) {
+        throw new ExternalEditGuardError(
+          "File kept being recreated before saving"
+        )
       }
       setVaultWriteText(writeKey, normalized)
       let mtimeMs = Date.now()
@@ -2225,7 +2250,7 @@ async function preserveExternalVersion(
   saveCopy: (diskContent: string) => Promise<void>,
   storedHash: () => string | undefined,
   maxFileBytes?: number
-): Promise<boolean> {
+): Promise<{ preserved: boolean; missing: boolean }> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
   let saved: string | null = null
   let preserved = false
@@ -2233,6 +2258,7 @@ async function preserveExternalVersion(
     let raw: Buffer
     if (maxFileBytes !== undefined) {
       let handle
+      let replaced = false
       try {
         handle = await open(absPath, "r")
         const st = await handle.stat()
@@ -2261,18 +2287,31 @@ async function preserveExternalVersion(
           chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
         }
         raw = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead)
+        const currentSt = await stat(absPath).catch(() => null)
+        if (
+          !currentSt ||
+          currentSt.ino !== st.ino ||
+          currentSt.dev !== st.dev
+        ) {
+          replaced = true
+        }
       } catch (err) {
         if (err instanceof ExternalEditGuardError) throw err
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return preserved
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return { preserved, missing: true }
+        }
         throw new ExternalEditGuardError("Could not read file before saving", err)
       } finally {
         await handle?.close()
       }
+      if (replaced) continue
     } else {
       try {
         raw = await readFile(absPath)
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return preserved
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return { preserved, missing: true }
+        }
         throw new ExternalEditGuardError("Could not read file before saving", err)
       }
     }
@@ -2288,7 +2327,7 @@ async function preserveExternalVersion(
     const diskText = normalizeNewlines(decoded)
     const lastText = vaultWriteRecords.get(writeKey)
     if (diskText === next || diskText === lastText || decoded === saved) {
-      return preserved
+      return { preserved, missing: false }
     }
     // No record in memory (restart): fall back to the hash saved with
     // Havoc's last document save. Hashed once per document at most.
@@ -2297,7 +2336,7 @@ async function preserveExternalVersion(
       attempt === 0 &&
       createHash("sha256").update(diskText).digest("hex") === storedHash()
     ) {
-      return preserved
+      return { preserved, missing: false }
     }
     try {
       await saveCopy(decoded)

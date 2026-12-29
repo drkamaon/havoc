@@ -4692,6 +4692,7 @@ export class CollabHub {
   }
 
   hasActiveRoom(docPath: string): boolean {
+    if (this.openingRooms.has(docPath)) return true
     const room = this.rooms.get(docPath)
     return Boolean(room && !room.destroyed && !room.discarded)
   }
