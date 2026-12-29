@@ -464,6 +464,8 @@ describe.each([
     expect(hub["unsavedLivePaths"].has(DOC)).toBe(true)
 
     writeFileSync(file(), "NEW_PUT_CONTENT\n")
+    const later = new Date(Date.now() + 2000)
+    utimesSync(file(), later, later)
     await hub.pushExternalContent(DOC, "NEW_PUT_CONTENT\n")
     expect(hub["unsavedLivePaths"].has(DOC)).toBe(false)
     const reopenedB = await open(hub)
