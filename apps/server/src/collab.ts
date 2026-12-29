@@ -341,6 +341,7 @@ export class CollabHub {
   private readonly yjsCompactDeltaCount: number
   private yjsFullSnapshotEncodeCountValue = 0
   private externalGuardRetryMs = new WeakMap<RoomState, number>()
+  private unsavedLivePaths = new Set<string>()
   private persistRoomMainThreadHashCountValue = 0
   private persistRoomSkippedUnchangedCountValue = 0
   private collabWorker: Worker | null = null
@@ -1889,9 +1890,10 @@ export class CollabHub {
       if (!st.isSymbolicLink() && st.isFile()) {
         const docRow = this.db.getDocument(docPath)
         const diskIsNewer =
-          loadedLatestUpdatedAt === null ||
-          st.mtimeMs > loadedLatestUpdatedAt ||
-          (docRow !== undefined && docRow.updated_at > loadedLatestUpdatedAt)
+          !this.unsavedLivePaths.has(docPath) &&
+          (loadedLatestUpdatedAt === null ||
+            st.mtimeMs > loadedLatestUpdatedAt ||
+            (docRow !== undefined && docRow.updated_at > loadedLatestUpdatedAt))
         if (diskIsNewer) {
           const diskDoc = await readVaultDocumentAsync(this.vaultDir, docPath)
           if (isCancelled()) {
@@ -4007,6 +4009,8 @@ export class CollabHub {
                   returnContentHash: markdownHash === undefined,
                   externalGuard: {
                     expectedWriteSeq: writeSeqAtCapture,
+                    maxFileBytes: this.vaultQuotas.maxVaultTotalBytes,
+                    skipSnapshotOnExternalEdit: true,
                     // Any failure (locked database, revision size limit) keeps
                     // the file untouched and retries later.
                     saveCopy: async (diskContent) => {
@@ -4023,10 +4027,19 @@ export class CollabHub {
               )
               if (persisted.superseded) {
                 // An API save or restore landed after this text was captured.
+                if (room.docSeq > seqAtStart) {
+                  room.lastPersistedDocSeq = null
+                  room.lastPersistedMarkdownHash = null
+                  room.lastPersistedTextBytes = null
+                }
                 this.schedulePersist(room)
                 continue
               }
               this.externalGuardRetryMs.delete(room)
+              this.unsavedLivePaths.delete(room.docPath)
+              if (persisted.externalEditPreserved) {
+                this.notifyExternalEditPreserved(room.docPath)
+              }
               if (
                 room.doc === docAtStart &&
                 room.workerEpoch === epochAtStart &&
@@ -4041,7 +4054,7 @@ export class CollabHub {
                 room.lastPersistedDocSeq = seqAtStart
                 room.lastPersistedTextBytes = nextTextBytes
               }
-              if (shouldSnapshot) {
+              if (shouldSnapshot && !persisted.externalEditPreserved) {
                 room.lastAutoRevisionAt = now
               }
             } else if (!markdownChanged) {
@@ -4081,6 +4094,26 @@ export class CollabHub {
                 room.saveTimer = null
                 void this.persistRoomAsync(room)
               }, delay)
+            } else {
+              // Refused during teardown: keep live text marked unsaved so
+              // reopening does not let disk silently overwrite it, and save
+              // a fallback revision when possible.
+              this.unsavedLivePaths.add(room.docPath)
+              room.lastPersistedDocSeq = null
+              try {
+                const liveText = room.doc.getText("markdown").toString()
+                if (liveText.length > 0) {
+                  this.db.createRevision({
+                    docPath: room.docPath,
+                    message: "Unsaved collaborative edits",
+                    author: "collab",
+                    content: liveText,
+                    includeContent: false,
+                  })
+                }
+              } catch {
+                // Best-effort fallback copy; unsavedLivePaths still protects snapshot on reopen.
+              }
             }
           } else if (
             err instanceof VaultError &&
@@ -4642,6 +4675,26 @@ export class CollabHub {
       console.error(
         `[collab] Failed to push external content for ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
       )
+    }
+  }
+
+  notifyExternalEditPreserved(docPath: string): void {
+    const room = this.rooms.get(docPath)
+    if (!room || room.destroyed || room.discarded || room.conns.size === 0) {
+      return
+    }
+    const payload = JSON.stringify({
+      type: "external-edit-preserved",
+      path: docPath,
+    })
+    for (const ws of room.conns.keys()) {
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(payload)
+        }
+      } catch {
+        // Ignore closed or broken sockets.
+      }
     }
   }
 

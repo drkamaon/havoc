@@ -308,44 +308,51 @@ function normalizePathLockKey(rootAbs: string, cleanRel: string): string {
  * makes the next autosave treat the file as an outside version.
  */
 const MAX_WRITE_RECORD_CHARS = 32 * 1024 * 1024
-const vaultWriteRecords = new Map<string, { text: string; seq: number }>()
+const vaultWriteRecords = new Map<string, string>()
+const vaultWriteSeqs = new Map<string, number>()
 let vaultWriteRecordChars = 0
 let vaultWriteSeqCounter = 0
 
-function setVaultWriteRecord(key: string, text: string): void {
+function setVaultWriteText(key: string, text: string): void {
   const prev = vaultWriteRecords.get(key)
-  if (prev) {
-    vaultWriteRecordChars -= prev.text.length
+  if (prev !== undefined) {
+    vaultWriteRecordChars -= prev.length
     vaultWriteRecords.delete(key)
   }
-  vaultWriteRecords.set(key, { text, seq: ++vaultWriteSeqCounter })
+  vaultWriteRecords.set(key, text)
   vaultWriteRecordChars += text.length
-  for (const [oldKey, old] of vaultWriteRecords) {
+  for (const [oldKey, oldText] of vaultWriteRecords) {
     if (vaultWriteRecordChars <= MAX_WRITE_RECORD_CHARS || oldKey === key) break
     vaultWriteRecords.delete(oldKey)
-    vaultWriteRecordChars -= old.text.length
+    vaultWriteRecordChars -= oldText.length
   }
+}
+
+function bumpVaultWriteSeq(key: string): void {
+  vaultWriteSeqs.set(key, ++vaultWriteSeqCounter)
 }
 
 function clearVaultWriteRecord(rootAbs: string, cleanRel: string): void {
   const key = normalizePathLockKey(rootAbs, cleanRel)
   const prev = vaultWriteRecords.get(key)
-  if (prev) {
-    vaultWriteRecordChars -= prev.text.length
+  if (prev !== undefined) {
+    vaultWriteRecordChars -= prev.length
     vaultWriteRecords.delete(key)
   }
+  vaultWriteSeqs.set(key, ++vaultWriteSeqCounter)
 }
 
 /** Simulates a server restart: forgets what this process wrote. */
 export function resetVaultWriteRecordsForRestart(): void {
   vaultWriteRecords.clear()
+  vaultWriteSeqs.clear()
   vaultWriteRecordChars = 0
 }
 
 /** Changes whenever Havoc writes (or deletes) the document file. */
 export function getVaultWriteSeq(vaultDir: string, relPath: string): number {
   const key = normalizePathLockKey(canonicalVaultRoot(vaultDir), relPath)
-  return vaultWriteRecords.get(key)?.seq ?? 0
+  return vaultWriteSeqs.get(key) ?? 0
 }
 
 /** Thrown when autosave must leave the file alone and try again later. */
@@ -1454,13 +1461,17 @@ export interface WriteVaultDocumentOptions {
   contentHash?: string
   returnContentHash?: boolean
   /**
-   * Autosave only. Before overwriting content Havoc did not write, call
-   * saveCopy with it; if that throws, the file is left alone.
+   * Before overwriting content Havoc did not write, call saveCopy with it;
+   * if that throws, the file is left alone.
    * expectedWriteSeq: skip the write if another write happened since.
+   * maxFileBytes: refuse to read an outside file larger than this bound.
+   * skipSnapshotOnExternalEdit: omit snapshotMessage if an outside edit was just saved.
    */
   externalGuard?: {
     saveCopy: (diskContent: string) => Promise<void>
-    expectedWriteSeq: number
+    expectedWriteSeq?: number
+    maxFileBytes?: number
+    skipSnapshotOnExternalEdit?: boolean
   }
 }
 
@@ -2003,6 +2014,7 @@ export async function writeVaultDocumentWithQuotaAsync(
   revision?: RevisionSummaryRow | null
   contentHash?: string
   superseded?: boolean
+  externalEditPreserved?: boolean
 }> {
   assertValidAuthor(options?.author)
   assertValidRevisionMessage(options?.snapshotMessage)
@@ -2019,8 +2031,8 @@ export async function writeVaultDocumentWithQuotaAsync(
   return withVaultPathLock(rootAbs, cleanRel, async () => {
     const writeKey = normalizePathLockKey(rootAbs, cleanRel)
     if (
-      options?.externalGuard &&
-      (vaultWriteRecords.get(writeKey)?.seq ?? 0) !==
+      options?.externalGuard?.expectedWriteSeq !== undefined &&
+      (vaultWriteSeqs.get(writeKey) ?? 0) !==
         options.externalGuard.expectedWriteSeq
     ) {
       // An API save or restore landed after this autosave captured its text.
@@ -2103,16 +2115,18 @@ export async function writeVaultDocumentWithQuotaAsync(
 
     let revision: RevisionSummaryRow | null = null
     let persistedContentHash: string | undefined
+    let externalEditPreserved = false
     try {
       await mkdir(path.dirname(absPath), { recursive: true })
       recordDirectoriesUsage(rootAbs, missingDirs)
-      if (options?.externalGuard && existsOnDisk) {
-        await preserveExternalVersion(
+      if (options?.externalGuard) {
+        externalEditPreserved = await preserveExternalVersion(
           absPath,
           writeKey,
           normalized,
           options.externalGuard.saveCopy,
-          () => db.getDiskWriteHash(cleanRel)
+          () => db.getDiskWriteHash(cleanRel),
+          options.externalGuard.maxFileBytes
         )
       }
       try {
@@ -2126,13 +2140,16 @@ export async function writeVaultDocumentWithQuotaAsync(
         }
         throw err
       }
-      setVaultWriteRecord(writeKey, normalized)
+      setVaultWriteText(writeKey, normalized)
       let mtimeMs = Date.now()
       try {
         mtimeMs = (await stat(absPath)).mtimeMs
       } catch {
         // Fall back to wall clock if stat fails immediately after write.
       }
+      const skipSnapshot =
+        externalEditPreserved &&
+        Boolean(options?.externalGuard?.skipSnapshotOnExternalEdit)
       let affectsTree = true
       let retained = true
       try {
@@ -2151,19 +2168,21 @@ export async function writeVaultDocumentWithQuotaAsync(
           recordDiskHash: true,
           ftsQuietDebounceMs: options?.ftsQuietDebounceMs,
           returnContentHash: options?.returnContentHash,
-          revision: options?.snapshotMessage
-            ? {
-                message: options.snapshotMessage,
-                author: options.author ?? "anonymous",
-                content: normalized,
-                ...(precomputedHash !== undefined
-                  ? { contentHash: precomputedHash }
-                  : {}),
-              }
-            : undefined,
+          revision:
+            options?.snapshotMessage && !skipSnapshot
+              ? {
+                  message: options.snapshotMessage,
+                  author: options.author ?? "anonymous",
+                  content: normalized,
+                  ...(precomputedHash !== undefined
+                    ? { contentHash: precomputedHash }
+                    : {}),
+                }
+              : undefined,
         })
         revision = persisted.revision
         persistedContentHash = persisted.contentHash
+        bumpVaultWriteSeq(writeKey)
       } catch (err) {
         if (options?.createOnly) {
           await rm(absPath, { force: true })
@@ -2187,6 +2206,7 @@ export async function writeVaultDocumentWithQuotaAsync(
       ...(persistedContentHash !== undefined
         ? { contentHash: persistedContentHash }
         : {}),
+      ...(externalEditPreserved ? { externalEditPreserved: true } : {}),
     }
   })
 }
@@ -2202,16 +2222,32 @@ async function preserveExternalVersion(
   writeKey: string,
   next: string,
   saveCopy: (diskContent: string) => Promise<void>,
-  storedHash: () => string | undefined
-): Promise<void> {
+  storedHash: () => string | undefined,
+  maxFileBytes?: number
+): Promise<boolean> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
   let saved: string | null = null
+  let preserved = false
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (maxFileBytes !== undefined) {
+      let st
+      try {
+        st = await stat(absPath)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return preserved
+        throw new ExternalEditGuardError("Could not stat file before saving", err)
+      }
+      if (st.size > maxFileBytes) {
+        throw new ExternalEditGuardError(
+          `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
+        )
+      }
+    }
     let raw: Buffer
     try {
       raw = await readFile(absPath)
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return preserved
       throw new ExternalEditGuardError("Could not read file before saving", err)
     }
     let decoded: string
@@ -2224,18 +2260,18 @@ async function preserveExternalVersion(
       )
     }
     const diskText = normalizeNewlines(decoded)
-    const record = vaultWriteRecords.get(writeKey)
-    if (diskText === next || diskText === record?.text || decoded === saved) {
-      return
+    const lastText = vaultWriteRecords.get(writeKey)
+    if (diskText === next || diskText === lastText || decoded === saved) {
+      return preserved
     }
     // No record in memory (restart): fall back to the hash saved with
     // Havoc's last document save. Hashed once per document at most.
     if (
-      !record &&
+      lastText === undefined &&
       attempt === 0 &&
       createHash("sha256").update(diskText).digest("hex") === storedHash()
     ) {
-      return
+      return preserved
     }
     try {
       await saveCopy(decoded)
@@ -2245,6 +2281,7 @@ async function preserveExternalVersion(
         err
       )
     }
+    preserved = true
     saved = decoded
   }
   throw new ExternalEditGuardError("File keeps changing outside Havoc")

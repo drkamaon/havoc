@@ -381,4 +381,58 @@ describe.each([
     expect(disk()).toBe("a\nb\nc\nd\n")
     expect(external()).toEqual([])
   })
+
+  test("externalGuard with skipSnapshotOnExternalEdit keeps outside copy instead of evicting it", async () => {
+    await seed("a\n")
+    writeFileSync(file(), "OUTSIDE\n")
+    const res = await writeVaultDocumentWithQuotaAsync(
+      vaultDir,
+      db,
+      DOC,
+      "NEW_USER_TEXT\n",
+      LIMITS,
+      {
+        author: "user",
+        snapshotMessage: "Auto-checkpoint",
+        externalGuard: {
+          skipSnapshotOnExternalEdit: true,
+          saveCopy: async (diskContent) => {
+            db.createRevision({
+              docPath: DOC,
+              message: "External disk edit",
+              author: "disk",
+              content: diskContent,
+              includeContent: false,
+            })
+          },
+        },
+      }
+    )
+    expect(res.externalEditPreserved).toBe(true)
+    expect(res.revision).toBeUndefined()
+    expect(disk()).toBe("NEW_USER_TEXT\n")
+    expect(external()).toEqual([{ author: "disk", content: "OUTSIDE\n" }])
+  })
+
+  test("oversized outside file is rejected via maxFileBytes before reading", async () => {
+    await seed("a\n")
+    writeFileSync(file(), "x".repeat(256))
+    await expect(
+      writeVaultDocumentWithQuotaAsync(
+        vaultDir,
+        db,
+        DOC,
+        "next\n",
+        LIMITS,
+        {
+          author: "user",
+          externalGuard: {
+            maxFileBytes: 64,
+            saveCopy: async () => undefined,
+          },
+        }
+      )
+    ).rejects.toThrow(/exceeds 64 bytes/i)
+    expect(disk().length).toBe(256)
+  })
 })

@@ -301,6 +301,7 @@ export function useCollabSession(options: {
     docPath: string,
     deltaRange?: TextDeltaRange
   ) => void
+  onExternalEditPreserved?: (docPath: string) => void
 }): CollabSession {
   const {
     enabled,
@@ -309,7 +310,10 @@ export function useCollabSession(options: {
     awarenessStore: providedAwarenessStore,
     poolOptions,
     onRemoteMarkdown,
+    onExternalEditPreserved,
   } = options
+  const onExternalEditPreservedRef = React.useRef(onExternalEditPreserved)
+  onExternalEditPreservedRef.current = onExternalEditPreserved
   const [awarenessStore] = React.useState(
     () => providedAwarenessStore ?? createAwarenessPeerStore()
   )
@@ -464,8 +468,30 @@ export function useCollabSession(options: {
     const onStatus = (event: { status: string }) => {
       if (event.status === "connected") {
         setStatus(provider.synced ? "synced" : "connected")
+        const ws = (provider as unknown as { ws?: WebSocket | null }).ws
+        if (ws && typeof ws.addEventListener === "function") {
+          ws.addEventListener("message", onControlMessage)
+        }
       } else {
         setStatus("connecting")
+      }
+    }
+
+    const onControlMessage = (event: MessageEvent) => {
+      if (typeof event.data !== "string") return
+      try {
+        const parsed = JSON.parse(event.data) as {
+          type?: string
+          path?: string
+        }
+        if (
+          parsed.type === "external-edit-preserved" &&
+          typeof parsed.path === "string"
+        ) {
+          onExternalEditPreservedRef.current?.(parsed.path)
+        }
+      } catch {
+        // Ignore non-JSON text frames.
       }
     }
 
