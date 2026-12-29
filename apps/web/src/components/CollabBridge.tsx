@@ -28,6 +28,7 @@ export interface CollabBridgeProps {
     docPath: string,
     deltaRange?: TextDeltaRange
   ) => void
+  onExternalEditPreserved?: (docPath: string) => void
 }
 
 export const CollabBridge = React.memo(function CollabBridge({
@@ -38,6 +39,7 @@ export const CollabBridge = React.memo(function CollabBridge({
   handleRef,
   onStatusChange,
   onRemoteMarkdown,
+  onExternalEditPreserved,
 }: CollabBridgeProps) {
   const session = useCollabSession({
     enabled,
@@ -45,6 +47,7 @@ export const CollabBridge = React.memo(function CollabBridge({
     userName,
     awarenessStore,
     onRemoteMarkdown,
+    onExternalEditPreserved,
   })
 
   handleRef.current = {

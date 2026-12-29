@@ -23,6 +23,7 @@ import { PanelRail } from "./components/ActivityBar"
 import type { CollabBridgeHandle } from "./components/CollabBridge"
 import { createCollabPersistVerifier } from "./lib/collabPersistVerify"
 import { EditorArea, preloadSplitScriptEditor } from "./components/EditorArea"
+import { ExternalEditConflictBanner } from "./components/ExternalEditConflictBanner"
 import {
   LoadingAnnouncementProvider,
   LoadingStatusFallback,
@@ -1019,6 +1020,24 @@ function HavocWorkbench({
     React.useState<ComicScriptDocument>(EMPTY_PARSED_DOC)
   const [mode, setMode] = React.useState<EditorMode>("split")
   const [dirtyPaths, setDirtyPaths] = React.useState<Set<string>>(() => new Set())
+  const [externalEditConflictPaths, setExternalEditConflictPaths] =
+    React.useState<ReadonlySet<string>>(() => new Set())
+  const markExternalEditConflict = React.useCallback((docPath: string) => {
+    setExternalEditConflictPaths((prev) => {
+      if (prev.has(docPath)) return prev
+      const next = new Set(prev)
+      next.add(docPath)
+      return next
+    })
+  }, [])
+  const dismissExternalEditConflict = React.useCallback((docPath: string) => {
+    setExternalEditConflictPaths((prev) => {
+      if (!prev.has(docPath)) return prev
+      const next = new Set(prev)
+      next.delete(docPath)
+      return next
+    })
+  }, [])
   const [revisions, setRevisions] = React.useState<RevisionSummary[]>([])
   const [revisionCount, setRevisionCount] = React.useState(0)
   const [scmDiffOpen, setScmDiffOpen] = React.useState(false)
@@ -1263,6 +1282,19 @@ function HavocWorkbench({
       }
     },
     [api]
+  )
+
+  const handleOpenExternalEditHistory = React.useCallback(
+    (docPath: string) => {
+      setPanelLayout((prev) => {
+        if (prev.left.activeId === "scm" || prev.right.activeId === "scm") {
+          return prev
+        }
+        return togglePanel(prev, "scm")
+      })
+      void loadRevisions(docPath)
+    },
+    [loadRevisions]
   )
 
   React.useEffect(() => {
@@ -1610,6 +1642,9 @@ function HavocWorkbench({
               author: userNameRef.current,
             })
             .then((saved) => {
+              if (saved.externalEditPreserved) {
+                markExternalEditConflict(docPath)
+              }
               // Only clear dirty if no newer local edit landed meanwhile.
               if (
                 docPath === activePathRef.current &&
@@ -2044,6 +2079,9 @@ function HavocWorkbench({
         author: userNameRef.current,
         snapshotMessage: message,
       })
+      if (saved.externalEditPreserved) {
+        markExternalEditConflict(currentPath)
+      }
       refreshVaultInBackground()
       const prevCached = openTabCacheRef.current.get(currentPath)
       const nextRevCount =
@@ -2107,6 +2145,9 @@ function HavocWorkbench({
         api.restoreRevision(revisionId, currentPath, userNameRef.current),
         loadDocumentEngine(),
       ])
+      if (restored.externalEditPreserved) {
+        markExternalEditConflict(currentPath)
+      }
       const restoredDoc = engine.parseComicScript(restored.content)
       const prevCached = openTabCacheRef.current.get(currentPath)
       const nextRevCount =
@@ -3535,6 +3576,7 @@ function HavocWorkbench({
             handleRef: collabRef,
             onStatusChange: setCollabStatus,
             onRemoteMarkdown: handleRemoteMarkdown,
+            onExternalEditPreserved: markExternalEditConflict,
           })
         ) : (
           <React.Suspense fallback={null}>
@@ -3546,6 +3588,7 @@ function HavocWorkbench({
               handleRef={collabRef}
               onStatusChange={setCollabStatus}
               onRemoteMarkdown={handleRemoteMarkdown}
+              onExternalEditPreserved={markExternalEditConflict}
             />
           </React.Suspense>
         )
@@ -3689,6 +3732,13 @@ function HavocWorkbench({
             >
               {leftDocked ? null : leftPanel}
               {rightDocked ? null : rightPanel}
+              {activeDocPath && externalEditConflictPaths.has(activeDocPath) ? (
+                <ExternalEditConflictBanner
+                  docPath={activeDocPath}
+                  onOpenHistory={() => handleOpenExternalEditHistory(activeDocPath)}
+                  onDismiss={() => dismissExternalEditConflict(activeDocPath)}
+                />
+              ) : null}
               <EditorArea
                 openDocPaths={openDocPaths}
                 dirtyPaths={dirtyPaths}

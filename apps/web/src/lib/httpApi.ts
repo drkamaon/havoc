@@ -16,6 +16,7 @@ export interface DocumentPayload {
   lastAuthor?: string | null
   revisionCount?: number
   revision?: RevisionSummary | null
+  externalEditPreserved?: boolean
 }
 
 export type SaveDocumentResponse = {
@@ -23,6 +24,7 @@ export type SaveDocumentResponse = {
   kind: DocumentPayload["kind"]
   revisionCount?: number
   revision?: RevisionSummary | null
+  externalEditPreserved?: boolean
 }
 
 export interface RevisionSummary {
