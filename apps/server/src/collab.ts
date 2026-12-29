@@ -1992,7 +1992,10 @@ export class CollabHub {
       needsCompaction,
       textBytes: initialTextBytes,
       encodedStateBytes: resolvedInitialEncodedBytes,
-      lastPersistedMarkdownHash: diskSynced ? sha256Hex(initialMarkdown) : null,
+      lastPersistedMarkdownHash:
+        diskSynced && !this.unsavedLivePaths.has(docPath)
+          ? sha256Hex(initialMarkdown)
+          : null,
       lastPersistedStateVector:
         snapshotPersisted && uncompactedDeltaCount === 0 && hasPersistedBase
           ? Y.encodeStateVector(doc)
@@ -2024,6 +2027,7 @@ export class CollabHub {
       return await this.loadRoomMainThreadAsync(docPath, isCancelled)
     }
 
+    const hasUnsavedLiveText = this.unsavedLivePaths.has(docPath)
     // Lightweight disk metadata check + async disk read only when disk looks newer than persisted snapshot.
     let diskExists = false
     let diskMtimeMs: number | undefined
@@ -2036,7 +2040,7 @@ export class CollabHub {
       if (isCancelled()) {
         throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
       }
-      if (!st.isSymbolicLink() && st.isFile()) {
+      if (!hasUnsavedLiveText && !st.isSymbolicLink() && st.isFile()) {
         diskExists = true
         diskMtimeMs = st.mtimeMs
         const docRow = this.db.getDocument(docPath)
@@ -2232,7 +2236,9 @@ export class CollabHub {
       needsCompaction,
       textBytes: workerResult.textBytes,
       encodedStateBytes: workerResult.encodedBytes,
-      lastPersistedMarkdownHash: workerResult.stateHash,
+      lastPersistedMarkdownHash: hasUnsavedLiveText
+        ? null
+        : workerResult.stateHash,
       lastPersistedStateVector,
       workerEpoch: epoch,
       workerAckedSeq: 0,
@@ -4054,7 +4060,7 @@ export class CollabHub {
                 room.lastPersistedDocSeq = seqAtStart
                 room.lastPersistedTextBytes = nextTextBytes
               }
-              if (shouldSnapshot && !persisted.externalEditPreserved) {
+              if (shouldSnapshot || persisted.externalEditPreserved) {
                 room.lastAutoRevisionAt = now
               }
             } else if (!markdownChanged) {

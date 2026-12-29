@@ -127,9 +127,6 @@ describe("Issue #107 (91f2dec4): mutation metadata and document ETag validation"
     const contentEtag = String(afterContent.headers["etag"] ?? "")
     expect(contentEtag).not.toBe(rawEtag)
     expect(afterContent.headers["cache-control"]).toBe("no-cache")
-    const parsedAfterContent = JSON.parse(afterContent.body.toString("utf8")) as {
-      revisionCount: number
-    }
 
     // Re-read with updated ETag -> 304 with 0 body bytes.
     const hitAfterContent = await rawGet(
@@ -165,9 +162,7 @@ describe("Issue #107 (91f2dec4): mutation metadata and document ETag validation"
     const parsedAfterRev = JSON.parse(afterRev.body.toString("utf8")) as {
       revisionCount: number
     }
-    expect(parsedAfterRev.revisionCount).toBe(
-      parsedAfterContent.revisionCount + 1
-    )
+    expect(parsedAfterRev.revisionCount).toBe(1)
 
     // PUT with snapshotMessage also changes ETag.
     const snapPutRes = await fetch(

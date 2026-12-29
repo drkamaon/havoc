@@ -16,6 +16,7 @@ import {
 import {
   lstat,
   mkdir,
+  open,
   readdir,
   readFile,
   realpath,
@@ -2229,26 +2230,39 @@ async function preserveExternalVersion(
   let saved: string | null = null
   let preserved = false
   for (let attempt = 0; attempt < 3; attempt++) {
+    let raw: Buffer
     if (maxFileBytes !== undefined) {
-      let st
+      let handle
       try {
-        st = await stat(absPath)
+        handle = await open(absPath, "r")
+        const st = await handle.stat()
+        if (st.size > maxFileBytes) {
+          throw new ExternalEditGuardError(
+            `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
+          )
+        }
+        const buf = Buffer.allocUnsafe(st.size + 1)
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+        if (bytesRead > maxFileBytes) {
+          throw new ExternalEditGuardError(
+            `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
+          )
+        }
+        raw = buf.subarray(0, bytesRead)
+      } catch (err) {
+        if (err instanceof ExternalEditGuardError) throw err
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return preserved
+        throw new ExternalEditGuardError("Could not read file before saving", err)
+      } finally {
+        await handle?.close()
+      }
+    } else {
+      try {
+        raw = await readFile(absPath)
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") return preserved
-        throw new ExternalEditGuardError("Could not stat file before saving", err)
+        throw new ExternalEditGuardError("Could not read file before saving", err)
       }
-      if (st.size > maxFileBytes) {
-        throw new ExternalEditGuardError(
-          `File changed outside Havoc and exceeds ${maxFileBytes} bytes`
-        )
-      }
-    }
-    let raw: Buffer
-    try {
-      raw = await readFile(absPath)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return preserved
-      throw new ExternalEditGuardError("Could not read file before saving", err)
     }
     let decoded: string
     try {
