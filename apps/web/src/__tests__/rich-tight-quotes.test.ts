@@ -1,0 +1,235 @@
+import { parseComicScript } from "@havoc/shared"
+import { CodeHighlightNode, CodeNode } from "@lexical/code"
+import { AutoLinkNode, LinkNode } from "@lexical/link"
+import { ListItemNode, ListNode } from "@lexical/list"
+import { HeadingNode, QuoteNode } from "@lexical/rich-text"
+import {
+  $getRoot,
+  $isTextNode,
+  createEditor,
+  type LexicalNode,
+  type NodeKey,
+} from "lexical"
+import { expect, test } from "vitest"
+import {
+  type CachedBlockEntry,
+  findDirtyTopLevelKeys,
+  reconcileExternalMarkdown,
+  serializeBlocksIncremental,
+  splitTopLevelMarkdownBlocks,
+} from "../editor/lexicalBlockSync"
+import { ObsidianCommentNode } from "../editor/nodes/ObsidianCommentNode"
+import { ObsidianEmbedNode } from "../editor/nodes/ObsidianEmbedNode"
+import { ObsidianWikilinkNode } from "../editor/nodes/ObsidianWikilinkNode"
+import { getObsidianTransformers } from "../editor/transformers/obsidianTransformers"
+
+function createTestEditor() {
+  return createEditor({
+    namespace: "tight-quotes",
+    nodes: [
+      HeadingNode,
+      QuoteNode,
+      ListNode,
+      ListItemNode,
+      CodeNode,
+      CodeHighlightNode,
+      LinkNode,
+      AutoLinkNode,
+      ObsidianWikilinkNode,
+      ObsidianEmbedNode,
+      ObsidianCommentNode,
+    ],
+    onError(e) {
+      throw e
+    },
+  })
+}
+
+function editWord(
+  source: string,
+  find: string,
+  replacement: string,
+  mode: "full" | "incremental" = "full"
+): { output: string; outcome: string } {
+  const transformers = getObsidianTransformers(true)
+  const editor = createTestEditor()
+  const cache = new Map<NodeKey, CachedBlockEntry>()
+  let outcome = ""
+
+  if (mode === "full") {
+    editor.update(
+      () => {
+        outcome = reconcileExternalMarkdown("", source, transformers, cache, {
+          forceFull: true,
+        })
+      },
+      { discrete: true }
+    )
+  } else {
+    // Seed with a tiny prefix edit so the changed block imports incrementally.
+    const seed = source.replace(find, `${find}_seed`)
+    editor.update(
+      () => {
+        reconcileExternalMarkdown("", seed, transformers, cache, {
+          forceFull: true,
+        })
+      },
+      { discrete: true }
+    )
+    editor.update(
+      () => {
+        outcome = reconcileExternalMarkdown(seed, source, transformers, cache)
+      },
+      { discrete: true }
+    )
+  }
+
+  let dirty = new Set<NodeKey>()
+  const off = editor.registerUpdateListener(
+    ({ editorState, dirtyElements, dirtyLeaves }) => {
+      editorState.read(() => {
+        dirty = findDirtyTopLevelKeys(dirtyElements, dirtyLeaves)
+      })
+    }
+  )
+
+  editor.update(
+    () => {
+      const visit = (node: LexicalNode) => {
+        if ($isTextNode(node) && node.getTextContent().includes(find)) {
+          node.setTextContent(node.getTextContent().replace(find, replacement))
+        }
+        const kids = (node as unknown as { getChildren?: () => LexicalNode[] })
+          .getChildren?.()
+        kids?.forEach(visit)
+      }
+      $getRoot().getChildren().forEach(visit)
+    },
+    { discrete: true }
+  )
+  off()
+
+  expect(dirty.size).toBeGreaterThan(0)
+
+  let output = ""
+  editor.getEditorState().read(() => {
+    output = serializeBlocksIncremental(transformers, cache, dirty)
+  })
+  return { output, outcome }
+}
+
+function getFirstBlock(markdown: string) {
+  const parsed = parseComicScript(markdown)
+  const block = parsed.pages[0]?.blocks[0] ?? parsed.orphanBlocks[0]
+  expect(block).toBeDefined()
+  return block!
+}
+
+for (const mode of ["full", "incremental"] as const) {
+  test(`tight source (> src\\ntl) preserves translation field (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "> こんにちは",
+      "Hello world!",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "keep me",
+    ].join("\n")
+
+    const split = splitTopLevelMarkdownBlocks(src)
+    expect(split.blocks).toContain("> こんにちは")
+    expect(split.blocks).toContain("Hello world!")
+
+    const { output, outcome } = editWord(src, "world", "everyone", mode)
+    expect(outcome).toBe(mode)
+    expect(output).toBe(src.replace("world", "everyone"))
+
+    const block = getFirstBlock(output)
+    expect(block.src).toBe("こんにちは")
+    expect(block.tl).toBe("Hello everyone!")
+
+    const parsed = parseComicScript(output)
+    expect(parsed.pages[0].blocks[1].src).toBe("untouched")
+    expect(parsed.pages[0].blocks[1].tl).toBe("keep me")
+  })
+
+  test(`spaced source (> src\\n\\ntl) preserves blank line and fields (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "> ありがとう",
+      "",
+      "Thank you!",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "",
+      "still here",
+    ].join("\n")
+
+    const { output, outcome } = editWord(src, "Thank", "Thanks", mode)
+    expect(outcome).toBe(mode)
+    expect(output).toBe(src.replace("Thank", "Thanks"))
+
+    const block = getFirstBlock(output)
+    expect(block.src).toBe("ありがとう")
+    expect(block.tl).toBe("Thanks you!")
+  })
+
+  test(`multiline source (> line1\\n> line2\\ntl) keeps both quote lines separate from tl (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "> line one",
+      "> line two",
+      "Translated line?",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "keep",
+    ].join("\n")
+
+    const { output, outcome } = editWord(src, "Translated", "Edited", mode)
+    expect(outcome).toBe(mode)
+    expect(output).toBe(src.replace("Translated", "Edited"))
+
+    const block = getFirstBlock(output)
+    expect(block.src).toBe("line one\nline two")
+    expect(block.tl).toBe("Edited line?")
+  })
+
+  test(`empty translation keeps src intact (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "> source only",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "next tl",
+    ].join("\n")
+
+    const { output, outcome } = editWord(src, "only", "text", mode)
+    expect(outcome).toBe(mode)
+    expect(output).toBe(src.replace("only", "text"))
+
+    const block = getFirstBlock(output)
+    expect(block.src).toBe("source text")
+    expect(block.tl).toBe("")
+  })
+}
+
+test("ordinary prose blockquote outside script blocks keeps continuation merging", () => {
+  const prose = [
+    "## Notes",
+    "> quoted line one",
+    "continuation line two",
+    "",
+    "after paragraph",
+  ].join("\n")
+
+  const split = splitTopLevelMarkdownBlocks(prose)
+  expect(split.blocks).toEqual([
+    "## Notes",
+    "> quoted line one\ncontinuation line two",
+    "after paragraph",
+  ])
+})

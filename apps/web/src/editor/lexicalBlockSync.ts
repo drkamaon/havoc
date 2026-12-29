@@ -108,6 +108,7 @@ export function splitTopLevelMarkdownBlocks(
   let currentStart = 0
   const starts: number[] = []
   const ends: number[] = []
+  let inScriptBlock = false
 
   const pushBlock = (text: string, start: number, end: number) => {
     blocks.push(text)
@@ -169,6 +170,7 @@ export function splitTopLevelMarkdownBlocks(
     if (HEADING_RE.test(line)) {
       flushCurrent()
       pushBlock(line, i, i)
+      inScriptBlock = SCRIPT_BLOCK_HEADING_RE.test(line)
       continue
     }
 
@@ -223,13 +225,16 @@ export function splitTopLevelMarkdownBlocks(
     }
 
     // Plain paragraph line: appends to an open paragraph/quote/list block
-    // (mirroring Lexical `$importBlocks` line-continuation merging).
-    if (currentKind !== null) {
+    // (mirroring Lexical `$importBlocks` line-continuation merging), except
+    // immediately after a script block's `> source` quote where an unprefixed
+    // line starts the translation field rather than continuing the quote.
+    if (currentKind !== null && !(currentKind === "quote" && inScriptBlock)) {
       currentLines.push(line)
     } else {
+      flushCurrent()
       currentKind = "paragraph"
       currentLines = [line]
-        currentStart = i
+      currentStart = i
     }
   }
 
@@ -682,15 +687,20 @@ export function reconcileExternalMarkdown(
 
   const runFull = (): ExternalSyncOutcome => {
     blockCache.clear()
-    $convertFromMarkdownString(nextBody, transformers)
     const split = splitTopLevelMarkdownBlocks(nextNorm)
-    if (!split.hasUnclosedFence) {
+    if (!split.hasUnclosedFence && split.blocks.length > 0) {
+      // Join with blank lines for Lexical import so tight script `> source`
+      // quotes and their following translation line stay separate nodes.
+      // Original verbatim separators are restored in the block cache below.
+      $convertFromMarkdownString(split.blocks.join("\n\n"), transformers)
       seedBlockCacheFromSource(
         blockCache,
         $getRoot().getChildren(),
         split.blocks,
         split.separators
       )
+    } else {
+      $convertFromMarkdownString(nextBody, transformers)
     }
     return "full"
   }
