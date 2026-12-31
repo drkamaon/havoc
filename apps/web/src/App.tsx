@@ -1697,6 +1697,7 @@ function HavocWorkbench({
         docPath,
         (editVersionByPathRef.current.get(docPath) ?? 0) + 1
       )
+      pendingCloseDraftsRef.current.delete(docPath)
       clearSaveError(docPath)
       if (unsentLocalMarkdown !== null) {
         setCompactionDrafts((prev) => ({
@@ -1807,8 +1808,8 @@ function HavocWorkbench({
       const contentToSave =
         docPath === activePathRef.current
           ? latestMarkdownRef.current
-          : pendingCloseDraftsRef.current.get(docPath) ??
-            openTabCacheRef.current.get(docPath)?.markdown ??
+          : openTabCacheRef.current.get(docPath)?.markdown ??
+            pendingCloseDraftsRef.current.get(docPath) ??
             failed.content
       persistDocumentNow(docPath, contentToSave)
     },
@@ -1883,6 +1884,7 @@ function HavocWorkbench({
       syncDocumentState(nextMarkdown, nextDoc)
       const currentPath = activePathRef.current
       if (!currentPath) return
+      pendingCloseDraftsRef.current.delete(currentPath)
       editVersionByPathRef.current.set(
         currentPath,
         (editVersionByPathRef.current.get(currentPath) ?? 0) + 1
@@ -2255,16 +2257,6 @@ function HavocWorkbench({
         docPath,
         (editVersionByPathRef.current.get(docPath) ?? 0) + 1
       )
-      pendingCloseDraftsRef.current.delete(docPath)
-      clearSaveError(docPath)
-      setCompactionDrafts((prev) => {
-        if (prev[docPath] === undefined) return prev
-        const next = { ...prev }
-        delete next[docPath]
-        return next
-      })
-      clearCollabVerify(docPath)
-      dismissExternalEditConflict(docPath)
       const prevChain = saveChainByPathRef.current.get(docPath)
       const deleteOp = prevChain
         ? prevChain.catch(() => {}).then(() => api.deleteDocument(docPath))
@@ -2277,6 +2269,16 @@ function HavocWorkbench({
         )
       )
       await deleteOp
+      pendingCloseDraftsRef.current.delete(docPath)
+      clearSaveError(docPath)
+      setCompactionDrafts((prev) => {
+        if (prev[docPath] === undefined) return prev
+        const next = { ...prev }
+        delete next[docPath]
+        return next
+      })
+      clearCollabVerify(docPath)
+      dismissExternalEditConflict(docPath)
       setDirtyPaths((prev) => {
         if (!prev.has(docPath)) return prev
         const next = new Set(prev)
@@ -2381,6 +2383,7 @@ function HavocWorkbench({
         })
         clearCollabVerify(currentPath)
         clearSaveError(currentPath)
+        pendingCloseDraftsRef.current.delete(currentPath)
         setDirtyPaths((prev) => {
           if (!prev.has(currentPath)) return prev
           const next = new Set(prev)

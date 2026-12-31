@@ -362,3 +362,44 @@ test("closing a tab with a failed flush retains its draft across reopen and Retr
   })
   expect(screen.queryByTestId("save-error-banner")).toBeNull()
 })
+
+test("reopening failed closed draft A, editing to B, switching tabs, and going online saves B", async () => {
+  const api = createMemoryApiClient()
+  await api.createDocument({ path: first, content: script("First translation") })
+  await api.createDocument({ path: second, content: script("Second translation") })
+  const originalSave = api.saveDocument.bind(api)
+  let failSave = true
+  vi.spyOn(api, "saveDocument").mockImplementation(async (path, payload) => {
+    if (failSave) throw new Error("Offline")
+    return originalSave(path, payload)
+  })
+  await openDocuments(api, true)
+  const input = await screen.findByDisplayValue("First translation")
+  fireEvent.input(input, { target: { value: "Closed draft A" } })
+  fireEvent.blur(input)
+
+  // Close immediately so flush of A fails and retains A.
+  fireEvent.click(document.querySelector(`[data-doc-close="${first}"]`)!)
+  await screen.findByDisplayValue("Second translation")
+  await waitFor(async () => {
+    expect((await api.getDocument(first)).content).toBe(script("First translation"))
+  })
+
+  // Reopen A, edit to B (fails too), switch to B tab.
+  fireEvent.click(screen.getByText("first.md"))
+  const reopenedInput = await screen.findByDisplayValue("Closed draft A")
+  fireEvent.input(reopenedInput, { target: { value: "Newer draft B" } })
+  fireEvent.blur(reopenedInput)
+  await screen.findByTestId("save-error-banner", {}, { timeout: 3000 })
+  switchTab(second)
+  await screen.findByDisplayValue("Second translation")
+
+  // Come back online — inactive retry must save B, not stale A.
+  failSave = false
+  await act(async () => {
+    window.dispatchEvent(new Event("online"))
+  })
+  await waitFor(async () => {
+    expect((await api.getDocument(first)).content).toBe(script("Newer draft B"))
+  })
+})
