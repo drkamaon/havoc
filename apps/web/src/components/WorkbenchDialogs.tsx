@@ -241,6 +241,27 @@ export function NewDocDialog({
               value={path}
               required
               readOnly={saving}
+              onKeyDown={(event) => {
+                // Submit once on a plain Enter, but never during IME
+                // composition (compositionend delivers the composed text; a
+                // "confirm" Enter must not create the file early) and never for
+                // modified Enter (Shift/Alt/Ctrl/Meta are shortcuts).
+                const native = event.nativeEvent
+                if (
+                  event.key !== "Enter" ||
+                  saving ||
+                  native.isComposing ||
+                  native.keyCode === 229 ||
+                  event.shiftKey ||
+                  event.altKey ||
+                  event.ctrlKey ||
+                  event.metaKey
+                ) {
+                  return
+                }
+                event.preventDefault()
+                event.currentTarget.form?.requestSubmit()
+              }}
               onValueChange={(value) => {
                 onPathChange(value)
                 setError("")

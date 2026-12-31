@@ -2001,6 +2001,11 @@ function HavocWorkbench({
         if (entry) entry.revisionCount = revs.length
       }
       notify("Created document", created.path)
+      // The dialog that invoked creation closes right after this resolves. Tell
+      // the active editor to focus its editable field so immediate typing lands
+      // in the new document (and not on BODY or the File menu trigger restored
+      // by the dialog's finalFocus handling).
+      requestEditorFocus({})
     },
     [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify, refreshTree]
   )
