@@ -312,7 +312,7 @@ test("closing a document cancels its save error banner", async () => {
   expect(screen.queryByTestId("save-error-banner")).toBeNull()
 })
 
-test("a rejected restoreRevision shows an error notification without unhandled rejection", async () => {
+test("a rejected restoreRevision shows an error notification and keeps diff open without unhandled rejection", async () => {
   const api = createMemoryApiClient()
   await api.createDocument({ path: first, content: script("Earlier translation") })
   await api.saveDocument(first, { content: script("First translation") })
@@ -323,6 +323,7 @@ test("a rejected restoreRevision shows an error notification without unhandled r
   fireEvent.click(await screen.findByRole("button", { name: /Restore Revision/i }))
   fireEvent.click(await screen.findByRole("button", { name: /Confirm Restore/i }))
   await waitFor(() => {
-    expect(screen.getByText(/413 Document too large/i)).toBeTruthy()
+    expect(screen.getAllByText(/413 Document too large/i).length).toBeGreaterThanOrEqual(1)
   })
+  expect(screen.getByRole("button", { name: /Restore Revision/i })).toBeTruthy()
 })

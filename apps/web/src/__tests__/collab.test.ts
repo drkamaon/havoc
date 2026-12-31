@@ -311,3 +311,42 @@ test("WebsocketProvider uses disableBc: true, disconnects synchronously, and rep
   )
   unmount()
 })
+
+test("post-sync disconnect + applyTextPatch reports unsent local edit on 1012", () => {
+  const onCompactionReset = vi.fn()
+  const { result, unmount } = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "patch-compact.md",
+      userName: "A",
+      onRemoteMarkdown: vi.fn(),
+      onCompactionReset,
+    })
+  )
+
+  const doc = result.current.yDoc!
+  const provider = result.current.provider as unknown as {
+    emitSync(value: boolean): void
+    emitClose(event: { code?: number; reason?: string } | null): void
+  }
+
+  doc.getText("markdown").insert(0, "hello")
+  emitSync(provider, true)
+  emitSync(provider, false)
+
+  result.current.applyTextPatch(
+    { index: 5, remove: 0, insert: " offline" },
+    "local-ui",
+    "hello offline"
+  )
+
+  act(() => {
+    provider.emitClose({ code: 1012, reason: "Document compacted" })
+  })
+
+  expect(onCompactionReset).toHaveBeenCalledWith(
+    "patch-compact.md",
+    "hello offline"
+  )
+  unmount()
+})

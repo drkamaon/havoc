@@ -1985,7 +1985,11 @@ function HavocWorkbench({
         docPath === activePathRef.current
           ? latestMarkdownRef.current
           : openTabCacheRef.current.get(docPath)?.markdown
-      if ((hadPendingTimer || isDirty) && pendingMarkdown !== undefined && !collabEnabled) {
+      if (
+        (hadPendingTimer || isDirty) &&
+        pendingMarkdown !== undefined &&
+        (!collabEnabled || collabRef.current.status !== "synced")
+      ) {
         persistDocumentNow(docPath, pendingMarkdown)
       } else {
         saveReqIdByPathRef.current.set(
@@ -2259,6 +2263,15 @@ function HavocWorkbench({
     async (message: string) => {
       const currentPath = activePathRef.current
       if (!currentPath) throw new Error("Open a document before saving a snapshot.")
+      const pendingSave = saveTimersRef.current.get(currentPath)
+      if (pendingSave) {
+        clearTimeout(pendingSave)
+        saveTimersRef.current.delete(currentPath)
+      }
+      saveReqIdByPathRef.current.set(
+        currentPath,
+        (saveReqIdByPathRef.current.get(currentPath) ?? 0) + 1
+      )
       const content = latestMarkdownRef.current
       const saved = await api.saveDocument(currentPath, {
         content,
@@ -2283,6 +2296,7 @@ function HavocWorkbench({
           revisionCount: nextRevCount,
         })
         clearCollabVerify(currentPath)
+        clearSaveError(currentPath)
         setDirtyPaths((prev) => {
           if (!prev.has(currentPath)) return prev
           const next = new Set(prev)
@@ -2329,6 +2343,19 @@ function HavocWorkbench({
       if (!currentPath || pendingRestoresRef.current.has(currentPath)) return
       const pendingRestore: { edited: boolean; draft?: string } = { edited: false }
       pendingRestoresRef.current.set(currentPath, pendingRestore)
+      const pendingSaveBefore = saveTimersRef.current.get(currentPath)
+      if (pendingSaveBefore) {
+        clearTimeout(pendingSaveBefore)
+        saveTimersRef.current.delete(currentPath)
+      }
+      saveReqIdByPathRef.current.set(
+        currentPath,
+        (saveReqIdByPathRef.current.get(currentPath) ?? 0) + 1
+      )
+      const prevSaveChain = saveChainByPathRef.current.get(currentPath)
+      if (prevSaveChain) {
+        await prevSaveChain.catch(() => {})
+      }
       let restored: Awaited<ReturnType<typeof api.restoreRevision>>
       let engine: Awaited<ReturnType<typeof loadDocumentEngine>>
       try {
@@ -2340,7 +2367,7 @@ function HavocWorkbench({
         const message =
           err instanceof Error ? err.message : String(err ?? "Restore failed")
         notify("Restore failed", message)
-        return
+        throw err
       } finally {
         pendingRestoresRef.current.delete(currentPath)
         if (pendingRestore.draft !== undefined && !collabEnabled) {

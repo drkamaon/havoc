@@ -609,6 +609,11 @@ export function useCollabSession(options: {
       provider.destroy()
 
       entry.lastKnownText = lastSyncedTextRef.current
+      if (currentSession.evicted && currentSession.hasUnsentLocalEdit) {
+        const unsent = yText.toString() || lastSyncedTextRef.current
+        currentSession.hasUnsentLocalEdit = false
+        onCompactionResetRef.current?.(docPath, unsent)
+      }
       const shouldDestroy = currentSession.evicted || !docPool.has(docPath)
       if (shouldDestroy) {
         docPool.release(docPath, { destroy: true })
@@ -698,6 +703,12 @@ export function useCollabSession(options: {
       const active = sessionRef.current
       if (!active) return
       if (patch.remove === 0 && patch.insert.length === 0) return
+      if (
+        origin === "local-ui" &&
+        (!active.synced || !active.provider.wsconnected || active.evicted)
+      ) {
+        active.hasUnsentLocalEdit = true
+      }
       const yText = active.yDoc.getText("markdown")
       let prevText = lastSyncedTextRef.current
       if (prevText.length !== yText.length) {
