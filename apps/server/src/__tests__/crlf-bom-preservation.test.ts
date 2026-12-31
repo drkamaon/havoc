@@ -364,6 +364,20 @@ describe("Round 2 QA regression fixes", () => {
     const replacement = Buffer.concat([BOM, Buffer.from("B\r\n", "utf8")])
     writeFileSync(targetPath, initial)
 
+    const orig = (await vi.importActual<typeof import("node:fs/promises")>(
+      "node:fs/promises"
+    )).readFile
+    let done = false
+    let reads = 0
+    fsPromisesMock.readFile.mockImplementation((async (...args) => {
+      if (String(args[0]) === targetPath) reads++
+      const result = await orig(...args)
+      if (String(args[0]) === targetPath && !done) {
+        done = true
+        writeFileSync(targetPath, replacement)
+      }
+      return result
+    }) as typeof orig)
     const instance = startServer({
       port: 0,
       host: "127.0.0.1",
@@ -371,20 +385,6 @@ describe("Round 2 QA regression fixes", () => {
     })
     const port = await instance.ready
     try {
-      const orig = (await vi.importActual<typeof import("node:fs/promises")>(
-        "node:fs/promises"
-      )).readFile
-      let done = false
-      let reads = 0
-      fsPromisesMock.readFile.mockImplementation((async (...args) => {
-        if (String(args[0]) === targetPath) reads++
-        const result = await orig(...args)
-        if (String(args[0]) === targetPath && !done) {
-          done = true
-          writeFileSync(targetPath, replacement)
-        }
-        return result
-      }) as typeof orig)
       const res = await fetch(
         `http://127.0.0.1:${port}/api/documents?path=${encodeURIComponent(target)}`
       )
