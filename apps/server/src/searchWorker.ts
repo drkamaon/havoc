@@ -237,61 +237,51 @@ export function getFtsCandidatesSql(
   `
 }
 
-export function getFtsCleanBodiesBatchSql(caseSensitive: boolean): string {
-  if (caseSensitive) {
-    return `
-      SELECT
-        rowid AS doc_rowid,
-        content_bytes AS byte_len,
-        CASE WHEN content_bytes <= ? AND INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
-      FROM document_search_content
-      WHERE rowid IN (SELECT value FROM json_each(?))
-    `
-  }
+function getFtsBodiesBatchSql(
+  key: "rowid" | "path",
+  filter: SqlFilterMode | null
+): string {
+  const predicate =
+    filter === "exact"
+      ? " AND INSTR(content, ?) > 0"
+      : filter === "ascii-lower"
+        ? " AND INSTR(LOWER(content), LOWER(?)) > 0"
+        : ""
+  // Materialize the JSON keys once so SQLite can index the next-key lookup.
+  // Each step charges the previous row, including filter misses. Missing rows
+  // cost zero. Return the first overflow size without its body, then stop.
+  // The merge still checks byte_len because the other batch may spend bytes.
   return `
-    SELECT
-      rowid AS doc_rowid,
-      content_bytes AS byte_len,
-      CASE WHEN content_bytes <= ? THEN content ELSE NULL END AS matched_content
-    FROM document_search_content
-    WHERE rowid IN (SELECT value FROM json_each(?))
+    WITH RECURSIVE
+      batch AS MATERIALIZED (SELECT key, value FROM json_each(?)),
+      scan(pos, id, byte_len, remaining) AS (
+        VALUES (-1, NULL, 0, ?)
+        UNION ALL
+        SELECT batch.key, c.${key}, COALESCE(c.content_bytes, 0),
+               prev.remaining - prev.byte_len
+        FROM scan AS prev
+        JOIN batch ON batch.key = prev.pos + 1
+        LEFT JOIN document_search_content AS c ON c.${key} = batch.value
+        WHERE prev.byte_len <= prev.remaining
+      )
+    SELECT id AS ${key === "rowid" ? "doc_rowid" : "path"}, byte_len,
+           CASE WHEN byte_len <= remaining THEN (
+             SELECT content FROM document_search_content
+             WHERE ${key} = scan.id${predicate}
+           ) END AS matched_content
+    FROM scan
+    WHERE id IS NOT NULL
   `
+}
+
+export function getFtsCleanBodiesBatchSql(caseSensitive: boolean): string {
+  return getFtsBodiesBatchSql("rowid", caseSensitive ? "exact" : null)
 }
 
 export function getFtsDirtyBodiesBatchSql(
   sqlFilterMode: SqlFilterMode
 ): string {
-  if (sqlFilterMode === "exact") {
-    return `
-      SELECT
-        path,
-        content_bytes AS byte_len,
-        CASE WHEN content_bytes <= ? AND INSTR(content, ?) > 0 THEN content ELSE NULL END AS matched_content
-      FROM document_search_content
-      WHERE path IN (SELECT value FROM json_each(?))
-      ORDER BY path ASC
-    `
-  }
-  if (sqlFilterMode === "ascii-lower") {
-    return `
-      SELECT
-        path,
-        content_bytes AS byte_len,
-        CASE WHEN content_bytes <= ? AND INSTR(LOWER(content), LOWER(?)) > 0 THEN content ELSE NULL END AS matched_content
-      FROM document_search_content
-      WHERE path IN (SELECT value FROM json_each(?))
-      ORDER BY path ASC
-    `
-  }
-  return `
-    SELECT
-      path,
-      content_bytes AS byte_len,
-      CASE WHEN content_bytes <= ? THEN content ELSE NULL END AS matched_content
-    FROM document_search_content
-    WHERE path IN (SELECT value FROM json_each(?))
-    ORDER BY path ASC
-  `
+  return getFtsBodiesBatchSql("path", sqlFilterMode)
 }
 
 export function fetchFtsCandidatesPage(
@@ -333,12 +323,12 @@ export function fetchCleanBodiesBatch(
   const stmt = getStmt(getFtsCleanBodiesBatchSql(caseSensitive))
   if (caseSensitive) {
     return stmt.all(
+      rowidsJson,
       remainingBudget,
-      trimmed,
-      rowidsJson
+      trimmed
     ) as unknown as FtsCleanBodyRow[]
   }
-  return stmt.all(remainingBudget, rowidsJson) as unknown as FtsCleanBodyRow[]
+  return stmt.all(rowidsJson, remainingBudget) as unknown as FtsCleanBodyRow[]
 }
 
 export function fetchDirtyBodiesBatch(
@@ -352,12 +342,12 @@ export function fetchDirtyBodiesBatch(
   const pathsJson = JSON.stringify(paths)
   const stmt = getStmt(getFtsDirtyBodiesBatchSql(sqlFilterMode))
   if (sqlFilterMode === "js-unicode-lower") {
-    return stmt.all(remainingBudget, pathsJson) as unknown as FtsDirtyBodyRow[]
+    return stmt.all(pathsJson, remainingBudget) as unknown as FtsDirtyBodyRow[]
   }
   return stmt.all(
+    pathsJson,
     remainingBudget,
-    trimmed,
-    pathsJson
+    trimmed
   ) as unknown as FtsDirtyBodyRow[]
 }
 

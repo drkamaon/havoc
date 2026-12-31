@@ -53,6 +53,10 @@ import {
 import {
   DEFAULT_STREAM_BATCH_BYTES,
   DEFAULT_STREAM_BATCH_ROWS,
+  fetchCleanBodiesBatch,
+  fetchDirtyBodiesBatch,
+  getFtsCleanBodiesBatchSql,
+  getFtsDirtyBodiesBatchSql,
   type SearchWorkerResponse,
 } from "../searchWorker.js"
 import type { SearchMatchRow } from "../searchMatches.js"
@@ -6467,6 +6471,58 @@ describe("havoc server hardening", () => {
     }
   })
 
+  test("FTS5 body batches spend bytes in request order before reading or filtering content", () => {
+    const db = new DatabaseSync(":memory:")
+    try {
+      const bodiesRead = new Set<string>()
+      db.function("read_body", (content) => {
+        bodiesRead.add(String(content))
+        return content
+      })
+      // Rowid order differs from candidate order. SQLite also sorts the last
+      // three paths differently from the JS-sorted pending paths.
+      db.exec(`
+        CREATE TABLE docs(path TEXT PRIMARY KEY, content TEXT, content_bytes INTEGER);
+        INSERT INTO docs(rowid, path, content, content_bytes) VALUES
+          (5, 'a', 'ABC', 3), (4, 'b', 'abcé', 5), (3, '😀', 'abc', 3),
+          (2, '\uE000', 'abc4', 4), (1, '\uE001', 'abc5', 4);
+        CREATE VIEW document_search_content AS
+          SELECT rowid AS rowid, path, content_bytes, read_body(content) AS content FROM docs;
+      `)
+      const prepare = (sql: string) => db.prepare(sql)
+      // Missing rows cost nothing. Even a case-sensitive miss spends bytes.
+      // The third body fits exactly, then only the overflow size is needed.
+      for (const caseSensitive of [false, true]) {
+        bodiesRead.clear()
+        const ids = [5, 99, 4, 3, 2, 1]
+        const rows = fetchCleanBodiesBatch(prepare, caseSensitive, "abc", 11, ids)
+        expect(
+          rows.map((r) => [r.doc_rowid, r.byte_len, r.matched_content])
+        ).toEqual([
+          [5, 3, caseSensitive ? null : "ABC"],
+          [4, 5, "abcé"],
+          [3, 3, "abc"],
+          [2, 4, null],
+        ])
+        expect(bodiesRead).toEqual(new Set(["ABC", "abcé", "abc"]))
+      }
+      for (const mode of ["exact", "ascii-lower", "js-unicode-lower"] as const) {
+        bodiesRead.clear()
+        const paths = ["a", "absent", "b", "😀", "\uE000", "\uE001"]
+        const rows = fetchDirtyBodiesBatch(prepare, mode, "abc", 11, paths)
+        expect(rows.map((r) => [r.path, r.byte_len, r.matched_content])).toEqual([
+          ["a", 3, mode === "exact" ? null : "ABC"],
+          ["b", 5, "abcé"],
+          ["😀", 3, "abc"],
+          ["\uE000", 4, null],
+        ])
+        expect(bodiesRead).toEqual(new Set(["ABC", "abcé", "abc"]))
+      }
+    } finally {
+      db.close()
+    }
+  })
+
   test("two-phase FTS5 search sorts rowids before lazy body fetch across CI, CS, and pending-FTS paths", async () => {
     const root = tempDir("havoc-two-phase-fts-")
     const db = new HavocDatabase(root)
@@ -6520,9 +6576,8 @@ describe("havoc server hardening", () => {
         }
       }
       if (
-        /FROM document_search_content\s+WHERE rowid IN \(SELECT value FROM json_each\(\?\)\)/i.test(
-          sql
-        )
+        sql === getFtsCleanBodiesBatchSql(true) ||
+        sql === getFtsCleanBodiesBatchSql(false)
       ) {
         return {
           ...prepared,
@@ -6535,9 +6590,8 @@ describe("havoc server hardening", () => {
         }
       }
       if (
-        /FROM document_search_content\s+WHERE path IN \(SELECT value FROM json_each\(\?\)\)/i.test(
-          sql
-        )
+        sql === getFtsDirtyBodiesBatchSql("exact") ||
+        sql === getFtsDirtyBodiesBatchSql("ascii-lower")
       ) {
         return {
           ...prepared,
@@ -7501,11 +7555,7 @@ describe("havoc server hardening", () => {
       .spyOn(dbInternal, "stmt")
       .mockImplementation((sql: string) => {
         const prepared = origStmt(sql)
-        if (
-          /FROM document_search_content\s+WHERE rowid IN \(SELECT value FROM json_each\(\?\)\)/i.test(
-            sql
-          )
-        ) {
+        if (sql === getFtsCleanBodiesBatchSql(true)) {
           return {
             ...prepared,
             get: (...args: unknown[]) => prepared.get(...args),
@@ -7549,11 +7599,7 @@ describe("havoc server hardening", () => {
       .spyOn(dbInternal, "stmt")
       .mockImplementation((sql: string) => {
         const prepared = origStmt(sql)
-        if (
-          /FROM document_search_content\s+WHERE rowid IN \(SELECT value FROM json_each\(\?\)\)/i.test(
-            sql
-          )
-        ) {
+        if (sql === getFtsCleanBodiesBatchSql(true)) {
           return {
             ...prepared,
             get: (...args: unknown[]) => prepared.get(...args),
