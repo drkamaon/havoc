@@ -1691,7 +1691,14 @@ export const ScmPanel = React.memo(function ScmPanel({
                       onClick={async () => {
                         const restoredId = selectedRevision.id
                         const requestId = inspectRequestIdRef.current
-                        await onRestoreRevision(restoredId)
+                        try {
+                          await onRestoreRevision(restoredId)
+                        } catch (err) {
+                          setDiffError(
+                            err instanceof Error ? err.message : String(err ?? "Restore failed")
+                          )
+                          return
+                        }
                         if (requestId !== inspectRequestIdRef.current) return
                         inspectRequestIdRef.current += 1
                         pendingFocusReturnRef.current = restoredId

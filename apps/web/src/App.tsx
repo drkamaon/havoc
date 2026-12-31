@@ -1055,6 +1055,7 @@ function HavocWorkbench({
   saveErrorsRef.current = saveErrors
   const editVersionByPathRef = React.useRef<Map<string, number>>(new Map())
   const saveReqIdByPathRef = React.useRef<Map<string, number>>(new Map())
+  const saveChainByPathRef = React.useRef<Map<string, Promise<void>>>(new Map())
   const [revisions, setRevisions] = React.useState<RevisionSummary[]>([])
   const [revisionCount, setRevisionCount] = React.useState(0)
   const [scmDiffOpen, setScmDiffOpen] = React.useState(false)
@@ -1676,73 +1677,79 @@ function HavocWorkbench({
       const isFresh = () =>
         (saveReqIdByPathRef.current.get(docPath) ?? 0) === reqId &&
         (editVersionByPathRef.current.get(docPath) ?? 0) === editVersion
-      api
-        .saveDocument(docPath, {
-          content: nextContent,
-          author: userNameRef.current,
-        })
-        .then((saved) => {
-          if (saved.externalEditPreserved) {
-            markExternalEditConflict(docPath)
-          }
-          // Only update cache/dirty/error if no newer local edit or save landed (active or inactive tab).
-          if (!isFresh()) return
-          const cached = openTabCacheRef.current.get(docPath)
-          if (cached) {
-            openTabCacheRef.current.set(docPath, {
-              ...cached,
-              markdown: nextContent,
-              revisionCount: saved.revisionCount ?? cached.revisionCount,
-            })
-          }
-          clearSaveError(docPath)
-          setDirtyPaths((prev) => {
-            if (!prev.has(docPath)) return prev
-            const next = new Set(prev)
-            next.delete(docPath)
-            return next
-          })
-        })
-        .catch((err: unknown) => {
-          // Ignore stale failure if a newer edit or save landed (active or inactive tab).
-          if (!isFresh()) return
-          const status =
-            err && typeof err === "object" && "status" in err
-              ? Number((err as { status?: unknown }).status)
-              : undefined
-          const code =
-            err && typeof err === "object" && "code" in err
-              ? String((err as { code?: unknown }).code)
-              : undefined
-          const rawMessage =
-            err instanceof Error ? err.message : String(err ?? "Save failed")
-          const isReadOnly =
-            status === 403 ||
-            /EPERM|EACCES|read-?only|permission denied/i.test(
-              `${code ?? ""} ${rawMessage}`
-            )
-          const message = isReadOnly
-            ? "Could not save: file is read-only or permission was denied (403)."
-            : `Save failed: ${rawMessage}`
-          setSaveErrors((prev) => ({
-            ...prev,
-            [docPath]: {
-              docPath,
+      const prevChain = saveChainByPathRef.current.get(docPath) ?? Promise.resolve()
+      const nextChain = prevChain
+        .catch(() => {})
+        .then(() =>
+          api
+            .saveDocument(docPath, {
               content: nextContent,
-              message,
-              isReadOnly,
-              status,
-              code,
-            },
-          }))
-          setDirtyPaths((prev) => {
-            if (prev.has(docPath)) return prev
-            const next = new Set(prev)
-            next.add(docPath)
-            return next
-          })
-          notify("Save failed", message)
-        })
+              author: userNameRef.current,
+            })
+            .then((saved) => {
+              if (saved.externalEditPreserved) {
+                markExternalEditConflict(docPath)
+              }
+              // Only update cache/dirty/error if no newer local edit or save landed (active or inactive tab).
+              if (!isFresh()) return
+              const cached = openTabCacheRef.current.get(docPath)
+              if (cached) {
+                openTabCacheRef.current.set(docPath, {
+                  ...cached,
+                  markdown: nextContent,
+                  revisionCount: saved.revisionCount ?? cached.revisionCount,
+                })
+              }
+              clearSaveError(docPath)
+              setDirtyPaths((prev) => {
+                if (!prev.has(docPath)) return prev
+                const next = new Set(prev)
+                next.delete(docPath)
+                return next
+              })
+            })
+            .catch((err: unknown) => {
+              // Ignore stale failure if a newer edit or save landed (active or inactive tab).
+              if (!isFresh()) return
+              const status =
+                err && typeof err === "object" && "status" in err
+                  ? Number((err as { status?: unknown }).status)
+                  : undefined
+              const code =
+                err && typeof err === "object" && "code" in err
+                  ? String((err as { code?: unknown }).code)
+                  : undefined
+              const rawMessage =
+                err instanceof Error ? err.message : String(err ?? "Save failed")
+              const isReadOnly =
+                status === 403 ||
+                /EPERM|EACCES|read-?only|permission denied/i.test(
+                  `${code ?? ""} ${rawMessage}`
+                )
+              const message = isReadOnly
+                ? "Could not save: file is read-only or permission was denied (403)."
+                : `Save failed: ${rawMessage}`
+              setSaveErrors((prev) => ({
+                ...prev,
+                [docPath]: {
+                  docPath,
+                  content: nextContent,
+                  message,
+                  isReadOnly,
+                  status,
+                  code,
+                },
+              }))
+              setDirtyPaths((prev) => {
+                if (prev.has(docPath)) return prev
+                const next = new Set(prev)
+                next.add(docPath)
+                return next
+              })
+              notify("Save failed", message)
+            })
+        )
+      saveChainByPathRef.current.set(docPath, nextChain)
     },
     [api, clearSaveError, markExternalEditConflict, notify]
   )

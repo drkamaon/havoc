@@ -3,11 +3,19 @@ import { expect, test, vi } from "vitest"
 import * as Y from "yjs"
 import { useCollabSession } from "../lib/collab"
 
+const providerOptionsCalls: unknown[] = []
+const disconnectCalls: number[] = []
 vi.mock("y-websocket", () => ({
   WebsocketProvider: class {
     awareness = { setLocalStateField() {}, getStates: () => new Map(), on() {}, off() {} }
     syncListeners = new Set<(synced: boolean) => void>()
     closeListeners = new Set<(event: { code?: number; reason?: string } | null) => void>()
+    constructor(_url: string, _room: string, _doc: Y.Doc, opts?: unknown) {
+      providerOptionsCalls.push(opts)
+    }
+    disconnect() {
+      disconnectCalls.push(Date.now())
+    }
     on(event: string, callback: (...args: unknown[]) => void) {
       if (event === "sync") this.syncListeners.add(callback as (synced: boolean) => void)
       if (event === "connection-close") {
@@ -266,5 +274,40 @@ test("Document compacted close (1012) evicts stale Y.Doc and resyncs cleanly wit
   expect(onRemoteMarkdown).toHaveBeenLastCalledWith(restored1002, "compacted.md")
 
   serverDoc.destroy()
+  unmount()
+})
+
+test("WebsocketProvider uses disableBc: true, disconnects synchronously, and reports unsent local edits on 1012", () => {
+  providerOptionsCalls.length = 0
+  disconnectCalls.length = 0
+  const onCompactionReset = vi.fn()
+  const { result, unmount } = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "unsent-compact.md",
+      userName: "A",
+      onRemoteMarkdown: vi.fn(),
+      onCompactionReset,
+    })
+  )
+
+  expect(providerOptionsCalls[0]).toMatchObject({ disableBc: true })
+
+  // Type while unsynced (disconnected) so hasUnsentLocalEdit is true.
+  result.current.setRemoteMarkdown("unsent offline draft", "local-ui")
+
+  const provider = result.current.provider as unknown as {
+    emitClose(event: { code?: number; reason?: string } | null): void
+  }
+  const beforeDisconnects = disconnectCalls.length
+  act(() => {
+    provider.emitClose({ code: 1012, reason: "Document compacted" })
+  })
+
+  expect(disconnectCalls.length).toBeGreaterThan(beforeDisconnects)
+  expect(onCompactionReset).toHaveBeenCalledWith(
+    "unsent-compact.md",
+    "unsent offline draft"
+  )
   unmount()
 })

@@ -302,6 +302,7 @@ export function useCollabSession(options: {
     deltaRange?: TextDeltaRange
   ) => void
   onExternalEditPreserved?: (docPath: string) => void
+  onCompactionReset?: (docPath: string, unsentLocalMarkdown: string | null) => void
 }): CollabSession {
   const {
     enabled,
@@ -311,9 +312,12 @@ export function useCollabSession(options: {
     poolOptions,
     onRemoteMarkdown,
     onExternalEditPreserved,
+    onCompactionReset,
   } = options
   const onExternalEditPreservedRef = React.useRef(onExternalEditPreserved)
   onExternalEditPreservedRef.current = onExternalEditPreserved
+  const onCompactionResetRef = React.useRef(onCompactionReset)
+  onCompactionResetRef.current = onCompactionReset
   const [awarenessStore] = React.useState(
     () => providedAwarenessStore ?? createAwarenessPeerStore()
   )
@@ -334,6 +338,7 @@ export function useCollabSession(options: {
     entry: PooledYDocEntry
     evicted: boolean
     reconnectQueued: boolean
+    hasUnsentLocalEdit: boolean
     synced: boolean
   } | null>(null)
   const lastSyncedTextRef = React.useRef("")
@@ -388,6 +393,7 @@ export function useCollabSession(options: {
       entry,
       evicted: false,
       reconnectQueued: false,
+      hasUnsentLocalEdit: false,
       synced: false,
     }
     sessionRef.current = currentSession
@@ -507,10 +513,15 @@ export function useCollabSession(options: {
         (event?.code === 1012 && /compacted/i.test(reason)) ||
         /document compacted/i.test(reason)
       ) {
+        const unsent = currentSession.hasUnsentLocalEdit
+          ? yText.toString() || lastSyncedTextRef.current
+          : null
+        currentSession.hasUnsentLocalEdit = false
         currentSession.evicted = true
         docPool.evict(docPath, docPath)
         providerInternals.disconnect?.()
         lastSyncedTextRef.current = ""
+        onCompactionResetRef.current?.(docPath, unsent)
         if (!currentSession.reconnectQueued) {
           currentSession.reconnectQueued = true
           setSessionEpoch((n) => n + 1)
@@ -521,6 +532,7 @@ export function useCollabSession(options: {
     const onSync = (synced: boolean) => {
       if (!synced) return
       currentSession.synced = true
+      currentSession.hasUnsentLocalEdit = false
       setStatus("synced")
       const prevText = lastSyncedTextRef.current
       const text = yText.toString()
@@ -634,6 +646,9 @@ export function useCollabSession(options: {
     (nextMarkdown: string, origin = "local-ui") => {
       const active = sessionRef.current
       if (!active) return
+      if (origin === "local-ui" && !active.synced) {
+        active.hasUnsentLocalEdit = true
+      }
       const yText = active.yDoc.getText("markdown")
       let current = lastSyncedTextRef.current
       if (current.length !== yText.length) {
@@ -644,6 +659,9 @@ export function useCollabSession(options: {
       const patch = computeSurrogateSafeDiff(current, nextMarkdown)
       if (!patch) return
       if (origin === "local-ui") {
+        if (!active.synced) {
+          active.hasUnsentLocalEdit = true
+        }
         lastSyncedTextRef.current = nextMarkdown
         active.entry.lastKnownText = nextMarkdown
       }

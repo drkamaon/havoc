@@ -296,3 +296,33 @@ test("a late failed PUT after tab switch does not show an error on the new tab",
   })
   expect(screen.queryByTestId("save-error-banner")).toBeNull()
 })
+
+test("closing a document cancels its save error banner", async () => {
+  const api = createMemoryApiClient()
+  await api.createDocument({ path: first, content: script("First translation") })
+  await api.createDocument({ path: second, content: script("Second translation") })
+  vi.spyOn(api, "saveDocument").mockRejectedValue(new Error("Disk offline"))
+  await openDocuments(api)
+  const input = await screen.findByDisplayValue("First translation")
+  fireEvent.input(input, { target: { value: "Unsaved edit" } })
+  fireEvent.blur(input)
+  await screen.findByTestId("save-error-banner", {}, { timeout: 3000 })
+  fireEvent.click(document.querySelector(`[data-doc-close="${first}"]`)!)
+  await screen.findByDisplayValue("Second translation")
+  expect(screen.queryByTestId("save-error-banner")).toBeNull()
+})
+
+test("a rejected restoreRevision shows an error notification without unhandled rejection", async () => {
+  const api = createMemoryApiClient()
+  await api.createDocument({ path: first, content: script("Earlier translation") })
+  await api.saveDocument(first, { content: script("First translation") })
+  await api.createDocument({ path: second, content: script("Second translation") })
+  vi.spyOn(api, "restoreRevision").mockRejectedValue(new Error("413 Document too large"))
+  await openDocuments(api, true)
+  fireEvent.click(await screen.findByRole("button", { name: /^Diff/i }))
+  fireEvent.click(await screen.findByRole("button", { name: /Restore Revision/i }))
+  fireEvent.click(await screen.findByRole("button", { name: /Confirm Restore/i }))
+  await waitFor(() => {
+    expect(screen.getByText(/413 Document too large/i)).toBeTruthy()
+  })
+})
