@@ -291,8 +291,10 @@ export interface PersistDocumentSaveInput {
   content: string
   ftsQuietDebounceMs?: number
   returnContentHash?: boolean
-  /** Store the hash of `content` as the last content Havoc wrote to the file. */
+  /** Store the hash of `diskHash` (or `content`) as the last bytes Havoc wrote to the file. */
   recordDiskHash?: boolean
+  /** SHA-256 hex of the exact bytes written to disk (BOM/EOL included). */
+  diskHash?: string
   revision?: PersistDocumentSaveRevisionInput
 }
 
@@ -3458,14 +3460,18 @@ export class HavocDatabase {
 
     let revHash: string | undefined
     let docContentHash: string | undefined
+    let recordedDiskHash: string | undefined
+    if (input.recordDiskHash) {
+      recordedDiskHash = input.diskHash ?? sha256(input.content)
+    }
     if (input.revision) {
       const revContent = input.revision.content ?? input.content
       revHash = input.revision.contentHash ?? sha256(revContent)
-      if (input.returnContentHash || input.recordDiskHash) {
+      if (input.returnContentHash) {
         docContentHash =
           revContent === input.content ? revHash : sha256(input.content)
       }
-    } else if (input.returnContentHash || input.recordDiskHash) {
+    } else if (input.returnContentHash) {
       docContentHash = sha256(input.content)
     }
 
@@ -3480,11 +3486,11 @@ export class HavocDatabase {
     this.db.exec("BEGIN IMMEDIATE")
     try {
       this.upsertDocumentRow(input.document, now)
-      if (input.recordDiskHash && docContentHash !== undefined) {
+      if (input.recordDiskHash && recordedDiskHash !== undefined) {
         this.stmt(
           `INSERT INTO document_disk_hash (path, hash) VALUES (?, ?)
            ON CONFLICT(path) DO UPDATE SET hash = excluded.hash`
-        ).run(input.document.path, docContentHash)
+        ).run(input.document.path, recordedDiskHash)
       }
       this.upsertSearchContentSql(
         {
@@ -3587,6 +3593,7 @@ export class HavocDatabase {
       content: input.content,
       ...(input.returnContentHash ? { returnContentHash: true } : {}),
       ...(input.recordDiskHash ? { recordDiskHash: true } : {}),
+      ...(input.diskHash !== undefined ? { diskHash: input.diskHash } : {}),
       ...(input.revision
         ? {
             revision: {

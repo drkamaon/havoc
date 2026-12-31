@@ -133,7 +133,7 @@ describe.each([
   test.each(["PUT", "restore"])(
     "open, type, %s, type: no outside entry and no repeated text",
     async (kind) => {
-      await seed("a\n")
+      await seed(Buffer.from([0xef, 0xbb, 0xbf]).toString("utf8") + "a\r\n")
       const hub = newHub()
       const room = await open(hub)
       append(room, "b\n")
@@ -346,29 +346,30 @@ describe.each([
   })
 
   test.each([
-    ["byte order mark", "\uFEFFhead\nbody\n"],
-    ["CRLF", "head\r\nbody\r\n"],
-  ])("%s: no entry after Havoc has saved, mark kept", async (kind, raw) => {
-    mkdirSync(path.dirname(file()), { recursive: true })
-    writeFileSync(file(), raw)
-    const hub = newHub()
-    const room = await open(hub)
-    append(room, "x\n")
-    await save(hub, room)
-    const afterFirst = external().length
-    expect(afterFirst).toBeLessThanOrEqual(1)
-    append(room, "y\n")
-    await save(hub, room)
-    append(room, "z\n")
-    await save(hub, room)
-    expect(external().length).toBe(afterFirst)
-    // normalizeNewlines (shared) strips a leading BOM on load and save, so on
-    // main too the mark is gone after the first autosave.
-    if (kind === "byte order mark") {
-      expect(readFileSync(file())[0]).toBe(0x68)
+    ["byte order mark", "\uFEFFhead\nbody\n", "\uFEFFhead\nbody\nx\ny\nz\n"],
+    ["CRLF", "head\r\nbody\r\n", "head\r\nbody\r\nx\r\ny\r\nz\r\n"],
+  ])(
+    "%s: no entry after Havoc has saved, mark kept",
+    async (kind, raw, expected) => {
+      mkdirSync(path.dirname(file()), { recursive: true })
+      writeFileSync(file(), raw)
+      const hub = newHub()
+      const room = await open(hub)
+      append(room, "x\n")
+      await save(hub, room)
+      const afterFirst = external().length
+      expect(afterFirst).toBe(0)
+      append(room, "y\n")
+      await save(hub, room)
+      append(room, "z\n")
+      await save(hub, room)
+      expect(external().length).toBe(afterFirst)
+      expect(readFileSync(file(), "utf8")).toBe(expected)
+      if (kind === "byte order mark") {
+        expect(readFileSync(file())[0]).toBe(0xef)
+      }
     }
-    expect(disk().endsWith("x\ny\nz\n")).toBe(true)
-  })
+  )
 
   test("autosaves in a row add no entries", async () => {
     await seed("a\n")

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
 import type { Stats } from "node:fs"
 import { createReadStream, existsSync } from "node:fs"
-import { lstat, realpath } from "node:fs/promises"
+import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
 import { Readable } from "node:stream"
 import {
@@ -17,6 +18,7 @@ import { compress } from "hono/compress"
 import { cors } from "hono/cors"
 import { secureHeaders } from "hono/secure-headers"
 import { exceedsMaxYjsDocBytes, type CollabHub } from "./collab.js"
+import { decodeDiskTextWithMeta, diskBytesSha256 } from "./diskFormat.js"
 import { isOriginAllowed, resolveAllowedOrigin, type ServerConfig } from "./config.js"
 import {
   assertValidAuthor,
@@ -516,11 +518,15 @@ export function createApp(deps: {
         c.header("Cache-Control", "no-cache")
         return c.body(null, 304)
       }
-      const doc = await readResolvedVaultDocumentAsync(resolved)
+      const raw = await readFile(resolved.absPath)
+      const doc = {
+        path: resolved.relPath,
+        ...decodeDiskTextWithMeta(raw, resolved.relPath),
+      }
       if (resolved.relPath && !collab.hasActiveRoom(resolved.relPath)) {
         db.setDiskWriteHashIfUnset(
           resolved.relPath,
-          createHash("sha256").update(doc.content).digest("hex")
+          diskBytesSha256(raw)
         )
       }
       c.header("ETag", etag)
