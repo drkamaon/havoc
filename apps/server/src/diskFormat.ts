@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { isComicScript, normalizeNewlines, parseFrontmatter } from "@havoc/shared"
 
 /**
  * On-disk text format of a Markdown document: leading UTF-8 BOM and
@@ -44,5 +45,18 @@ export function serializeDiskText(normalized: string, format: DiskTextFormat): B
 /** SHA-256 of the exact bytes Havoc wrote to disk (BOM and EOL included). */
 export function diskBytesSha256(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex")
+}
+
+/** Decodes raw disk bytes once into the normalized text and document metadata. */
+export function decodeDiskTextWithMeta(
+  raw: Buffer,
+  relPath: string
+): { content: string; kind: "script" | "note" } {
+  const content = normalizeNewlines(raw.toString("utf8"))
+  const fm = parseFrontmatter(content)
+  return {
+    content,
+    kind: isComicScript(fm) ? "script" : "note",
+  }
 }
 

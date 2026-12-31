@@ -1,5 +1,4 @@
-import { readFileSync } from "node:fs"
-import { lstat } from "node:fs/promises"
+import { lstat, readFile } from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
 import path from "node:path"
 import type { Duplex } from "node:stream"
@@ -12,7 +11,7 @@ import { WebSocket, WebSocketServer } from "ws"
 import * as awarenessProtocol from "y-protocols/awareness"
 import * as syncProtocol from "y-protocols/sync"
 import * as Y from "yjs"
-import { diskBytesSha256 } from "./diskFormat.js"
+import { decodeDiskTextWithMeta, diskBytesSha256 } from "./diskFormat.js"
 import {
   applyMinimalYTextDiff,
   COLLAB_CONTROL_BUFFER_BYTES,
@@ -1898,6 +1897,7 @@ export class CollabHub {
       lastPersistedDeltaId = 0
     }
     let diskSynced = false
+    let initialDiskHash: string | undefined
     try {
       const resolved = await resolveVaultPathAsync(this.vaultDir, docPath)
       const st = await lstat(resolved.absPath)
@@ -1909,7 +1909,12 @@ export class CollabHub {
             st.mtimeMs > loadedLatestUpdatedAt ||
             (docRow !== undefined && docRow.updated_at > loadedLatestUpdatedAt))
         if (diskIsNewer) {
-          const diskDoc = await readVaultDocumentAsync(this.vaultDir, docPath)
+          const raw = await readFile(resolved.absPath)
+          const diskDoc = {
+            path: resolved.relPath,
+            ...decodeDiskTextWithMeta(raw, resolved.relPath),
+          }
+          initialDiskHash = diskBytesSha256(raw)
           if (isCancelled()) {
             doc.destroy()
             throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
@@ -1981,11 +1986,8 @@ export class CollabHub {
     }
 
     const initialMarkdown = yText.toString()
-    if (diskSynced && !this.unsavedLivePaths.has(docPath)) {
-      this.db.setDiskWriteHashIfUnset(
-        docPath,
-        diskBytesSha256(readFileSync(path.join(this.vaultDir, docPath)))
-      )
+    if (diskSynced && initialDiskHash && !this.unsavedLivePaths.has(docPath)) {
+      this.db.setDiskWriteHashIfUnset(docPath, initialDiskHash)
     }
     const initialTextBytes = Buffer.byteLength(initialMarkdown, "utf8")
     const resolvedInitialEncodedBytes =
@@ -2053,6 +2055,7 @@ export class CollabHub {
     let diskMtimeMs: number | undefined
     let docRowUpdatedAt: number | undefined
     let diskContent: string | undefined
+    let initialDiskHash: string | undefined
 
     try {
       const resolved = await resolveVaultPathAsync(this.vaultDir, docPath)
@@ -2074,7 +2077,12 @@ export class CollabHub {
           (docRowUpdatedAt !== undefined &&
             docRowUpdatedAt > snapMeta.latestUpdatedAt)
         if (diskLooksNewer) {
-          const diskDoc = await readVaultDocumentAsync(this.vaultDir, docPath)
+          const raw = await readFile(resolved.absPath)
+          const diskDoc = {
+            path: resolved.relPath,
+            ...decodeDiskTextWithMeta(raw, resolved.relPath),
+          }
+          initialDiskHash = diskBytesSha256(raw)
           if (isCancelled()) {
             throw new Error(
               this.closed ? "CollabHub is closed" : "Room discarded"
@@ -2244,11 +2252,8 @@ export class CollabHub {
       throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
     }
 
-    if (!hasUnsavedLiveText && workerResult.stateHash) {
-      this.db.setDiskWriteHashIfUnset(
-        docPath,
-        diskBytesSha256(readFileSync(path.join(this.vaultDir, docPath)))
-      )
+    if (!hasUnsavedLiveText && initialDiskHash) {
+      this.db.setDiskWriteHashIfUnset(docPath, initialDiskHash)
     }
 
     return this.createRoomState({

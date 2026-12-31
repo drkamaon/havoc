@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+﻿import { createHash, randomUUID } from "node:crypto"
 import type { Dirent, Stats } from "node:fs"
 import {
   copyFileSync,
@@ -47,10 +47,12 @@ import {
   type UpsertDocumentInput,
 } from "./db.js"
 import {
+  decodeDiskTextWithMeta,
   defaultDiskTextFormat,
   detectDiskTextFormat,
   diskBytesSha256,
   serializeDiskText,
+  type DiskTextFormat,
 } from "./diskFormat.js"
 
 import {
@@ -1297,13 +1299,11 @@ export function readVaultDocument(
   if (!stat!.isFile()) {
     throw new VaultError(400, "NOT_A_FILE", "Not a file")
   }
-  const content = normalizeNewlines(readFileSync(resolved.absPath, "utf8"))
-  const meta = detectDocMeta(content, resolved.relPath)
-  return {
-    path: resolved.relPath,
-    content,
-    kind: meta.kind,
-  }
+  const decoded = decodeDiskTextWithMeta(
+    readFileSync(resolved.absPath),
+    resolved.relPath
+  )
+  return { path: resolved.relPath, ...decoded }
 }
 
 export interface VaultDocumentStat {
@@ -1354,13 +1354,11 @@ export async function statVaultDocumentAsync(
 export async function readResolvedVaultDocumentAsync(
   resolved: Pick<VaultDocumentStat, "relPath" | "absPath">
 ): Promise<VaultDocumentContent> {
-  const content = normalizeNewlines(await readFile(resolved.absPath, "utf8"))
-  const meta = detectDocMeta(content, resolved.relPath)
-  return {
-    path: resolved.relPath,
-    content,
-    kind: meta.kind,
-  }
+  const decoded = decodeDiskTextWithMeta(
+    await readFile(resolved.absPath),
+    resolved.relPath
+  )
+  return { path: resolved.relPath, ...decoded }
 }
 
 export async function assertVaultDocumentExistsAsync(
@@ -1382,17 +1380,31 @@ export async function readVaultDocumentAsync(
   return readResolvedVaultDocumentAsync(resolved)
 }
 
-/** Reads a regular file's raw bytes to determine its BOM/EOL format. */
-function readDiskTextFormatSync(
-  absPath: string
-): ReturnType<typeof detectDiskTextFormat> {
-  return detectDiskTextFormat(readFileSync(absPath))
+/**
+ * Reads a regular file's raw bytes up to `maxBytes` (when provided).
+ * Returns null when the file exceeds the bound, so format probing never
+ * becomes an unbounded disk read.
+ */
+function readBoundedDiskBytesSync(
+  absPath: string,
+  maxBytes?: number
+): Buffer | null {
+  if (maxBytes !== undefined) {
+    const st = lstatSafe(absPath).stat
+    if (st && st.size > maxBytes) return null
+  }
+  return readFileSync(absPath)
 }
 
-async function readDiskTextFormatAsync(
-  absPath: string
-): Promise<ReturnType<typeof detectDiskTextFormat>> {
-  return detectDiskTextFormat(await readFile(absPath))
+async function readBoundedDiskBytesAsync(
+  absPath: string,
+  maxBytes?: number
+): Promise<Buffer | null> {
+  if (maxBytes !== undefined) {
+    const st = (await lstatSafeAsync(absPath)).stat
+    if (st && st.size > maxBytes) return null
+  }
+  return await readFile(absPath)
 }
 
 export function writeVaultDocument(
@@ -1428,9 +1440,13 @@ export function writeVaultDocument(
   }
   mkdirSync(path.dirname(resolved.absPath), { recursive: true })
   const normalized = normalizeNewlines(content)
-  const diskFormat = existsOnDisk
-    ? readDiskTextFormatSync(resolved.absPath)
-    : defaultDiskTextFormat()
+  const existingRaw = existsOnDisk
+    ? readBoundedDiskBytesSync(resolved.absPath)
+    : null
+  const diskFormat =
+    existingRaw !== null
+      ? detectDiskTextFormat(existingRaw)
+      : defaultDiskTextFormat()
   const diskBytes = serializeDiskText(normalized, diskFormat)
   writeFileSync(resolved.absPath, diskBytes)
   let mtimeMs = Date.now()
@@ -1557,9 +1573,13 @@ export async function writeVaultDocumentAsync(
   return withVaultPathLock(rootAbs, cleanRel, async () => {
     const { existsOnDisk } = await inspectExistingTargetAsync(absPath)
     await mkdir(path.dirname(absPath), { recursive: true })
-    const diskFormat = existsOnDisk
-      ? await readDiskTextFormatAsync(absPath)
-      : defaultDiskTextFormat()
+    const existingRaw = existsOnDisk
+      ? await readBoundedDiskBytesAsync(absPath)
+      : null
+    const diskFormat =
+      existingRaw !== null
+        ? detectDiskTextFormat(existingRaw)
+        : defaultDiskTextFormat()
     const diskBytes = serializeDiskText(normalized, diskFormat)
     await writeFile(absPath, diskBytes)
     let mtimeMs = Date.now()
@@ -1944,12 +1964,16 @@ export async function assertVaultDocumentQuotaAsync(
   const ledger = vaultQuotaLedgerByRoot.get(rootAbs)
   const reservedDocs = ledger?.reservedDocs ?? 0
   const reservedBytes = ledger?.reservedBytes ?? 0
-  const nextBytes = existsOnDisk
-    ? serializeDiskText(
-        normalizeNewlines(content),
-        detectDiskTextFormat(readFileSync(resolved.absPath))
-      ).length
-    : Buffer.byteLength(normalizeNewlines(content), "utf8")
+  const existingRaw = existsOnDisk
+    ? readBoundedDiskBytesSync(resolved.absPath)
+    : null
+  const nextBytes =
+    existingRaw !== null
+      ? serializeDiskText(
+          normalizeNewlines(content),
+          detectDiskTextFormat(existingRaw)
+        ).length
+      : Buffer.byteLength(normalizeNewlines(content), "utf8")
 
   if (
     !existsOnDisk &&
@@ -2083,10 +2107,19 @@ export async function writeVaultDocumentWithQuotaAsync(
     }
     const { existsOnDisk, existingBytes } =
       await inspectExistingTargetAsync(absPath)
-    const diskFormat = existsOnDisk
-      ? await readDiskTextFormatAsync(absPath)
-      : defaultDiskTextFormat()
-    const diskBytes = serializeDiskText(normalized, diskFormat)
+    const maxFileBytes = options?.externalGuard?.maxFileBytes
+    let initialFormat = defaultDiskTextFormat()
+    // Guarded writes derive diskBytes/diskFormat/diskHash from the bounded,
+    // verified raw bytes read by preserveExternalVersion. Without a guard,
+    // there is no size bound to respect, so probe the existing file's format.
+    const initialRaw =
+      existsOnDisk && !options?.externalGuard
+        ? await readBoundedDiskBytesAsync(absPath)
+        : null
+    if (initialRaw !== null) {
+      initialFormat = detectDiskTextFormat(initialRaw)
+    }
+    let diskBytes = serializeDiskText(normalized, initialFormat)
     const nextBytes = diskBytes.length
     const conflict = () =>
       new VaultError(
@@ -2170,16 +2203,19 @@ export async function writeVaultDocumentWithQuotaAsync(
         if (options?.externalGuard) {
           const guardResult = await preserveExternalVersion(
             absPath,
-            diskBytes,
+            normalized,
             writeKey,
+            initialFormat,
             options.externalGuard.saveCopy,
             () => db.getDiskWriteHash(cleanRel),
-            options.externalGuard.maxFileBytes
+            maxFileBytes
           )
           externalEditPreserved =
             externalEditPreserved || guardResult.preserved
           missingTarget = guardResult.missing
           verifiedStat = guardResult.verifiedStat
+          diskBytes = serializeDiskText(normalized, guardResult.diskFormat)
+          diskHash = diskBytesSha256(diskBytes)
         }
         if (options?.externalGuard && !options?.createOnly) {
           let writeHandle
@@ -2190,14 +2226,15 @@ export async function writeVaultDocumentWithQuotaAsync(
             const openSt = await writeHandle.stat()
             if (
               !missingTarget &&
-              verifiedStat &&
-              (openSt.ino !== verifiedStat.ino ||
+              (!verifiedStat ||
+                openSt.ino !== verifiedStat.ino ||
                 openSt.dev !== verifiedStat.dev ||
                 openSt.size !== verifiedStat.size ||
                 openSt.mtimeMs !== verifiedStat.mtimeMs ||
                 openSt.ctimeMs !== verifiedStat.ctimeMs)
             ) {
               retryGuard = true
+              retryReason = "Could not verify file identity before saving"
             } else {
               const buf = diskBytes
               if (!missingTarget) {
@@ -2353,11 +2390,14 @@ export async function writeVaultDocumentWithQuotaAsync(
  * what Havoc last wrote nor the text about to be written, save it to history
  * and re-read, up to three times. Nothing is awaited between the last read and
  * the caller's writeFile; an outside save in that instant can still be lost.
+ * Returns the BOM/EOL format of the last verified disk bytes so the caller
+ * serializes with the current file's format.
  */
 async function preserveExternalVersion(
   absPath: string,
-  nextDiskBytes: Buffer,
+  normalized: string,
   writeKey: string,
+  initialFormat: DiskTextFormat,
   saveCopy: (diskContent: string) => Promise<void>,
   storedHash: () => string | undefined,
   maxFileBytes?: number
@@ -2365,11 +2405,12 @@ async function preserveExternalVersion(
   preserved: boolean
   missing: boolean
   verifiedStat?: Stats
+  diskFormat: DiskTextFormat
 }> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
   let saved: Buffer | null = null
   let preserved = false
-  let dbHashMatchesDisk = true
+  let diskFormat = initialFormat
   for (let attempt = 0; attempt < 3; attempt++) {
     let raw: Buffer
     let verifiedStat: Stats | undefined
@@ -2422,7 +2463,7 @@ async function preserveExternalVersion(
     } catch (err) {
       if (err instanceof ExternalEditGuardError) throw err
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        return { preserved, missing: true }
+        return { preserved, missing: true, diskFormat }
       }
       throw new ExternalEditGuardError("Could not read file before saving", err)
     } finally {
@@ -2444,12 +2485,16 @@ async function preserveExternalVersion(
         err
       )
     }
+    diskFormat = detectDiskTextFormat(raw)
     const diskBytesHash = diskBytesSha256(raw)
     const diskText = normalizeNewlines(decoded)
     const lastBytes = vaultWriteRecords.get(writeKey)
     const isOwnWrite =
-      diskBytesHash === diskBytesSha256(nextDiskBytes) ||
       (lastBytes !== undefined && raw.equals(lastBytes)) ||
+      // If the file already matches the exact bytes about to be written, there
+      // is nothing outside to preserve (e.g. format changed between detection
+      // and the bounded read).
+      diskBytesHash === diskBytesSha256(serializeDiskText(normalized, diskFormat)) ||
       (saved !== null && raw.equals(saved)) ||
       // No record in memory (restart): fall back to the hash saved with
       // Havoc's last document save (hash of the exact on-disk bytes).
@@ -2457,7 +2502,7 @@ async function preserveExternalVersion(
         attempt === 0 &&
         diskBytesHash === storedHash())
     if (isOwnWrite) {
-      return { preserved, missing: false, verifiedStat }
+      return { preserved, missing: false, verifiedStat, diskFormat }
     }
     try {
       await saveCopy(diskText)
@@ -2469,16 +2514,8 @@ async function preserveExternalVersion(
     }
     preserved = true
     saved = raw
-    // A stale persisted hash (e.g. seeded before CRLF/BOM preservation
-    // shipped) must not keep re-saving the same outside text on every save.
-    if (attempt === 0) {
-      dbHashMatchesDisk = false
-    }
   }
-  if (dbHashMatchesDisk) {
-    throw new ExternalEditGuardError("File keeps changing outside Havoc")
-  }
-  return { preserved, missing: false }
+  throw new ExternalEditGuardError("File keeps changing outside Havoc")
 }
 
 export async function writeVaultAssetWithQuotaAsync(

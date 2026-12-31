@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+﻿import { createHash } from "node:crypto"
 import {
   mkdirSync,
   mkdtempSync,
@@ -9,6 +9,23 @@ import {
 import os from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+
+const fsPromisesMock = vi.hoisted(() => ({
+  readFile: vi.fn<typeof import("node:fs/promises").readFile>(
+    async (...args) => {
+      const actual = await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises"
+      )
+      return actual.readFile(...args) as never
+    }
+  ),
+}))
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>()
+  return { ...actual, readFile: fsPromisesMock.readFile }
+})
+
 import { CollabHub } from "../collab.js"
 import { HavocDatabase } from "../db.js"
 import { startServer } from "../index.js"
@@ -298,5 +315,171 @@ describe("disk format edge cases", () => {
     expect(readFileSync(path.join(vaultDir, rel))).toEqual(
       Buffer.from("a\r\nb\r\nc\r\nd\r\n", "utf8")
     )
+  })
+})
+
+describe("Round 2 QA regression fixes", () => {
+  let vaultDir: string
+  let db: HavocDatabase
+  const REL = "chapters/race.md"
+
+  beforeEach(() => {
+    vaultDir = mkdtempSync(path.join(os.tmpdir(), "havoc-round2-"))
+    db = new HavocDatabase(vaultDir)
+    mkdirSync(path.join(vaultDir, "chapters"), { recursive: true })
+    fsPromisesMock.readFile.mockReset()
+  })
+  afterEach(async () => {
+    fsPromisesMock.readFile.mockReset()
+    await db.closeAsync().catch(() => undefined)
+    rmSync(vaultDir, { recursive: true, force: true })
+  })
+  const file = () => path.join(vaultDir, REL)
+
+  test("P1: 4-version replacement race refuses cleanly and preserves outside4", async () => {
+    const seed = (i: number) =>
+      writeFileSync(file(), `\uFEFFoutside${i}\r\n`)
+    seed(1)
+    const history: string[] = []
+    await expect(
+      writeVaultDocumentWithQuotaAsync(vaultDir, db, REL, "inside\n", LIMITS, {
+        externalGuard: {
+          saveCopy: async (diskContent) => {
+            history.push(diskContent)
+            seed(history.length + 1)
+          },
+        },
+      })
+    ).rejects.toThrow(/File keeps changing outside Havoc/)
+    expect(history).toEqual(["outside1\n", "outside2\n", "outside3\n"])
+    expect(readFileSync(file())).toEqual(
+      Buffer.concat([BOM, Buffer.from("outside4\r\n", "utf8")])
+    )
+  })
+
+  test("P2: GET seeds disk hash from the exact single raw buffer it serves", async () => {
+    const target = "chapters/seed-race.md"
+    const targetPath = path.join(vaultDir, target)
+    const initial = Buffer.concat([BOM, Buffer.from("A\r\n", "utf8")])
+    const replacement = Buffer.concat([BOM, Buffer.from("B\r\n", "utf8")])
+    writeFileSync(targetPath, initial)
+
+    const instance = startServer({
+      port: 0,
+      host: "127.0.0.1",
+      vaultDir,
+    })
+    const port = await instance.ready
+    try {
+      const orig = (await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises"
+      )).readFile
+      let done = false
+      let reads = 0
+      fsPromisesMock.readFile.mockImplementation((async (...args) => {
+        if (String(args[0]) === targetPath) reads++
+        const result = await orig(...args)
+        if (String(args[0]) === targetPath && !done) {
+          done = true
+          writeFileSync(targetPath, replacement)
+        }
+        return result
+      }) as typeof orig)
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/documents?path=${encodeURIComponent(target)}`
+      )
+      expect(res.status).toBe(200)
+      expect((await res.json() as { content: string }).content).toBe("A\n")
+      expect(reads).toBe(1)
+      expect(db.getDiskWriteHash(target)).toBe(
+        createHash("sha256").update(initial).digest("hex")
+      )
+    } finally {
+      await instance.close()
+    }
+  })
+
+  test("P2: collab room startup seeds disk hash from the exact single raw buffer it serves", async () => {
+    const target = "chapters/seed-race-collab.md"
+    const targetPath = path.join(vaultDir, target)
+    const initial = Buffer.concat([BOM, Buffer.from("A\r\n", "utf8")])
+    const replacement = Buffer.concat([BOM, Buffer.from("B\r\n", "utf8")])
+    writeFileSync(targetPath, initial)
+
+    const orig = (await vi.importActual<typeof import("node:fs/promises")>(
+      "node:fs/promises"
+    )).readFile
+    let done = false
+    let reads = 0
+    fsPromisesMock.readFile.mockImplementation((async (...args) => {
+      if (String(args[0]) === targetPath) reads++
+      const result = await orig(...args)
+      if (String(args[0]) === targetPath && !done) {
+        done = true
+        writeFileSync(targetPath, replacement)
+      }
+      return result
+    }) as typeof orig)
+    const hub = new CollabHub(vaultDir, db)
+    try {
+      const room = await hub["getOrCreateRoomAsync"](target)
+      expect(room.doc.getText("markdown").toString()).toBe("A\n")
+      expect(reads).toBe(1)
+      expect(db.getDiskWriteHash(target)).toBe(
+        createHash("sha256").update(initial).digest("hex")
+      )
+    } finally {
+      await hub.close()
+    }
+  })
+
+  test("P3a: oversized disk replacement refuses cleanly without unbounded pre-read", async () => {
+    writeFileSync(file(), "small\n")
+    const maxFileBytes = 64
+    const oversized = Buffer.from("x".repeat(4096), "utf8")
+    const orig = (await vi.importActual<typeof import("node:fs/promises")>(
+      "node:fs/promises"
+    )).readFile
+    let readCount = 0
+    fsPromisesMock.readFile.mockImplementation(((...args) => {
+      readCount++
+      return orig(...args)
+    }) as typeof orig)
+    await expect(
+      writeVaultDocumentWithQuotaAsync(vaultDir, db, REL, "inside\n", LIMITS, {
+        externalGuard: {
+          maxFileBytes,
+          saveCopy: async () => {
+            writeFileSync(file(), oversized)
+          },
+        },
+      })
+    ).rejects.toThrow(/exceeds 64 bytes/)
+    expect(readFileSync(file()).equals(oversized)).toBe(true)
+    expect(readCount).toBe(0)
+  })
+
+  test("P3b: format change during a guarded retry applies the latest file format", async () => {
+    // Initial BOM+CRLF file, but the verified disk bytes on the guard attempt
+    // are plain LF (format changed between initial probe and bounded guard read).
+    writeFileSync(file(), "outside\n")
+    const saved: string[] = []
+    const res = await writeVaultDocumentWithQuotaAsync(
+      vaultDir,
+      db,
+      REL,
+      "inside\n",
+      LIMITS,
+      {
+        externalGuard: {
+          saveCopy: async (diskContent) => {
+            saved.push(diskContent)
+          },
+        },
+      }
+    )
+    expect(saved).toEqual(["outside\n"])
+    expect(res.externalEditPreserved).toBe(true)
+    expect(readFileSync(file())).toEqual(Buffer.from("inside\n", "utf8"))
   })
 })
