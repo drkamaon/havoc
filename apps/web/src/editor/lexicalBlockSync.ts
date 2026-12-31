@@ -38,12 +38,23 @@ export interface SplitMarkdownBlocksResult {
    */
   separators: string[]
   hasUnclosedFence: boolean
+  /**
+   * When `hasUnclosedFence` is true, the raw markdown starting at the
+   * unclosed fence line so full import can still normalize the safe prefix.
+   */
+  unclosedRemainder?: string
+  /**
+   * Block indices in `blocks` that are leading `> source` quote runs inside
+   * script blocks (`SCRIPT_BLOCK_HEADING_RE`).
+   */
+  scriptSourceBlockIndices?: Set<number>
 }
 
 export type ExternalSyncOutcome = "noop" | "incremental" | "full"
 
 const HEADING_RE = /^(#{1,6})\s/
 const QUOTE_RE = /^>\s/
+const SCRIPT_QUOTE_RE = /^>/
 const CHECK_LIST_RE = /^(\s*)(?:[-*+])\s?(\[(\s|x)?\])\s/i
 const UNORDERED_LIST_RE = /^(\s*)[-*+]\s/
 const ORDERED_LIST_RE = /^(\s*)(\d+)\.\s/
@@ -108,6 +119,8 @@ export function splitTopLevelMarkdownBlocks(
   let currentStart = 0
   const starts: number[] = []
   const ends: number[] = []
+  const scriptSourceBlockIndices = new Set<number>()
+  let expectingScriptSource = false
 
   const pushBlock = (text: string, start: number, end: number) => {
     blocks.push(text)
@@ -117,6 +130,10 @@ export function splitTopLevelMarkdownBlocks(
 
   const flushCurrent = () => {
     if (currentLines.length > 0) {
+      if (currentKind === "quote" && expectingScriptSource) {
+        scriptSourceBlockIndices.add(blocks.length)
+        expectingScriptSource = false
+      }
       pushBlock(
         currentLines.join("\n"),
         currentStart,
@@ -141,6 +158,7 @@ export function splitTopLevelMarkdownBlocks(
     const codeMatch = line.match(CODE_START_RE)
     if (codeMatch) {
       flushCurrent()
+      expectingScriptSource = false
       const fence = codeMatch[1]
       const fenceLen = fence.trim().length
       const afterFence = line.slice((codeMatch.index ?? 0) + fence.length)
@@ -158,7 +176,19 @@ export function splitTopLevelMarkdownBlocks(
         }
       }
       if (endIdx === -1) {
-        return { blocks: [], separators: [], hasUnclosedFence: true }
+        const prefixSeparators: string[] = []
+        for (let b = 0; b + 1 < blocks.length; b++) {
+          prefixSeparators.push(
+            ["", ...lines.slice(ends[b] + 1, starts[b + 1]), ""].join("\n")
+          )
+        }
+        return {
+          blocks,
+          separators: prefixSeparators,
+          hasUnclosedFence: true,
+          unclosedRemainder: lines.slice(i).join("\n"),
+          scriptSourceBlockIndices,
+        }
       }
       pushBlock(lines.slice(i, endIdx + 1).join("\n"), i, endIdx)
       i = endIdx
@@ -169,11 +199,14 @@ export function splitTopLevelMarkdownBlocks(
     if (HEADING_RE.test(line)) {
       flushCurrent()
       pushBlock(line, i, i)
+      expectingScriptSource = SCRIPT_BLOCK_HEADING_RE.test(line)
       continue
     }
 
-    // Quote: consecutive `> ` lines merge into one QuoteNode.
-    if (QUOTE_RE.test(line)) {
+    // Quote: consecutive `> ` lines merge into one QuoteNode. Inside a script
+    // block's leading source run, bare `>` and `>text` also count as quote lines
+    // to match `packages/shared/src/script-format.ts`.
+    if (QUOTE_RE.test(line) || (expectingScriptSource && SCRIPT_QUOTE_RE.test(line))) {
       if (currentKind === "quote") {
         currentLines.push(line)
       } else {
@@ -191,6 +224,7 @@ export function splitTopLevelMarkdownBlocks(
         currentLines.push(line)
       } else {
         flushCurrent()
+        expectingScriptSource = false
         currentKind = "check"
         currentLines = [line]
         currentStart = i
@@ -203,6 +237,7 @@ export function splitTopLevelMarkdownBlocks(
         currentLines.push(line)
       } else {
         flushCurrent()
+        expectingScriptSource = false
         currentKind = "ul"
         currentLines = [line]
         currentStart = i
@@ -215,6 +250,7 @@ export function splitTopLevelMarkdownBlocks(
         currentLines.push(line)
       } else {
         flushCurrent()
+        expectingScriptSource = false
         currentKind = "ol"
         currentLines = [line]
         currentStart = i
@@ -223,13 +259,17 @@ export function splitTopLevelMarkdownBlocks(
     }
 
     // Plain paragraph line: appends to an open paragraph/quote/list block
-    // (mirroring Lexical `$importBlocks` line-continuation merging).
-    if (currentKind !== null) {
+    // (mirroring Lexical `$importBlocks` line-continuation merging), except
+    // immediately after a script block's `> source` quote where an unprefixed
+    // line starts the translation field rather than continuing the quote.
+    if (currentKind !== null && !(currentKind === "quote" && expectingScriptSource)) {
       currentLines.push(line)
     } else {
+      flushCurrent()
+      expectingScriptSource = false
       currentKind = "paragraph"
       currentLines = [line]
-        currentStart = i
+      currentStart = i
     }
   }
 
@@ -238,7 +278,7 @@ export function splitTopLevelMarkdownBlocks(
   for (let b = 0; b + 1 < blocks.length; b++) {
     separators.push(["", ...lines.slice(ends[b] + 1, starts[b + 1]), ""].join("\n"))
   }
-  return { blocks, separators, hasUnclosedFence: false }
+  return { blocks, separators, hasUnclosedFence: false, scriptSourceBlockIndices }
 }
 
 /**
@@ -680,17 +720,53 @@ export function reconcileExternalMarkdown(
     return "noop"
   }
 
+function normalizeQuotesForLexicalImport(block: string): string {
+  if (!block.startsWith(">")) return block
+  return block
+    .split("\n")
+    .map((line) => (/^>(?! )/.test(line) ? `> ${line.slice(1)}` : line))
+    .join("\n")
+}
+
   const runFull = (): ExternalSyncOutcome => {
     blockCache.clear()
-    $convertFromMarkdownString(nextBody, transformers)
     const split = splitTopLevelMarkdownBlocks(nextNorm)
-    if (!split.hasUnclosedFence) {
+    const sourceIndices = split.scriptSourceBlockIndices
+    const mapForImport = (block: string, idx: number) =>
+      sourceIndices?.has(idx) ? normalizeQuotesForLexicalImport(block) : block
+    if (!split.hasUnclosedFence && split.blocks.length > 0) {
+      // Join with blank lines for Lexical import so tight script `> source`
+      // quotes and their following translation line stay separate nodes.
+      // Original verbatim separators are restored in the block cache below.
+      $convertFromMarkdownString(
+        split.blocks.map(mapForImport).join("\n\n"),
+        transformers
+      )
       seedBlockCacheFromSource(
         blockCache,
         $getRoot().getChildren(),
         split.blocks,
         split.separators
       )
+    } else if (split.hasUnclosedFence && split.blocks.length > 0) {
+      const normalizedPrefix = split.blocks.map(mapForImport).join("\n\n")
+      const remainder = split.unclosedRemainder ?? ""
+      $convertFromMarkdownString(
+        remainder ? `${normalizedPrefix}\n\n${remainder}` : normalizedPrefix,
+        transformers
+      )
+      const rootChildren = $getRoot().getChildren()
+      const expectedCount = split.blocks.length + (remainder ? 1 : 0)
+      if (rootChildren.length === expectedCount) {
+        seedBlockCacheFromSource(
+          blockCache,
+          rootChildren.slice(0, split.blocks.length),
+          split.blocks,
+          split.separators
+        )
+      }
+    } else {
+      $convertFromMarkdownString(nextBody, transformers)
     }
     return "full"
   }
@@ -712,11 +788,18 @@ export function reconcileExternalMarkdown(
     return runFull()
   }
 
+  const prevSourceIndices = prevSplit.scriptSourceBlockIndices
+  const nextSourceIndices = nextSplit.scriptSourceBlockIndices
+  const sameBlockAt = (prevIdx: number, nextIdx: number) =>
+    prevBlocks[prevIdx] === nextBlocks[nextIdx] &&
+    Boolean(prevSourceIndices?.has(prevIdx)) ===
+      Boolean(nextSourceIndices?.has(nextIdx))
+
   let prefix = 0
   while (
     prefix < prevBlocks.length &&
     prefix < nextBlocks.length &&
-    prevBlocks[prefix] === nextBlocks[prefix]
+    sameBlockAt(prefix, prefix)
   ) {
     prefix++
   }
@@ -725,8 +808,7 @@ export function reconcileExternalMarkdown(
   while (
     suffix < prevBlocks.length - prefix &&
     suffix < nextBlocks.length - prefix &&
-    prevBlocks[prevBlocks.length - 1 - suffix] ===
-      nextBlocks[nextBlocks.length - 1 - suffix]
+    sameBlockAt(prevBlocks.length - 1 - suffix, nextBlocks.length - 1 - suffix)
   ) {
     suffix++
   }
@@ -778,7 +860,13 @@ export function reconcileExternalMarkdown(
     // move selection into the detached staging node.
     $setSelection(null)
     $convertFromMarkdownString(
-      nextChangedBlocks.join("\n\n"),
+      nextChangedBlocks
+        .map((block, i) =>
+          nextSplit.scriptSourceBlockIndices?.has(prefix + i)
+            ? normalizeQuotesForLexicalImport(block)
+            : block
+        )
+        .join("\n\n"),
       transformers,
       staging
     )

@@ -1690,7 +1690,16 @@ export const ScmPanel = React.memo(function ScmPanel({
                       data-agent-confirm={`Replaces ${activeDocPath} with revision #${selectedRevision.id}`}
                       onClick={async () => {
                         const restoredId = selectedRevision.id
-                        await onRestoreRevision(restoredId)
+                        const requestId = inspectRequestIdRef.current
+                        try {
+                          await onRestoreRevision(restoredId)
+                        } catch (err) {
+                          setDiffError(
+                            err instanceof Error ? err.message : String(err ?? "Restore failed")
+                          )
+                          return
+                        }
+                        if (requestId !== inspectRequestIdRef.current) return
                         inspectRequestIdRef.current += 1
                         pendingFocusReturnRef.current = restoredId
                         setDiffError("")
