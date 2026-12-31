@@ -156,6 +156,15 @@ export interface NewDocDialogProps {
   onTemplateChange: (template: "script" | "note") => void
   onOpenChange: (open: boolean) => void
   onCreateDoc: (path: string, template: "script" | "note") => Promise<void>
+  onOpenChangeComplete?: (open: boolean) => void
+  /**
+   * When true, a successful create suppresses the SDK dialog's finalFocus
+   * restoration back to the opening trigger (e.g. the File menu), so the
+   * host can hand focus to the editor instead. Cancel / Escape still restore
+   * focus to the trigger. Standalone embedders that expect focus to return to
+   * their opener leave this unset.
+   */
+  suppressTriggerFocusOnCreate?: boolean
 }
 
 export function NewDocDialog({
@@ -166,9 +175,12 @@ export function NewDocDialog({
   onTemplateChange,
   onOpenChange,
   onCreateDoc,
+  onOpenChangeComplete,
+  suppressTriggerFocusOnCreate = false,
 }: NewDocDialogProps) {
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
+  const [created, setCreated] = React.useState(false)
   const errorId = React.useId()
   const pathInputRef = React.useRef<HTMLInputElement | null>(null)
   const submitButtonRef = React.useRef<HTMLButtonElement | null>(null)
@@ -187,14 +199,18 @@ export function NewDocDialog({
   return (
     <Dialog
       open={open}
+      onOpenChangeComplete={onOpenChangeComplete}
       onOpenChange={(next) => {
         if (saving) return
         onOpenChange(next)
+        if (next) setCreated(false)
         if (!next) setError("")
       }}
     >
       <DialogBackdrop />
-      <DialogContent>
+      <DialogContent
+        finalFocus={created && suppressTriggerFocusOnCreate ? "none" : undefined}
+      >
         <DialogTitle>Create New Document</DialogTitle>
         <DialogDescription>
           Choose a vault path and template for the new Markdown file.
@@ -222,6 +238,7 @@ export function NewDocDialog({
             setSaving(true)
             try {
               await onCreateDoc(trimmed, template)
+              setCreated(true)
               onOpenChange(false)
             } catch (err) {
               setError(
@@ -242,16 +259,18 @@ export function NewDocDialog({
               required
               readOnly={saving}
               onKeyDown={(event) => {
-                // Submit once on a plain Enter, but never during IME
-                // composition (compositionend delivers the composed text; a
-                // "confirm" Enter must not create the file early) and never for
-                // modified Enter (Shift/Alt/Ctrl/Meta are shortcuts).
+                // Plain Enter submits the form once. During IME composition
+                // (compositionend delivers the composed text) a "confirm" Enter
+                // must neither create the file early nor be blocked, so it is
+                // let through untouched. Every other Enter is preventDefault'ed
+                // so the browser's native implicit form submission can never
+                // fire (e.g. on Shift+Enter or Ctrl+Alt+N, which are shortcuts).
                 const native = event.nativeEvent
+                if (event.key !== "Enter") return
+                if (native.isComposing || native.keyCode === 229) return
+                event.preventDefault()
                 if (
-                  event.key !== "Enter" ||
                   saving ||
-                  native.isComposing ||
-                  native.keyCode === 229 ||
                   event.shiftKey ||
                   event.altKey ||
                   event.ctrlKey ||
@@ -259,7 +278,6 @@ export function NewDocDialog({
                 ) {
                   return
                 }
-                event.preventDefault()
                 event.currentTarget.form?.requestSubmit()
               }}
               onValueChange={(value) => {

@@ -1105,6 +1105,7 @@ function HavocWorkbench({
   const [newDocTemplate, setNewDocTemplate] = React.useState<"script" | "note">(
     "script"
   )
+  const newDocCreatedRef = React.useRef(false)
   const [deleteTarget, setDeleteTarget] = React.useState<string | null>(null)
   const [deleteMounted, setDeleteMounted] = React.useState(false)
   const [notifications, setNotifications] = React.useState<NotificationEntry[]>([])
@@ -2001,11 +2002,10 @@ function HavocWorkbench({
         if (entry) entry.revisionCount = revs.length
       }
       notify("Created document", created.path)
-      // The dialog that invoked creation closes right after this resolves. Tell
-      // the active editor to focus its editable field so immediate typing lands
-      // in the new document (and not on BODY or the File menu trigger restored
-      // by the dialog's finalFocus handling).
-      requestEditorFocus({})
+      // The dialog closes right after this resolves. Mark that the next close is
+      // a successful create so the dialog's onOpenChangeComplete(false) can hand
+      // focus to the editor's editable field (never to the File menu trigger).
+      newDocCreatedRef.current = true
     },
     [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify, refreshTree]
   )
@@ -4258,6 +4258,18 @@ function HavocWorkbench({
             onTemplateChange: setNewDocTemplate,
             onOpenChange: setNewDocOpen,
             onCreateDoc: handleCreateDoc,
+            onOpenChangeComplete: (open) => {
+              if (open) return
+              // If the close follows a successful create, hand focus to the
+              // editor now that the dialog is fully out of the DOM. Suppressed
+              // the SDK trigger focus restore means the editor is the only
+              // sensible target, so keystrokes cannot be lost.
+              if (newDocCreatedRef.current) {
+                newDocCreatedRef.current = false
+                requestEditorFocus({})
+              }
+            },
+            suppressTriggerFocusOnCreate: true,
           }}
         />
       ) : null}

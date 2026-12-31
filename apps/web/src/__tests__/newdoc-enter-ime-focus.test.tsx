@@ -40,19 +40,68 @@ describe("NewDocDialog Enter submit (IME-safe) and post-create focus", () => {
     })
   })
 
-  test("Enter during IME composition does NOT submit", async () => {
-    const input = await openNewComicScript()
-    fireEvent.input(input, { target: { value: "chapters/ch_comp.md" } })
-    await pressEnter(input, { isComposing: true, keyCode: 229 })
+  test("modified Enter (Shift) does NOT submit and preventDefault blocks native form submission", async () => {
+    const api = createMemoryApiClient()
+    render(<App apiClient={api} collabEnabled={false} />)
+    const menuItem = await screen.findByText("New Comic Script")
+    fireEvent.click(menuItem)
+    await screen.findByRole("dialog", { name: "Create New Document" })
+    const input = screen.getByRole("textbox", { name: "Document Path" })
+    fireEvent.input(input, { target: { value: "chapters/ch_shift.md" } })
+    // Assert the handler calls preventDefault (so native implicit submission
+    // cannot fire) and that the dialog stays open with no document created.
+    const keydownEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      keyCode: 13,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    fireEvent(input, keydownEvent)
+    expect(keydownEvent.defaultPrevented).toBe(true)
+    await waitFor(() => {
+      expect(
+        screen.getByRole("dialog", { name: "Create New Document" })
+      ).toBeTruthy()
+    })
+    // No POST / no document created.
+    await expect(
+      api.getDocument("chapters/ch_shift.md")
+    ).rejects.toBeTruthy()
+  })
+
+  test("Ctrl/Ctrl+Alt+Enter do NOT submit", async () => {
+    const api = createMemoryApiClient()
+    render(<App apiClient={api} collabEnabled={false} />)
+    const menuItem = await screen.findByText("New Comic Script")
+    fireEvent.click(menuItem)
+    await screen.findByRole("dialog", { name: "Create New Document" })
+    const input = screen.getByRole("textbox", { name: "Document Path" })
+    fireEvent.input(input, { target: { value: "chapters/ch_mod.md" } })
+    const keydownEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      keyCode: 13,
+      ctrlKey: true,
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    fireEvent(input, keydownEvent)
+    expect(keydownEvent.defaultPrevented).toBe(true)
     expect(
       screen.getByRole("dialog", { name: "Create New Document" })
     ).toBeTruthy()
+    await expect(
+      api.getDocument("chapters/ch_mod.md")
+    ).rejects.toBeTruthy()
   })
 
-  test("modified Enter does NOT submit", async () => {
+  test("IME composition Enter is let through and does not submit", async () => {
     const input = await openNewComicScript()
-    fireEvent.input(input, { target: { value: "chapters/ch_shift.md" } })
-    await pressEnter(input, { shiftKey: true })
+    fireEvent.input(input, { target: { value: "chapters/ch_comp.md" } })
+    await pressEnter(input, { isComposing: true, keyCode: 229 })
     expect(
       screen.getByRole("dialog", { name: "Create New Document" })
     ).toBeTruthy()
@@ -89,7 +138,8 @@ describe("NewDocDialog Enter submit (IME-safe) and post-create focus", () => {
   })
 
   test("cancel returns focus appropriately and does not create", async () => {
-    render(<App apiClient={createMemoryApiClient()} collabEnabled={false} />)
+    const api = createMemoryApiClient()
+    render(<App apiClient={api} collabEnabled={false} />)
     const menuItem = await screen.findByText("New Comic Script")
     fireEvent.click(menuItem)
     const dialogEl = await screen.findByRole("dialog", { name: "Create New Document" })
@@ -100,6 +150,10 @@ describe("NewDocDialog Enter submit (IME-safe) and post-create focus", () => {
         screen.queryByRole("dialog", { name: "Create New Document" })
       ).toBeNull()
     })
+    // Cancel must not have created the document.
+    await expect(
+      api.getDocument("chapters/ch02.md")
+    ).rejects.toBeTruthy()
   })
 
   test("invalid path keeps dialog open with validation feedback and focuses path input", async () => {
@@ -176,5 +230,50 @@ describe("NewDocDialog Enter submit (IME-safe) and post-create focus", () => {
       },
       { timeout: 3000 }
     )
+  })
+
+  test("Escape closes the dialog without creating and preserves the normal finalFocus path", async () => {
+    const api = createMemoryApiClient()
+    render(<App apiClient={api} collabEnabled={false} />)
+    const menuItem = await screen.findByText("New Comic Script")
+    fireEvent.click(menuItem)
+    await screen.findByRole("dialog", { name: "Create New Document" })
+    const dialogEl = screen.getByRole("dialog", { name: "Create New Document" })
+    const dialog = within(dialogEl)
+    const input = dialog.getByRole("textbox", { name: "Document Path" })
+    fireEvent.keyDown(input, { key: "Escape", code: "Escape", keyCode: 27 })
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Create New Document" })
+      ).toBeNull()
+    })
+    // Escape must not have created the document.
+    await expect(
+      api.getDocument("chapters/ch02.md")
+    ).rejects.toBeTruthy()
+  })
+
+  test("creation success suppresses finalFocus so focus never lands on the File trigger", async () => {
+    render(<App apiClient={createMemoryApiClient()} collabEnabled={false} />)
+    const menuItem = await screen.findByText("New Comic Script")
+    fireEvent.click(menuItem)
+    await screen.findByRole("dialog", { name: "Create New Document" })
+    const input = screen.getByRole("textbox", { name: "Document Path" })
+    fireEvent.input(input, { target: { value: "chapters/ch_nofiletrigger.md" } })
+    await pressEnter(input, {})
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Create New Document" })
+      ).toBeNull()
+    })
+    await waitFor(() => {
+      const active = document.activeElement as HTMLElement | null
+      expect(active).not.toBeNull()
+      expect(active?.closest("#main-editor")).not.toBeNull()
+    })
+    const active = document.activeElement as HTMLElement | null
+    expect(active?.tagName).toBe("TEXTAREA")
+    expect(active?.closest('[data-slot*="menu"]')).toBeNull()
+    expect(active?.closest('[data-slot*="trigger"]')).toBeNull()
   })
 })
