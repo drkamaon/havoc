@@ -301,6 +301,7 @@ export function useCollabSession(options: {
     docPath: string,
     deltaRange?: TextDeltaRange
   ) => void
+  onExternalEditPreserved?: (docPath: string) => void
 }): CollabSession {
   const {
     enabled,
@@ -309,7 +310,10 @@ export function useCollabSession(options: {
     awarenessStore: providedAwarenessStore,
     poolOptions,
     onRemoteMarkdown,
+    onExternalEditPreserved,
   } = options
+  const onExternalEditPreservedRef = React.useRef(onExternalEditPreserved)
+  onExternalEditPreservedRef.current = onExternalEditPreserved
   const [awarenessStore] = React.useState(
     () => providedAwarenessStore ?? createAwarenessPeerStore()
   )
@@ -441,6 +445,22 @@ export function useCollabSession(options: {
         }
         decoder.pos = savedPos
         origSyncHandler(encoder, decoder, prov, emitSynced, messageType)
+      }
+    }
+
+    if (Array.isArray(providerInternals.messageHandlers)) {
+      providerInternals.messageHandlers[4] = (
+        _encoder,
+        decoder
+      ) => {
+        try {
+          const preservedPath = decoding.readVarString(decoder)
+          if (preservedPath) {
+            onExternalEditPreservedRef.current?.(preservedPath)
+          }
+        } catch {
+          // Ignore malformed custom control frames.
+        }
       }
     }
 

@@ -35,6 +35,7 @@ import {
   assertVaultDocumentExistsAsync,
   buildVaultTreeWithMetaAsync,
   deleteVaultDocumentLockedAsync,
+  ExternalEditGuardError,
   findAssetPathAsync,
   readResolvedVaultDocumentAsync,
   readVaultDocumentAsync,
@@ -88,13 +89,26 @@ const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
 const MAX_SEARCH_QUERY_CHARS = 256
 
 function sanitizeNodeError(err: unknown): {
-  status: 400 | 403 | 404 | 409 | 500 | 507
+  status: 400 | 403 | 404 | 409 | 413 | 422 | 500 | 507
   code: string
   message: string
 } {
+  if (err instanceof ExternalEditGuardError) {
+    if (err.cause !== undefined) {
+      const inner = sanitizeNodeError(err.cause)
+      if (inner.status !== 500) return inner
+    }
+    if (/exceeds .* bytes/i.test(err.message)) {
+      return { status: 413, code: "EXTERNAL_EDIT_TOO_LARGE", message: err.message }
+    }
+    if (/not valid UTF-8/i.test(err.message)) {
+      return { status: 422, code: "EXTERNAL_EDIT_INVALID_UTF8", message: err.message }
+    }
+    return { status: 409, code: "EXTERNAL_EDIT_GUARD_REFUSED", message: err.message }
+  }
   if (err instanceof VaultError) {
     return {
-      status: err.status as 400 | 403 | 404 | 409 | 500 | 507,
+      status: err.status as 400 | 403 | 404 | 409 | 413 | 422 | 500 | 507,
       code: err.code,
       message: err.message,
     }
@@ -503,6 +517,12 @@ export function createApp(deps: {
         return c.body(null, 304)
       }
       const doc = await readResolvedVaultDocumentAsync(resolved)
+      if (resolved.relPath && !collab.hasActiveRoom(resolved.relPath)) {
+        db.setDiskWriteHashIfUnset(
+          resolved.relPath,
+          createHash("sha256").update(doc.content).digest("hex")
+        )
+      }
       c.header("ETag", etag)
       c.header("Cache-Control", "no-cache")
       return c.json({
@@ -619,9 +639,25 @@ export function createApp(deps: {
         {
           author: body.author ?? "user",
           snapshotMessage: body.snapshotMessage,
+          externalGuard: {
+            maxFileBytes: vaultQuotas.maxVaultTotalBytes,
+            skipSnapshotOnExternalEdit: true,
+            saveCopy: async (diskContent) => {
+              db.createRevision({
+                docPath: targetPath,
+                message: "External disk edit",
+                author: "disk",
+                content: diskContent,
+                includeContent: false,
+              })
+            },
+          },
         }
       )
       await collab.pushExternalContent(saved.path, saved.content)
+      if (saved.externalEditPreserved) {
+        collab.notifyExternalEditPreserved(saved.path)
+      }
       const revisionCount = db.countRevisions(saved.path)
       if (fields === "metadata") {
         const payload = JSON.stringify({
@@ -629,6 +665,7 @@ export function createApp(deps: {
           kind: saved.kind,
           revisionCount,
           ...(saved.revision ? { revision: saved.revision } : {}),
+          ...(saved.externalEditPreserved ? { externalEditPreserved: true } : {}),
         })
         return c.body(payload, 200, {
           "Content-Type": "application/json",
@@ -641,6 +678,7 @@ export function createApp(deps: {
         kind: saved.kind,
         revisionCount,
         ...(saved.revision ? { revision: saved.revision } : {}),
+        ...(saved.externalEditPreserved ? { externalEditPreserved: true } : {}),
       })
     } catch (err) {
       return respondWithSafeError(c, err)
@@ -815,15 +853,32 @@ export function createApp(deps: {
         {
           author: body?.author ?? "user",
           snapshotMessage: restoreMessage,
+          externalGuard: {
+            maxFileBytes: vaultQuotas.maxVaultTotalBytes,
+            skipSnapshotOnExternalEdit: true,
+            saveCopy: async (diskContent) => {
+              db.createRevision({
+                docPath: revDocPath,
+                message: "External disk edit",
+                author: "disk",
+                content: diskContent,
+                includeContent: false,
+              })
+            },
+          },
         }
       )
       await collab.pushExternalContent(saved.path, saved.content)
+      if (saved.externalEditPreserved) {
+        collab.notifyExternalEditPreserved(saved.path)
+      }
       return c.json({
         path: saved.path,
         content: saved.content,
         kind: saved.kind,
         revisionCount: db.countRevisions(saved.path),
         ...(saved.revision ? { revision: saved.revision } : {}),
+        ...(saved.externalEditPreserved ? { externalEditPreserved: true } : {}),
       })
     } catch (err) {
       return respondWithSafeError(c, err)

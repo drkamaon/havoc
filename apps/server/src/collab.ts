@@ -48,6 +48,8 @@ import {
   resolveVaultPathAsync,
   VaultError,
   writeVaultDocumentWithQuotaAsync,
+  getVaultWriteSeq,
+  ExternalEditGuardError,
   type VaultQuotaLimits,
 } from "./vault.js"
 
@@ -338,6 +340,8 @@ export class CollabHub {
   private readonly yjsCompactDeltaBytes: number
   private readonly yjsCompactDeltaCount: number
   private yjsFullSnapshotEncodeCountValue = 0
+  private externalGuardRetryMs = new WeakMap<RoomState, number>()
+  private unsavedLivePaths = new Set<string>()
   private persistRoomMainThreadHashCountValue = 0
   private persistRoomSkippedUnchangedCountValue = 0
   private collabWorker: Worker | null = null
@@ -749,10 +753,18 @@ export class CollabHub {
     docPath: string,
     fn: () => Promise<T>
   ): Promise<T> {
+    const hadUnsavedLive = this.unsavedLivePaths.has(docPath)
     this.acquireDiscardGuard(docPath)
     try {
       await this.closeRoom(docPath, { discard: true })
-      return await fn()
+      const result = await fn()
+      this.unsavedLivePaths.delete(docPath)
+      return result
+    } catch (err) {
+      if (hadUnsavedLive) {
+        this.unsavedLivePaths.add(docPath)
+      }
+      throw err
     } finally {
       this.releaseDiscardGuard(docPath)
     }
@@ -1886,9 +1898,10 @@ export class CollabHub {
       if (!st.isSymbolicLink() && st.isFile()) {
         const docRow = this.db.getDocument(docPath)
         const diskIsNewer =
-          loadedLatestUpdatedAt === null ||
-          st.mtimeMs > loadedLatestUpdatedAt ||
-          (docRow !== undefined && docRow.updated_at > loadedLatestUpdatedAt)
+          !this.unsavedLivePaths.has(docPath) &&
+          (loadedLatestUpdatedAt === null ||
+            st.mtimeMs > loadedLatestUpdatedAt ||
+            (docRow !== undefined && docRow.updated_at > loadedLatestUpdatedAt))
         if (diskIsNewer) {
           const diskDoc = await readVaultDocumentAsync(this.vaultDir, docPath)
           if (isCancelled()) {
@@ -1962,6 +1975,9 @@ export class CollabHub {
     }
 
     const initialMarkdown = yText.toString()
+    if (diskSynced && !this.unsavedLivePaths.has(docPath)) {
+      this.db.setDiskWriteHashIfUnset(docPath, sha256Hex(initialMarkdown))
+    }
     const initialTextBytes = Buffer.byteLength(initialMarkdown, "utf8")
     const resolvedInitialEncodedBytes =
       initialEncodedBytes ?? Y.encodeStateAsUpdate(doc).byteLength
@@ -1987,7 +2003,10 @@ export class CollabHub {
       needsCompaction,
       textBytes: initialTextBytes,
       encodedStateBytes: resolvedInitialEncodedBytes,
-      lastPersistedMarkdownHash: diskSynced ? sha256Hex(initialMarkdown) : null,
+      lastPersistedMarkdownHash:
+        diskSynced && !this.unsavedLivePaths.has(docPath)
+          ? sha256Hex(initialMarkdown)
+          : null,
       lastPersistedStateVector:
         snapshotPersisted && uncompactedDeltaCount === 0 && hasPersistedBase
           ? Y.encodeStateVector(doc)
@@ -2019,6 +2038,7 @@ export class CollabHub {
       return await this.loadRoomMainThreadAsync(docPath, isCancelled)
     }
 
+    const hasUnsavedLiveText = this.unsavedLivePaths.has(docPath)
     // Lightweight disk metadata check + async disk read only when disk looks newer than persisted snapshot.
     let diskExists = false
     let diskMtimeMs: number | undefined
@@ -2031,7 +2051,7 @@ export class CollabHub {
       if (isCancelled()) {
         throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
       }
-      if (!st.isSymbolicLink() && st.isFile()) {
+      if (!hasUnsavedLiveText && !st.isSymbolicLink() && st.isFile()) {
         diskExists = true
         diskMtimeMs = st.mtimeMs
         const docRow = this.db.getDocument(docPath)
@@ -2215,6 +2235,10 @@ export class CollabHub {
       throw new Error(this.closed ? "CollabHub is closed" : "Room discarded")
     }
 
+    if (!hasUnsavedLiveText && workerResult.stateHash) {
+      this.db.setDiskWriteHashIfUnset(docPath, workerResult.stateHash)
+    }
+
     return this.createRoomState({
       docPath,
       doc,
@@ -2227,7 +2251,9 @@ export class CollabHub {
       needsCompaction,
       textBytes: workerResult.textBytes,
       encodedStateBytes: workerResult.encodedBytes,
-      lastPersistedMarkdownHash: workerResult.stateHash,
+      lastPersistedMarkdownHash: hasUnsavedLiveText
+        ? null
+        : workerResult.stateHash,
       lastPersistedStateVector,
       workerEpoch: epoch,
       workerAckedSeq: 0,
@@ -3935,6 +3961,10 @@ export class CollabHub {
             this.persistRoomSkippedUnchangedCountValue++
           } else {
             const markdown = room.doc.getText("markdown").toString()
+            const writeSeqAtCapture = getVaultWriteSeq(
+              this.vaultDir,
+              room.docPath
+            )
             const nextTextBytes = Buffer.byteLength(markdown, "utf8")
 
             // Refresh before awaiting disk I/O so newer edits cannot be overwritten.
@@ -3998,8 +4028,39 @@ export class CollabHub {
                     : COLLAB_AUTOSAVE_FTS_DEBOUNCE_MS,
                   contentHash: markdownHash,
                   returnContentHash: markdownHash === undefined,
+                  externalGuard: {
+                    expectedWriteSeq: writeSeqAtCapture,
+                    maxFileBytes: this.vaultQuotas.maxVaultTotalBytes,
+                    skipSnapshotOnExternalEdit: true,
+                    // Any failure (locked database, revision size limit) keeps
+                    // the file untouched and retries later.
+                    saveCopy: async (diskContent) => {
+                      this.db.createRevision({
+                        docPath: room.docPath,
+                        message: "External disk edit",
+                        author: "disk",
+                        content: diskContent,
+                        includeContent: false,
+                      })
+                    },
+                  },
                 }
               )
+              if (persisted.superseded) {
+                // An API save or restore landed after this text was captured.
+                if (room.docSeq > seqAtStart) {
+                  room.lastPersistedDocSeq = null
+                  room.lastPersistedMarkdownHash = null
+                  room.lastPersistedTextBytes = null
+                }
+                this.schedulePersist(room)
+                continue
+              }
+              this.externalGuardRetryMs.delete(room)
+              this.unsavedLivePaths.delete(room.docPath)
+              if (persisted.externalEditPreserved) {
+                this.notifyExternalEditPreserved(room.docPath)
+              }
               if (
                 room.doc === docAtStart &&
                 room.workerEpoch === epochAtStart &&
@@ -4014,7 +4075,7 @@ export class CollabHub {
                 room.lastPersistedDocSeq = seqAtStart
                 room.lastPersistedTextBytes = nextTextBytes
               }
-              if (shouldSnapshot) {
+              if (shouldSnapshot || persisted.externalEditPreserved) {
                 room.lastAutoRevisionAt = now
               }
             } else if (!markdownChanged) {
@@ -4039,7 +4100,46 @@ export class CollabHub {
             })
           }
         } catch (err) {
-          if (err instanceof VaultError && err.code === "VAULT_QUOTA_EXCEEDED") {
+          if (err instanceof ExternalEditGuardError) {
+            const delay = Math.min(
+              (this.externalGuardRetryMs.get(room) ?? 500) * 2,
+              60_000
+            )
+            this.externalGuardRetryMs.set(room, delay)
+            console.error(
+              `[collab] Left ${room.docPath} untouched: ${err.message}: ${err.cause instanceof Error ? err.cause.message : String(err.cause ?? "")}. Retrying in ${delay}ms`
+            )
+            if (!room.persistTeardown) {
+              if (room.saveTimer) clearTimeout(room.saveTimer)
+              room.saveTimer = setTimeout(() => {
+                room.saveTimer = null
+                void this.persistRoomAsync(room)
+              }, delay)
+            } else {
+              // Refused during teardown: keep live text marked unsaved so
+              // reopening does not let disk silently overwrite it, and save
+              // a fallback revision when possible.
+              this.unsavedLivePaths.add(room.docPath)
+              room.lastPersistedDocSeq = null
+              try {
+                const liveText = room.doc.getText("markdown").toString()
+                if (liveText.length > 0) {
+                  this.db.createRevision({
+                    docPath: room.docPath,
+                    message: "Unsaved collaborative edits",
+                    author: "collab",
+                    content: liveText,
+                    includeContent: false,
+                  })
+                }
+              } catch {
+                // Best-effort fallback copy; unsavedLivePaths still protects snapshot on reopen.
+              }
+            }
+          } else if (
+            err instanceof VaultError &&
+            err.code === "VAULT_QUOTA_EXCEEDED"
+          ) {
             console.error(
               `[collab] Refused to persist room ${room.docPath}: ${err.message} (${err.code})`
             )
@@ -4142,6 +4242,7 @@ export class CollabHub {
         this.rooms.delete(docPath)
       }
       if (discard) {
+        this.unsavedLivePaths.delete(docPath)
         room.discarded = true
         room.persistPending = false
         room.compactionPending = false
@@ -4599,7 +4700,38 @@ export class CollabHub {
     }
   }
 
+  hasActiveRoom(docPath: string): boolean {
+    if (this.openingRooms.has(docPath)) return true
+    const room = this.rooms.get(docPath)
+    return Boolean(room && !room.destroyed && !room.discarded)
+  }
+
+  notifyExternalEditPreserved(docPath: string): void {
+    const room = this.rooms.get(docPath)
+    if (!room || room.destroyed || room.discarded) {
+      return
+    }
+    room.lastAutoRevisionAt = Date.now()
+    if (room.conns.size === 0) {
+      return
+    }
+    const encoder = encoding.createEncoder()
+    encoding.writeVarUint(encoder, 4)
+    encoding.writeVarString(encoder, docPath)
+    const payload = encoding.toUint8Array(encoder)
+    for (const ws of room.conns.keys()) {
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(payload)
+        }
+      } catch {
+        // Ignore closed or broken sockets.
+      }
+    }
+  }
+
   async pushExternalContent(docPath: string, markdown: string): Promise<void> {
+    this.unsavedLivePaths.delete(docPath)
     const room = this.rooms.get(docPath)
     if (!room || room.destroyed || room.discarded) {
       // Lazy disk reconciliation: avoid allocating a temporary Y.Doc or writing
@@ -4932,6 +5064,7 @@ export class CollabHub {
 
   async close(): Promise<void> {
     this.closed = true
+    this.unsavedLivePaths.clear()
     for (const docPath of Array.from(this.openingHydrateCancels.keys())) {
       this.cancelOpeningHydrations(docPath)
     }
