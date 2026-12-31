@@ -339,6 +339,7 @@ export function useCollabSession(options: {
     evicted: boolean
     reconnectQueued: boolean
     hasUnsentLocalEdit: boolean
+    hasEverSynced: boolean
     synced: boolean
   } | null>(null)
   const lastSyncedTextRef = React.useRef("")
@@ -394,6 +395,7 @@ export function useCollabSession(options: {
       evicted: false,
       reconnectQueued: false,
       hasUnsentLocalEdit: false,
+      hasEverSynced: false,
       synced: false,
     }
     sessionRef.current = currentSession
@@ -442,9 +444,15 @@ export function useCollabSession(options: {
             if (
               isServerStateVectorRegressed(entry.lastSyncedStateVector, serverSv)
             ) {
+              const unsent = currentSession.hasUnsentLocalEdit
+                ? yText.toString() || lastSyncedTextRef.current
+                : null
+              currentSession.hasUnsentLocalEdit = false
               currentSession.evicted = true
               docPool.evict(docPath, docPath)
               providerInternals.disconnect?.()
+              lastSyncedTextRef.current = ""
+              onCompactionResetRef.current?.(docPath, unsent)
               if (!currentSession.reconnectQueued) {
                 currentSession.reconnectQueued = true
                 setSessionEpoch((n) => n + 1)
@@ -497,6 +505,7 @@ export function useCollabSession(options: {
       if (event.status === "connected") {
         setStatus(provider.synced ? "synced" : "connected")
       } else {
+        currentSession.synced = false
         setStatus("connecting")
       }
     }
@@ -530,8 +539,12 @@ export function useCollabSession(options: {
     }
 
     const onSync = (synced: boolean) => {
-      if (!synced) return
-      currentSession.synced = true
+      currentSession.synced = synced
+      if (!synced) {
+        setStatus("connecting")
+        return
+      }
+      currentSession.hasEverSynced = true
       currentSession.hasUnsentLocalEdit = false
       setStatus("synced")
       const prevText = lastSyncedTextRef.current
@@ -549,7 +562,9 @@ export function useCollabSession(options: {
     const onTextChange = (event: Y.YTextEvent, transaction: Y.Transaction) => {
       if (transaction.origin === "local-ui") return
       const clearedSyncedText =
-        currentSession.synced && lastSyncedTextRef.current.length > 0 && yText.length === 0
+        (currentSession.synced || currentSession.hasEverSynced) &&
+        lastSyncedTextRef.current.length > 0 &&
+        yText.length === 0
       const applied = applyYTextDelta(lastSyncedTextRef.current, event.delta)
       if (applied && applied.text.length === yText.length) {
         lastSyncedTextRef.current = applied.text
@@ -646,7 +661,10 @@ export function useCollabSession(options: {
     (nextMarkdown: string, origin = "local-ui") => {
       const active = sessionRef.current
       if (!active) return
-      if (origin === "local-ui" && !active.synced) {
+      if (
+        origin === "local-ui" &&
+        (!active.synced || !active.provider.wsconnected || active.evicted)
+      ) {
         active.hasUnsentLocalEdit = true
       }
       const yText = active.yDoc.getText("markdown")
@@ -659,7 +677,7 @@ export function useCollabSession(options: {
       const patch = computeSurrogateSafeDiff(current, nextMarkdown)
       if (!patch) return
       if (origin === "local-ui") {
-        if (!active.synced) {
+        if (!active.synced || !active.provider.wsconnected || active.evicted) {
           active.hasUnsentLocalEdit = true
         }
         lastSyncedTextRef.current = nextMarkdown

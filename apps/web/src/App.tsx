@@ -1056,6 +1056,9 @@ function HavocWorkbench({
   const editVersionByPathRef = React.useRef<Map<string, number>>(new Map())
   const saveReqIdByPathRef = React.useRef<Map<string, number>>(new Map())
   const saveChainByPathRef = React.useRef<Map<string, Promise<void>>>(new Map())
+  const [compactionDrafts, setCompactionDrafts] = React.useState<
+    Record<string, string>
+  >({})
   const [revisions, setRevisions] = React.useState<RevisionSummary[]>([])
   const [revisionCount, setRevisionCount] = React.useState(0)
   const [scmDiffOpen, setScmDiffOpen] = React.useState(false)
@@ -1669,6 +1672,22 @@ function HavocWorkbench({
     })
   }, [])
 
+  const handleCompactionReset = React.useCallback(
+    (docPath: string, unsentLocalMarkdown: string | null) => {
+      if (unsentLocalMarkdown !== null) {
+        setCompactionDrafts((prev) => ({
+          ...prev,
+          [docPath]: unsentLocalMarkdown,
+        }))
+        notify(
+          "Document compacted",
+          "Your unsent local edits were preserved in a recovery draft."
+        )
+      }
+    },
+    [notify]
+  )
+
   const persistDocumentNow = React.useCallback(
     (docPath: string, nextContent: string) => {
       const editVersion = editVersionByPathRef.current.get(docPath) ?? 0
@@ -1680,8 +1699,9 @@ function HavocWorkbench({
       const prevChain = saveChainByPathRef.current.get(docPath) ?? Promise.resolve()
       const nextChain = prevChain
         .catch(() => {})
-        .then(() =>
-          api
+        .then(() => {
+          if (!isFresh()) return
+          return api
             .saveDocument(docPath, {
               content: nextContent,
               author: userNameRef.current,
@@ -1748,7 +1768,7 @@ function HavocWorkbench({
               })
               notify("Save failed", message)
             })
-        )
+        })
       saveChainByPathRef.current.set(docPath, nextChain)
     },
     [api, clearSaveError, markExternalEditConflict, notify]
@@ -1863,11 +1883,9 @@ function HavocWorkbench({
       } else {
         collabRef.current.setRemoteMarkdown(nextMarkdown, "local-ui")
       }
-      if (!collabEnabled) {
+      if (!collabEnabled || collabRef.current.status !== "synced") {
         clearCollabVerify(currentPath)
         schedulePersist(currentPath, nextMarkdown)
-      } else if (collabRef.current.status !== "synced") {
-        clearCollabVerify(currentPath)
       } else {
         const pendingSave = saveTimersRef.current.get(currentPath)
         if (pendingSave) {
@@ -1956,16 +1974,26 @@ function HavocWorkbench({
 
   const handleCloseDoc = React.useCallback(
     (docPath: string) => {
+      const hadPendingTimer = saveTimersRef.current.has(docPath)
       const pendingSave = saveTimersRef.current.get(docPath)
       if (pendingSave) {
         clearTimeout(pendingSave)
         saveTimersRef.current.delete(docPath)
       }
-      saveReqIdByPathRef.current.set(
-        docPath,
-        (saveReqIdByPathRef.current.get(docPath) ?? 0) + 1
-      )
-      clearSaveError(docPath)
+      const isDirty = dirtyPathsRef.current.has(docPath)
+      const pendingMarkdown =
+        docPath === activePathRef.current
+          ? latestMarkdownRef.current
+          : openTabCacheRef.current.get(docPath)?.markdown
+      if ((hadPendingTimer || isDirty) && pendingMarkdown !== undefined && !collabEnabled) {
+        persistDocumentNow(docPath, pendingMarkdown)
+      } else {
+        saveReqIdByPathRef.current.set(
+          docPath,
+          (saveReqIdByPathRef.current.get(docPath) ?? 0) + 1
+        )
+        clearSaveError(docPath)
+      }
       clearCollabVerify(docPath)
       dismissExternalEditConflict(docPath)
       setDirtyPaths((prev) => {
@@ -3772,6 +3800,7 @@ function HavocWorkbench({
             onStatusChange: setCollabStatus,
             onRemoteMarkdown: handleRemoteMarkdown,
             onExternalEditPreserved: markExternalEditConflict,
+            onCompactionReset: handleCompactionReset,
           })
         ) : (
           <React.Suspense fallback={null}>
@@ -3784,6 +3813,7 @@ function HavocWorkbench({
               onStatusChange={setCollabStatus}
               onRemoteMarkdown={handleRemoteMarkdown}
               onExternalEditPreserved={markExternalEditConflict}
+              onCompactionReset={handleCompactionReset}
             />
           </React.Suspense>
         )
@@ -3933,6 +3963,70 @@ function HavocWorkbench({
                   onOpenHistory={() => handleOpenExternalEditHistory(activeDocPath)}
                   onDismiss={() => dismissExternalEditConflict(activeDocPath)}
                 />
+              ) : null}
+              {activeDocPath && compactionDrafts[activeDocPath] !== undefined ? (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+                  style={{
+                    borderColor: "var(--havoc-vermilion-ink, #b42318)",
+                    color: "var(--havoc-vermilion-ink, #b42318)",
+                    backgroundColor: "color-mix(in srgb, var(--havoc-vermilion-ink, #b42318) 10%, transparent)",
+                  }}
+                  data-testid="compaction-draft-banner"
+                >
+                  <span>
+                    Document was compacted while you had unsent local edits.
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      className="rounded border px-2 py-0.5 font-medium"
+                      style={{ borderColor: "var(--havoc-vermilion-ink, #b42318)" }}
+                      onClick={() => {
+                        const draft = compactionDrafts[activeDocPath]
+                        if (draft !== undefined) {
+                          void navigator.clipboard?.writeText(draft)
+                          notify("Copied draft", "Unsent local draft copied to clipboard.")
+                        }
+                      }}
+                    >
+                      Copy Draft
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded border px-2 py-0.5 font-medium"
+                      style={{ borderColor: "var(--havoc-vermilion-ink, #b42318)" }}
+                      onClick={() => {
+                        const draft = compactionDrafts[activeDocPath]
+                        setCompactionDrafts((prev) => {
+                          const next = { ...prev }
+                          delete next[activeDocPath]
+                          return next
+                        })
+                        if (draft !== undefined) {
+                          handleMarkdownChange(draft)
+                        }
+                      }}
+                    >
+                      Restore Draft
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded border px-2 py-0.5 font-medium"
+                      style={{ borderColor: "var(--havoc-vermilion-ink, #b42318)" }}
+                      onClick={() => {
+                        setCompactionDrafts((prev) => {
+                          const next = { ...prev }
+                          delete next[activeDocPath]
+                          return next
+                        })
+                      }}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
               ) : null}
               {activeDocPath && saveErrors[activeDocPath] ? (
                 <div
