@@ -43,6 +43,11 @@ export interface SplitMarkdownBlocksResult {
    * unclosed fence line so full import can still normalize the safe prefix.
    */
   unclosedRemainder?: string
+  /**
+   * Block indices in `blocks` that are leading `> source` quote runs inside
+   * script blocks (`SCRIPT_BLOCK_HEADING_RE`).
+   */
+  scriptSourceBlockIndices?: Set<number>
 }
 
 export type ExternalSyncOutcome = "noop" | "incremental" | "full"
@@ -114,6 +119,7 @@ export function splitTopLevelMarkdownBlocks(
   let currentStart = 0
   const starts: number[] = []
   const ends: number[] = []
+  const scriptSourceBlockIndices = new Set<number>()
   let expectingScriptSource = false
 
   const pushBlock = (text: string, start: number, end: number) => {
@@ -124,6 +130,9 @@ export function splitTopLevelMarkdownBlocks(
 
   const flushCurrent = () => {
     if (currentLines.length > 0) {
+      if (currentKind === "quote" && expectingScriptSource) {
+        scriptSourceBlockIndices.add(blocks.length)
+      }
       pushBlock(
         currentLines.join("\n"),
         currentStart,
@@ -140,10 +149,11 @@ export function splitTopLevelMarkdownBlocks(
     // Blank lines delimit top-level blocks and are stripped by Lexical import
     // whenever root has more than 1 child.
     if (EMPTY_LINE_RE.test(line)) {
-      if (currentKind === "quote" && expectingScriptSource) {
+      const clearAfterQuote = currentKind === "quote" && expectingScriptSource
+      flushCurrent()
+      if (clearAfterQuote) {
         expectingScriptSource = false
       }
-      flushCurrent()
       continue
     }
 
@@ -180,6 +190,7 @@ export function splitTopLevelMarkdownBlocks(
           separators: prefixSeparators,
           hasUnclosedFence: true,
           unclosedRemainder: lines.slice(i).join("\n"),
+          scriptSourceBlockIndices,
         }
       }
       pushBlock(lines.slice(i, endIdx + 1).join("\n"), i, endIdx)
@@ -270,7 +281,7 @@ export function splitTopLevelMarkdownBlocks(
   for (let b = 0; b + 1 < blocks.length; b++) {
     separators.push(["", ...lines.slice(ends[b] + 1, starts[b + 1]), ""].join("\n"))
   }
-  return { blocks, separators, hasUnclosedFence: false }
+  return { blocks, separators, hasUnclosedFence: false, scriptSourceBlockIndices }
 }
 
 /**
@@ -723,12 +734,15 @@ function normalizeQuotesForLexicalImport(block: string): string {
   const runFull = (): ExternalSyncOutcome => {
     blockCache.clear()
     const split = splitTopLevelMarkdownBlocks(nextNorm)
+    const sourceIndices = split.scriptSourceBlockIndices
+    const mapForImport = (block: string, idx: number) =>
+      sourceIndices?.has(idx) ? normalizeQuotesForLexicalImport(block) : block
     if (!split.hasUnclosedFence && split.blocks.length > 0) {
       // Join with blank lines for Lexical import so tight script `> source`
       // quotes and their following translation line stay separate nodes.
       // Original verbatim separators are restored in the block cache below.
       $convertFromMarkdownString(
-        split.blocks.map(normalizeQuotesForLexicalImport).join("\n\n"),
+        split.blocks.map(mapForImport).join("\n\n"),
         transformers
       )
       seedBlockCacheFromSource(
@@ -738,14 +752,21 @@ function normalizeQuotesForLexicalImport(block: string): string {
         split.separators
       )
     } else if (split.hasUnclosedFence && split.blocks.length > 0) {
-      const normalizedPrefix = split.blocks
-        .map(normalizeQuotesForLexicalImport)
-        .join("\n\n")
+      const normalizedPrefix = split.blocks.map(mapForImport).join("\n\n")
       const remainder = split.unclosedRemainder ?? ""
       $convertFromMarkdownString(
         remainder ? `${normalizedPrefix}\n\n${remainder}` : normalizedPrefix,
         transformers
       )
+      const rootChildren = $getRoot().getChildren()
+      if (rootChildren.length >= split.blocks.length) {
+        seedBlockCacheFromSource(
+          blockCache,
+          rootChildren.slice(0, split.blocks.length),
+          split.blocks,
+          split.separators
+        )
+      }
     } else {
       $convertFromMarkdownString(nextBody, transformers)
     }
@@ -835,7 +856,13 @@ function normalizeQuotesForLexicalImport(block: string): string {
     // move selection into the detached staging node.
     $setSelection(null)
     $convertFromMarkdownString(
-      nextChangedBlocks.map(normalizeQuotesForLexicalImport).join("\n\n"),
+      nextChangedBlocks
+        .map((block, i) =>
+          nextSplit.scriptSourceBlockIndices?.has(prefix + i)
+            ? normalizeQuotesForLexicalImport(block)
+            : block
+        )
+        .join("\n\n"),
       transformers,
       staging
     )

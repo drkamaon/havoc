@@ -309,52 +309,76 @@ for (const mode of ["full", "incremental"] as const) {
     expect(block.src).toBe("new source")
     expect(block.tl).toBe("Untouched translation!")
   })
-
-  test(`quote with lazy continuation inside translation keeps merging after > src (${mode})`, () => {
-    const src = [
-      "## Page 1",
-      "### p01_001 `bubble`",
-      "> 原文",
-      "He read:",
-      "> Keep out",
-      "and turned back.",
-      "### p01_002 `bubble`",
-      "> untouched",
-      "keep",
-    ].join("\n")
-
-    const split = splitTopLevelMarkdownBlocks(src)
-    expect(split.blocks).toContain("> 原文")
-    expect(split.blocks).toContain("He read:")
-    expect(split.blocks).toContain("> Keep out\nand turned back.")
-    expect(mode === "full" || mode === "incremental").toBe(true)
-  })
-
-  test(`quote with lazy continuation in block with no source keeps merging (${mode})`, () => {
-    const src = [
-      "## Page 1",
-      "### p01_001 `bubble`",
-      "Intro",
-      "> Keep out",
-      "and turned back.",
-      "### p01_002 `bubble`",
-      "> untouched",
-      "keep",
-    ].join("\n")
-
-    const split = splitTopLevelMarkdownBlocks(src)
-    expect(split.blocks).toContain("Intro")
-    expect(split.blocks).toContain("> Keep out\nand turned back.")
-    expect(mode === "full" || mode === "incremental").toBe(true)
-  })
 }
 
-test("unclosed code fence later in document still keeps > src and tl separate", () => {
+test("quote with lazy continuation inside translation keeps merging after > src", () => {
+  const src = [
+    "## Page 1",
+    "### p01_001 `bubble`",
+    "> 原文",
+    "He read:",
+    "> Keep out",
+    "and turned back.",
+    "### p01_002 `bubble`",
+    "> untouched",
+    "keep",
+  ].join("\n")
+
+  const split = splitTopLevelMarkdownBlocks(src)
+  expect(split.blocks).toContain("> 原文")
+  expect(split.blocks).toContain("He read:")
+  expect(split.blocks).toContain("> Keep out\nand turned back.")
+})
+
+test("quote with lazy continuation in block with no source keeps merging", () => {
+  const src = [
+    "## Page 1",
+    "### p01_001 `bubble`",
+    "Intro",
+    "> Keep out",
+    "and turned back.",
+    "### p01_002 `bubble`",
+    "> untouched",
+    "keep",
+  ].join("\n")
+
+  const split = splitTopLevelMarkdownBlocks(src)
+  expect(split.blocks).toContain("Intro")
+  expect(split.blocks).toContain("> Keep out\nand turned back.")
+})
+
+test(">5 items plus lazy line outside script block and inside translation exports verbatim", () => {
+  const prose = [
+    "## Notes",
+    ">5 items",
+    "lazy continuation",
+    "",
+    "EDIT ME",
+  ].join("\n")
+  const proseOut = editWord(prose, "EDIT ME", "EDITED", "full").output
+  expect(proseOut).toBe(prose.replace("EDIT ME", "EDITED"))
+
+  const inTl = [
+    "## Page 1",
+    "### p01_001 `bubble`",
+    "> 原文",
+    "EDIT ME",
+    ">5 items",
+    "lazy continuation",
+  ].join("\n")
+  const tlOut = editWord(inTl, "EDIT ME", "EDITED", "full").output
+  expect(tlOut).toBe(inTl.replace("EDIT ME", "EDITED"))
+})
+
+test("unclosed code fence later preserves tight newlines and original >text source", () => {
   const src = [
     "## Page 1",
     "### p01_001 `bubble`",
     "> こんにちは",
     "Hello world",
+    "### p01_002 `bubble`",
+    ">text",
+    "Untouched tl",
     "",
     "```md",
     "unclosed fence",
@@ -364,12 +388,24 @@ test("unclosed code fence later in document still keeps > src and tl separate", 
   expect(split.hasUnclosedFence).toBe(true)
   expect(split.blocks).toContain("> こんにちは")
   expect(split.blocks).toContain("Hello world")
+  expect(split.blocks).toContain(">text")
 
   const { output } = editWord(src, "world", "everyone", "full")
-  const block = getFirstBlock(output)
-  expect(block.src).toBe("こんにちは")
-  expect(block.tl).toContain("Hello everyone")
-  expect(block.tl).not.toContain(">")
+  expect(output).toContain(
+    [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "> こんにちは",
+      "Hello everyone",
+      "### p01_002 `bubble`",
+      ">text",
+      "Untouched tl",
+    ].join("\n")
+  )
+  const parsed = parseComicScript(output)
+  expect(parsed.pages[0].blocks[0].src).toBe("こんにちは")
+  expect(parsed.pages[0].blocks[0].tl).toBe("Hello everyone")
+  expect(parsed.pages[0].blocks[1].src).toBe("text")
 })
 
 test("ordinary prose blockquote outside script blocks keeps continuation merging", () => {
