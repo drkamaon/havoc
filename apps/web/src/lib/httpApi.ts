@@ -129,10 +129,19 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
   let cachedTreeEtag: string | null = null
   let cachedTree: VaultTreeNode[] | null = null
   const MAX_CACHED_DOCUMENTS = 64
+  const MAX_CACHED_DOCUMENT_BYTES = 16 * 1024 * 1024
+  let cachedDocumentBytes = 0
   const cachedDocuments = new Map<
     string,
-    { etag: string; payload: DocumentPayload }
+    { etag: string; payload: DocumentPayload; bytes: number }
   >()
+
+  const deleteCachedDocument = (docPath: string) => {
+    const existing = cachedDocuments.get(docPath)
+    if (!existing) return
+    cachedDocuments.delete(docPath)
+    cachedDocumentBytes -= existing.bytes
+  }
 
   const getCachedDocument = (docPath: string) => {
     const entry = cachedDocuments.get(docPath)
@@ -147,13 +156,20 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
     etag: string,
     payload: DocumentPayload
   ) => {
-    cachedDocuments.delete(docPath)
-    cachedDocuments.set(docPath, { etag, payload })
-    if (cachedDocuments.size > MAX_CACHED_DOCUMENTS) {
+    deleteCachedDocument(docPath)
+    const bytes = (payload.content?.length ?? 0) * 2
+    if (bytes > MAX_CACHED_DOCUMENT_BYTES) {
+      return
+    }
+    cachedDocuments.set(docPath, { etag, payload, bytes })
+    cachedDocumentBytes += bytes
+    while (
+      cachedDocuments.size > MAX_CACHED_DOCUMENTS ||
+      cachedDocumentBytes > MAX_CACHED_DOCUMENT_BYTES
+    ) {
       const oldestKey = cachedDocuments.keys().next().value
-      if (oldestKey !== undefined) {
-        cachedDocuments.delete(oldestKey)
-      }
+      if (oldestKey === undefined) break
+      deleteCachedDocument(oldestKey)
     }
   }
 
@@ -215,7 +231,7 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
       }
       if (!res.ok) {
         if (res.status === 404) {
-          cachedDocuments.delete(docPath)
+          deleteCachedDocument(docPath)
         }
         const body = await res.json().catch(() => ({ error: res.statusText }))
         throw new Error(body.error || `HTTP ${res.status}`)
@@ -225,7 +241,7 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
       if (etag) {
         setCachedDocument(docPath, etag, payload)
       } else {
-        cachedDocuments.delete(docPath)
+        deleteCachedDocument(docPath)
       }
       return { ...payload }
     },
@@ -235,8 +251,8 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
       })
-      cachedDocuments.delete(input.path)
-      cachedDocuments.delete(created.path)
+      deleteCachedDocument(input.path)
+      deleteCachedDocument(created.path)
       return created
     },
     async saveDocument(docPath, input) {
@@ -248,9 +264,9 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
           body: JSON.stringify(input),
         }
       )
-      cachedDocuments.delete(docPath)
+      deleteCachedDocument(docPath)
       if (saved.path !== docPath) {
-        cachedDocuments.delete(saved.path)
+        deleteCachedDocument(saved.path)
       }
       return saved
     },
@@ -259,7 +275,7 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
         `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
         { method: "DELETE" }
       )
-      cachedDocuments.delete(docPath)
+      deleteCachedDocument(docPath)
     },
     async listRevisions(docPath) {
       const data = await fetchJson<{ revisions: RevisionSummary[] }>(
@@ -282,7 +298,7 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
           body: JSON.stringify(input),
         }
       )
-      cachedDocuments.delete(docPath)
+      deleteCachedDocument(docPath)
       return data.revision
     },
     async restoreRevision(id, docPath, author) {
@@ -294,9 +310,9 @@ export function createHttpApiClient(baseUrl = ""): ApiClient {
           body: JSON.stringify({ author }),
         }
       )
-      cachedDocuments.delete(docPath)
+      deleteCachedDocument(docPath)
       if (restored.path !== docPath) {
-        cachedDocuments.delete(restored.path)
+        deleteCachedDocument(restored.path)
       }
       return restored
     },
