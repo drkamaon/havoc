@@ -164,7 +164,11 @@ type QueuedRoomWork =
       kind: "external-content"
       normalized: string
       bytes: number
-      resolve: () => void
+      resolve: (result: {
+        ok: boolean
+        reason?: "doc-too-large" | "error"
+        error?: string
+      }) => void
       reject: (err: unknown) => void
     }
 
@@ -1558,7 +1562,7 @@ export class CollabHub {
     room.pendingFrameBytes = 0
     for (const item of items) {
       if (item.kind === "external-content") {
-        item.resolve()
+        item.resolve({ ok: true })
       }
     }
   }
@@ -2812,7 +2816,7 @@ export class CollabHub {
   private enqueueRoomWork(room: RoomState, item: QueuedRoomWork): boolean {
     if (this.closed || room.destroyed || room.discarded) {
       if (item.kind === "external-content") {
-        item.resolve()
+        item.resolve({ ok: true })
       }
       return false
     }
@@ -2910,8 +2914,11 @@ export class CollabHub {
           }
         } else if (item.kind === "external-content") {
           try {
-            await this.applyExternalContentInQueueAsync(room, item.normalized)
-            item.resolve()
+            const result = await this.applyExternalContentInQueueAsync(
+              room,
+              item.normalized
+            )
+            item.resolve(result)
           } catch (err) {
             item.reject(err)
           }
@@ -4421,7 +4428,7 @@ export class CollabHub {
     room: RoomState,
     normalized: string,
     nextTextBytes: number
-  ): void {
+  ): { ok: boolean; reason?: "doc-too-large" | "error"; error?: string } {
     const yText = room.doc.getText("markdown")
     const currentState = Y.encodeStateAsUpdate(room.doc)
     room.encodedStateBytes = currentState.byteLength
@@ -4452,7 +4459,7 @@ export class CollabHub {
       room.lastPersistedMarkdownHash = sha256Hex(normalized)
       room.lastPersistedDocSeq = room.docSeq
       room.lastPersistedTextBytes = nextTextBytes
-      return
+      return { ok: true }
     }
 
     const freshDoc = createMarkdownOnlyDoc()
@@ -4464,10 +4471,9 @@ export class CollabHub {
     const freshState = Y.encodeStateAsUpdate(freshDoc)
     if (freshState.byteLength > this.maxYjsDocBytes) {
       freshDoc.destroy()
-      console.error(
-        `[collab] Refused external content for ${room.docPath}: encoded Yjs state (${freshState.byteLength} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes})`
-      )
-      return
+      const error = `encoded Yjs state (${freshState.byteLength} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes})`
+      console.error(`[collab] Refused external content for ${room.docPath}: ${error}`)
+      return { ok: false, reason: "doc-too-large", error }
     }
 
     this.applyRebuildDocToRoom(
@@ -4479,6 +4485,7 @@ export class CollabHub {
       this.nextWorkerRoomEpoch++,
       false
     )
+    return { ok: true }
   }
 
   private async runWorkerProbeExternalOnce(
@@ -4531,15 +4538,14 @@ export class CollabHub {
   private async applyExternalContentInQueueAsync(
     room: RoomState,
     normalized: string
-  ): Promise<void> {
-    if (this.closed || room.destroyed || room.discarded) return
+  ): Promise<{ ok: boolean; reason?: "doc-too-large" | "error"; error?: string }> {
+    if (this.closed || room.destroyed || room.discarded) return { ok: true }
     try {
       const nextTextBytes = Buffer.byteLength(normalized, "utf8")
       if (nextTextBytes > this.maxYjsDocBytes) {
-        console.error(
-          `[collab] Refused external content for ${room.docPath}: content (${nextTextBytes} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes})`
-        )
-        return
+        const error = `content (${nextTextBytes} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes})`
+        console.error(`[collab] Refused external content for ${room.docPath}: ${error}`)
+        return { ok: false, reason: "doc-too-large", error }
       }
 
       const yText = room.doc.getText("markdown")
@@ -4550,7 +4556,7 @@ export class CollabHub {
         room.lastPersistedMarkdownHash = sha256Hex(normalized)
         room.lastPersistedDocSeq = room.docSeq
         room.lastPersistedTextBytes = nextTextBytes
-        return
+        return { ok: true }
       }
 
       const estimatedEncoded =
@@ -4573,16 +4579,15 @@ export class CollabHub {
         room.lastPersistedMarkdownHash = sha256Hex(normalized)
         room.lastPersistedDocSeq = room.docSeq
         room.lastPersistedTextBytes = nextTextBytes
-        return
+        return { ok: true }
       }
 
       if (this.collabWorkerUnavailable) {
-        this.applyExternalContentMainThreadFallback(
+        return this.applyExternalContentMainThreadFallback(
           room,
           normalized,
           nextTextBytes
         )
-        return
       }
 
       const rebuildEpoch = this.nextWorkerRoomEpoch++
@@ -4610,22 +4615,20 @@ export class CollabHub {
         }
       } catch (err) {
         if (err instanceof CollabWorkerClosedError) {
-          return
+          return { ok: false, reason: "error", error: err.message }
         }
         // Fail closed on unexpected worker crash without mutating room.doc.
-        console.error(
-          `[collab] Refused external content for ${room.docPath}: worker cap probe failed (${err instanceof Error ? err.message : String(err)})`
-        )
-        return
+        const error = `worker cap probe failed (${err instanceof Error ? err.message : String(err)})`
+        console.error(`[collab] Refused external content for ${room.docPath}: ${error}`)
+        return { ok: false, reason: "error", error }
       }
 
       if (!workerRes) {
-        this.applyExternalContentMainThreadFallback(
+        return this.applyExternalContentMainThreadFallback(
           room,
           normalized,
           nextTextBytes
         )
-        return
       }
 
       if (
@@ -4637,24 +4640,22 @@ export class CollabHub {
         if (workerRes.status === "ok" && workerRes.mode === "rebuild") {
           this.postWorkerEvictRoom(room.docPath, rebuildEpoch)
         }
-        return
+        return { ok: true }
       }
 
       if (workerRes.status === "need-state") {
-        console.error(
-          `[collab] Refused external content for ${room.docPath}: worker could not reconstruct room state`
-        )
-        return
+        const error = "worker could not reconstruct room state"
+        console.error(`[collab] Refused external content for ${room.docPath}: ${error}`)
+        return { ok: false, reason: "error", error }
       }
 
       this.collabWorkerExternalProbeCountValue++
 
       if (workerRes.status === "doc-too-large") {
         this.ackRoomWorkerSeq(room, workerRes.syncedSeq)
-        console.error(
-          `[collab] Refused external content for ${room.docPath}: encoded Yjs state (${workerRes.encodedBytes} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes})`
-        )
-        return
+        const error = `encoded Yjs state (${workerRes.encodedBytes} bytes) exceeds maxYjsDocBytes (${this.maxYjsDocBytes})`
+        console.error(`[collab] Refused external content for ${room.docPath}: ${error}`)
+        return { ok: false, reason: "doc-too-large", error }
       }
 
       if (workerRes.mode === "diff") {
@@ -4670,14 +4671,13 @@ export class CollabHub {
         room.lastPersistedMarkdownHash = workerRes.stateHash
         room.lastPersistedDocSeq = room.docSeq
         room.lastPersistedTextBytes = workerRes.textBytes
-        return
+        return { ok: true }
       }
 
       if (!workerRes.compactedState) {
-        console.error(
-          `[collab] Refused external content for ${room.docPath}: missing rebuilt state from worker`
-        )
-        return
+        const error = "missing rebuilt state from worker"
+        console.error(`[collab] Refused external content for ${room.docPath}: ${error}`)
+        return { ok: false, reason: "error", error }
       }
 
       const freshDoc = createMarkdownOnlyDoc()
@@ -4693,10 +4693,11 @@ export class CollabHub {
         rebuildEpoch,
         true
       )
+      return { ok: true }
     } catch (err) {
-      console.error(
-        `[collab] Failed to push external content for ${room.docPath}: ${err instanceof Error ? err.message : String(err)}`
-      )
+      const error = err instanceof Error ? err.message : String(err)
+      console.error(`[collab] Failed to push external content for ${room.docPath}: ${error}`)
+      return { ok: false, reason: "error", error }
     }
   }
 
@@ -4796,7 +4797,11 @@ export class CollabHub {
       }
     }
 
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<{
+      ok: boolean
+      reason?: "doc-too-large" | "error"
+      error?: string
+    }>((resolve, reject) => {
       this.enqueueRoomWork(room, {
         kind: "external-content",
         normalized,
@@ -4805,7 +4810,6 @@ export class CollabHub {
         reject,
       })
     })
-    return { ok: true }
   }
 
   private onConnection(

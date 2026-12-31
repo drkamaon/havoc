@@ -669,6 +669,9 @@ export function createApp(deps: {
         }
       )
       const syncResult = await collab.pushExternalContent(saved.path, saved.content)
+      if (saved.externalEditPreserved) {
+        collab.notifyExternalEditPreserved(saved.path)
+      }
       if (!syncResult.ok) {
         return c.json(
           {
@@ -679,12 +682,12 @@ export function createApp(deps: {
               syncResult.reason === "doc-too-large"
                 ? "DOCUMENT_TOO_LARGE"
                 : "COLLAB_SYNC_FAILED",
+            ...(saved.externalEditPreserved
+              ? { externalEditPreserved: true }
+              : {}),
           },
           syncResult.reason === "doc-too-large" ? 413 : 500
         )
-      }
-      if (saved.externalEditPreserved) {
-        collab.notifyExternalEditPreserved(saved.path)
       }
       const revisionCount = db.countRevisions(saved.path)
       if (fields === "metadata") {
@@ -897,6 +900,9 @@ export function createApp(deps: {
         }
       )
       const syncResult = await collab.pushExternalContent(saved.path, saved.content)
+      if (saved.externalEditPreserved) {
+        collab.notifyExternalEditPreserved(saved.path)
+      }
       if (!syncResult.ok) {
         return c.json(
           {
@@ -907,12 +913,12 @@ export function createApp(deps: {
               syncResult.reason === "doc-too-large"
                 ? "DOCUMENT_TOO_LARGE"
                 : "COLLAB_SYNC_FAILED",
+            ...(saved.externalEditPreserved
+              ? { externalEditPreserved: true }
+              : {}),
           },
           syncResult.reason === "doc-too-large" ? 413 : 500
         )
-      }
-      if (saved.externalEditPreserved) {
-        collab.notifyExternalEditPreserved(saved.path)
       }
       return c.json({
         path: saved.path,

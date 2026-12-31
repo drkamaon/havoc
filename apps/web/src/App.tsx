@@ -1053,6 +1053,8 @@ function HavocWorkbench({
   >({})
   const saveErrorsRef = React.useRef(saveErrors)
   saveErrorsRef.current = saveErrors
+  const editVersionByPathRef = React.useRef<Map<string, number>>(new Map())
+  const saveReqIdByPathRef = React.useRef<Map<string, number>>(new Map())
   const [revisions, setRevisions] = React.useState<RevisionSummary[]>([])
   const [revisionCount, setRevisionCount] = React.useState(0)
   const [scmDiffOpen, setScmDiffOpen] = React.useState(false)
@@ -1657,8 +1659,23 @@ function HavocWorkbench({
     []
   )
 
+  const clearSaveError = React.useCallback((docPath: string) => {
+    setSaveErrors((prev) => {
+      if (!prev[docPath]) return prev
+      const next = { ...prev }
+      delete next[docPath]
+      return next
+    })
+  }, [])
+
   const persistDocumentNow = React.useCallback(
     (docPath: string, nextContent: string) => {
+      const editVersion = editVersionByPathRef.current.get(docPath) ?? 0
+      const reqId = (saveReqIdByPathRef.current.get(docPath) ?? 0) + 1
+      saveReqIdByPathRef.current.set(docPath, reqId)
+      const isFresh = () =>
+        (saveReqIdByPathRef.current.get(docPath) ?? 0) === reqId &&
+        (editVersionByPathRef.current.get(docPath) ?? 0) === editVersion
       api
         .saveDocument(docPath, {
           content: nextContent,
@@ -1668,13 +1685,8 @@ function HavocWorkbench({
           if (saved.externalEditPreserved) {
             markExternalEditConflict(docPath)
           }
-          // Only clear dirty/error if no newer local edit landed meanwhile.
-          if (
-            docPath === activePathRef.current &&
-            latestMarkdownRef.current !== nextContent
-          ) {
-            return
-          }
+          // Only update cache/dirty/error if no newer local edit or save landed (active or inactive tab).
+          if (!isFresh()) return
           const cached = openTabCacheRef.current.get(docPath)
           if (cached) {
             openTabCacheRef.current.set(docPath, {
@@ -1683,12 +1695,7 @@ function HavocWorkbench({
               revisionCount: saved.revisionCount ?? cached.revisionCount,
             })
           }
-          setSaveErrors((prev) => {
-            if (!prev[docPath]) return prev
-            const next = { ...prev }
-            delete next[docPath]
-            return next
-          })
+          clearSaveError(docPath)
           setDirtyPaths((prev) => {
             if (!prev.has(docPath)) return prev
             const next = new Set(prev)
@@ -1697,13 +1704,8 @@ function HavocWorkbench({
           })
         })
         .catch((err: unknown) => {
-          // Ignore stale failure if a newer edit is already active.
-          if (
-            docPath === activePathRef.current &&
-            latestMarkdownRef.current !== nextContent
-          ) {
-            return
-          }
+          // Ignore stale failure if a newer edit or save landed (active or inactive tab).
+          if (!isFresh()) return
           const status =
             err && typeof err === "object" && "status" in err
               ? Number((err as { status?: unknown }).status)
@@ -1742,7 +1744,7 @@ function HavocWorkbench({
           notify("Save failed", message)
         })
     },
-    [api, notify]
+    [api, clearSaveError, markExternalEditConflict, notify]
   )
 
   const retryFailedSave = React.useCallback(
@@ -1823,6 +1825,10 @@ function HavocWorkbench({
       syncDocumentState(nextMarkdown, nextDoc)
       const currentPath = activePathRef.current
       if (!currentPath) return
+      editVersionByPathRef.current.set(
+        currentPath,
+        (editVersionByPathRef.current.get(currentPath) ?? 0) + 1
+      )
       const prevCached = openTabCacheRef.current.get(currentPath)
       openTabCacheRef.current.set(currentPath, {
         markdown: nextMarkdown,
@@ -1943,6 +1949,16 @@ function HavocWorkbench({
 
   const handleCloseDoc = React.useCallback(
     (docPath: string) => {
+      const pendingSave = saveTimersRef.current.get(docPath)
+      if (pendingSave) {
+        clearTimeout(pendingSave)
+        saveTimersRef.current.delete(docPath)
+      }
+      saveReqIdByPathRef.current.set(
+        docPath,
+        (saveReqIdByPathRef.current.get(docPath) ?? 0) + 1
+      )
+      clearSaveError(docPath)
       clearCollabVerify(docPath)
       dismissExternalEditConflict(docPath)
       setDirtyPaths((prev) => {
@@ -2148,6 +2164,11 @@ function HavocWorkbench({
         clearTimeout(pendingSave)
         saveTimersRef.current.delete(docPath)
       }
+      saveReqIdByPathRef.current.set(
+        docPath,
+        (saveReqIdByPathRef.current.get(docPath) ?? 0) + 1
+      )
+      clearSaveError(docPath)
       clearCollabVerify(docPath)
       dismissExternalEditConflict(docPath)
       setDirtyPaths((prev) => {
@@ -2273,15 +2294,24 @@ function HavocWorkbench({
       if (!currentPath || pendingRestoresRef.current.has(currentPath)) return
       const pendingRestore: { edited: boolean; draft?: string } = { edited: false }
       pendingRestoresRef.current.set(currentPath, pendingRestore)
-      const [restored, engine] = await Promise.all([
-        api.restoreRevision(revisionId, currentPath, userNameRef.current),
-        loadDocumentEngine(),
-      ]).finally(() => {
+      let restored: Awaited<ReturnType<typeof api.restoreRevision>>
+      let engine: Awaited<ReturnType<typeof loadDocumentEngine>>
+      try {
+        ;[restored, engine] = await Promise.all([
+          api.restoreRevision(revisionId, currentPath, userNameRef.current),
+          loadDocumentEngine(),
+        ])
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : String(err ?? "Restore failed")
+        notify("Restore failed", message)
+        return
+      } finally {
         pendingRestoresRef.current.delete(currentPath)
         if (pendingRestore.draft !== undefined && !collabEnabled) {
           schedulePersist(currentPath, pendingRestore.draft)
         }
-      })
+      }
       if (restored.externalEditPreserved) {
         markExternalEditConflict(currentPath)
       }
@@ -2314,6 +2344,7 @@ function HavocWorkbench({
         saveTimersRef.current.delete(currentPath)
       }
       clearCollabVerify(currentPath)
+      clearSaveError(currentPath)
       setDirtyPaths((prev) => {
         if (!prev.has(currentPath)) return prev
         const next = new Set(prev)
@@ -3899,13 +3930,21 @@ function HavocWorkbench({
               {activeDocPath && saveErrors[activeDocPath] ? (
                 <div
                   role="alert"
-                  className="flex items-center justify-between gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+                  className="flex items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+                  style={{
+                    borderColor: "var(--havoc-vermilion-ink, #b42318)",
+                    color: "var(--havoc-vermilion-ink, #b42318)",
+                    backgroundColor: "color-mix(in srgb, var(--havoc-vermilion-ink, #b42318) 10%, transparent)",
+                  }}
                   data-testid="save-error-banner"
                 >
                   <span>{saveErrors[activeDocPath].message}</span>
                   <button
                     type="button"
-                    className="rounded border border-destructive/50 px-2 py-0.5 font-medium hover:bg-destructive/15"
+                    className="rounded border px-2 py-0.5 font-medium"
+                    style={{
+                      borderColor: "var(--havoc-vermilion-ink, #b42318)",
+                    }}
                     onClick={() => retryFailedSave(activeDocPath)}
                   >
                     Retry

@@ -333,6 +333,7 @@ export function useCollabSession(options: {
     provider: WebsocketProvider
     entry: PooledYDocEntry
     evicted: boolean
+    reconnectQueued: boolean
     synced: boolean
   } | null>(null)
   const lastSyncedTextRef = React.useRef("")
@@ -377,7 +378,7 @@ export function useCollabSession(options: {
       wsBase,
       encodeURIComponent(docPath),
       yDoc,
-      { connect: true }
+      { connect: true, disableBc: true }
     )
 
     const currentSession = {
@@ -386,6 +387,7 @@ export function useCollabSession(options: {
       provider,
       entry,
       evicted: false,
+      reconnectQueued: false,
       synced: false,
     }
     sessionRef.current = currentSession
@@ -436,7 +438,11 @@ export function useCollabSession(options: {
             ) {
               currentSession.evicted = true
               docPool.evict(docPath, docPath)
-              setSessionEpoch((n) => n + 1)
+              providerInternals.disconnect?.()
+              if (!currentSession.reconnectQueued) {
+                currentSession.reconnectQueued = true
+                setSessionEpoch((n) => n + 1)
+              }
               return
             }
           }
@@ -494,6 +500,7 @@ export function useCollabSession(options: {
       if (reason && /deleted|discarded/i.test(reason)) {
         currentSession.evicted = true
         docPool.evict(docPath, docPath)
+        providerInternals.disconnect?.()
         return
       }
       if (
@@ -502,8 +509,12 @@ export function useCollabSession(options: {
       ) {
         currentSession.evicted = true
         docPool.evict(docPath, docPath)
+        providerInternals.disconnect?.()
         lastSyncedTextRef.current = ""
-        setSessionEpoch((n) => n + 1)
+        if (!currentSession.reconnectQueued) {
+          currentSession.reconnectQueued = true
+          setSessionEpoch((n) => n + 1)
+        }
       }
     }
 
@@ -726,7 +737,9 @@ export function useCollabSession(options: {
       if (active && active.docPath === targetPath) {
         active.evicted = true
         docPool.evict(targetPath, targetPath)
-        if (opts?.reconnect) {
+        ;(active.provider as unknown as ProviderWithInternals).disconnect?.()
+        if (opts?.reconnect && !active.reconnectQueued) {
+          active.reconnectQueued = true
           setSessionEpoch((n) => n + 1)
         }
         return
