@@ -27,7 +27,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       const p = String(args[0])
       const flags = args[1]
       if (
-        flags === "r+" &&
+        (flags === "r+" || flags === "wx") &&
         renameHook.targetAbs &&
         path.basename(p) === path.basename(renameHook.targetAbs) &&
         renameHook.remainingReplacements > 0
@@ -201,6 +201,85 @@ describe("writeVaultDocumentWithQuotaAsync post-write atomic rename detection", 
     try {
       const room = await hub["getOrCreateRoomAsync"](DOC)
       room.doc.getText("markdown").insert(0, "UNSAVED_")
+      renameHook.remainingReplacements = 5
+      vi.spyOn(console, "error").mockImplementation(() => undefined)
+      await hub.closeRoom(DOC)
+      expect(hub["unsavedLivePaths"].has(DOC)).toBe(true)
+    } finally {
+      await hub.close()
+    }
+  })
+
+  test("single atomic replacement after wx write retries, preserves external copy, and writes Havoc text to live path", async () => {
+    renameHook.remainingReplacements = 1
+    renameHook.replacementText = "EXTERNAL_WX_REPLACE\n"
+
+    const res = await writeVaultDocumentWithQuotaAsync(
+      vaultDir,
+      db,
+      DOC,
+      "HAVOC_WX_TEXT\n",
+      LIMITS,
+      {
+        author: "collab",
+        externalGuard: {
+          maxFileBytes: LIMITS.maxVaultTotalBytes,
+          skipSnapshotOnExternalEdit: true,
+          saveCopy: async (diskContent) => {
+            db.createRevision({
+              docPath: DOC,
+              message: "External disk edit",
+              author: "disk",
+              content: diskContent,
+              includeContent: false,
+            })
+          },
+        },
+      }
+    )
+
+    expect(renameHook.swappedOnWrite).toBe(true)
+    expect(res.externalEditPreserved).toBe(true)
+    expect(readFileSync(targetPath, "utf8")).toBe("HAVOC_WX_TEXT\n")
+    const externalRevs = db
+      .listRevisions(DOC, 100)
+      .filter((r) => r.message === "External disk edit")
+      .map((r) => db.getRevision(r.id)!.content)
+    expect(externalRevs).toEqual(["EXTERNAL_WX_REPLACE\n"])
+  })
+
+  test("exhausted wx post-write mismatches reject with ExternalEditGuardError and retain unsavedLivePaths", async () => {
+    renameHook.remainingReplacements = 5
+    await expect(
+      writeVaultDocumentWithQuotaAsync(
+        vaultDir,
+        db,
+        DOC,
+        "HAVOC_WX_TEXT\n",
+        LIMITS,
+        {
+          author: "collab",
+          externalGuard: {
+            maxFileBytes: LIMITS.maxVaultTotalBytes,
+            skipSnapshotOnExternalEdit: true,
+            saveCopy: async (diskContent) => {
+              db.createRevision({
+                docPath: DOC,
+                message: "External disk edit",
+                author: "disk",
+                content: diskContent,
+                includeContent: false,
+              })
+            },
+          },
+        }
+      )
+    ).rejects.toBeInstanceOf(ExternalEditGuardError)
+
+    const hub = new CollabHub(vaultDir, db)
+    try {
+      const room = await hub["getOrCreateRoomAsync"](DOC)
+      room.doc.getText("markdown").insert(0, "UNSAVED_WX_")
       renameHook.remainingReplacements = 5
       vi.spyOn(console, "error").mockImplementation(() => undefined)
       await hub.closeRoom(DOC)

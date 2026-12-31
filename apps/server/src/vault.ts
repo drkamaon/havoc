@@ -2138,13 +2138,15 @@ export async function writeVaultDocumentWithQuotaAsync(
           missingTarget = guardResult.missing
           verifiedStat = guardResult.verifiedStat
         }
-        if (options?.externalGuard && !options?.createOnly && !missingTarget) {
+        if (options?.externalGuard && !options?.createOnly) {
           let writeHandle
           let retryGuard = false
+          let retryReason = "File kept changing before saving"
           try {
-            writeHandle = await open(absPath, "r+")
+            writeHandle = await open(absPath, missingTarget ? "wx" : "r+")
             const openSt = await writeHandle.stat()
             if (
+              !missingTarget &&
               verifiedStat &&
               (openSt.ino !== verifiedStat.ino ||
                 openSt.dev !== verifiedStat.dev ||
@@ -2155,7 +2157,9 @@ export async function writeVaultDocumentWithQuotaAsync(
               retryGuard = true
             } else {
               const buf = Buffer.from(normalized, "utf8")
-              await writeHandle.truncate(0)
+              if (!missingTarget) {
+                await writeHandle.truncate(0)
+              }
               let written = 0
               while (written < buf.length) {
                 const { bytesWritten } = await writeHandle.write(
@@ -2183,6 +2187,9 @@ export async function writeVaultDocumentWithQuotaAsync(
             const code = (err as NodeJS.ErrnoException).code
             if (code === "ENOENT") {
               retryGuard = true
+            } else if (code === "EEXIST" && missingTarget) {
+              retryGuard = true
+              retryReason = "File kept being recreated before saving"
             } else {
               throw err
             }
@@ -2191,9 +2198,7 @@ export async function writeVaultDocumentWithQuotaAsync(
           }
           if (retryGuard) {
             if (guardAttempt < 2) continue
-            throw new ExternalEditGuardError(
-              "File kept changing before saving"
-            )
+            throw new ExternalEditGuardError(retryReason)
           }
         }
         const writeFlag =
