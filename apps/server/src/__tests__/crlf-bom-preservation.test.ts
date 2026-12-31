@@ -32,6 +32,7 @@ import { startServer } from "../index.js"
 import {
   resetVaultWriteRecordsForRestart,
   writeVaultDocumentWithQuotaAsync,
+  getVaultQuotaReservationStats,
 } from "../vault.js"
 
 const LIMITS = {
@@ -482,5 +483,112 @@ describe("Round 2 QA regression fixes", () => {
     expect(saved).toEqual(["outside\n"])
     expect(res.externalEditPreserved).toBe(true)
     expect(readFileSync(file())).toEqual(Buffer.from("inside\n", "utf8"))
+  })
+
+  test("P1 (round 2): BOM+CRLF growth over maxVaultTotalBytes refuses with 507 and leaves disk unchanged", async () => {
+    const limits = {
+      ...LIMITS,
+      maxVaultTotalBytes: 4096,
+    }
+    const original = Buffer.concat([BOM, Buffer.from("a\r\n", "utf8")])
+    writeFileSync(file(), original)
+    const putText = ("x".repeat(39) + "\n").repeat(100)
+
+    // Seed the baseline hash as an initial GET would.
+    db.setDiskWriteHashIfUnset(
+      REL,
+      createHash("sha256").update(original).digest("hex")
+    )
+    // Use the direct guarded save path with the same effective quota.
+    await expect(
+      writeVaultDocumentWithQuotaAsync(vaultDir, db, REL, putText, limits, {
+        externalGuard: {
+          maxFileBytes: limits.maxVaultTotalBytes,
+          saveCopy: async (diskContent) => {
+            db.createRevision({
+              docPath: REL,
+              message: "External disk edit",
+              author: "disk",
+              content: diskContent,
+              includeContent: false,
+            })
+          },
+        },
+      })
+    ).rejects.toMatchObject({ status: 507, code: "VAULT_QUOTA_EXCEEDED" })
+    expect(readFileSync(file()).equals(original)).toBe(true)
+    expect(getVaultQuotaReservationStats(vaultDir)).toEqual({
+      reservedDocs: 0,
+      reservedAssets: 0,
+      reservedBytes: 0,
+      activeWrites: 0,
+    })
+    // Subsequent small PUT still succeeds (no lockout).
+    const ok = await writeVaultDocumentWithQuotaAsync(
+      vaultDir,
+      db,
+      REL,
+      "small\n",
+      limits
+    )
+    expect(ok.content).toBe("small\n")
+    expect(readFileSync(file())).toEqual(
+      Buffer.concat([BOM, Buffer.from("small\r\n", "utf8")])
+    )
+  })
+
+  test("P1 (round 2): quota reservation rolls back cleanly when a guarded write is refused", async () => {
+    const original = Buffer.concat([BOM, Buffer.from("outside\r\n", "utf8")])
+    writeFileSync(file(), original)
+    let attempts = 0
+    await expect(
+      writeVaultDocumentWithQuotaAsync(
+        vaultDir,
+        db,
+        REL,
+        "inside\r\n",
+        LIMITS,
+        {
+          externalGuard: {
+            maxFileBytes: 3,
+            saveCopy: async () => {
+              attempts++
+            },
+          },
+        }
+      )
+    ).rejects.toThrow(/exceeds 3 bytes/)
+    expect(attempts).toBe(0)
+    expect(getVaultQuotaReservationStats(vaultDir)).toEqual({
+      reservedDocs: 0,
+      reservedAssets: 0,
+      reservedBytes: 0,
+      activeWrites: 0,
+    })
+    expect(readFileSync(file()).equals(original)).toBe(true)
+  })
+
+  test("P2 (round 2): need-disk worker hydration fallback seeds baseline hash from its raw buffer", async () => {
+    const orig = Buffer.concat([BOM, Buffer.from("outside1\r\n", "utf8")])
+    writeFileSync(file(), orig)
+    const hub = new CollabHub(vaultDir, db)
+    try {
+      // Force the worker to return need-disk by making snapshot metadata look newer.
+      ;(db as unknown as { getYjsSnapshotLatestMeta: () => unknown }).getYjsSnapshotLatestMeta =
+        () => ({ latestUpdatedAt: Date.now() + 100000, baseBytes: 40 })
+      const room = await hub["getOrCreateRoomAsync"](REL)
+      expect(room.doc.getText("markdown").toString()).toBe("outside1\n")
+      expect(db.getDiskWriteHash(REL)).toBe(
+        createHash("sha256").update(orig).digest("hex")
+      )
+      room.doc.getText("markdown").insert(0, "edit\n")
+      await hub["persistRoomAsync"](room)
+      const external = db
+        .listRevisions(REL, 100)
+        .filter((r) => r.message === "External disk edit")
+      expect(external).toEqual([])
+    } finally {
+      await hub.close()
+    }
   })
 })

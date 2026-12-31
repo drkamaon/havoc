@@ -2120,7 +2120,7 @@ export async function writeVaultDocumentWithQuotaAsync(
       initialFormat = detectDiskTextFormat(initialRaw)
     }
     let diskBytes = serializeDiskText(normalized, initialFormat)
-    const nextBytes = diskBytes.length
+    let nextBytes = diskBytes.length
     const conflict = () =>
       new VaultError(
         409,
@@ -2160,7 +2160,7 @@ export async function writeVaultDocumentWithQuotaAsync(
     const prevBytes = existsOnDisk
       ? (usage.documents.get(cleanRel) ?? existingBytes)
       : 0
-    const byteDelta = Math.max(0, nextBytes - prevBytes)
+    let byteDelta = Math.max(0, nextBytes - prevBytes)
     if (
       byteDelta > 0 &&
       usage.totalBytes + ledger.reservedBytes + byteDelta >
@@ -2187,6 +2187,34 @@ export async function writeVaultDocumentWithQuotaAsync(
       releaseReservedDirectories(ledger, missingDirs)
       ledger.activeWrites = Math.max(0, ledger.activeWrites - 1)
       maybeCleanupQuotaLedger(rootAbs, ledger)
+    }
+
+    // BOM/CRLF serialization can grow the file beyond the initial LF estimate.
+    // Re-check and adjust the byte reservation against total usage and concurrent
+    // reservations before truncating/writing, re-deriving on every guarded retry.
+    const syncReservationToDiskBytes = (): void => {
+      const required = Math.max(0, diskBytes.length - prevBytes)
+      if (required <= byteDelta) {
+        if (required < byteDelta) {
+          const freed = byteDelta - required
+          ledger.reservedBytes = Math.max(0, ledger.reservedBytes - freed)
+          byteDelta = required
+        }
+        return
+      }
+      const increase = required - byteDelta
+      if (
+        usage.totalBytes + ledger.reservedBytes + increase >
+        limits.maxVaultTotalBytes
+      ) {
+        throw new VaultError(
+          507,
+          "VAULT_QUOTA_EXCEEDED",
+          "Vault storage quota exceeded"
+        )
+      }
+      ledger.reservedBytes += increase
+      byteDelta = required
     }
 
     let revision: RevisionSummaryRow | null = null
@@ -2216,6 +2244,12 @@ export async function writeVaultDocumentWithQuotaAsync(
           verifiedStat = guardResult.verifiedStat
           diskBytes = serializeDiskText(normalized, guardResult.diskFormat)
           diskHash = diskBytesSha256(diskBytes)
+          nextBytes = diskBytes.length
+          syncReservationToDiskBytes()
+        }
+        if (!options?.externalGuard) {
+          nextBytes = diskBytes.length
+          syncReservationToDiskBytes()
         }
         if (options?.externalGuard && !options?.createOnly) {
           let writeHandle

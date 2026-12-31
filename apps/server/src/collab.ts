@@ -2138,7 +2138,13 @@ export class CollabHub {
         let fallbackDiskExists = false
         let fallbackDiskContent: string | undefined
         try {
-          const diskDoc = await readVaultDocumentAsync(this.vaultDir, docPath)
+          const resolved = await resolveVaultPathAsync(this.vaultDir, docPath)
+          const raw = await readFile(resolved.absPath)
+          const diskDoc = {
+            path: resolved.relPath,
+            ...decodeDiskTextWithMeta(raw, resolved.relPath),
+          }
+          initialDiskHash = diskBytesSha256(raw)
           if (isCancelled()) {
             throw new Error(
               this.closed ? "CollabHub is closed" : "Room discarded"
@@ -2153,6 +2159,7 @@ export class CollabHub {
           fallbackDiskExists = true
           fallbackDiskContent = diskDoc.content
         } catch (err) {
+          initialDiskHash = undefined
           if (
             err instanceof CollabDocTooLargeError ||
             (err instanceof Error &&
