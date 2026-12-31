@@ -3,18 +3,36 @@ import { expect, test, vi } from "vitest"
 import * as Y from "yjs"
 import { useCollabSession } from "../lib/collab"
 
+const providerOptionsCalls: unknown[] = []
+const disconnectCalls: number[] = []
 vi.mock("y-websocket", () => ({
   WebsocketProvider: class {
     awareness = { setLocalStateField() {}, getStates: () => new Map(), on() {}, off() {} }
     syncListeners = new Set<(synced: boolean) => void>()
-    on(event: string, callback: (synced: boolean) => void) {
-      if (event === "sync") this.syncListeners.add(callback)
+    closeListeners = new Set<(event: { code?: number; reason?: string } | null) => void>()
+    constructor(_url: string, _room: string, _doc: Y.Doc, opts?: unknown) {
+      providerOptionsCalls.push(opts)
     }
-    off(event: string, callback: (synced: boolean) => void) {
-      if (event === "sync") this.syncListeners.delete(callback)
+    disconnect() {
+      disconnectCalls.push(Date.now())
+    }
+    on(event: string, callback: (...args: unknown[]) => void) {
+      if (event === "sync") this.syncListeners.add(callback as (synced: boolean) => void)
+      if (event === "connection-close") {
+        this.closeListeners.add(callback as (event: { code?: number; reason?: string } | null) => void)
+      }
+    }
+    off(event: string, callback: (...args: unknown[]) => void) {
+      if (event === "sync") this.syncListeners.delete(callback as (synced: boolean) => void)
+      if (event === "connection-close") {
+        this.closeListeners.delete(callback as (event: { code?: number; reason?: string } | null) => void)
+      }
     }
     emitSync(synced: boolean) {
       for (const callback of this.syncListeners) callback(synced)
+    }
+    emitClose(event: { code?: number; reason?: string } | null) {
+      for (const callback of this.closeListeners) callback(event)
     }
     destroy() {}
   },
@@ -54,6 +72,40 @@ test("an empty initial sync leaves the loaded text alone", () => {
   }))
   emitSync(result.current.provider, true)
   expect(onRemoteMarkdown).not.toHaveBeenCalled()
+})
+
+test("onSync propagates same-length edits and clears from peers", () => {
+  const onRemoteMarkdown = vi.fn()
+  const { result } = renderHook(() => useCollabSession({
+    enabled: true, docPath: "same-len.md", userName: "A", onRemoteMarkdown,
+  }))
+  const { yDoc, provider } = result.current
+  const peer = new Y.Doc()
+  peer.getText("markdown").insert(0, "abc")
+  Y.applyUpdate(yDoc!, Y.encodeStateAsUpdate(peer))
+  emitSync(provider, true)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith("abc", "same-len.md")
+
+  // Same-length replacement while disconnected must still propagate on sync.
+  emitSync(provider, false)
+  const peerText = peer.getText("markdown")
+  peerText.delete(0, peerText.length)
+  peerText.insert(0, "xyz")
+  Y.applyUpdate(yDoc!, Y.encodeStateAsUpdate(peer))
+  emitSync(provider, true)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith("xyz", "same-len.md")
+
+  // Clear while disconnected must propagate empty string on sync.
+  emitSync(provider, false)
+  peerText.delete(0, peerText.length)
+  Y.applyUpdate(yDoc!, Y.encodeStateAsUpdate(peer))
+  emitSync(provider, true)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith("", "same-len.md", {
+    start: 0,
+    oldEnd: 3,
+    newEnd: 0,
+  })
+  peer.destroy()
 })
 
 test("typing transmits only changed text and preserves concurrent edits elsewhere", () => {
@@ -173,5 +225,128 @@ test("applyTextPatch falls back cleanly to fallbackMarkdown when yText is not ye
     full
   )
   expect(result.current.yDoc!.getText("markdown").toString()).toBe(full)
+  unmount()
+})
+
+test("Document compacted close (1012) evicts stale Y.Doc and resyncs cleanly without concatenation", () => {
+  const onRemoteMarkdown = vi.fn()
+  const { result, unmount } = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "compacted.md",
+      userName: "A",
+      onRemoteMarkdown,
+    })
+  )
+
+  const oldDoc = result.current.yDoc!
+  const oldProvider = result.current.provider as unknown as {
+    emitSync(value: boolean): void
+    emitClose(event: { code?: number; reason?: string } | null): void
+  }
+
+  // Initial 47-byte document synced on the first session.
+  const initial47 = "a".repeat(47)
+  oldDoc.getText("markdown").insert(0, initial47)
+  emitSync(oldProvider, true)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith(initial47, "compacted.md")
+
+  // Server compacts/rebuilds the room and closes with (1012, "Document compacted").
+  act(() => {
+    oldProvider.emitClose({ code: 1012, reason: "Document compacted" })
+  })
+
+  // Active session must rotate to a brand-new empty Y.Doc.
+  const freshDoc = result.current.yDoc!
+  const freshProvider = result.current.provider!
+  expect(freshDoc).not.toBe(oldDoc)
+  expect(freshProvider).not.toBe(oldProvider)
+  expect(freshDoc.getText("markdown").length).toBe(0)
+
+  // Compacted room syncs 1,002 chars — must NOT concatenate the old 47 bytes.
+  const restored1002 = "r".repeat(1002)
+  const serverDoc = new Y.Doc()
+  serverDoc.getText("markdown").insert(0, restored1002)
+  Y.applyUpdate(freshDoc, Y.encodeStateAsUpdate(serverDoc))
+  emitSync(freshProvider, true)
+
+  expect(freshDoc.getText("markdown").toString()).toBe(restored1002)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith(restored1002, "compacted.md")
+
+  serverDoc.destroy()
+  unmount()
+})
+
+test("WebsocketProvider uses disableBc: true, disconnects synchronously, and reports unsent local edits on 1012", () => {
+  providerOptionsCalls.length = 0
+  disconnectCalls.length = 0
+  const onCompactionReset = vi.fn()
+  const { result, unmount } = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "unsent-compact.md",
+      userName: "A",
+      onRemoteMarkdown: vi.fn(),
+      onCompactionReset,
+    })
+  )
+
+  expect(providerOptionsCalls[0]).toMatchObject({ disableBc: true })
+
+  // Type while unsynced (disconnected) so hasUnsentLocalEdit is true.
+  result.current.setRemoteMarkdown("unsent offline draft", "local-ui")
+
+  const provider = result.current.provider as unknown as {
+    emitClose(event: { code?: number; reason?: string } | null): void
+  }
+  const beforeDisconnects = disconnectCalls.length
+  act(() => {
+    provider.emitClose({ code: 1012, reason: "Document compacted" })
+  })
+
+  expect(disconnectCalls.length).toBeGreaterThan(beforeDisconnects)
+  expect(onCompactionReset).toHaveBeenCalledWith(
+    "unsent-compact.md",
+    "unsent offline draft"
+  )
+  unmount()
+})
+
+test("post-sync disconnect + applyTextPatch reports unsent local edit on 1012", () => {
+  const onCompactionReset = vi.fn()
+  const { result, unmount } = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "patch-compact.md",
+      userName: "A",
+      onRemoteMarkdown: vi.fn(),
+      onCompactionReset,
+    })
+  )
+
+  const doc = result.current.yDoc!
+  const provider = result.current.provider as unknown as {
+    emitSync(value: boolean): void
+    emitClose(event: { code?: number; reason?: string } | null): void
+  }
+
+  doc.getText("markdown").insert(0, "hello")
+  emitSync(provider, true)
+  emitSync(provider, false)
+
+  result.current.applyTextPatch(
+    { index: 5, remove: 0, insert: " offline" },
+    "local-ui",
+    "hello offline"
+  )
+
+  act(() => {
+    provider.emitClose({ code: 1012, reason: "Document compacted" })
+  })
+
+  expect(onCompactionReset).toHaveBeenCalledWith(
+    "patch-compact.md",
+    "hello offline"
+  )
   unmount()
 })
