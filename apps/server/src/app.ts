@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
 import type { Stats } from "node:fs"
 import { createReadStream, existsSync } from "node:fs"
 import { lstat, realpath } from "node:fs/promises"
@@ -17,6 +18,7 @@ import { compress } from "hono/compress"
 import { cors } from "hono/cors"
 import { secureHeaders } from "hono/secure-headers"
 import { exceedsMaxYjsDocBytes, type CollabHub } from "./collab.js"
+import { diskBytesSha256 } from "./diskFormat.js"
 import { isOriginAllowed, resolveAllowedOrigin, type ServerConfig } from "./config.js"
 import {
   assertValidAuthor,
@@ -520,7 +522,7 @@ export function createApp(deps: {
       if (resolved.relPath && !collab.hasActiveRoom(resolved.relPath)) {
         db.setDiskWriteHashIfUnset(
           resolved.relPath,
-          createHash("sha256").update(doc.content).digest("hex")
+          diskBytesSha256(readFileSync(resolved.absPath))
         )
       }
       c.header("ETag", etag)

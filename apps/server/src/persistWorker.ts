@@ -48,6 +48,7 @@ export interface PersistWorkerSaveRequest {
   content: string
   returnContentHash?: boolean
   recordDiskHash?: boolean
+  diskHash?: string
   revision?: PersistWorkerRevisionPayload
 }
 
@@ -550,14 +551,18 @@ if (!isMainThread && parentPort) {
     // the transaction hold time stays minimal.
     let revHash: string | null = null
     let docContentHash: string | undefined
+    let recordedDiskHash: string | undefined
+    if (msg.recordDiskHash) {
+      recordedDiskHash = msg.diskHash ?? sha256Hex(msg.content)
+    }
     if (msg.revision) {
       const revContent = msg.revision.content ?? msg.content
       revHash = msg.revision.contentHash ?? sha256Hex(revContent)
-      if (msg.returnContentHash || msg.recordDiskHash) {
+      if (msg.returnContentHash) {
         docContentHash =
           revContent === msg.content ? revHash : sha256Hex(msg.content)
       }
-    } else if (msg.returnContentHash || msg.recordDiskHash) {
+    } else if (msg.returnContentHash) {
       docContentHash = sha256Hex(msg.content)
     }
 
@@ -598,7 +603,7 @@ if (!isMainThread && parentPort) {
               revHash,
               contentBytes,
               mtimeMs,
-              msg.recordDiskHash ? docContentHash : undefined
+              recordedDiskHash
             )
             outcome = {
               kind: "ok",

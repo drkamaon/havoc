@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { lstat } from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
 import path from "node:path"
@@ -11,6 +12,7 @@ import { WebSocket, WebSocketServer } from "ws"
 import * as awarenessProtocol from "y-protocols/awareness"
 import * as syncProtocol from "y-protocols/sync"
 import * as Y from "yjs"
+import { diskBytesSha256 } from "./diskFormat.js"
 import {
   applyMinimalYTextDiff,
   COLLAB_CONTROL_BUFFER_BYTES,
@@ -1976,7 +1978,10 @@ export class CollabHub {
 
     const initialMarkdown = yText.toString()
     if (diskSynced && !this.unsavedLivePaths.has(docPath)) {
-      this.db.setDiskWriteHashIfUnset(docPath, sha256Hex(initialMarkdown))
+      this.db.setDiskWriteHashIfUnset(
+        docPath,
+        diskBytesSha256(readFileSync(path.join(this.vaultDir, docPath)))
+      )
     }
     const initialTextBytes = Buffer.byteLength(initialMarkdown, "utf8")
     const resolvedInitialEncodedBytes =
@@ -2236,7 +2241,10 @@ export class CollabHub {
     }
 
     if (!hasUnsavedLiveText && workerResult.stateHash) {
-      this.db.setDiskWriteHashIfUnset(docPath, workerResult.stateHash)
+      this.db.setDiskWriteHashIfUnset(
+        docPath,
+        diskBytesSha256(readFileSync(path.join(this.vaultDir, docPath)))
+      )
     }
 
     return this.createRoomState({
