@@ -7,14 +7,24 @@ vi.mock("y-websocket", () => ({
   WebsocketProvider: class {
     awareness = { setLocalStateField() {}, getStates: () => new Map(), on() {}, off() {} }
     syncListeners = new Set<(synced: boolean) => void>()
-    on(event: string, callback: (synced: boolean) => void) {
-      if (event === "sync") this.syncListeners.add(callback)
+    closeListeners = new Set<(event: { code?: number; reason?: string } | null) => void>()
+    on(event: string, callback: (...args: unknown[]) => void) {
+      if (event === "sync") this.syncListeners.add(callback as (synced: boolean) => void)
+      if (event === "connection-close") {
+        this.closeListeners.add(callback as (event: { code?: number; reason?: string } | null) => void)
+      }
     }
-    off(event: string, callback: (synced: boolean) => void) {
-      if (event === "sync") this.syncListeners.delete(callback)
+    off(event: string, callback: (...args: unknown[]) => void) {
+      if (event === "sync") this.syncListeners.delete(callback as (synced: boolean) => void)
+      if (event === "connection-close") {
+        this.closeListeners.delete(callback as (event: { code?: number; reason?: string } | null) => void)
+      }
     }
     emitSync(synced: boolean) {
       for (const callback of this.syncListeners) callback(synced)
+    }
+    emitClose(event: { code?: number; reason?: string } | null) {
+      for (const callback of this.closeListeners) callback(event)
     }
     destroy() {}
   },
@@ -207,5 +217,54 @@ test("applyTextPatch falls back cleanly to fallbackMarkdown when yText is not ye
     full
   )
   expect(result.current.yDoc!.getText("markdown").toString()).toBe(full)
+  unmount()
+})
+
+test("Document compacted close (1012) evicts stale Y.Doc and resyncs cleanly without concatenation", () => {
+  const onRemoteMarkdown = vi.fn()
+  const { result, unmount } = renderHook(() =>
+    useCollabSession({
+      enabled: true,
+      docPath: "compacted.md",
+      userName: "A",
+      onRemoteMarkdown,
+    })
+  )
+
+  const oldDoc = result.current.yDoc!
+  const oldProvider = result.current.provider as unknown as {
+    emitSync(value: boolean): void
+    emitClose(event: { code?: number; reason?: string } | null): void
+  }
+
+  // Initial 47-byte document synced on the first session.
+  const initial47 = "a".repeat(47)
+  oldDoc.getText("markdown").insert(0, initial47)
+  emitSync(oldProvider, true)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith(initial47, "compacted.md")
+
+  // Server compacts/rebuilds the room and closes with (1012, "Document compacted").
+  act(() => {
+    oldProvider.emitClose({ code: 1012, reason: "Document compacted" })
+  })
+
+  // Active session must rotate to a brand-new empty Y.Doc.
+  const freshDoc = result.current.yDoc!
+  const freshProvider = result.current.provider!
+  expect(freshDoc).not.toBe(oldDoc)
+  expect(freshProvider).not.toBe(oldProvider)
+  expect(freshDoc.getText("markdown").length).toBe(0)
+
+  // Compacted room syncs 1,002 chars — must NOT concatenate the old 47 bytes.
+  const restored1002 = "r".repeat(1002)
+  const serverDoc = new Y.Doc()
+  serverDoc.getText("markdown").insert(0, restored1002)
+  Y.applyUpdate(freshDoc, Y.encodeStateAsUpdate(serverDoc))
+  emitSync(freshProvider, true)
+
+  expect(freshDoc.getText("markdown").toString()).toBe(restored1002)
+  expect(onRemoteMarkdown).toHaveBeenLastCalledWith(restored1002, "compacted.md")
+
+  serverDoc.destroy()
   unmount()
 })

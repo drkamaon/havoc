@@ -279,4 +279,131 @@ describe("batch 2 two-peer collab convergence", () => {
       spy.mockRestore()
     }
   })
+
+  test("compaction-boundary restore (47B -> 1002B at maxYjsDocBytes=1024) closes peers with 1012, converges to 1002B, and 1023B returns 413", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "havoc-batch2-compact-"))
+    const vaultDir = path.join(tempDir, "vault")
+    const dataDir = path.join(tempDir, "data")
+    const config = {
+      ...loadConfig(),
+      port: 0,
+      host: "127.0.0.1",
+      vaultDir,
+      dataDir,
+      maxYjsDocBytes: 1024,
+      allowedOrigins: ["http://127.0.0.1:3001"],
+    }
+    const instance = await startServer(config)
+    cleanups.push(async () => {
+      await instance.close()
+      rmSync(tempDir, { recursive: true, force: true })
+    })
+
+    const port = await new Promise<number>((resolve) => {
+      const read = () => {
+        const addr = instance.server.address()
+        resolve(typeof addr === "object" && addr ? addr.port : 0)
+      }
+      if (instance.server.listening) read()
+      else instance.server.once("listening", read)
+    })
+    const baseUrl = `http://127.0.0.1:${port}`
+    const docPath = "chapters/compact-restore.md"
+    const wsUrl = `ws://127.0.0.1:${port}/collab/${encodeURIComponent(docPath)}`
+    const diskPath = path.join(vaultDir, docPath)
+
+    const restored1002 = "r".repeat(1002)
+    const initial47 = "a".repeat(47)
+    const oversized1023 = "x".repeat(1023)
+
+    // Create 1,002-char revision first, then save 47-byte active doc and 1,023-char oversized revision.
+    const createRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: docPath, content: restored1002 }),
+    })
+    expect(createRes.status).toBe(201)
+
+    const rev1Res = await fetch(
+      `${baseUrl}/api/documents/revisions?path=${encodeURIComponent(docPath)}`
+    )
+    const rev1Data = (await rev1Res.json()) as { revisions: Array<{ id: number }> }
+    const rev1002Id = rev1Data.revisions[0]!.id
+
+    const save47Res = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: initial47, author: "tester" }),
+      }
+    )
+    expect(save47Res.status).toBe(200)
+
+    // Connect two real peers synced to the 47-byte doc.
+    const docA = new Y.Doc()
+    const docB = new Y.Doc()
+    const clientA = await connectYjsClient(wsUrl, docA)
+    const clientB = await connectYjsClient(wsUrl, docB)
+    const closeReasons: string[] = []
+    clientA.ws.on("close", (_code, reason) => closeReasons.push(reason.toString()))
+    clientB.ws.on("close", (_code, reason) => closeReasons.push(reason.toString()))
+    cleanups.push(async () => {
+      clientA.ws.close()
+      clientB.ws.close()
+      docA.destroy()
+      docB.destroy()
+    })
+    await waitForText(docA, initial47)
+    await waitForText(docB, initial47)
+
+    // Restore 1,002 chars -> succeeds with 200, triggers compaction close (1012).
+    const restore1002Res = await fetch(
+      `${baseUrl}/api/documents/revisions/${rev1002Id}/restore`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: docPath, author: "tester" }),
+      }
+    )
+    expect(restore1002Res.status).toBe(200)
+    expect(readFileSync(diskPath, "utf8")).toBe(restored1002)
+
+    await vi.waitFor(
+      () => {
+        expect(closeReasons.length).toBeGreaterThanOrEqual(2)
+        expect(closeReasons.every((r) => /compacted/i.test(r))).toBe(true)
+      },
+      { timeout: 4000 }
+    )
+
+    // Reconnect both peers with fresh Y.Docs (matching the fixed client onConnectionClose behavior).
+    const docA2 = new Y.Doc()
+    const docB2 = new Y.Doc()
+    const clientA2 = await connectYjsClient(wsUrl, docA2)
+    const clientB2 = await connectYjsClient(wsUrl, docB2)
+    cleanups.push(async () => {
+      clientA2.ws.close()
+      clientB2.ws.close()
+      docA2.destroy()
+      docB2.destroy()
+    })
+    await waitForText(docA2, restored1002)
+    await waitForText(docB2, restored1002)
+    expect(readFileSync(diskPath, "utf8")).toBe(restored1002)
+
+    // 1,023-char oversized PUT/restore under maxYjsDocBytes=1024 must return 413 without changing disk or peers.
+    const save1023Res = await fetch(
+      `${baseUrl}/api/documents?path=${encodeURIComponent(docPath)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: oversized1023, author: "tester" }),
+      }
+    )
+    expect(save1023Res.status).toBe(413)
+    expect(readFileSync(diskPath, "utf8")).toBe(restored1002)
+    expect(docA2.getText("markdown").toString()).toBe(restored1002)
+    expect(docB2.getText("markdown").toString()).toBe(restored1002)
+  })
 })

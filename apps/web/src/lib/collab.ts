@@ -490,9 +490,20 @@ export function useCollabSession(options: {
     }
 
     const onConnectionClose = (event: { code?: number; reason?: string } | null) => {
-      if (event?.reason && /deleted|discarded/i.test(event.reason)) {
+      const reason = event?.reason ?? ""
+      if (reason && /deleted|discarded/i.test(reason)) {
         currentSession.evicted = true
         docPool.evict(docPath, docPath)
+        return
+      }
+      if (
+        (event?.code === 1012 && /compacted/i.test(reason)) ||
+        /document compacted/i.test(reason)
+      ) {
+        currentSession.evicted = true
+        docPool.evict(docPath, docPath)
+        lastSyncedTextRef.current = ""
+        setSessionEpoch((n) => n + 1)
       }
     }
 
