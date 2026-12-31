@@ -215,7 +215,162 @@ for (const mode of ["full", "incremental"] as const) {
     expect(block.src).toBe("source text")
     expect(block.tl).toBe("")
   })
+
+  test(`bare > between source lines stays inside src quote (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "> line 1",
+      ">",
+      "> line 2",
+      "Translated line",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "keep",
+    ].join("\n")
+
+    const split = splitTopLevelMarkdownBlocks(src)
+    expect(split.blocks).toContain("> line 1\n>\n> line 2")
+    expect(split.blocks).toContain("Translated line")
+
+    const { output, outcome } = editWord(src, "Translated", "Edited", mode)
+    expect(outcome).toBe(mode)
+    expect(output).toBe(src.replace("Translated", "Edited"))
+
+    const block = getFirstBlock(output)
+    expect(block.src).toBe("line 1\n\nline 2")
+    expect(block.tl).toBe("Edited line")
+  })
+
+  test(`bare > source followed by tight translation stays separate (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      ">",
+      "Tight translation",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "keep",
+    ].join("\n")
+
+    const split = splitTopLevelMarkdownBlocks(src)
+    expect(split.blocks).toContain(">")
+    expect(split.blocks).toContain("Tight translation")
+
+    const { output, outcome } = editWord(src, "Tight", "Edited", mode)
+    expect(outcome).toBe(mode)
+    expect(output).toBe(src.replace("Tight", "Edited"))
+
+    const block = getFirstBlock(output)
+    expect(block.src).toBe("")
+    expect(block.tl).toBe("Edited translation")
+  })
+
+  test(`>text source without space keeps translation separate (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      ">こんにちは",
+      "Hello",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "keep",
+    ].join("\n")
+
+    const split = splitTopLevelMarkdownBlocks(src)
+    expect(split.blocks).toContain(">こんにちは")
+    expect(split.blocks).toContain("Hello")
+
+    const { output, outcome } = editWord(src, "Hello", "Hi", mode)
+    expect(outcome).toBe(mode)
+    expect(output).toBe(src.replace("Hello", "Hi"))
+
+    const block = getFirstBlock(output)
+    expect(block.src).toBe("こんにちは")
+    expect(block.tl).toBe("Hi")
+  })
+
+  test(`editing > src text keeps single newline before untouched tl (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "> old source",
+      "Untouched translation!",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "keep",
+    ].join("\n")
+
+    const { output, outcome } = editWord(src, "old", "new", mode)
+    expect(outcome).toBe(mode)
+    expect(output).toBe(src.replace("old", "new"))
+
+    const block = getFirstBlock(output)
+    expect(block.src).toBe("new source")
+    expect(block.tl).toBe("Untouched translation!")
+  })
+
+  test(`quote with lazy continuation inside translation keeps merging after > src (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "> 原文",
+      "He read:",
+      "> Keep out",
+      "and turned back.",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "keep",
+    ].join("\n")
+
+    const split = splitTopLevelMarkdownBlocks(src)
+    expect(split.blocks).toContain("> 原文")
+    expect(split.blocks).toContain("He read:")
+    expect(split.blocks).toContain("> Keep out\nand turned back.")
+    expect(mode === "full" || mode === "incremental").toBe(true)
+  })
+
+  test(`quote with lazy continuation in block with no source keeps merging (${mode})`, () => {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      "Intro",
+      "> Keep out",
+      "and turned back.",
+      "### p01_002 `bubble`",
+      "> untouched",
+      "keep",
+    ].join("\n")
+
+    const split = splitTopLevelMarkdownBlocks(src)
+    expect(split.blocks).toContain("Intro")
+    expect(split.blocks).toContain("> Keep out\nand turned back.")
+    expect(mode === "full" || mode === "incremental").toBe(true)
+  })
 }
+
+test("unclosed code fence later in document still keeps > src and tl separate", () => {
+  const src = [
+    "## Page 1",
+    "### p01_001 `bubble`",
+    "> こんにちは",
+    "Hello world",
+    "",
+    "```md",
+    "unclosed fence",
+  ].join("\n")
+
+  const split = splitTopLevelMarkdownBlocks(src)
+  expect(split.hasUnclosedFence).toBe(true)
+  expect(split.blocks).toContain("> こんにちは")
+  expect(split.blocks).toContain("Hello world")
+
+  const { output } = editWord(src, "world", "everyone", "full")
+  const block = getFirstBlock(output)
+  expect(block.src).toBe("こんにちは")
+  expect(block.tl).toContain("Hello everyone")
+  expect(block.tl).not.toContain(">")
+})
 
 test("ordinary prose blockquote outside script blocks keeps continuation merging", () => {
   const prose = [
