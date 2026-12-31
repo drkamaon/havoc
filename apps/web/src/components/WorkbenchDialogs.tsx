@@ -165,6 +165,13 @@ export interface NewDocDialogProps {
    * their opener leave this unset.
    */
   suppressTriggerFocusOnCreate?: boolean
+  /**
+   * Returns the already-mounted editor focus target to hand focus to when a
+   * successful create closes the dialog. When provided (and
+   * `suppressTriggerFocusOnCreate` is true) the SDK focuses this element
+   * synchronously as the dialog detaches, so there is no BODY focus gap.
+   */
+  getCreateFocusTarget?: () => HTMLElement | null
 }
 
 export function NewDocDialog({
@@ -177,6 +184,7 @@ export function NewDocDialog({
   onCreateDoc,
   onOpenChangeComplete,
   suppressTriggerFocusOnCreate = false,
+  getCreateFocusTarget,
 }: NewDocDialogProps) {
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
@@ -185,6 +193,21 @@ export function NewDocDialog({
   const pathInputRef = React.useRef<HTMLInputElement | null>(null)
   const submitButtonRef = React.useRef<HTMLButtonElement | null>(null)
   const statusRef = React.useRef<HTMLParagraphElement | null>(null)
+
+  // The App opens this controlled dialog by flipping the `open` prop to true,
+  // which does not always run the SDK `onOpenChange(true)` callback for a kept
+  // mounted dialog. Reset the creation-success flag on any (re)open so a later
+  // Cancel / Escape restores focus to the trigger instead of suppressing it.
+  React.useEffect(() => {
+    if (open) setCreated(false)
+  }, [open])
+
+  const createFinalFocus: string | (() => HTMLElement | null) | undefined =
+    created && suppressTriggerFocusOnCreate
+      ? getCreateFocusTarget
+        ? () => getCreateFocusTarget()
+        : "none"
+      : undefined
 
   const { beginPendingFocus } = useAsyncFormFocus({
     pending: saving,
@@ -203,13 +226,12 @@ export function NewDocDialog({
       onOpenChange={(next) => {
         if (saving) return
         onOpenChange(next)
-        if (next) setCreated(false)
         if (!next) setError("")
       }}
     >
       <DialogBackdrop />
       <DialogContent
-        finalFocus={created && suppressTriggerFocusOnCreate ? "none" : undefined}
+        finalFocus={createFinalFocus}
       >
         <DialogTitle>Create New Document</DialogTitle>
         <DialogDescription>
