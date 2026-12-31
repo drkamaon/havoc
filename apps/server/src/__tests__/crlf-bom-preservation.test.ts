@@ -1,4 +1,4 @@
-﻿import { createHash } from "node:crypto"
+import { createHash } from "node:crypto"
 import {
   mkdirSync,
   mkdtempSync,
@@ -11,12 +11,12 @@ import path from "node:path"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 
 const fsPromisesMock = vi.hoisted(() => ({
-  readFile: vi.fn<typeof import("node:fs/promises").readFile>(
-    async (...args) => {
+  readFile: vi.fn(
+    async (...args: unknown[]) => {
       const actual = await vi.importActual<typeof import("node:fs/promises")>(
         "node:fs/promises"
       )
-      return actual.readFile(...args) as never
+      return (actual.readFile as (...a: unknown[]) => Promise<unknown>)(...args)
     }
   ),
 }))
@@ -327,10 +327,8 @@ describe("Round 2 QA regression fixes", () => {
     vaultDir = mkdtempSync(path.join(os.tmpdir(), "havoc-round2-"))
     db = new HavocDatabase(vaultDir)
     mkdirSync(path.join(vaultDir, "chapters"), { recursive: true })
-    fsPromisesMock.readFile.mockReset()
   })
   afterEach(async () => {
-    fsPromisesMock.readFile.mockReset()
     await db.closeAsync().catch(() => undefined)
     rmSync(vaultDir, { recursive: true, force: true })
   })
@@ -369,15 +367,15 @@ describe("Round 2 QA regression fixes", () => {
     )).readFile
     let done = false
     let reads = 0
-    fsPromisesMock.readFile.mockImplementation((async (...args) => {
+    const spy = fsPromisesMock.readFile.mockImplementation((async (...args: unknown[]) => {
       if (String(args[0]) === targetPath) reads++
-      const result = await orig(...args)
+      const result = await (orig as (...a: unknown[]) => Promise<unknown>)(...args)
       if (String(args[0]) === targetPath && !done) {
         done = true
         writeFileSync(targetPath, replacement)
       }
       return result
-    }) as typeof orig)
+    }) as never)
     const instance = startServer({
       port: 0,
       host: "127.0.0.1",
@@ -396,6 +394,7 @@ describe("Round 2 QA regression fixes", () => {
       )
     } finally {
       await instance.close()
+      fsPromisesMock.readFile.mockReset()
     }
   })
 
@@ -411,15 +410,15 @@ describe("Round 2 QA regression fixes", () => {
     )).readFile
     let done = false
     let reads = 0
-    fsPromisesMock.readFile.mockImplementation((async (...args) => {
+    const spy = fsPromisesMock.readFile.mockImplementation((async (...args: unknown[]) => {
       if (String(args[0]) === targetPath) reads++
-      const result = await orig(...args)
+      const result = await (orig as (...a: unknown[]) => Promise<unknown>)(...args)
       if (String(args[0]) === targetPath && !done) {
         done = true
         writeFileSync(targetPath, replacement)
       }
       return result
-    }) as typeof orig)
+    }) as never)
     const hub = new CollabHub(vaultDir, db)
     try {
       const room = await hub["getOrCreateRoomAsync"](target)
@@ -430,6 +429,7 @@ describe("Round 2 QA regression fixes", () => {
       )
     } finally {
       await hub.close()
+      fsPromisesMock.readFile.mockReset()
     }
   })
 
@@ -441,10 +441,10 @@ describe("Round 2 QA regression fixes", () => {
       "node:fs/promises"
     )).readFile
     let readCount = 0
-    fsPromisesMock.readFile.mockImplementation(((...args) => {
+    const spy = fsPromisesMock.readFile.mockImplementation(((...args: unknown[]) => {
       readCount++
-      return orig(...args)
-    }) as typeof orig)
+      return (orig as (...a: unknown[]) => Promise<unknown>)(...args)
+    }) as never)
     await expect(
       writeVaultDocumentWithQuotaAsync(vaultDir, db, REL, "inside\n", LIMITS, {
         externalGuard: {
@@ -457,6 +457,7 @@ describe("Round 2 QA regression fixes", () => {
     ).rejects.toThrow(/exceeds 64 bytes/)
     expect(readFileSync(file()).equals(oversized)).toBe(true)
     expect(readCount).toBe(0)
+    fsPromisesMock.readFile.mockReset()
   })
 
   test("P3b: format change during a guarded retry applies the latest file format", async () => {
