@@ -132,6 +132,7 @@ export function splitTopLevelMarkdownBlocks(
     if (currentLines.length > 0) {
       if (currentKind === "quote" && expectingScriptSource) {
         scriptSourceBlockIndices.add(blocks.length)
+        expectingScriptSource = false
       }
       pushBlock(
         currentLines.join("\n"),
@@ -149,19 +150,15 @@ export function splitTopLevelMarkdownBlocks(
     // Blank lines delimit top-level blocks and are stripped by Lexical import
     // whenever root has more than 1 child.
     if (EMPTY_LINE_RE.test(line)) {
-      const clearAfterQuote = currentKind === "quote" && expectingScriptSource
       flushCurrent()
-      if (clearAfterQuote) {
-        expectingScriptSource = false
-      }
       continue
     }
 
     // Fenced code block (multiline or single-line).
     const codeMatch = line.match(CODE_START_RE)
     if (codeMatch) {
-      expectingScriptSource = false
       flushCurrent()
+      expectingScriptSource = false
       const fence = codeMatch[1]
       const fenceLen = fence.trim().length
       const afterFence = line.slice((codeMatch.index ?? 0) + fence.length)
@@ -223,11 +220,11 @@ export function splitTopLevelMarkdownBlocks(
 
     // Checklist / unordered / ordered list items merge with same-kind list.
     if (CHECK_LIST_RE.test(line)) {
-      expectingScriptSource = false
       if (currentKind === "check") {
         currentLines.push(line)
       } else {
         flushCurrent()
+        expectingScriptSource = false
         currentKind = "check"
         currentLines = [line]
         currentStart = i
@@ -236,11 +233,11 @@ export function splitTopLevelMarkdownBlocks(
     }
 
     if (UNORDERED_LIST_RE.test(line)) {
-      expectingScriptSource = false
       if (currentKind === "ul") {
         currentLines.push(line)
       } else {
         flushCurrent()
+        expectingScriptSource = false
         currentKind = "ul"
         currentLines = [line]
         currentStart = i
@@ -249,11 +246,11 @@ export function splitTopLevelMarkdownBlocks(
     }
 
     if (ORDERED_LIST_RE.test(line)) {
-      expectingScriptSource = false
       if (currentKind === "ol") {
         currentLines.push(line)
       } else {
         flushCurrent()
+        expectingScriptSource = false
         currentKind = "ol"
         currentLines = [line]
         currentStart = i
@@ -759,7 +756,8 @@ function normalizeQuotesForLexicalImport(block: string): string {
         transformers
       )
       const rootChildren = $getRoot().getChildren()
-      if (rootChildren.length >= split.blocks.length) {
+      const expectedCount = split.blocks.length + (remainder ? 1 : 0)
+      if (rootChildren.length === expectedCount) {
         seedBlockCacheFromSource(
           blockCache,
           rootChildren.slice(0, split.blocks.length),
@@ -790,11 +788,18 @@ function normalizeQuotesForLexicalImport(block: string): string {
     return runFull()
   }
 
+  const prevSourceIndices = prevSplit.scriptSourceBlockIndices
+  const nextSourceIndices = nextSplit.scriptSourceBlockIndices
+  const sameBlockAt = (prevIdx: number, nextIdx: number) =>
+    prevBlocks[prevIdx] === nextBlocks[nextIdx] &&
+    Boolean(prevSourceIndices?.has(prevIdx)) ===
+      Boolean(nextSourceIndices?.has(nextIdx))
+
   let prefix = 0
   while (
     prefix < prevBlocks.length &&
     prefix < nextBlocks.length &&
-    prevBlocks[prefix] === nextBlocks[prefix]
+    sameBlockAt(prefix, prefix)
   ) {
     prefix++
   }
@@ -803,8 +808,7 @@ function normalizeQuotesForLexicalImport(block: string): string {
   while (
     suffix < prevBlocks.length - prefix &&
     suffix < nextBlocks.length - prefix &&
-    prevBlocks[prevBlocks.length - 1 - suffix] ===
-      nextBlocks[nextBlocks.length - 1 - suffix]
+    sameBlockAt(prevBlocks.length - 1 - suffix, nextBlocks.length - 1 - suffix)
   ) {
     suffix++
   }

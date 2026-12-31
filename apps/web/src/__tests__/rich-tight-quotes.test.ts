@@ -408,6 +408,128 @@ test("unclosed code fence later preserves tight newlines and original >text sour
   expect(parsed.pages[0].blocks[1].src).toBe("text")
 })
 
+test("incremental heading transition refreshes script-source role for unchanged >5 items", () => {
+  const scriptDoc = [
+    "## Page 1",
+    "### p01",
+    ">5 items",
+  ].join("\n")
+  const notesDoc = [
+    "## Page 1",
+    "## Notes",
+    ">5 items",
+  ].join("\n")
+
+  const transformers = getObsidianTransformers(true)
+
+  // Script -> Notes: unchanged >5 items must become ParagraphNode, not stale QuoteNode.
+  {
+    const editor = createTestEditor()
+    const cache = new Map<NodeKey, CachedBlockEntry>()
+    editor.update(
+      () => {
+        reconcileExternalMarkdown("", scriptDoc, transformers, cache, {
+          forceFull: true,
+        })
+      },
+      { discrete: true }
+    )
+    editor.update(
+      () => {
+        reconcileExternalMarkdown(scriptDoc, notesDoc, transformers, cache)
+      },
+      { discrete: true }
+    )
+    let dirty = new Set<NodeKey>()
+    const off = editor.registerUpdateListener(
+      ({ editorState, dirtyElements, dirtyLeaves }) => {
+        editorState.read(() => {
+          dirty = findDirtyTopLevelKeys(dirtyElements, dirtyLeaves)
+        })
+      }
+    )
+    editor.update(
+      () => {
+        const visit = (node: LexicalNode) => {
+          if ($isTextNode(node) && node.getTextContent().includes("items")) {
+            node.setTextContent(node.getTextContent().replace("items", "boxes"))
+          }
+          const kids = (node as unknown as { getChildren?: () => LexicalNode[] })
+            .getChildren?.()
+          kids?.forEach(visit)
+        }
+        $getRoot().getChildren().forEach(visit)
+      },
+      { discrete: true }
+    )
+    off()
+    let out = ""
+    editor.getEditorState().read(() => {
+      out = serializeBlocksIncremental(transformers, cache, dirty)
+    })
+    expect(out).toBe(notesDoc.replace("items", "boxes"))
+  }
+
+  // Notes -> Script: unchanged >5 items must become QuoteNode (not stale ParagraphNode).
+  {
+    const editor = createTestEditor()
+    const cache = new Map<NodeKey, CachedBlockEntry>()
+    editor.update(
+      () => {
+        reconcileExternalMarkdown("", notesDoc, transformers, cache, {
+          forceFull: true,
+        })
+      },
+      { discrete: true }
+    )
+    editor.update(
+      () => {
+        reconcileExternalMarkdown(notesDoc, scriptDoc, transformers, cache)
+      },
+      { discrete: true }
+    )
+    let lastNodeType = ""
+    editor.getEditorState().read(() => {
+      const children = $getRoot().getChildren()
+      lastNodeType = children[children.length - 1]?.getType() ?? ""
+    })
+    expect(lastNodeType).toBe("quote")
+  }
+})
+
+test("tight source quote before list or code fence stays in scriptSourceBlockIndices without duplicating lines", () => {
+  const afterCases = [
+    ["bullet list", "- bullet translation"],
+    ["ordered list", "1. ordered item"],
+    ["check list", "- [ ] check item"],
+    ["closed fence", "```md\ncode\n```"],
+    ["unclosed fence", "```md\nunclosed"],
+  ] as const
+
+  for (const [label, tail] of afterCases) {
+    const src = [
+      "## Page 1",
+      "### p01_001 `bubble`",
+      ">text",
+      "> line 2",
+      tail,
+    ].join("\n")
+
+    const split = splitTopLevelMarkdownBlocks(src)
+    const quoteIdx = split.blocks.indexOf(">text\n> line 2")
+    expect(quoteIdx, `${label}: quote block missing`).toBeGreaterThanOrEqual(0)
+    expect(
+      split.scriptSourceBlockIndices?.has(quoteIdx),
+      `${label}: quote index missing from scriptSourceBlockIndices`
+    ).toBe(true)
+
+    const { output } = editWord(src, "line 2", "line two", "full")
+    const matches = output.match(/^>\s?text$/gm) ?? []
+    expect(matches.length, `${label}: duplicated >text line`).toBe(1)
+    expect(output, `${label}: edited quote missing`).toMatch(/^>\s?text\n> line two$/m)
+  }
+})
+
 test("ordinary prose blockquote outside script blocks keeps continuation merging", () => {
   const prose = [
     "## Notes",
