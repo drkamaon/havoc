@@ -327,3 +327,38 @@ test("a rejected restoreRevision shows an error notification and keeps diff open
   })
   expect(screen.getByRole("button", { name: /Restore Revision/i })).toBeTruthy()
 })
+
+test("closing a tab with a failed flush retains its draft across reopen and Retry saves the draft", async () => {
+  const api = createMemoryApiClient()
+  await api.createDocument({ path: first, content: script("First translation") })
+  await api.createDocument({ path: second, content: script("Second translation") })
+  const originalSave = api.saveDocument.bind(api)
+  let failSave = true
+  vi.spyOn(api, "saveDocument").mockImplementation(async (path, payload) => {
+    if (failSave) throw new Error("Temporary outage")
+    return originalSave(path, payload)
+  })
+  await openDocuments(api, true)
+  const input = await screen.findByDisplayValue("First translation")
+  fireEvent.input(input, { target: { value: "Closed draft" } })
+  fireEvent.blur(input)
+
+  // Close immediately (before 400ms debounce) — triggers flush which fails.
+  fireEvent.click(document.querySelector(`[data-doc-close="${first}"]`)!)
+  await screen.findByDisplayValue("Second translation")
+  await waitFor(async () => {
+    expect((await api.getDocument(first)).content).toBe(script("First translation"))
+  })
+
+  // Reopen the closed file — must show the retained unsaved draft, not old disk text.
+  fireEvent.click(screen.getByText("first.md"))
+  expect(await screen.findByDisplayValue("Closed draft")).toBeTruthy()
+
+  // Retry succeeds and persists the retained draft.
+  failSave = false
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }))
+  await waitFor(async () => {
+    expect((await api.getDocument(first)).content).toBe(script("Closed draft"))
+  })
+  expect(screen.queryByTestId("save-error-banner")).toBeNull()
+})

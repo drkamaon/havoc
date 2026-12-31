@@ -1412,11 +1412,20 @@ function HavocWorkbench({
         pendingRestoresRef.current.get(docPath)?.draft === undefined &&
         !pendingRestoresRef.current.get(docPath)?.edited
       const shouldLoadRevisions = scmOpenRef.current
-      const pendingDraft = pendingRestoresRef.current.get(docPath)?.draft
+      const pendingDraft =
+        pendingRestoresRef.current.get(docPath)?.draft ??
+        pendingCloseDraftsRef.current.get(docPath) ??
+        saveErrorsRef.current[docPath]?.content
       if (pendingDraft !== undefined && !openTabCacheRef.current.has(docPath) && cachedDocumentEngine) {
         openTabCacheRef.current.set(docPath, {
           markdown: pendingDraft,
           parsedDoc: cachedDocumentEngine.parseComicScript(pendingDraft),
+        })
+        setDirtyPaths((prev) => {
+          if (prev.has(docPath)) return prev
+          const next = new Set(prev)
+          next.add(docPath)
+          return next
         })
       }
       const cached = openTabCacheRef.current.get(docPath)
@@ -2058,7 +2067,17 @@ function HavocWorkbench({
         }
       }
     },
-    [cursorStore, openDocument, setActiveBlockId, syncDocumentState]
+    [
+      clearCollabVerify,
+      clearSaveError,
+      collabEnabled,
+      cursorStore,
+      dismissExternalEditConflict,
+      openDocument,
+      persistDocumentNow,
+      setActiveBlockId,
+      syncDocumentState,
+    ]
   )
 
   const announceModeSwitch = React.useCallback((message: string) => {
@@ -2321,11 +2340,28 @@ function HavocWorkbench({
         (saveReqIdByPathRef.current.get(currentPath) ?? 0) + 1
       )
       const content = latestMarkdownRef.current
-      const saved = await api.saveDocument(currentPath, {
-        content,
-        author: userNameRef.current,
-        snapshotMessage: message,
-      })
+      const prevChain = saveChainByPathRef.current.get(currentPath)
+      const saveOp = prevChain
+        ? prevChain.catch(() => {}).then(() =>
+            api.saveDocument(currentPath, {
+              content,
+              author: userNameRef.current,
+              snapshotMessage: message,
+            })
+          )
+        : api.saveDocument(currentPath, {
+            content,
+            author: userNameRef.current,
+            snapshotMessage: message,
+          })
+      saveChainByPathRef.current.set(
+        currentPath,
+        saveOp.then(
+          () => {},
+          () => {}
+        )
+      )
+      const saved = await saveOp
       if (saved.externalEditPreserved) {
         markExternalEditConflict(currentPath)
       }
