@@ -390,16 +390,28 @@ test("reopening failed closed draft A, editing to B, switching tabs, and going o
   const reopenedInput = await screen.findByDisplayValue("Closed draft A")
   fireEvent.input(reopenedInput, { target: { value: "Newer draft B" } })
   fireEvent.blur(reopenedInput)
+  await waitFor(() => {
+    expect(
+      vi.mocked(api.saveDocument).mock.calls.some(
+        ([p, payload]) => p === first && payload.content === script("Newer draft B")
+      )
+    ).toBe(true)
+  })
   await screen.findByTestId("save-error-banner", {}, { timeout: 3000 })
   switchTab(second)
   await screen.findByDisplayValue("Second translation")
 
   // Come back online — inactive retry must save B, not stale A.
   failSave = false
+  vi.mocked(api.saveDocument).mockClear()
   await act(async () => {
     window.dispatchEvent(new Event("online"))
   })
-  await waitFor(async () => {
-    expect((await api.getDocument(first)).content).toBe(script("Newer draft B"))
+  await waitFor(() => {
+    expect(api.saveDocument).toHaveBeenCalledWith(
+      first,
+      expect.objectContaining({ content: script("Newer draft B") })
+    )
   })
+  expect((await api.getDocument(first)).content).toBe(script("Newer draft B"))
 })

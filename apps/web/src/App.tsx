@@ -2494,6 +2494,7 @@ function HavocWorkbench({
       }
       clearCollabVerify(currentPath)
       clearSaveError(currentPath)
+      pendingCloseDraftsRef.current.delete(currentPath)
       setDirtyPaths((prev) => {
         if (!prev.has(currentPath)) return prev
         const next = new Set(prev)
