@@ -29,15 +29,29 @@ async function pressEnter(input: HTMLElement, init: KeyboardEventInit) {
   fireEvent.keyUp(input, { key: "Enter", code: "Enter", keyCode: 13, ...init })
 }
 
-// The editor's active element must be inside the workspace, not BODY, and never
-// the File menu trigger. We avoid asserting an exact tag here because jsdom's
-// rAF timing can leave focus on a sibling control momentarily; the text-only
-// headless Edge CDP e2e proves the exact editable element at detachment.
+// The editor's active element must be a visible, enabled editable control (not
+// BODY, not the File menu trigger, not the hidden @ui-sdk Select form-input).
+// The text-only headless Edge CDP e2e proves the exact element at detachment.
 function expectFocusInEditor(assertInside = true) {
   const active = document.activeElement as HTMLElement | null
   expect(active).not.toBeNull()
   expect(active).not.toBe(document.body)
   expect(active?.closest('[data-slot*="menu-trigger"]')).toBeNull()
+  expect(active?.closest('[data-slot*="menu"]')).toBeNull()
+  expect(active?.getAttribute("aria-hidden")).not.toBe("true")
+  expect(active?.getAttribute("data-testid")).not.toBe("select-form-input")
+  expect(active?.tabIndex ?? 0).not.toBeLessThan(0)
+  expect(active?.hasAttribute("disabled")).toBe(false)
+  expect(active?.getAttribute("readonly")).toBeNull()
+  // Must be a real editable control: textarea, contenteditable, or a text input.
+  const editable =
+    active?.tagName === "TEXTAREA" ||
+    active?.getAttribute("contenteditable") === "true" ||
+    (active?.tagName === "INPUT" &&
+      ["text", "search", "url", "tel", "email", "password"].includes(
+        (active as HTMLInputElement).type
+      ))
+  expect(editable).toBe(true)
   if (assertInside) {
     expect(active?.closest("#main-editor")).not.toBeNull()
   }
@@ -188,7 +202,7 @@ describe("NewDocDialog Enter submit (IME-safe) and post-create focus", () => {
     await waitFor(() => expectFocusInEditor(true))
   })
 
-  test("immediate typing after creation creates and opens the document (persistence proven in Edge e2e)", async () => {
+  test("immediate typing after creation lands in the visible editable field and persists", async () => {
     const api = createMemoryApiClient()
     render(<App apiClient={api} collabEnabled={false} />)
     const menuItem = await screen.findByText("New Comic Script")
@@ -203,10 +217,29 @@ describe("NewDocDialog Enter submit (IME-safe) and post-create focus", () => {
       ).toBeNull()
     })
     await waitFor(() => expectFocusInEditor(true))
-    await waitFor(async () => {
-      const payload = await api.getDocument("chapters/ch_typed.md")
-      expect(payload.content).toContain("## Page 01")
-    })
+    // Type a marker into the focused visible editable control (the tl textarea)
+    // using the native value setter + input event so the React-controlled field
+    // picks it up and schedules a save.
+    const active = document.activeElement as HTMLElement | null
+    const marker = "XYZMARK"
+    if (active?.tagName === "TEXTAREA") {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value"
+      )?.set
+      setter?.call(active, marker)
+      fireEvent.input(active, { target: { value: marker } })
+      fireEvent.change(active, { target: { value: marker } })
+    }
+    // Wait for the debounced save to persist, then verify the typed text
+    // (not just the template) is on disk.
+    await waitFor(
+      async () => {
+        const payload = await api.getDocument("chapters/ch_typed.md")
+        expect(payload.content).toContain(marker)
+      },
+      { timeout: 4000 }
+    )
   })
 
   test("Escape closes the dialog without creating and preserves the normal finalFocus path", async () => {
