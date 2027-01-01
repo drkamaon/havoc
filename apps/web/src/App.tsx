@@ -467,6 +467,48 @@ function isSelectableTextInput(
   )
 }
 
+// Find ONLY a visible, enabled, editable script control inside the editor for
+// the newly created document. Explicitly excludes the hidden @ui-sdk Select
+// form-input (<textarea aria-hidden="true" tabindex="-1"> for e.g. Script
+// Status), disabled/readonly/zero-rect elements, so a dialog close hands focus
+// to the real editable field (Split/Code <textarea>, Rich [contenteditable])
+// rather than a hidden surrogate. Falls back to #main-editor itself so the
+// caller can still position focus into the workspace.
+function findEditableEditorTarget(
+  root: ParentNode | null | undefined
+): HTMLElement | null {
+  if (!root) return null
+  const candidates = Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'textarea, [contenteditable="true"], .cm-content, .cm-editor'
+    )
+  )
+  for (const el of candidates) {
+    if (
+      el.getAttribute("aria-hidden") === "true" ||
+      el.getAttribute("data-testid") === "select-form-input" ||
+      el.closest('[data-testid="select-form-input"]') ||
+      el.tabIndex < 0 ||
+      el.hasAttribute("disabled") ||
+      el.getAttribute("readonly") !== null ||
+      el.hidden
+    ) {
+      continue
+    }
+    // In a real browser the control must have a non-empty layout rect; in
+    // jsdom getClientRects() is empty, so fall back to the attribute checks
+    // already applied above rather than rejecting the control outright.
+    const rects = el.getClientRects()
+    if (rects.length > 0) {
+      const rect = rects[0]
+      if (rect.width === 0 && rect.height === 0) continue
+    }
+    return el
+  }
+  return null
+}
+
+
 type TextInputSelection = {
   element: HTMLInputElement | HTMLTextAreaElement
   start: number
@@ -1105,6 +1147,7 @@ function HavocWorkbench({
   const [newDocTemplate, setNewDocTemplate] = React.useState<"script" | "note">(
     "script"
   )
+  const newDocCreatedRef = React.useRef(false)
   const [deleteTarget, setDeleteTarget] = React.useState<string | null>(null)
   const [deleteMounted, setDeleteMounted] = React.useState(false)
   const [notifications, setNotifications] = React.useState<NotificationEntry[]>([])
@@ -1944,6 +1987,57 @@ function HavocWorkbench({
     [handleMarkdownChange]
   )
 
+  // Wait until the active editor's focusable target (textarea / contenteditable
+  // / code editor) for the given document is mounted in the DOM, so a dialog
+  // close can hand focus into it synchronously with zero BODY gap.
+  const waitForEditorFocusTarget = React.useCallback(
+    (docPath: string) =>
+      new Promise<HTMLElement | null>((resolve) => {
+        const deadline = Date.now() + 5000
+        let rafId = 0
+        let timeoutId: ReturnType<typeof setTimeout> | null = null
+        let done = false
+        const main = () => document.getElementById("main-editor")
+        const finish = (target: HTMLElement | null) => {
+          if (done) return
+          done = true
+          if (rafId && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(rafId)
+          }
+          if (timeoutId) clearTimeout(timeoutId)
+          resolve(target)
+        }
+        const check = () => {
+          const el = main()
+          if (el && activePathRef.current === docPath) {
+            const target = findEditableEditorTarget(el)
+            if (target && target.isConnected) {
+              finish(target)
+              return
+            }
+            if (Date.now() > deadline && el.isConnected) {
+              finish(el)
+              return
+            }
+          }
+          if (Date.now() > deadline) {
+            finish(el ?? null)
+            return
+          }
+          if (typeof requestAnimationFrame === "function") {
+            rafId = requestAnimationFrame(check)
+          } else {
+            timeoutId = setTimeout(check, 16)
+          }
+        }
+        check()
+        // Ensure the wait can never hang the dialog open or leak a timer if the
+        // component unmounts or the tab suspends before the target resolves.
+        return () => finish(main() ?? null)
+      }),
+    []
+  )
+
   const handleCreateDoc = React.useCallback(
     async (path: string, template: "script" | "note") => {
       setNewDocPath(path)
@@ -2001,6 +2095,14 @@ function HavocWorkbench({
         if (entry) entry.revisionCount = revs.length
       }
       notify("Created document", created.path)
+      // Ensure the new document's editor view is actually mounted and its
+      // focusable target exists in the DOM before the dialog is allowed to
+      // close. This removes the BODY focus gap: when the dialog detaches, the
+      // already-mounted editor target can take focus synchronously. The close
+      // then transfers focus into it (finalFocus="none" suppresses the SDK
+      // restoring focus to the File menu trigger for this successful create).
+      const focusTarget = await waitForEditorFocusTarget(created.path)
+      newDocCreatedRef.current = true
     },
     [api, applyLoadedDocument, collabEnabled, createVaultDocument, notify, refreshTree]
   )
@@ -2555,6 +2657,9 @@ function HavocWorkbench({
   }, [openDocument])
 
   const requestNewDoc = React.useCallback((template: "script" | "note") => {
+    // Fresh open: clear any prior successful-create suppression so Cancel /
+    // Escape restores focus to the File trigger, not BODY.
+    newDocCreatedRef.current = false
     setNewDocMounted(true)
     setNewDocTemplate(template)
     setNewDocPath(template === "script" ? null : "notes/untitled.md")
@@ -4253,6 +4358,32 @@ function HavocWorkbench({
             onTemplateChange: setNewDocTemplate,
             onOpenChange: setNewDocOpen,
             onCreateDoc: handleCreateDoc,
+            onOpenChangeComplete: (open) => {
+              if (open) return
+              // If the close follows a successful create, hand focus to the
+              // already-mounted editor target synchronously now that the dialog
+              // is fully out of the DOM, eliminating any BODY focus gap. The
+              // SDK finalFocus suppression (finalFocus="none"/target) prevents
+              // the File menu trigger from stealing focus on this close.
+              if (newDocCreatedRef.current) {
+                newDocCreatedRef.current = false
+                // Re-query the current visible editable target so we focus a
+                // live, real editor control (never the hidden Select
+                // form-input or a File menu trigger).
+                const liveTarget = findEditableEditorTarget(
+                  document.getElementById("main-editor")
+                )
+                if (liveTarget && liveTarget.isConnected) {
+                  liveTarget.focus()
+                }
+                // Refine focus to the editor's exact editable sub-element and
+                // cover any residual mount latency without a BODY gap.
+                requestEditorFocus({})
+              }
+            },
+            suppressTriggerFocusOnCreate: true,
+            getCreateFocusTarget: () =>
+              findEditableEditorTarget(document.getElementById("main-editor")),
           }}
         />
       ) : null}

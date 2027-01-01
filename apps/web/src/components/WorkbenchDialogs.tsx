@@ -156,6 +156,22 @@ export interface NewDocDialogProps {
   onTemplateChange: (template: "script" | "note") => void
   onOpenChange: (open: boolean) => void
   onCreateDoc: (path: string, template: "script" | "note") => Promise<void>
+  onOpenChangeComplete?: (open: boolean) => void
+  /**
+   * When true, a successful create suppresses the SDK dialog's finalFocus
+   * restoration back to the opening trigger (e.g. the File menu), so the
+   * host can hand focus to the editor instead. Cancel / Escape still restore
+   * focus to the trigger. Standalone embedders that expect focus to return to
+   * their opener leave this unset.
+   */
+  suppressTriggerFocusOnCreate?: boolean
+  /**
+   * Returns the already-mounted editor focus target to hand focus to when a
+   * successful create closes the dialog. When provided (and
+   * `suppressTriggerFocusOnCreate` is true) the SDK focuses this element
+   * synchronously as the dialog detaches, so there is no BODY focus gap.
+   */
+  getCreateFocusTarget?: () => HTMLElement | null
 }
 
 export function NewDocDialog({
@@ -166,13 +182,32 @@ export function NewDocDialog({
   onTemplateChange,
   onOpenChange,
   onCreateDoc,
+  onOpenChangeComplete,
+  suppressTriggerFocusOnCreate = false,
+  getCreateFocusTarget,
 }: NewDocDialogProps) {
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
+  const [created, setCreated] = React.useState(false)
   const errorId = React.useId()
   const pathInputRef = React.useRef<HTMLInputElement | null>(null)
   const submitButtonRef = React.useRef<HTMLButtonElement | null>(null)
   const statusRef = React.useRef<HTMLParagraphElement | null>(null)
+
+  // The App opens this controlled dialog by flipping the `open` prop to true,
+  // which does not always run the SDK `onOpenChange(true)` callback for a kept
+  // mounted dialog. Reset the creation-success flag on any (re)open so a later
+  // Cancel / Escape restores focus to the trigger instead of suppressing it.
+  React.useEffect(() => {
+    if (open) setCreated(false)
+  }, [open])
+
+  const createFinalFocus: string | (() => HTMLElement | null) | undefined =
+    created && suppressTriggerFocusOnCreate
+      ? getCreateFocusTarget
+        ? () => getCreateFocusTarget()
+        : "none"
+      : undefined
 
   const { beginPendingFocus } = useAsyncFormFocus({
     pending: saving,
@@ -187,6 +222,7 @@ export function NewDocDialog({
   return (
     <Dialog
       open={open}
+      onOpenChangeComplete={onOpenChangeComplete}
       onOpenChange={(next) => {
         if (saving) return
         onOpenChange(next)
@@ -194,7 +230,9 @@ export function NewDocDialog({
       }}
     >
       <DialogBackdrop />
-      <DialogContent>
+      <DialogContent
+        finalFocus={createFinalFocus}
+      >
         <DialogTitle>Create New Document</DialogTitle>
         <DialogDescription>
           Choose a vault path and template for the new Markdown file.
@@ -222,6 +260,7 @@ export function NewDocDialog({
             setSaving(true)
             try {
               await onCreateDoc(trimmed, template)
+              setCreated(true)
               onOpenChange(false)
             } catch (err) {
               setError(
@@ -241,6 +280,28 @@ export function NewDocDialog({
               value={path}
               required
               readOnly={saving}
+              onKeyDown={(event) => {
+                // Plain Enter submits the form once. During IME composition
+                // (compositionend delivers the composed text) a "confirm" Enter
+                // must neither create the file early nor be blocked, so it is
+                // let through untouched. Every other Enter is preventDefault'ed
+                // so the browser's native implicit form submission can never
+                // fire (e.g. on Shift+Enter or Ctrl+Alt+N, which are shortcuts).
+                const native = event.nativeEvent
+                if (event.key !== "Enter") return
+                if (native.isComposing || native.keyCode === 229) return
+                event.preventDefault()
+                if (
+                  saving ||
+                  event.shiftKey ||
+                  event.altKey ||
+                  event.ctrlKey ||
+                  event.metaKey
+                ) {
+                  return
+                }
+                event.currentTarget.form?.requestSubmit()
+              }}
               onValueChange={(value) => {
                 onPathChange(value)
                 setError("")
