@@ -1104,6 +1104,8 @@ function HavocWorkbench({
   >({})
   const [revisions, setRevisions] = React.useState<RevisionSummary[]>([])
   const [revisionCount, setRevisionCount] = React.useState(0)
+  const [revisionsError, setRevisionsError] = React.useState<string | null>(null)
+  const [revisionsLoading, setRevisionsLoading] = React.useState(false)
   const [scmDiffOpen, setScmDiffOpen] = React.useState(false)
   const [profiles, setProfiles] = React.useState<StoredTyperProfile[]>([])
   const [activeBlockStore] = React.useState<ActiveBlockStore>(() =>
@@ -1330,9 +1332,33 @@ function HavocWorkbench({
         revisionsDocPathRef.current = null
         setRevisions([])
         setRevisionCount(0)
+        setRevisionsError(null)
+        setRevisionsLoading(false)
         return
       }
-      const list = await api.listRevisions(docPath).catch(() => [])
+      setRevisionsLoading(true)
+      setRevisionsError(null)
+      let list: RevisionSummary[]
+      try {
+        list = await api.listRevisions(docPath)
+      } catch (err) {
+        // On failure, do NOT cache this doc as successfully loaded (so the
+        // panel can retry with a real request), do NOT overwrite a previously
+        // known revisionCount with 0, and surface the load error + Retry.
+        if (
+          reqId !== revisionRequestIdRef.current ||
+          activePathRef.current !== docPath
+        ) {
+          return
+        }
+        setRevisionsLoading(false)
+        setRevisionsError(
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : `Could not load revisions. Try again.`
+        )
+        return
+      }
       if (
         reqId !== revisionRequestIdRef.current ||
         activePathRef.current !== docPath
@@ -1342,6 +1368,8 @@ function HavocWorkbench({
       revisionsDocPathRef.current = docPath
       setRevisions(list)
       setRevisionCount(list.length)
+      setRevisionsError(null)
+      setRevisionsLoading(false)
       const cached = openTabCacheRef.current.get(docPath)
       if (cached) {
         cached.revisionCount = list.length
@@ -1349,6 +1377,12 @@ function HavocWorkbench({
     },
     [api]
   )
+
+  const retryRevisions = React.useCallback(() => {
+    if (!activeDocPath) return
+    // Force a real new request even if the doc was previously (mis)tracked.
+    void loadRevisions(activeDocPath)
+  }, [activeDocPath, loadRevisions])
 
   const handleOpenExternalEditHistory = React.useCallback(
     (docPath: string) => {
@@ -1375,6 +1409,8 @@ function HavocWorkbench({
 
   React.useEffect(() => {
     setScmDiffOpen(false)
+    setRevisionsError(null)
+    setRevisionsLoading(false)
   }, [activeDocPath])
 
   const syncDocumentState = React.useCallback(
@@ -3729,8 +3765,11 @@ function HavocWorkbench({
             activeDocPath,
             markdown: scmMarkdown,
             revisions,
+            revisionsError,
+            revisionsLoading,
             onCommitSnapshot: handleCommitSnapshot,
             onRestoreRevision: handleRestoreRevision,
+            onRetryRevisions: retryRevisions,
             onDiffOpenChange: setScmDiffOpen,
           }}
         />
@@ -3741,8 +3780,11 @@ function HavocWorkbench({
       activeDocPath,
       scmMarkdown,
       revisions,
+      revisionsError,
+      revisionsLoading,
       handleCommitSnapshot,
       handleRestoreRevision,
+      retryRevisions,
     ]
   )
 
