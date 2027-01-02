@@ -99,8 +99,11 @@ export interface ScmPanelProps {
   activeDocPath: string | null
   markdown: string
   revisions: RevisionSummary[]
+  revisionsError?: string | null
+  revisionsLoading?: boolean
   onCommitSnapshot: (message: string) => Promise<void>
   onRestoreRevision: (id: number) => Promise<void>
+  onRetryRevisions?: () => void
   onDiffOpenChange?: (open: boolean) => void
 }
 
@@ -1435,8 +1438,11 @@ export const ScmPanel = React.memo(function ScmPanel({
   activeDocPath,
   markdown,
   revisions,
+  revisionsError,
+  revisionsLoading,
   onCommitSnapshot,
   onRestoreRevision,
+  onRetryRevisions,
   onDiffOpenChange,
 }: ScmPanelProps) {
   const [commitMessage, setCommitMessage] = React.useState("")
@@ -1640,6 +1646,26 @@ export const ScmPanel = React.memo(function ScmPanel({
           message={diffError}
           className="mb-2"
         />
+        {revisionsError ? (
+          <div
+            role="alert"
+            className="mb-2 flex flex-col gap-1.5 rounded border border-[var(--ui-border)] bg-[var(--ui-secondary)] p-2"
+          >
+            <p className="text-xs text-[var(--havoc-vermilion-ink)]">
+              Couldn&apos;t load revisions.
+            </p>
+            <p className="text-[0.6875rem] text-[var(--ui-muted-foreground)]">
+              {revisionsError}
+            </p>
+            <Button
+              className="h-auto min-h-6 self-start px-2 text-[0.6875rem]"
+              disabled={revisionsLoading}
+              onClick={() => onRetryRevisions?.()}
+            >
+              {revisionsLoading ? "Retrying…" : "Retry"}
+            </Button>
+          </div>
+        ) : null}
         <ScmRevisionList
           revisions={revisions}
           selectedRevisionId={selectedRevision?.id ?? null}
